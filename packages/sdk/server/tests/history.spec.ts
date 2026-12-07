@@ -33,12 +33,6 @@ describe('standard history replay', () => {
     expect(session.deriveMessages().map(message => message.role)).toEqual(['user', 'assistant', 'user'])
   })
 
-  it('rejects unsupported roles at the history input boundary', () => {
-    expect(() => buildHistorySeed([
-      { role: 'system', content: 'not a user/assistant history message' },
-    ] as StandardHistoryMessage[])).toThrow(/role/)
-  })
-
   it('preserves empty historical text without generating replacement content', () => {
     const withEmpty = [
       { role: 'user' as const, content: 'Session Date: 2023/05/20\nhello' },

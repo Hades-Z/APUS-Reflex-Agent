@@ -86,6 +86,16 @@ describe('SDK history admission', () => {
     expect(written).toEqual([])
   })
 
+  it('rejects an unsupported history role at the JSON-RPC request boundary', async () => {
+    const { create, server } = setup(false)
+    await expect(server.handleRequest('session/prompt', {
+      sessionId: 'invalid-role-history',
+      contentBlocks: prompt,
+      historyMessages: [{ role: 'system', content: 'not a user/assistant history message' }],
+    })).rejects.toThrow(/role/)
+    expect(create).not.toHaveBeenCalled()
+  })
+
   it('rejects the superseded history field at the JSON-RPC request boundary', async () => {
     const { create, server } = setup(false)
     await expect(server.handleRequest('session/prompt', {

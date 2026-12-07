@@ -140,10 +140,10 @@ describe('two-phase history through a real Loader composition', () => {
       expect(request).not.toContain('user: My brother is 28.')
       const replayCandidates = events.filter(event => event.type === 'continuum/memory-write-candidates'
         && event.data.origin === 'user-message'
-        && Number(event.data.triggerRef.eventSeq) < Number(currentQuery.seq))
+        && Number(event.data.triggerRef?.eventSeq) < Number(currentQuery.seq))
       const replayResults = events.filter(event => event.type === 'continuum/memory-write-result'
         && event.data.origin === 'user-message'
-        && Number(event.data.triggerRef.eventSeq) < Number(currentQuery.seq))
+        && Number(event.data.triggerRef?.eventSeq) < Number(currentQuery.seq))
       if (memoryEnabled) {
         expect(context.continuumMemory.state()).toMatchObject({ enabled: true, mode: 'active' })
         expect(replayCandidates).toHaveLength(2)
