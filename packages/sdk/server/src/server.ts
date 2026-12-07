@@ -9,7 +9,6 @@ import type { Context } from '@deepseek-ai/cordis'
 import { isAbsolute, resolve } from 'node:path'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Agent, AgentHandle, AgentSetup } from '@deepseek-ai/dsh-agent'
-import type { NewMemoryRecord } from '@deepseek-ai/dsh-continuum'
 import { admitEncodedImages, type EncodedImageAttachment, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { createUserMessage, ReasoningEffortId, type ContentBlock, type LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { carrierKeyOf, type Scoped } from '@deepseek-ai/dsh-scope'
@@ -49,7 +48,7 @@ import {
   RequestViewUnsupportedError,
   type RequestDispatchRecorder,
 } from './request-view.ts'
-import { buildHistorySeed, importContinuumHistory } from './history.ts'
+import { buildHistorySeed } from './history.ts'
 
 /**
  * The one Continuum surface this server needs: the promise that an Agent's
@@ -61,9 +60,8 @@ interface SettledObservations {
 }
 
 /** The Continuum capability used by history admission; no production import is loaded when absent. */
-interface HistoryContinuumMemory extends SettledObservations {
-  state(): { enabled: boolean; mode: string }
-  create(agent: Agent, record: NewMemoryRecord): unknown
+interface HistoryContinuumMemory {
+  admitReplayedHistory(agent: Agent): Promise<void>
 }
 
 interface SessionRecord {
@@ -1013,10 +1011,6 @@ export class HarnessSdkJsonRpcServer {
       setup = async (agentCtx: Context) => { await presets.mount(agentCtx, agentPreset) }
     }
     const memory = this.ctx.get('continuumMemory') as HistoryContinuumMemory | undefined
-    const useContinuum = history.length > 0 && memory?.state().enabled === true
-    if (useContinuum && memory?.state().mode !== 'active') {
-      throw new Error('history import requires Continuum active mode')
-    }
     const seed = history.length === 0 ? undefined : buildHistorySeed(history)
     const handle = await this.ctx.agents.create({
       sessionId: brandString<SessionId>(sessionId),
@@ -1030,19 +1024,9 @@ export class HarnessSdkJsonRpcServer {
         ...this.maxTokens === undefined ? {} : { maxTokens: this.maxTokens },
       },
     })
-    if (useContinuum && memory) {
+    if (history.length > 0 && memory) {
       try {
-        const session = handle.agent.session
-        importContinuumHistory(session, history, record => memory.create(handle.agent, record), (written) => {
-          const recordId = String((written as { readonly id?: unknown }).id ?? '')
-          if (recordId === '') return false
-          const queued = session.snapshotEvents().some(event => event.type === 'continuum/memory-index-queued'
-            && String(event.data.recordId) === recordId)
-          const applied = session.snapshotEvents().some(event => event.type === 'continuum/memory-index-rebuilt'
-            && event.data.scope === 'bounded'
-            && (event.data.appliedRecords ?? []).some(entry => String(entry.recordId) === recordId))
-          return queued && applied
-        })
+        await memory.admitReplayedHistory(handle.agent)
       } catch (error) {
         await handle.dispose()
         throw error

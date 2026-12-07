@@ -16,17 +16,20 @@ import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-a
 import { describe, expect, it, vi } from 'vitest'
 import { HarnessSdkJsonRpcServer } from '../src/index.ts'
 
-const history = [{ role: 'user' as const, content: 'My brother is 28.' }]
+const history = [
+  { role: 'user' as const, content: 'My brother is 28.' },
+  { role: 'assistant' as const, content: 'I will remember that.' },
+  { role: 'user' as const, content: 'He moved to Paris.' },
+]
 const query = 'How old is my brother?'
 
 function textBlocks(value: unknown): string[] {
   if (!Array.isArray(value)) return []
-  return value.flatMap(block =>
-    typeof block === 'object' && block !== null && 'type' in block && block.type === 'text'
-      && 'text' in block && typeof block.text === 'string'
-      ? [block.text]
-      : [],
-  )
+  return value.flatMap((block: unknown): string[] => {
+    if (typeof block === 'object' && block !== null && 'type' in block && block.type === 'text'
+      && 'text' in block && typeof block.text === 'string') return [block.text]
+    return []
+  })
 }
 
 describe('two-phase history through a real Loader composition', () => {
@@ -54,7 +57,7 @@ describe('two-phase history through a real Loader composition', () => {
         { id: 'memory', name: 'cordis:memory', config: {
           enabled: memoryEnabled,
           mode: memoryEnabled ? 'active' : 'off',
-          admission: 'explicit',
+          admission: 'user-message',
           scopes: ['workspace'],
           maxCandidates: 8,
           maxExcerptBytes: 200,
@@ -110,9 +113,6 @@ describe('two-phase history through a real Loader composition', () => {
           vi.spyOn(controller, 'observe').mockReturnValue([])
           return controller
         })
-        await expect(server.prompt(prompt)).rejects.toThrow(/index/)
-        expect(adapter.requests).toHaveLength(0)
-        return
       }
       await server.prompt(prompt)
 
@@ -124,6 +124,7 @@ describe('two-phase history through a real Loader composition', () => {
         && textBlocks(event.data.content).includes(query))
       if (currentQuery === undefined) throw new Error('the current query was not logged')
       const queued = events.filter(event => event.type === 'continuum/memory-index-queued')
+      const replayQueued = queued.filter(event => Number(event.seq) < Number(currentQuery.seq))
       const appliedRecords = events.flatMap((event) => {
         if (event.type !== 'continuum/memory-index-rebuilt' || event.data.scope !== 'bounded') return []
         return (event.data.appliedRecords ?? []).map(record => ({ seq: event.seq, recordId: record.recordId }))
@@ -132,16 +133,31 @@ describe('two-phase history through a real Loader composition', () => {
       const request = JSON.stringify(adapter.requests[0]!.messages)
       expect(request).toContain(query)
 
+      expect(request).toContain('"text":"My brother is 28."')
+      expect(request).toContain('"text":"I will remember that."')
+      expect(request).toContain('"text":"He moved to Paris."')
+      expect(request).not.toContain('历史已导入 Continuum')
+      expect(request).not.toContain('user: My brother is 28.')
+      const replayCandidates = events.filter(event => event.type === 'continuum/memory-write-candidates'
+        && event.data.origin === 'user-message'
+        && Number(event.data.triggerRef.eventSeq) < Number(currentQuery.seq))
+      const replayResults = events.filter(event => event.type === 'continuum/memory-write-result'
+        && event.data.origin === 'user-message'
+        && Number(event.data.triggerRef.eventSeq) < Number(currentQuery.seq))
       if (memoryEnabled) {
         expect(context.continuumMemory.state()).toMatchObject({ enabled: true, mode: 'active' })
-        expect(queued).toHaveLength(1)
-        expect(appliedRecords.some(record => Number(record.seq) < Number(currentQuery.seq)
-          && String(record.recordId) === String(queued[0]!.data.recordId))).toBe(true)
-        expect(request).toContain('user: My brother is 28.')
-        expect(request).not.toContain('"text":"My brother is 28."')
+        expect(replayCandidates).toHaveLength(2)
+        expect(replayResults).toHaveLength(2)
+        expect(replayQueued).toHaveLength(indexConfirmed ? 2 : 0)
+        if (indexConfirmed) {
+          expect(replayQueued.every(queuedEvent => appliedRecords.some(record =>
+            Number(record.seq) < Number(currentQuery.seq)
+            && String(record.recordId) === String(queuedEvent.data.recordId)))).toBe(true)
+        }
       } else {
+        expect(replayCandidates).toHaveLength(0)
+        expect(replayResults).toHaveLength(0)
         expect(queued).toHaveLength(0)
-        expect(request).toContain('"text":"My brother is 28."')
       }
 
       const dispatch = events.findLast(event => event.type === 'llm/dispatch')
@@ -170,12 +186,9 @@ describe('two-phase history through a real Loader composition', () => {
       expect(Number(resumed.session.seq)).toBeGreaterThan(persistedNextSeq)
       const secondRequest = JSON.stringify(adapter.requests[1]!.messages)
       expect(secondRequest).toContain('How old is my brother now?')
-      if (memoryEnabled) {
-        expect(secondRequest).toContain('user: My brother is 28.')
-        expect(secondRequest).not.toContain('"text":"My brother is 28."')
-      } else {
-        expect(secondRequest).toContain('"text":"My brother is 28."')
-      }
+      expect(secondRequest).toContain('"text":"My brother is 28."')
+      expect(secondRequest).not.toContain('历史已导入 Continuum')
+      expect(secondRequest).not.toContain('user: My brother is 28.')
     } finally {
       await server?.shutdown()
       await context?.fiber.dispose()

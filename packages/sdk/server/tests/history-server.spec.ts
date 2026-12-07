@@ -35,6 +35,7 @@ function setup(withMemory: boolean) {
       return record
     },
     whenSettled: vi.fn(async () => {}),
+    admitReplayedHistory: vi.fn(async () => {}),
   }
   const create = vi.fn(async (options: CreateAgentOptions) => {
     const session = Session.create(options.sessionId, options.seed)
@@ -56,7 +57,7 @@ function setup(withMemory: boolean) {
   })
   Object.assign(server, { initialized: true })
   servers.push(server)
-  return { create, written, agents, server }
+  return { create, written, agents, server, memory }
 }
 
 describe('SDK history admission', () => {
@@ -70,6 +71,19 @@ describe('SDK history admission', () => {
       .map(block => block.type === 'text' ? block.text : '').join('\n')
     expect(text).toContain('My brother is 28.')
     expect(text).toContain('I will remember that.')
+  })
+
+  it('keeps native history visible and delegates replay admission without direct writes', async () => {
+    const { memory, written, agents, server } = setup(true)
+    await server.prompt({ sessionId: 'replayed', contentBlocks: prompt, historyMessages: history })
+
+    const text = agents.get('replayed')!.session.deriveMessages().flatMap(message => message.content)
+      .map(block => block.type === 'text' ? block.text : '').join('\n')
+    expect(text).toContain('My brother is 28.')
+    expect(text).toContain('I will remember that.')
+    expect(text).not.toContain('历史已导入 Continuum')
+    expect(memory.admitReplayedHistory).toHaveBeenCalledOnce()
+    expect(written).toEqual([])
   })
 
   it('rejects the superseded history field at the JSON-RPC request boundary', async () => {

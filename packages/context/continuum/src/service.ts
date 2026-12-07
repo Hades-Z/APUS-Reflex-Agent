@@ -109,6 +109,12 @@ export interface ContinuumMemoryService {
    */
   controller(agent: Agent): ContinuumMemoryController
   /**
+   * Admit a newly created Session's recorded history before its current query.
+   * @param agent - Agent whose constructor seed contains the recorded turns.
+   * @returns a promise that settles after replay admissions have settled.
+   */
+  admitReplayedHistory(agent: Agent): Promise<void>
+  /**
    * Admit and persist one source-backed record in the Agent's Session.
    * @param agent - Agent whose Session receives the record event.
    * @param record - Source-backed record to admit.
@@ -241,6 +247,28 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
 
   controller(agent: Agent): ContinuumMemoryController {
     return this.projectionFor(agent, this.switchConfig()).controller
+  }
+
+  async admitReplayedHistory(agent: Agent): Promise<void> {
+    const session = agent.session
+    // Constructor seeds do not publish session/event. Replay their source facts
+    // through the same admission methods used by live events, before the current
+    // query is delivered; memory events appended during replay are not sources.
+    // oxlint-disable-next-line typescript/no-deprecated -- Replay reads the newly created Agent's durable seed.
+    const sources = session.snapshotEvents()
+    for (const event of sources) {
+      if (event.type === 'step/start' || event.type === 'step/end') {
+        this.observeStep(session, event)
+        continue
+      }
+      if (event.type !== 'user/message') continue
+      try {
+        this.admitUserMessage(session, event)
+      } catch (error: unknown) {
+        this.ctx.logger.warn(`continuum replay admission failed: ${String(error)}`)
+      }
+    }
+    await this.whenSettled(agent)
   }
 
   create(agent: Agent, record: NewMemoryRecord): MemoryRecord {

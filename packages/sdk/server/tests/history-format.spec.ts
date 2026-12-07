@@ -13,14 +13,14 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { describe, expect, it } from 'vitest'
 import { createSystemMessage } from '@deepseek-ai/dsh-llm'
-import { buildHistorySeed, importContinuumHistory, type StandardHistoryMessage } from '../src/history.ts'
+import { buildHistorySeed, type StandardHistoryMessage } from '../src/history.ts'
 
 const history: StandardHistoryMessage[] = [
   { role: 'user', content: 'My brother is 28.' },
   { role: 'assistant', content: 'I will remember that.' },
 ]
 
-describe('history import format compatibility', () => {
+describe('history replay format compatibility', () => {
   it('reads the imported session back through the durable format validator', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-history-format-'))
     let context: Context | undefined
@@ -52,7 +52,6 @@ describe('history import format compatibility', () => {
       })
       const sessionId = SessionId('history-format')
       const handle = await context.agents.create({ sessionId, seed: buildHistorySeed(history) })
-      importContinuumHistory(handle.agent.session, history, record => record, () => true)
       // The production turn opens before it appends its real system prompt.
       handle.agent.session.append('turn/start', { turn: 2 })
       handle.agent.session.append('step/start', { turn: 2, step: 1 })

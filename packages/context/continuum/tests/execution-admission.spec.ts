@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import LlmRuntime, { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { createAssistantMessage, createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import SessionStore, { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -96,7 +96,77 @@ function appendStep(agent: { session: Session }, turn: number, texts: readonly s
   session.append('step/end', { turn, step: 1 })
 }
 
+/** Create one recorded turn whose assistant response may be absent. */
+async function seededAgent(ctx: Context, id: string, userText: string, assistantText?: string) {
+  const draft = Session.create(SessionId(`${id}-draft`))
+  draft.append('turn/start', { turn: 1 })
+  draft.append('step/start', { turn: 1, step: 1 })
+  draft.append('system/message', {
+    turn: 1, step: 1, message: createSystemMessage(''),
+  }, { surfaceOp: 'append' })
+  draft.append('user/message', user(userText), { surfaceOp: 'append' })
+  if (assistantText !== undefined) {
+    draft.append('assistant/message', {
+      turn: 1, step: 1, stream: [],
+      message: createAssistantMessage({
+        content: [{ type: 'text', text: assistantText }],
+        source: { provider: 'imported-history', model: 'unknown' },
+      }),
+    }, { surfaceOp: 'append' })
+  }
+  draft.append('step/end', { turn: 1, step: 1 })
+  draft.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const handle = await ctx.agents.create({ sessionId: SessionId(id), seed: draft.snapshotEvents() })
+  return handle.agent
+}
+
 describe('Continuum execution admission', () => {
+  it('admits a replayed user message through the normal write chain without a model call', async () => {
+    const h = await harness({ admission: 'user-message' })
+    const agent = await seededAgent(h.ctx, 'replayed-user', 'My brother is 28.')
+
+    await h.ctx.continuumMemory.admitReplayedHistory(agent)
+
+    const events = agent.session.snapshotEvents()
+    const userEvent = events.find(event => event.type === 'user/message')
+    const recordEvent = events.find(event => event.type === 'continuum/memory-record')
+    expect(userEvent?.type).toBe('user/message')
+    expect(recordEvent?.type).toBe('continuum/memory-record')
+    if (userEvent?.type !== 'user/message' || recordEvent?.type !== 'continuum/memory-record') {
+      throw new Error('the replay source and memory record must both exist')
+    }
+    expect(recordEvent.data.record.content).toBe('My brother is 28.')
+    expect(recordEvent.data.record.sourceRefs).toEqual([{ sessionId: agent.session.id, eventSeq: userEvent.seq }])
+    expect(candidateEntries(agent.session).map(event => event.origin)).toContain('user-message')
+    expect(events.some(event => event.type === 'continuum/memory-write-result'
+      && event.data.origin === 'user-message')).toBe(true)
+    expect(agent.session.deriveMessages().some(message => message.content.some(
+      block => block.type === 'text' && block.text === 'My brother is 28.',
+    ))).toBe(true)
+    expect(h.adapter.requests).toEqual([])
+  })
+
+  it('offers a replayed assistant response to the normal execution admitter', async () => {
+    const judge = vi.fn<NonNullable<ContinuumMemoryAdmitter['judgeExecution']>>(
+      async (_agent, input) => input.candidates.map(candidate => ({ id: candidate.id, tags: ['history'] })),
+    )
+    const h = await harness({
+      admission: 'explicit', executionAdmission: 'verified', admitter: keepAllExecution(judge),
+    })
+    const agent = await seededAgent(h.ctx, 'replayed-assistant', 'Question.', 'Recorded answer.')
+
+    await h.ctx.continuumMemory.admitReplayedHistory(agent)
+
+    expect(judge).toHaveBeenCalledOnce()
+    const candidates = judge.mock.calls[0]?.[1].candidates ?? []
+    expect(candidates.map(candidate => candidate.content)).toContain('Recorded answer.')
+    expect(candidates.map(candidate => candidate.content)).not.toContain('Question.')
+    const records = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-record')
+    expect(records.map(event => event.data.record.content)).toContain('Recorded answer.')
+    expect(candidateEntries(agent.session).map(event => event.origin)).toContain('execution')
+    expect(h.adapter.requests).toEqual([])
+  })
+
   it('writes no judgement and no record while executionAdmission is off', async () => {
     const h = await harness()
     const agent = await h.ctx.agentLoop.create(SessionId('execution-off'), { provider: 'recording', model: 'recording' })
@@ -483,8 +553,9 @@ describe('Continuum execution admission', () => {
     const result = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-write-result').at(-1)
     const candidateResults = result?.type === 'continuum/memory-write-result' ? result.data.candidateResults : []
     expect(candidateResults.length).toBeGreaterThan(0)
-    expect(candidateResults).toEqual(candidateResults.map(candidate =>
-      expect.objectContaining({ candidateId: candidate.candidateId, status: 'rejected', reason: 'judge-rejected' })))
+    for (const candidate of candidateResults) {
+      expect(candidate).toMatchObject({ candidateId: candidate.candidateId, status: 'rejected', reason: 'judge-rejected' })
+    }
     expect(decisions(agent.session).at(-1)).toMatchObject({ outcome: 'skipped', reason: 'no-new-facts' })
   })
 

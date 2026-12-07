@@ -8,6 +8,8 @@ import * as HistoryRecall from '@deepseek-ai/dsh-tool-history-recall'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import { Context, Service, type Fiber } from '@deepseek-ai/cordis'
+import { appendFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 
 /** Only active mode applies Reflex advice; off and shadow keep the deterministic result. */
@@ -318,6 +320,76 @@ export interface MemoryAdmissionRequest {
   readonly writeId?: string
 }
 
+/** Identity of a prepared receipt: the durable copy proves the same write, not the same JSON key order. */
+function receiptIdentity(event: SessionEvent): string {
+  const data = event.data as {
+    phase?: unknown
+    recallId?: unknown
+    writeId?: unknown
+    evaluation?: { phase?: unknown; recallId?: unknown }
+  }
+  return JSON.stringify({
+    phase: data.phase ?? data.evaluation?.phase,
+    recallId: data.recallId ?? data.evaluation?.recallId,
+    writeId: data.writeId,
+  })
+}
+
+/**
+ * Confirm that a prepared receipt is durably visible before its request may dispatch.
+ * @param agent - Agent whose Session owns the receipt.
+ * @param event - appended prepared receipt to verify.
+ * @param persistence - durable store used for readback.
+ * @param sessions - session store that flushes the live writer.
+ * @param signal - caller cancellation; abort propagates instead of becoming a failed checkpoint.
+ * @param logger - receives the failing stage and original error for diagnosis.
+ * @param maxWaitMs - bounded visibility window after a successful flush.
+ * @returns the receipt seq once its identity reads back, or undefined when durability cannot be confirmed.
+ */
+export async function confirmContinuumReceipt(
+  agent: Agent,
+  event: SessionEvent<'continuum/memory-decision' | 'continuum/memory-admission'>,
+  persistence: SessionPersistence | undefined,
+  sessions: { flush(session: Session): Promise<unknown> } | undefined,
+  signal: AbortSignal,
+  logger?: { warn(message: string): void },
+  maxWaitMs = 2_000,
+): Promise<SessionSeq | undefined> {
+  if (persistence === undefined || sessions === undefined) return undefined
+  let stage = 'flush'
+  try {
+    await sessions.flush(agent.session)
+    stage = 'open'
+    await using handle = await persistence.open(agent.session.id, 'read', { signal })
+    const deadline = Date.now() + maxWaitMs
+    for (;;) {
+      signal.throwIfAborted()
+      stage = 'read'
+      const { events } = await handle.read(event.seq, 1, { signal })
+      const stored = events[0]
+      if (stored !== undefined) {
+        if (stored.seq === event.seq && stored.type === event.type && receiptIdentity(stored) === receiptIdentity(event)) {
+          return event.seq
+        }
+        stage = 'mismatch'
+        logger?.warn(`continuum receipt checkpoint ${stage}: stored event ${String(stored.seq)} ${stored.type} does not match ${String(event.seq)} ${event.type}`)
+        return undefined
+      }
+      if (Date.now() >= deadline) {
+        stage = 'read-timeout'
+        logger?.warn(`continuum receipt checkpoint ${stage}: event ${String(event.seq)} ${event.type} was not visible within ${maxWaitMs} ms`)
+        return undefined
+      }
+      await new Promise<void>((resolve) => { setTimeout(resolve, 25) })
+    }
+  } catch (error) {
+    signal.throwIfAborted()
+    // The optional sidecar cannot dispatch when its persistence I/O failed.
+    logger?.warn(`continuum receipt checkpoint ${stage} failed: ${String(error)}`)
+    return undefined
+  }
+}
+
 /**
  * Cordis service that mounts the relevance selector and, while Reflex is enabled and a Jev provider is mounted, the
  * compaction admitter and the `history_read` / `history_search` tools that read compacted originals back.
@@ -330,26 +402,20 @@ class ContinuumJevPlugin extends Service {
     assertConfig(config)
     let active = true
     ctx.effect(() => () => { active = false })
-    // A prepared receipt counts only once its exact data reads back from durable storage.
+    // A prepared receipt counts only once its identity reads back from durable storage.
     const checkpoint = (agent: Agent, signal: AbortSignal) => async (
       event: SessionEvent<'continuum/memory-decision' | 'continuum/memory-admission'>,
-    ): Promise<SessionSeq | undefined> => {
-      const persistence: SessionPersistence | undefined = ctx.get('sessionPersistence')
-      const sessions = ctx.get('sessions')
-      if (persistence === undefined || sessions === undefined) return undefined
-      try {
-        await sessions.flush(agent.session)
-        await using handle = await persistence.open(agent.session.id, 'read', { signal })
-        const { events } = await handle.read(event.seq, 1, { signal })
-        const stored = events[0]
-        return stored?.type === event.type && JSON.stringify(stored.data) === JSON.stringify(event.data) ? event.seq : undefined
-      } catch (error) {
-        signal.throwIfAborted()
-        // The optional sidecar cannot dispatch when its persistence I/O failed.
-        void error
-        return undefined
-      }
-    }
+    ): Promise<SessionSeq | undefined> => confirmContinuumReceipt(
+      agent, event, ctx.get('sessionPersistence'), ctx.get('sessions'), signal, {
+        warn(message: string) {
+          ctx.logger.warn(message)
+          const home = process.env.DSH_HOME
+          if (home) {
+            void appendFile(join(home, 'continuum-checkpoint.log'), `${new Date().toISOString()} ${message}\n`).catch(() => {})
+          }
+        },
+      },
+    )
     const selector: ContinuumMemorySelector = {
       select: async (agent, input, signal): Promise<ContinuumMemorySelection> => {
         const durable = checkpoint(agent, signal)
