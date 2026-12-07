@@ -138,6 +138,8 @@
         # which records the model sees.
         mode: !!js 'process.env.CONTINUUM_JEV_MODE || "active"'
         timeoutMs: 180000
+        # 请求最多含 16 个候选摘录（每条最多 2048 字节）和重复查询，32 KiB 无法覆盖完整 JSON。
+        maxRequestBytes: 131072
         # Ranking sends candidate excerpts to Jev, which runs on another host.
         # `local-only` refuses every network route before the other checks run;
         # naming that route explicitly is what allows the call. The id is the
