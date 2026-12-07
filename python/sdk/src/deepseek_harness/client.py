@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import subprocess
@@ -40,6 +41,7 @@ class HarnessConfig:
     initialize_timeout_seconds: float = 30.0
     request_timeout_seconds: float | None = None
     shutdown_timeout_seconds: float | None = 1.0
+    history_import_timeout_seconds: float = 300.0
 
 
 class HarnessClient:
@@ -52,8 +54,14 @@ class HarnessClient:
         _launch_args: tuple[str, ...] | None = None,
     ) -> None:
         self.config = config or HarnessConfig()
+        if (
+            not math.isfinite(self.config.history_import_timeout_seconds)
+            or self.config.history_import_timeout_seconds <= 0
+        ):
+            raise ValueError("history_import_timeout_seconds must be finite and positive")
         self._launch_args = _launch_args
         self._proc: subprocess.Popen[str] | None = None
+        self._transport_failure: TransportClosedError | None = None
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
         # Held across the runtime spawn so concurrent first callers cannot each
@@ -70,6 +78,7 @@ class HarnessClient:
         # cancellation waits for them so a prompt that was already decided is
         # written before the cancel frame instead of after it.
         self._session_prompts_in_flight: dict[str, int] = {}
+        self._session_history_prompts_in_flight: dict[str, int] = {}
         self._session_prompts_settled = threading.Condition(self._lock)
         self._requests: queue.Queue[IncomingRequest | BaseException] = queue.Queue()
         self._stderr_lines: deque[str] = deque(maxlen=400)
@@ -82,6 +91,16 @@ class HarnessClient:
     def capabilities(self) -> list[str]:
         """Return the capability tokens the runtime advertised during ``initialize``."""
         return list(self._capabilities)
+
+    @property
+    def is_alive(self) -> bool:
+        """Whether the runtime process and its JSON-RPC output channel are live."""
+        proc = self._proc
+        return (
+            proc is not None
+            and proc.poll() is None
+            and self._transport_failure is None
+        )
 
     def __enter__(self) -> "HarnessClient":
         self.start()
@@ -106,7 +125,16 @@ class HarnessClient:
         """
         with self._launch_lock:
             if self._proc is not None:
-                return
+                if self.is_alive:
+                    return
+                # Reap the exited process before replacing it. Its waiters were
+                # already failed by the reader; no request is replayed here.
+                self.close()
+            self._transport_failure = None
+            self._stderr_lines.clear()
+            self._capabilities.clear()
+            self._notifications = queue.Queue()
+            self._requests = queue.Queue()
             with self._lock:
                 self._session_parents.clear()
             env = os.environ.copy()
@@ -253,10 +281,15 @@ class HarnessClient:
             payload["execEndpoint"] = exec_endpoint
         if history_messages is not None:
             payload["historyMessages"] = history_messages
+        has_history = bool(history_messages)
         with self._session_prompts_settled:
             self._session_prompts_in_flight[session_id] = (
                 self._session_prompts_in_flight.get(session_id, 0) + 1
             )
+            if has_history:
+                self._session_history_prompts_in_flight[session_id] = (
+                    self._session_history_prompts_in_flight.get(session_id, 0) + 1
+                )
         try:
             if before_deliver is not None:
                 before_deliver()
@@ -264,6 +297,9 @@ class HarnessClient:
                 "session/prompt",
                 payload,
                 response_model=_SessionPromptResponse,
+                timeout_seconds=(
+                    self.config.history_import_timeout_seconds if has_history else None
+                ),
                 on_notification=on_notification,
                 notification_filter=self._notification_belongs_to_session_tree(
                     session_id
@@ -272,6 +308,12 @@ class HarnessClient:
             )
         finally:
             with self._session_prompts_settled:
+                if has_history:
+                    history_remaining = self._session_history_prompts_in_flight.get(session_id, 1) - 1
+                    if history_remaining > 0:
+                        self._session_history_prompts_in_flight[session_id] = history_remaining
+                    else:
+                        self._session_history_prompts_in_flight.pop(session_id, None)
                 remaining = self._session_prompts_in_flight.get(session_id, 1) - 1
                 if remaining > 0:
                     self._session_prompts_in_flight[session_id] = remaining
@@ -349,6 +391,39 @@ class HarnessClient:
             raise SdkProtocolError("session/request-view did not return a request view")
         return result
 
+    def session_release(self, session_id: str) -> None:
+        """Release one durable idle session and wait for its readback receipt.
+
+        Prompt requests already in flight for this session are allowed to
+        receive their enqueue receipt first. The runtime rejects release while
+        the Agent is still active or its log is not durably readable.
+        """
+        if not session_id:
+            raise ValueError("session_release requires a non-empty session_id")
+        with self._session_prompts_settled:
+            budget = self.config.request_timeout_seconds
+            if self._session_history_prompts_in_flight.get(session_id):
+                budget = max(budget or 0, self.config.history_import_timeout_seconds)
+            deadline = None if budget is None else time.monotonic() + budget
+            while self._session_prompts_in_flight.get(session_id):
+                if deadline is None:
+                    self._session_prompts_settled.wait()
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"session/release waited for an in-flight prompt on "
+                        f"{session_id!r} beyond its {budget}s request budget"
+                    )
+                self._session_prompts_settled.wait(remaining)
+        response = self.request(
+            "session/release",
+            {"sessionId": session_id},
+            response_model=_SessionReleaseResponse,
+        )
+        if response.sessionId != session_id or response.released is not True:
+            raise SdkProtocolError("session/release did not confirm the requested session")
+
     def session_cancel(self, session_id: str) -> None:
         """Stop one session's active and queued work and await confirmation.
 
@@ -368,12 +443,13 @@ class HarnessClient:
         if not session_id:
             raise ValueError("session_cancel requires a non-empty session_id")
         # Let a prompt that was already decided reach the runtime first; the
-        # runtime then cancels it instead of letting it start after ours. The
-        # wait uses the same request budget, so a prompt that never receives its
-        # receipt cannot hang the cancellation forever.
-        budget = self.config.request_timeout_seconds
-        deadline = None if budget is None else time.monotonic() + budget
+        # runtime then cancels it instead of letting it start after ours. A
+        # history admission may use its own larger but finite budget.
         with self._session_prompts_settled:
+            budget = self.config.request_timeout_seconds
+            if self._session_history_prompts_in_flight.get(session_id):
+                budget = max(budget or 0, self.config.history_import_timeout_seconds)
+            deadline = None if budget is None else time.monotonic() + budget
             while self._session_prompts_in_flight.get(session_id):
                 if deadline is None:
                     self._session_prompts_settled.wait()
@@ -555,9 +631,12 @@ class HarnessClient:
         return item
 
     def _write_message(self, message: JsonObject) -> None:
+        failure = self._transport_failure
+        if failure is not None:
+            raise failure
         proc = self._proc
-        if proc is None or proc.stdin is None:
-            raise TransportClosedError("APUS Reflex Harness runtime is not running")
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            raise self._runtime_closed_error("APUS Reflex Harness runtime is not running")
         try:
             payload = json.dumps(message, separators=(",", ":")) + "\n"
             with self._write_lock:
@@ -596,9 +675,12 @@ class HarnessClient:
         except BaseException as exc:
             self._fail_waiters(exc)
         finally:
-            self._fail_waiters(
-                self._runtime_closed_error("APUS Reflex Harness runtime stdout closed")
+            failure = self._runtime_closed_error(
+                "APUS Reflex Harness runtime stdout closed"
             )
+            if self._proc is proc:
+                self._transport_failure = failure
+            self._fail_waiters(failure)
 
     def _stderr_loop(self) -> None:
         proc = self._proc
@@ -839,6 +921,11 @@ class _JsonObjectResponse(BaseModel):
 class _SessionCancelResponse(BaseModel):
     sessionId: str
     cancelled: bool
+
+
+class _SessionReleaseResponse(BaseModel):
+    sessionId: str
+    released: bool
 
 
 class _ShutdownResponse(BaseModel):

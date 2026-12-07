@@ -32,12 +32,14 @@ import type {
   SessionPromptResult,
   SessionRequestViewParams,
   SessionRequestViewResult,
+  SessionReleaseParams,
+  SessionReleaseResult,
   SdkEncodedImageBlock,
   SdkRequestViewRefusal,
   SubagentFinishedNotification,
   SubagentStartedNotification,
 } from '@deepseek-ai/dsh-sdk-protocol'
-import { SDK_REQUEST_VIEW_CAPABILITY } from '@deepseek-ai/dsh-sdk-protocol'
+import { SDK_REQUEST_VIEW_CAPABILITY, SDK_SESSION_RELEASE_CAPABILITY } from '@deepseek-ai/dsh-sdk-protocol'
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionMessageProjection } from '@deepseek-ai/dsh-session'
 import {
@@ -68,6 +70,14 @@ interface SessionRecord {
   handle: AgentHandle
   cwd: string
   agentPreset: string | undefined
+}
+
+function sessionReleaseParams(params: Record<string, unknown> | undefined): SessionReleaseParams {
+  const sessionId = params?.sessionId
+  if (typeof sessionId !== 'string' || sessionId === '') {
+    throw new TypeError('session/release requires a non-empty sessionId')
+  }
+  return { sessionId }
 }
 
 /** Validate the wire params of one `session/cancel` request. */
@@ -185,6 +195,9 @@ export class HarnessSdkJsonRpcServer {
   private llmFiber: { dispose(): Promise<void> } | undefined
   private readonly sessions = new Map<string, SessionRecord>()
   private readonly sessionCreations = new Map<string, Promise<SessionRecord>>()
+  private readonly activePrompts = new Map<string, number>()
+  private readonly releasingSessions = new Set<string>()
+  private readonly releaseTasks = new Set<Promise<SessionReleaseResult>>()
   /**
    * Cancellation generation per session. A prompt snapshots it on arrival and
    * re-reads it before delivery, so only work that was already in flight when
@@ -303,10 +316,27 @@ export class HarnessSdkJsonRpcServer {
     this.reasoningEffort = reasoningEffort
     this.maxTokens = params.maxTokens
     this.initialized = true
+    const capabilities = [
+      ...(this.dispatchRecorder === undefined ? [] : [SDK_REQUEST_VIEW_CAPABILITY]),
+      ...(this.canReleaseSessions() ? [SDK_SESSION_RELEASE_CAPABILITY] : []),
+    ]
     return {
       serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '0.0.1' },
-      ...this.dispatchRecorder === undefined ? {} : { capabilities: [SDK_REQUEST_VIEW_CAPABILITY] },
+      ...(capabilities.length === 0 ? {} : { capabilities }),
     }
+  }
+
+  private canReleaseSessions(): boolean {
+    const sessions = this.ctx.get('sessions')
+    const persistence = this.ctx.get('sessionPersistence')
+    const query = this.ctx.get('sessionQuery')
+    return sessions !== undefined
+      && typeof sessions.get === 'function'
+      && typeof sessions.flush === 'function'
+      && persistence !== undefined
+      && typeof persistence.open === 'function'
+      && query !== undefined
+      && typeof query.observeSession === 'function'
   }
 
   /**
@@ -445,6 +475,21 @@ export class HarnessSdkJsonRpcServer {
    */
   async prompt(params: SessionPromptParams): Promise<SessionPromptResult> {
     if (!this.initialized) throw new Error('SDK server is not initialized')
+    const sessionId = params.sessionId
+    if (this.releasingSessions.has(sessionId)) {
+      throw new Error(`session "${sessionId}" is being released`)
+    }
+    this.activePrompts.set(sessionId, (this.activePrompts.get(sessionId) ?? 0) + 1)
+    try {
+      return await this.promptActive(params)
+    } finally {
+      const remaining = (this.activePrompts.get(sessionId) ?? 1) - 1
+      if (remaining > 0) this.activePrompts.set(sessionId, remaining)
+      else this.activePrompts.delete(sessionId)
+    }
+  }
+
+  private async promptActive(params: SessionPromptParams): Promise<SessionPromptResult> {
     // Snapshot before any await: this prompt owns the generation it arrived in.
     const generation = this.cancelGenerationOf(params.sessionId)
     const rec = await this.getOrCreateSession(params)
@@ -481,6 +526,67 @@ export class HarnessSdkJsonRpcServer {
 
   private cancelGenerationOf(sessionId: string): number {
     return this.cancelGenerations.get(sessionId) ?? 0
+  }
+
+  /**
+   * Release one idle SDK session after its committed log is durably readable.
+   * @param params - identity of the session to release.
+   * @returns confirmation that no live Agent or Session remains for the identity.
+   */
+  async release(params: SessionReleaseParams): Promise<SessionReleaseResult> {
+    if (!this.initialized) throw new Error('SDK server is not initialized')
+    if (this.shuttingDown) throw new Error('SDK server is shutting down')
+    const sessionId = params.sessionId
+    if (this.releasingSessions.has(sessionId)) {
+      throw new Error(`session "${sessionId}" release is already in progress`)
+    }
+    if ((this.activePrompts.get(sessionId) ?? 0) > 0) {
+      throw new Error(`session "${sessionId}" has a prompt request in progress`)
+    }
+    if (!this.sessions.has(sessionId) && !this.sessionCreations.has(sessionId)) {
+      return { sessionId, released: true }
+    }
+    if (!this.canReleaseSessions()) {
+      throw new Error('session/release requires session storage, persistence and query services')
+    }
+    this.releasingSessions.add(sessionId)
+    const task = this.releaseSession(sessionId)
+    this.releaseTasks.add(task)
+    try {
+      return await task
+    } finally {
+      this.releaseTasks.delete(task)
+      this.releasingSessions.delete(sessionId)
+    }
+  }
+
+  private async releaseSession(sessionId: string): Promise<SessionReleaseResult> {
+    const pending = this.sessionCreations.get(sessionId)
+    if (pending !== undefined) await pending
+    const record = this.sessions.get(sessionId)
+    if (record === undefined) return { sessionId, released: true }
+    this.assertLiveAgent(record, sessionId)
+    const agent = record.handle.agent
+    if (agent.status === 'running' || agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0) {
+      throw new Error(`session "${sessionId}" is running or has pending input`)
+    }
+    await this.withSettlementDeadline(agent.whenIdle(), sessionId)
+    await this.drainSettled(agent, sessionId)
+
+    const live = this.ctx.get('sessions')?.get(SessionId(sessionId))
+    if (live === undefined) throw new Error(`session "${sessionId}" disappeared before release`)
+    const expectedThrough = Number(live.seq) - 1
+    const persisted = await this.sessionEvents(SessionId(sessionId))
+    const persistedThrough = Number(persisted[persisted.length - 1]?.seq ?? -1)
+    if (persistedThrough !== expectedThrough) {
+      throw new Error(
+        `session "${sessionId}" is not durable through seq ${expectedThrough} (stored through ${persistedThrough})`,
+      )
+    }
+
+    await record.handle.dispose()
+    if (this.sessions.get(sessionId) === record) this.sessions.delete(sessionId)
+    return { sessionId, released: true }
   }
 
   /**
@@ -687,6 +793,7 @@ export class HarnessSdkJsonRpcServer {
     const pendingCreations = [...this.sessionCreations.values()]
     await Promise.allSettled(pendingCreations)
     this.sessionCreations.clear()
+    await Promise.allSettled([...this.releaseTasks])
     const records = [...this.sessions.entries()]
     const failures: unknown[] = []
     // Stop each target Agent's own loop first and let it converge. The Agent's
@@ -748,6 +855,8 @@ export class HarnessSdkJsonRpcServer {
         return this.prompt(params as unknown as SessionPromptParams)
       case 'session/cancel':
         return this.cancel(cancelParams(params))
+      case 'session/release':
+        return this.release(sessionReleaseParams(params))
       case 'session/dispatches':
         return this.dispatches(dispatchesParams(params))
       case 'session/request-view':

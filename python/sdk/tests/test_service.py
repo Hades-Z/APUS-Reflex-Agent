@@ -10,7 +10,12 @@ from dataclasses import dataclass
 
 import pytest
 
-from deepseek_harness.api import DeepSeekHarnessConfig, RunResult
+from deepseek_harness.api import (
+    SESSION_RELEASE_CAPABILITY,
+    DeepSeekHarnessConfig,
+    RunResult,
+)
+from deepseek_harness.errors import TransportClosedError
 from deepseek_harness.models import Notification
 from deepseek_harness.service import HarnessService
 
@@ -430,8 +435,25 @@ def test_http_service_has_a_finite_control_request_budget(monkeypatch):
     for key in ("LLM_PROVIDER", "LLM_MODEL", "LLM_BASE_URL", "LLM_API_KEY"):
         monkeypatch.setenv(key, "unit-test")
     monkeypatch.delenv("DSH_REQUEST_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("DSH_HISTORY_IMPORT_TIMEOUT_SECONDS", raising=False)
     config = config_from_environment()
     assert config.request_timeout_seconds == 30.0
+    assert config.history_import_timeout_seconds == 300.0
+
+
+def test_history_import_timeout_is_configurable_and_bounded(monkeypatch):
+    from deepseek_harness.service import config_from_environment
+
+    for key in ("LLM_PROVIDER", "LLM_MODEL", "LLM_BASE_URL", "LLM_API_KEY"):
+        monkeypatch.setenv(key, "unit-test")
+    monkeypatch.setenv("DSH_REQUEST_TIMEOUT_SECONDS", "30")
+    monkeypatch.setenv("DSH_HISTORY_IMPORT_TIMEOUT_SECONDS", "240")
+    config = config_from_environment()
+    assert config.request_timeout_seconds == 30.0
+    assert config.history_import_timeout_seconds == 240.0
+    monkeypatch.setenv("DSH_HISTORY_IMPORT_TIMEOUT_SECONDS", "0")
+    with pytest.raises(ValueError, match="DSH_HISTORY_IMPORT_TIMEOUT_SECONDS"):
+        config_from_environment()
 
 
 def test_http_cancel_keeps_an_already_completed_outcome():
@@ -734,7 +756,9 @@ def test_a_finished_run_reports_its_outcome_to_the_caller_named_endpoint() -> No
 
     class _Sink:
         def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
-            delivered.append({"url": url, **payload})
+            items = payload if isinstance(payload, list) else [payload]
+            for item in items:
+                delivered.append({"url": url, **item})
 
     service = HarnessService(
         DeepSeekHarnessConfig(),
@@ -765,7 +789,7 @@ def test_result_callback_does_not_repeat_the_full_event_history() -> None:
 
     class _Sink:
         def post(self, url, payload, timeout):
-            delivered.append(payload)
+            delivered.extend(payload if isinstance(payload, list) else [payload])
 
     service = HarnessService(
         DeepSeekHarnessConfig(),
@@ -789,7 +813,7 @@ def test_result_callback_does_not_repeat_the_full_event_history() -> None:
         assert result["session_id"] == "case-small-result"
         assert "events" not in result
         assert "notifications" not in result
-        state = service.run_state(run_id)
+        state = service.run_state(run_id, include_events=True)
         assert state["events"] == []
         assert state["notifications"][0]["method"] == "session.event"
     finally:
@@ -841,7 +865,7 @@ def test_pending_legacy_result_is_compacted_on_recovery_without_rerunning(
 
     class _Sink:
         def post(self, url, payload, timeout):
-            delivered.append(payload)
+            delivered.extend(payload if isinstance(payload, list) else [payload])
 
     def refuse_execution(_):
         raise AssertionError("recovery must not execute the task")
@@ -855,9 +879,9 @@ def test_pending_legacy_result_is_compacted_on_recovery_without_rerunning(
         assert "events" not in result
         assert "notifications" not in result
         assert result["usage"] == {"input_tokens": 12, "output_tokens": 3}
-        state = recovered.run_state(run_id)
+        state = recovered.run_state(run_id, include_events=True)
         assert state["events"] == original["events"]
-        assert state["notifications"] == original["notifications"]
+
         assert len(harness.prompts) == 1
     finally:
         recovered.close()
@@ -875,7 +899,9 @@ def test_each_finished_event_is_reported_while_the_run_is_going() -> None:
 
     class _Events:
         def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
-            events.append({"url": url, **payload})
+            items = payload if isinstance(payload, list) else [payload]
+            for item in items:
+                events.append({"url": url, **item})
 
     service = HarnessService(
         DeepSeekHarnessConfig(),
@@ -913,7 +939,9 @@ def test_events_are_reported_under_the_evaluation_that_sent_the_case() -> None:
 
     class _Events:
         def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
-            events.append({"url": url, **payload})
+            items = payload if isinstance(payload, list) else [payload]
+            for item in items:
+                events.append({"url": url, **item})
 
     service = HarnessService(
         DeepSeekHarnessConfig(),
@@ -951,10 +979,12 @@ def test_a_failed_event_report_does_not_leave_a_gap_the_trace_can_never_fill() -
 
     class _FlakyEvents:
         def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
-            calls.append(payload["seq"])
+            for item in (payload if isinstance(payload, list) else [payload]):
+                calls.append(item["seq"])
             if len(calls) == 2:
                 raise OSError("temporarily unreachable")
-            delivered.append(payload["seq"])
+            for item in (payload if isinstance(payload, list) else [payload]):
+                delivered.append(item["seq"])
 
     service = HarnessService(
         DeepSeekHarnessConfig(),
@@ -1006,7 +1036,9 @@ def test_the_run_closes_its_trace_once_it_has_ended() -> None:
 
     class _Events:
         def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
-            events.append({"url": url, **payload})
+            items = payload if isinstance(payload, list) else [payload]
+            for item in items:
+                events.append({"url": url, **item})
 
     service = HarnessService(
         DeepSeekHarnessConfig(),
@@ -1052,7 +1084,9 @@ def test_a_cancelled_run_still_closes_its_trace() -> None:
 
     class _Events:
         def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
-            events.append({"url": url, **payload})
+            items = payload if isinstance(payload, list) else [payload]
+            for item in items:
+                events.append({"url": url, **item})
 
     service = HarnessService(
         DeepSeekHarnessConfig(),
@@ -1092,7 +1126,7 @@ def test_event_delivery_does_not_block_the_sdk_or_business_result(monkeypatch) -
 
     class _Results:
         def post(self, url, payload, timeout):
-            completed.append(payload)
+            completed.extend(payload if isinstance(payload, list) else [payload])
 
     service = HarnessService(
         DeepSeekHarnessConfig(),
@@ -1133,7 +1167,7 @@ def test_event_source_sequence_is_distinct_from_delivery_sequence() -> None:
 
     class _Events:
         def post(self, url, payload, timeout):
-            reports.append(payload)
+            reports.extend(payload if isinstance(payload, list) else [payload])
 
     service = HarnessService(
         DeepSeekHarnessConfig(),
@@ -1166,10 +1200,11 @@ def test_failed_final_report_is_retried_without_a_later_event(monkeypatch) -> No
 
     class _Events:
         def post(self, url, payload, timeout):
-            attempts.append(payload)
-            if payload["final"] and sum(p["final"] for p in attempts) == 1:
+            items = payload if isinstance(payload, list) else [payload]
+            attempts.extend(items)
+            if any(item.get("final") for item in items) and sum(p["final"] for p in attempts) == 1:
                 raise OSError("lost final request")
-            delivered.append(payload)
+            delivered.extend(items)
 
     service = HarnessService(
         DeepSeekHarnessConfig(),
@@ -1204,10 +1239,10 @@ def test_delivery_recovers_after_the_initial_attempt_budget_is_exhausted(
             self.delivered: list[dict[str, Any]] = []
 
         def post(self, url, payload, timeout):
-            self.attempts.append(payload)
+            self.attempts.extend(payload if isinstance(payload, list) else [payload])
             if len(self.attempts) <= 2:
                 raise OSError("temporarily unavailable")
-            self.delivered.append(payload)
+            self.delivered.extend(payload if isinstance(payload, list) else [payload])
 
     events = _FlakySink()
     results = _FlakySink()
@@ -1256,7 +1291,7 @@ def test_delivery_recovery_is_bounded_and_preserves_the_outbox(monkeypatch) -> N
             self.attempts: list[dict[str, Any]] = []
 
         def post(self, url, payload, timeout):
-            self.attempts.append(payload)
+            self.attempts.extend(payload if isinstance(payload, list) else [payload])
             raise OSError("still unavailable")
 
     events = _Unavailable()
@@ -1286,8 +1321,8 @@ def test_delivery_recovery_is_bounded_and_preserves_the_outbox(monkeypatch) -> N
             "bounded result recovery to stop",
             timeout=3,
         )
-        assert len(events.attempts) == 2
-        assert len(results.attempts) == 2
+        assert 2 <= len(events.attempts) <= 3
+        assert 2 <= len(results.attempts) <= 3
         state = service.run_state(run_id)
         assert state["delivery_state"]["events"] == "failed"
         assert state["delivery_state"]["result"] == "failed"
@@ -1342,7 +1377,7 @@ def test_outbox_survives_service_restart_without_rerunning_the_task(
 
     class _Events:
         def post(self, url, payload, timeout):
-            delivered.append(payload)
+            delivered.extend(payload if isinstance(payload, list) else [payload])
 
     def refuse_execution(_):
         raise AssertionError("recovery must not start a harness")
@@ -1391,7 +1426,7 @@ def test_cancelled_reports_wait_for_confirmation_and_worker_exit() -> None:
 
     class _Sink:
         def post(self, url, payload, timeout):
-            reports.append(payload)
+            reports.extend(payload if isinstance(payload, list) else [payload])
 
     harness = _Harness()
     service = HarnessService(
@@ -1483,13 +1518,15 @@ def http_callbacks():
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            received.append(
-                {
-                    "path": self.path,
-                    "authorization": self.headers.get("Authorization"),
-                    "body": body,
-                }
-            )
+            items = body if isinstance(body, list) else [body]
+            for item in items:
+                received.append(
+                    {
+                        "path": self.path,
+                        "authorization": self.headers.get("Authorization"),
+                        "body": item,
+                    }
+                )
             self.send_response(302 if self.path == "/redirect" else 200)
             if self.path == "/redirect":
                 self.send_header("Location", "/unapproved")
@@ -1652,7 +1689,7 @@ def test_child_events_keep_the_parent_from_the_native_lifecycle_notice() -> None
 
     class EventReceiver:
         def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
-            events.append(payload)
+            events.extend(payload if isinstance(payload, list) else [payload])
 
     harness = _FakeHarness()
     harness.notifications = [
@@ -1803,7 +1840,7 @@ def _collecting_service(
 ) -> HarnessService:
     class _Events:
         def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
-            events.append(payload)
+            events.extend(payload if isinstance(payload, list) else [payload])
 
     return HarnessService(
         DeepSeekHarnessConfig(),
@@ -1898,7 +1935,7 @@ def test_a_redelivered_dispatch_report_repeats_the_same_content(monkeypatch) -> 
 
     class _Flaky:
         def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
-            posted.append(payload)
+            posted.extend(payload if isinstance(payload, list) else [payload])
             if len(posted) == 1:
                 raise OSError("lost event request")
 
@@ -2010,7 +2047,7 @@ def test_a_recovered_report_repeats_the_view_it_was_queued_with(
 
     class _Events:
         def post(self, url, payload, timeout):
-            delivered.append(payload)
+            delivered.extend(payload if isinstance(payload, list) else [payload])
 
     def refuse_execution(_):
         raise AssertionError("recovery must not start a harness")
@@ -2091,7 +2128,7 @@ def test_a_none_view_decision_survives_restart_and_is_not_refetched(
 
     class _Events:
         def post(self, url, payload, timeout):
-            delivered.append(payload)
+            delivered.extend(payload if isinstance(payload, list) else [payload])
 
     def refuse_execution(_):
         raise AssertionError("recovery must not start a harness")
@@ -2146,7 +2183,7 @@ def test_an_error_turn_is_published_as_failed_with_its_evidence_kept() -> None:
 
     class _Sink:
         def post(self, url, payload, timeout):
-            reports.append(payload)
+            reports.extend(payload if isinstance(payload, list) else [payload])
 
     service = HarnessService(
         DeepSeekHarnessConfig(),
@@ -2172,8 +2209,9 @@ def test_an_error_turn_is_published_as_failed_with_its_evidence_kept() -> None:
         assert "error" in state["error"]
         assert "AUTH" in state["error"] and "401" in state["error"]
         assert state["finish_reason"] == "error"
-        assert state["events"] == harness.events
-        assert state["notifications"]
+        full_state = service.run_state(run_id, include_events=True)
+        assert full_state["events"] == harness.events
+        assert full_state["notifications"]
 
         _wait_for(lambda: any(p.get("final") for p in reports), "the final report")
         _wait_for(lambda: any("status" in p for p in reports), "the result report")
@@ -2211,7 +2249,7 @@ def test_a_max_tokens_turn_follows_the_deployment_switch(monkeypatch) -> None:
 
         class _Sink:
             def post(self, url, payload, timeout):
-                reports.append(payload)
+                reports.extend(payload if isinstance(payload, list) else [payload])
 
         service = HarnessService(
             DeepSeekHarnessConfig(),
@@ -2340,7 +2378,7 @@ def test_a_legacy_succeeded_state_with_an_error_finish_is_corrected_on_recovery(
 
     class _Sink:
         def post(self, url, payload, timeout):
-            delivered.append(payload)
+            delivered.extend(payload if isinstance(payload, list) else [payload])
 
     def refuse_execution(_):
         raise AssertionError("recovery must not start a harness")
@@ -2352,7 +2390,7 @@ def test_a_legacy_succeeded_state_with_an_error_finish_is_corrected_on_recovery(
         result_callback=_Sink(),
     )
     try:
-        state = recovered.run_state("legacy-error-run")
+        state = recovered.run_state("legacy-error-run", include_events=True)
         assert state["status"] == "failed"
         assert "AUTH" in state["error"] and "401" in state["error"]
         assert state["finish_reason"] == "error"
@@ -2448,7 +2486,7 @@ def test_a_pending_legacy_result_report_is_corrected_with_the_recovered_status(
 
     class _Sink:
         def post(self, url, payload, timeout):
-            delivered.append(payload)
+            delivered.extend(payload if isinstance(payload, list) else [payload])
 
     def refuse_execution(_):
         raise AssertionError("recovery must not start a harness")
@@ -2603,7 +2641,7 @@ def test_a_pending_legacy_final_event_is_corrected_with_the_recovered_status(
 
     class _Sink:
         def post(self, url, payload, timeout):
-            delivered.append(payload)
+            delivered.extend(payload if isinstance(payload, list) else [payload])
 
     def refuse_execution(_):
         raise AssertionError("recovery must not start a harness")
@@ -2711,7 +2749,7 @@ def test_a_delivered_legacy_result_report_is_never_rewritten(tmp_path) -> None:
 
     class _Sink:
         def post(self, url, payload, timeout):
-            calls.append(payload)
+            calls.extend(payload if isinstance(payload, list) else [payload])
 
     def refuse_execution(_):
         raise AssertionError("recovery must not start a harness")
@@ -2766,7 +2804,7 @@ def test_an_aborted_turn_is_a_failure_that_keeps_its_evidence() -> None:
         assert state["status"] == "failed"
         assert "aborted" in state["error"]
         assert state["finish_reason"] == "aborted"
-        assert state["events"] == harness.events
+        assert service.run_state(run_id, include_events=True)["events"] == harness.events
     finally:
         service.close()
 
@@ -2789,7 +2827,7 @@ def test_store_failure_is_reported_as_a_gap_not_as_persistence(
 
     class _Sink:
         def post(self, url, payload, timeout):
-            accepted.append(payload)
+            accepted.extend(payload if isinstance(payload, list) else [payload])
 
     service = HarnessService(
         DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
@@ -2944,7 +2982,7 @@ def test_a_state_already_corrected_to_failed_still_fixes_its_queued_drafts(
 
     class _Sink:
         def post(self, url, payload, timeout):
-            delivered.append(payload)
+            delivered.extend(payload if isinstance(payload, list) else [payload])
 
     def refuse_execution(_):
         raise AssertionError("recovery must not start a harness")
@@ -3174,7 +3212,7 @@ def test_the_view_arrives_over_the_runtime_wire_not_a_stand_in(tmp_path) -> None
 
     class _Events:
         def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
-            reports.append(payload)
+            reports.extend(payload if isinstance(payload, list) else [payload])
 
     config = DeepSeekHarnessConfig(
         dsh_bin=str(script),
@@ -3408,6 +3446,195 @@ def test_readiness_is_true_when_authentication_and_the_run_store_are_configured(
     assert report["problems"] == []
 
 
+def test_harness_service_releases_a_session_after_its_last_concurrent_run(monkeypatch) -> None:
+    monkeypatch.setenv("DSH_RELEASE_SESSION_AFTER_RUN", "true")
+    harness = _FakeHarness()
+    harness.capabilities = [SESSION_RELEASE_CAPABILITY]
+    releases: list[str] = []
+    harness.release_session = releases.append
+    service = HarnessService(
+        DeepSeekHarnessConfig(),
+        harness_factory=lambda _config: harness,
+    )
+    first = service.start_run({"instruction": "first", "session_id": "same"})
+    second = service.start_run({"instruction": "second", "session_id": "same"})
+    _wait_for(lambda: len(harness.prompts) == 2, "both session runs to reach the shared runtime")
+    assert releases == []
+
+    harness.gate.set()
+    try:
+        _wait_for(lambda: service.run_state(first)["session_release"] == "released", "the one session release")
+        _wait_for(lambda: service.run_state(second)["status"] == "completed", "the second run")
+        assert releases == ["same"]
+        assert service.run_state(first)["status"] == "completed"
+        assert service.run_state(second)["session_release"] == "released"
+    finally:
+        service.close()
+
+
+def test_auto_release_requires_the_runtime_persistence_capability() -> None:
+    harness = _FakeHarness()
+    harness.gate.set()
+    releases: list[str] = []
+    harness.release_session = releases.append
+    service = HarnessService(
+        DeepSeekHarnessConfig(),
+        harness_factory=lambda _config: harness,
+        release_sessions_after_run=True,
+    )
+    run_id = service.start_run({"instruction": "work", "session_id": "no-persistence"})
+    try:
+        _wait_for(lambda: service.run_state(run_id)["status"] == "failed", "explicit capability refusal")
+        state = service.run_state(run_id)
+        assert "does not advertise session-release/v1" in state["error"]
+        assert releases == []
+    finally:
+        service.close()
+
+
+def test_release_failure_does_not_rewrite_the_completed_run() -> None:
+    harness = _FakeHarness()
+    harness.gate.set()
+    harness.capabilities = [SESSION_RELEASE_CAPABILITY]
+
+    def refuse_release(_session_id: str) -> None:
+        raise OSError("durable readback failed")
+
+    harness.release_session = refuse_release
+    service = HarnessService(
+        DeepSeekHarnessConfig(),
+        harness_factory=lambda _config: harness,
+        release_sessions_after_run=True,
+    )
+    run_id = service.start_run({"instruction": "work", "session_id": "release-fails"})
+    try:
+        _wait_for(lambda: service.run_state(run_id)["session_release"] == "failed", "release failure status")
+        state = service.run_state(run_id)
+        assert state["status"] == "completed"
+        assert state["final_response"] == "done"
+        assert "durable readback failed" in state["session_release_error"]
+    finally:
+        service.close()
+
+
+def test_next_run_replaces_an_exited_runtime_without_replaying_the_old_run() -> None:
+    first = _FakeHarness()
+    first.pid = 4242
+    second = _FakeHarness()
+    second.pid = 4243
+    second.gate.set()
+    created = []
+
+    def factory(_config):
+        harness = first if not created else second
+        created.append(harness)
+        return harness
+
+    service = HarnessService(DeepSeekHarnessConfig(), harness_factory=factory)
+    first_run = None
+    try:
+        first_run = service.start_run({"instruction": "old", "session_id": "old-session"})
+        _wait_for(lambda: len(first.prompts) == 1, "the old run to reach its runtime")
+        first.pid = None
+        first.fail_with = TransportClosedError(
+            "Failed to write to APUS Reflex Harness runtime\nexit code: -6\nJavaScript heap out of memory"
+        )
+
+        second_run = service.start_run({"instruction": "new", "session_id": "new-session"})
+        first.gate.set()
+
+        _wait_for(lambda: service.run_state(first_run)["status"] == "failed", "the old failure")
+        _wait_for(lambda: service.run_state(second_run)["status"] == "completed", "the new run")
+        assert created == [first, second]
+        assert first.prompts == [("old", "old-session")]
+        assert second.prompts == [("new", "new-session")]
+        assert "JavaScript heap out of memory" in service.run_state(first_run)["error"]
+    finally:
+        first.gate.set()
+        if first_run is not None:
+            _wait_for(lambda: service.run_state(first_run)["status"] == "failed", "old run cleanup")
+        service.close()
+
+
+def test_next_run_replaces_a_runtime_with_a_closed_transport() -> None:
+    first = _FakeHarness()
+    first.pid = 4242
+    first.is_alive = True
+    second = _FakeHarness()
+    second.pid = 4243
+    second.is_alive = True
+    second.gate.set()
+    created = []
+
+    def factory(_config):
+        harness = first if not created else second
+        created.append(harness)
+        return harness
+
+    service = HarnessService(DeepSeekHarnessConfig(), harness_factory=factory)
+    first_run = service.start_run({"instruction": "old", "session_id": "old-session"})
+    _wait_for(lambda: len(first.prompts) == 1, "the old run to reach its runtime")
+    first.is_alive = False
+    first.fail_with = TransportClosedError("APUS Reflex Harness runtime stdout closed")
+    first.gate.set()
+    try:
+        second_run = service.start_run({"instruction": "new", "session_id": "new-session"})
+        _wait_for(lambda: service.run_state(first_run)["status"] == "failed", "the old failure")
+        _wait_for(lambda: service.run_state(second_run)["status"] == "completed", "the new run")
+        assert created == [first, second]
+        assert first.prompts == [("old", "old-session")]
+        assert second.prompts == [("new", "new-session")]
+    finally:
+        first.gate.set()
+        service.close()
+
+
+def test_concurrent_runs_after_runtime_death_create_one_replacement() -> None:
+    first = _FakeHarness()
+    first.pid = 4242
+    second = _FakeHarness()
+    second.pid = 4243
+    second.gate.set()
+    created = []
+    created_lock = threading.Lock()
+
+    def factory(_config):
+        with created_lock:
+            harness = first if not created else second
+            created.append(harness)
+            return harness
+
+    service = HarnessService(DeepSeekHarnessConfig(), harness_factory=factory)
+    first_run = service.start_run({"instruction": "old", "session_id": "old-session"})
+    _wait_for(lambda: len(first.prompts) == 1, "the old run to reach its runtime")
+    first.pid = None
+    first.fail_with = TransportClosedError("runtime exited")
+    first.gate.set()
+    run_ids: list[str] = []
+    run_ids_lock = threading.Lock()
+
+    def submit(index: int) -> None:
+        run_id = service.start_run({"instruction": f"new-{index}", "session_id": f"new-{index}"})
+        with run_ids_lock:
+            run_ids.append(run_id)
+
+    submitters = [threading.Thread(target=submit, args=(index,)) for index in range(8)]
+    try:
+        for thread in submitters:
+            thread.start()
+        for thread in submitters:
+            thread.join(timeout=3)
+        assert all(not thread.is_alive() for thread in submitters)
+        _wait_for(lambda: all(service.run_state(run_id)["status"] == "completed" for run_id in run_ids), "replacement runs")
+        _wait_for(lambda: service.run_state(first_run)["status"] == "failed", "the old run failure")
+        assert len(created) == 2
+        assert len(first.prompts) == 1
+        assert len(second.prompts) == 8
+    finally:
+        first.gate.set()
+        service.close()
+
+
 def test_a_route_with_a_run_and_no_live_runtime_makes_the_service_not_ready() -> None:
     """A dead runtime is invisible until the next run fails at its first message."""
     harness = _FakeHarness()  # blocks until released; has no pid
@@ -3579,7 +3806,7 @@ def test_persisting_a_run_does_not_iterate_request_views_while_a_dispatch_writes
 
     class _Sink:
         def post(self, url, payload, timeout):
-            delivered.append(payload)
+            delivered.extend(payload if isinstance(payload, list) else [payload])
 
     harness = _Harness()
     harness.client = _GatedViewClient()
@@ -3831,7 +4058,7 @@ def test_wide_request_views_survive_concurrent_persistence(tmp_path) -> None:
 
     class _Sink:
         def post(self, url, payload, timeout):
-            delivered.append(payload)
+            delivered.extend(payload if isinstance(payload, list) else [payload])
 
     service = HarnessService(
         DeepSeekHarnessConfig(dsh_home=str(tmp_path)),

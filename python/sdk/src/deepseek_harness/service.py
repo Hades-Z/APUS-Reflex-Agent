@@ -30,7 +30,15 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import SplitResult, urlsplit
 
-from .api import DeepSeekHarness, DeepSeekHarnessConfig
+from .api import DeepSeekHarness, DeepSeekHarnessConfig, SESSION_RELEASE_CAPABILITY
+
+# A TH 1M continuation sends its whole recorded history with the run. Its five
+# tasks serialize to 1.8–3.3 MB, above the ordinary request bound; only
+# ``POST /v1/runs`` accepts this larger body, and every other route keeps the
+# default.
+_DEFAULT_REQUEST_BODY_BYTES = 1_048_576
+_HISTORY_RUN_BODY_BYTES = 4 * 1024 * 1024
+_PID_UNKNOWN = object()
 
 
 @dataclass
@@ -41,6 +49,7 @@ class _Run:
     task_id: str
     instruction: str
     session_id: str
+    history_import: bool = False
     # The harness instance this run was bound to. Cancellation must reach the
     # same instance, which is not necessarily the deployment's own route.
     route: tuple[str, ...] = ()
@@ -110,6 +119,8 @@ class _Run:
     delivery_error: str | None = None
     result: dict[str, Any] | None = None
     error: str | None = None
+    release_state: str = "not_required"
+    release_error: str | None = None
     # ``none`` → ``cancelling`` → ``cancelled`` | ``cancel-failed``. Only a
     # confirmed stop may be published as ``cancelled``.
     cancel_state: str = "none"
@@ -403,6 +414,7 @@ class HarnessService:
         result_callback: Any = None,
         event_callback: Any = None,
         api_token: str | None = None,
+        release_sessions_after_run: bool | None = None,
     ) -> None:
         self._config = config
         self._api_token = (
@@ -414,10 +426,15 @@ class HarnessService:
         # callback on purpose: a trace service that is down must not cost the
         # caller the outcome the run actually produced.
         self._event_callback = event_callback
-        # Where a finished run reports its outcome. The caller that submitted a
-        # task is not holding the connection open — a task can run for hours —
-        # so this callback is the only way it learns the run ended.
         self._result_callback = result_callback
+        if release_sessions_after_run is None:
+            raw_release = os.environ.get("DSH_RELEASE_SESSION_AFTER_RUN", "false").strip().lower()
+            if raw_release not in {"true", "false"}:
+                raise ValueError("DSH_RELEASE_SESSION_AFTER_RUN must be true or false")
+            release_sessions_after_run = raw_release == "true"
+        elif not isinstance(release_sessions_after_run, bool):
+            raise TypeError("release_sessions_after_run must be a boolean")
+        self._release_sessions_after_run = release_sessions_after_run
         # One harness per route, keyed by what actually selects the model. Two
         # runs naming the same route share it; a different route gets its own,
         # because the model is fixed when the runtime is initialized.
@@ -453,9 +470,17 @@ class HarnessService:
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
         self._factory = harness_factory or DeepSeekHarness
+        if (
+            not math.isfinite(config.history_import_timeout_seconds)
+            or config.history_import_timeout_seconds <= 0
+        ):
+            raise ValueError("history_import_timeout_seconds must be finite and positive")
         self._runs: dict[str, _Run] = {}
         self._requests: dict[str, str] = {}
         self._lock = threading.Lock()
+        self._session_activity = threading.Condition(self._lock)
+        self._active_session_runs: dict[tuple[tuple[str, ...], str], int] = {}
+        self._releasing_sessions: set[tuple[tuple[str, ...], str]] = set()
         # Guards harness construction and its one-time start per route. Kept
         # apart from ``_lock``, which guards the run registry: holding the
         # registry lock across a spawn would block every status poll.
@@ -507,6 +532,7 @@ class HarnessService:
                 "run_id": run.run_id,
                 "task_id": run.task_id,
                 "session_id": run.session_id,
+                "history_import": run.history_import,
                 "instruction": run.instruction,
                 "callback_url": run.callback_url,
                 "event_url": run.event_url,
@@ -531,6 +557,8 @@ class HarnessService:
                 "result_report": run.result_report,
                 "result": run.result,
                 "error": run.error,
+                "release_state": run.release_state,
+                "release_error": run.release_error,
                 # Each dispatch's decided view, including an explicit null:
                 # a restart must repeat the decision instead of asking again.
                 "request_views": [
@@ -574,6 +602,7 @@ class HarnessService:
                 task_id=data["task_id"],
                 instruction=data["instruction"],
                 session_id=data["session_id"],
+                history_import=bool(data.get("history_import", False)),
                 request_id=data["request_id"],
                 callback_url=data["callback_url"],
                 event_url=data["event_url"],
@@ -597,6 +626,8 @@ class HarnessService:
                 result_report=data["result_report"],
                 result=data["result"],
                 error=data["error"],
+                release_state=data.get("release_state", "not_required"),
+                release_error=data.get("release_error"),
                 cancel_state=data["cancel_state"],
                 terminal_status=data.get("terminal_status"),
             )
@@ -691,6 +722,19 @@ class HarnessService:
         now = time.monotonic()
         with self._start_lock:
             usage = self._harnesses.get(key)
+            if usage is not None:
+                pid = getattr(usage.harness, "pid", _PID_UNKNOWN)
+                transport_alive = getattr(usage.harness, "is_alive", _PID_UNKNOWN)
+                if (
+                    (pid is not _PID_UNKNOWN and pid is None)
+                    or transport_alive is False
+                ):
+                    # A retained handle is not a live runtime. Close only the
+                    # unavailable instance; in-flight runs keep their own
+                    # reference and settle once with their original error.
+                    self._harnesses.pop(key, None)
+                    self._close_runtime(usage)
+                    usage = None
             if usage is None:
                 self._retire_route_for_capacity_locked(now)
                 usage = _RuntimeUsage(
@@ -702,6 +746,14 @@ class HarnessService:
                 self._harnesses[key] = usage
             usage.last_used_at = now
             usage.harness.start()
+            if self._release_sessions_after_run:
+                capabilities = getattr(usage.harness, "capabilities", None)
+                if SESSION_RELEASE_CAPABILITY not in (capabilities or []):
+                    raise RuntimeError(
+                        "DSH_RELEASE_SESSION_AFTER_RUN is enabled but the runtime "
+                        "does not advertise session-release/v1; durable session "
+                        "resume is unavailable"
+                    )
             return usage.harness
 
     def _retire_route_for_capacity_locked(self, now: float) -> None:
@@ -786,11 +838,13 @@ class HarnessService:
         states: list[dict[str, Any]] = []
         for usage in usages:
             pid = getattr(usage.harness, "pid", None)
+            transport_alive = getattr(usage.harness, "is_alive", _PID_UNKNOWN)
+            alive = isinstance(pid, int) and transport_alive is not False
             states.append(
                 {
                     "route": {"provider": usage.route[0], "model": usage.route[1]},
                     "pid": pid,
-                    "alive": isinstance(pid, int),
+                    "alive": alive,
                     "busy": self._route_is_busy(usage.route),
                     "uptime_seconds": round(time.monotonic() - usage.started_at, 3),
                     "idle_seconds": round(time.monotonic() - usage.last_used_at, 3),
@@ -907,6 +961,7 @@ class HarnessService:
             task_id=str(task.get("task_id") or ""),
             instruction=instruction,
             session_id=requested_session or f"session-{run_id}",
+            history_import=bool(history),
             route=_route_key(self._config_for(route)),
             callback_url=callback_url,
             request_id=request_id,
@@ -923,8 +978,12 @@ class HarnessService:
             dataset_sha256=str(task.get("dataset_sha256") or ""),
             question_type=str(metadata.get("category") or "unknown"),
             exec_endpoint=exec_endpoint,
+            release_state="pending" if self._release_sessions_after_run else "not_required",
         )
-        with self._lock:
+        session_key = run.route, run.session_id
+        with self._session_activity:
+            while session_key in self._releasing_sessions:
+                self._session_activity.wait()
             previous = self._requests.get(request_id) if request_id else None
             if previous is not None:
                 if self._runs[previous].request_digest != digest:
@@ -934,6 +993,7 @@ class HarnessService:
                 return previous
             self._persist_run(run)
             self._runs[run_id] = run
+            self._active_session_runs[session_key] = self._active_session_runs.get(session_key, 0) + 1
             if request_id:
                 self._requests[request_id] = run_id
 
@@ -941,6 +1001,7 @@ class HarnessService:
             status = "cancelled"
             completed = None
             error_message = None
+            harness = None
             try:
                 if run.cancel_requested:
                     return
@@ -991,11 +1052,65 @@ class HarnessService:
                         self._max_tokens_as_success,
                     )
                 run.worker_done.set()
+                release_last = False
+                if self._release_sessions_after_run:
+                    with self._session_activity:
+                        remaining = self._active_session_runs.get(session_key, 1) - 1
+                        if remaining > 0:
+                            self._active_session_runs[session_key] = remaining
+                        else:
+                            self._active_session_runs.pop(session_key, None)
+                            self._releasing_sessions.add(session_key)
+                            release_last = True
+                else:
+                    with self._session_activity:
+                        remaining = self._active_session_runs.get(session_key, 1) - 1
+                        if remaining > 0:
+                            self._active_session_runs[session_key] = remaining
+                        else:
+                            self._active_session_runs.pop(session_key, None)
                 self._finish_run(run, status, completed, error_message)
+                if release_last:
+                    try:
+                        self._release_session_after_run(run, harness)
+                    finally:
+                        with self._session_activity:
+                            self._releasing_sessions.discard(session_key)
+                            self._session_activity.notify_all()
+                run.worker_done.set()
 
         run.worker = threading.Thread(target=execute, name=f"run-{run_id}", daemon=True)
         run.worker.start()
         return run_id
+
+    def _release_session_after_run(self, run: _Run, harness: Any) -> None:
+        """Release only after the final service run for this route/session settled."""
+        if harness is None:
+            state, error_message = "not_required", None
+        else:
+            try:
+                release = getattr(harness, "release_session", None)
+                if not callable(release):
+                    raise RuntimeError("harness client does not implement session release")
+                release(run.session_id)
+                state, error_message = "released", None
+            except Exception as error:  # noqa: BLE001 - release failure must not rewrite the run outcome
+                state = "failed"
+                error_message = f"{type(error).__name__}: {error}"
+                print(
+                    f"dsh-service: session release failed for run {run.run_id}: {error_message}",
+                    flush=True,
+                )
+        with self._lock:
+            related_runs = [
+                item for item in self._runs.values()
+                if item.route == run.route and item.session_id == run.session_id
+            ]
+            for item in related_runs:
+                item.release_state = state
+                item.release_error = error_message
+        for item in related_runs:
+            self._save_delivery(item)
 
     def _finish_run(
         self,
@@ -1177,6 +1292,14 @@ class HarnessService:
             run.delivery_condition.notify_all()
 
     def _send_events(self, run: _Run) -> None:
+        """Deliver queued events in ordered batches instead of one POST per event.
+
+        A run that imports a long history produces thousands of events. Sending
+        each one separately keeps the sender busy and makes the run-state poll
+        wait behind it; batching keeps the same order and delivery_seq while
+        reducing the number of round trips.
+        """
+        batch_size = 50
         recovery_attempts = 0
         try:
             while not self._shutdown.is_set():
@@ -1191,18 +1314,19 @@ class HarnessService:
                     if not run.undelivered:
                         run.event_delivery = "delivered"
                         return
-                    report = run.undelivered[0]
-                self._attach_request_view(run, report)
-                sent = self._send_report(
+                    batch = run.undelivered[:batch_size]
+                for report in batch:
+                    self._attach_request_view(run, report)
+                sent = self._send_batch(
                     self._event_callback,
                     run.event_url,
-                    report,
+                    batch,
                     self._event_timeout,
                     run,
                 )
                 with run.delivery_condition:
                     if sent:
-                        run.undelivered.pop(0)
+                        del run.undelivered[:len(batch)]
                         run.event_delivery = (
                             "pending" if run.undelivered else "delivered"
                         )
@@ -1219,6 +1343,27 @@ class HarnessService:
             with run.delivery_condition:
                 if run.event_sender is threading.current_thread():
                     run.event_sender = None
+
+    def _send_batch(
+        self,
+        callback: Any,
+        url: str,
+        batch: list[dict[str, Any]],
+        timeout: float,
+        run: _Run,
+    ) -> bool:
+        """POST one ordered batch; a retry resends the whole batch, never a prefix."""
+        for attempt in range(self._delivery_attempts):
+            if self._shutdown.is_set():
+                return False
+            try:
+                callback.post(url, batch, timeout=timeout)
+                return True
+            except Exception as error:  # noqa: BLE001 - delivery never re-executes the run
+                run.delivery_error = type(error).__name__
+                if attempt + 1 < self._delivery_attempts:
+                    self._shutdown.wait(self._retry_delay * (2**attempt))
+        return False
 
     def _attach_request_view(self, run: _Run, body: dict[str, Any]) -> None:
         """Put the runtime's own request view on a dispatch report, or name the gap.
@@ -1445,11 +1590,28 @@ class HarnessService:
         }
         return not problems, report
 
-    def run_state(self, run_id: str) -> dict[str, Any] | None:
+    def run_state(self, run_id: str, *, include_events: bool = False) -> dict[str, Any] | None:
+        """Report one run's status.
+
+        The default answer stays bounded: a completed run carries thousands of
+        events on a long history, and expanding them into every poll response
+        makes the caller time out while the body is still being written. Event
+        history is available on the event stream and, when the caller explicitly
+        asks for it, through ``include_events``.
+        """
         with self._lock:
             run = self._runs.get(run_id)
         if run is None:
             return None
+        result = run.result or {}
+        if include_events:
+            detail = result
+        else:
+            detail = {
+                key: value
+                for key, value in result.items()
+                if key not in {"events", "notifications"}
+            }
         # Reported before the done flag on purpose: a cancellation still waiting
         # for the harness to settle must not read as cancelled.
         if run.cancel_state == "cancelling":
@@ -1471,10 +1633,14 @@ class HarnessService:
                 "run_id": run.run_id,
                 "status": "failed",
                 "error": run.error,
-                **(run.result or {}),
+                **detail,
             }
         else:
-            state = {"run_id": run.run_id, "status": "completed", **(run.result or {})}
+            state = {"run_id": run.run_id, "status": "completed", **detail}
+        if self._release_sessions_after_run:
+            state["session_release"] = run.release_state
+            if run.release_error is not None:
+                state["session_release_error"] = run.release_error
         if run.event_url or run.callback_url:
             with run.delivery_condition:
                 state["delivery_state"] = {
@@ -1513,9 +1679,12 @@ class HarnessService:
             if owner:
                 run.cancel_state = "cancelling"
                 run.cancellation_done.clear()
-        wait = self._cancel_wait or (
-            self._result_timeout + (self._config.request_timeout_seconds or 30)
+        request_budget = (
+            self._config.history_import_timeout_seconds
+            if run.history_import
+            else (self._config.request_timeout_seconds or 30)
         )
+        wait = self._cancel_wait or (self._result_timeout + request_budget)
         if not owner:
             if not run.cancellation_done.wait(timeout=wait):
                 raise RuntimeError("cancellation is still awaiting confirmation")
@@ -1569,6 +1738,9 @@ def config_from_environment() -> DeepSeekHarnessConfig:
     request_budget = float(os.environ.get("DSH_REQUEST_TIMEOUT_SECONDS", "30"))
     if not math.isfinite(request_budget) or request_budget <= 0:
         raise ValueError("DSH_REQUEST_TIMEOUT_SECONDS must be finite and positive")
+    history_budget = float(os.environ.get("DSH_HISTORY_IMPORT_TIMEOUT_SECONDS", "300"))
+    if not math.isfinite(history_budget) or history_budget <= 0:
+        raise ValueError("DSH_HISTORY_IMPORT_TIMEOUT_SECONDS must be finite and positive")
     return DeepSeekHarnessConfig(
         provider=required("LLM_PROVIDER"),
         model=required("LLM_MODEL"),
@@ -1582,6 +1754,7 @@ def config_from_environment() -> DeepSeekHarnessConfig:
             os.environ.get("DSH_INITIALIZE_TIMEOUT", "300")
         ),
         request_timeout_seconds=request_budget,
+        history_import_timeout_seconds=history_budget,
     )
 
 
@@ -1623,12 +1796,14 @@ def _handler(service: HarnessService) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(payload)
 
-        def _body(self) -> dict[str, Any]:
+        def _body(self, *, maximum_bytes: int = _DEFAULT_REQUEST_BODY_BYTES) -> dict[str, Any]:
             if self.headers.get("Transfer-Encoding"):
                 raise ValueError("Transfer-Encoding is not supported")
             length = int(self.headers.get("content-length") or 0)
-            if not 0 < length <= 1_048_576:
-                raise ValueError("request body must contain 1 to 1048576 bytes")
+            if not 0 < length <= maximum_bytes:
+                raise ValueError(
+                    f"request body must contain 1 to {maximum_bytes} bytes"
+                )
             parsed = json.loads(self.rfile.read(length))
             if not isinstance(parsed, dict):
                 raise ValueError("request body must be a JSON object")
@@ -1661,7 +1836,11 @@ def _handler(service: HarnessService) -> type[BaseHTTPRequestHandler]:
                 return
             try:
                 if self.path == "/v1/runs":
-                    body = self._body()
+                    # A 1M continuation carries its history in this body. Only
+                    # this route accepts the larger history bound; every other
+                    # route keeps the default so an unrelated request cannot
+                    # grow without limit.
+                    body = self._body(maximum_bytes=_HISTORY_RUN_BODY_BYTES)
                     if body.get("protocol_version") != "2.0":
                         raise ValueError("protocol_version must be 2.0")
                     task = body.get("task")

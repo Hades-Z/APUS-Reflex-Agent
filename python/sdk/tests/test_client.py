@@ -1312,6 +1312,50 @@ def _wait_until(predicate, description: str, timeout: float = 5.0) -> None:
     raise AssertionError(f"timed out waiting for {description}")
 
 
+def test_history_prompt_uses_a_separate_bounded_request_budget(tmp_path: Path) -> None:
+    script = tmp_path / "slow_history_runtime.py"
+    script.write_text("""
+import json
+import sys
+import time
+
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get("method")
+    if method == "initialize":
+        result = {"serverInfo": {"name": "fake-runtime"}}
+    elif method == "session/prompt":
+        time.sleep(0.15)
+        result = {"messageId": "queued"}
+    elif method == "shutdown":
+        result = {}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+    if method == "shutdown":
+        break
+""")
+    client = HarnessClient(
+        HarnessConfig(
+            initialize_timeout_seconds=2,
+            request_timeout_seconds=0.05,
+            history_import_timeout_seconds=1.0,
+        ),
+        _launch_args=(sys.executable, str(script)),
+    )
+    try:
+        client.start()
+        client.initialize(provider="deepseek-official", cwd="/workspace", model="dsagent")
+        assert client.session_prompt(
+            "history", [{"type": "text", "text": "current"}],
+            history_messages=[{"role": "user", "content": "long history"}],
+        ) == "queued"
+        with pytest.raises(TimeoutError, match="session/prompt timed out"):
+            client.session_prompt("ordinary", [{"type": "text", "text": "current"}])
+    finally:
+        client.close()
+
+
 def test_session_cancel_bounds_its_wait_for_an_unanswered_prompt(
     tmp_path: Path,
 ) -> None:
@@ -1621,6 +1665,135 @@ for line in sys.stdin:
         time.sleep(0.05)
     client.close()
     assert len(launches) == 1, f"each caller spawned its own runtime: {len(launches)}"
+
+
+def test_session_release_uses_the_runtime_capability_and_keeps_event_cursor(tmp_path: Path) -> None:
+    calls = tmp_path / "rpc.jsonl"
+    script = tmp_path / "release_runtime.py"
+    script.write_text(f"""
+import json
+import sys
+
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get("method")
+    if method == "initialize":
+        result = {{"serverInfo": {{"name": "fake-runtime"}}, "capabilities": ["session-release/v1"]}}
+    elif method == "session/release":
+        with open({str(calls)!r}, "a") as stream:
+            stream.write(json.dumps({{"method": method, "params": message["params"]}}) + "\\n")
+        result = {{"sessionId": message["params"]["sessionId"], "released": True}}
+    elif method == "shutdown":
+        result = {{}}
+    else:
+        continue
+    print(json.dumps({{"jsonrpc": "2.0", "id": message["id"], "result": result}}), flush=True)
+    if method == "shutdown":
+        break
+""")
+    harness = DeepSeekHarness(_launch_args=(sys.executable, str(script)))
+    try:
+        harness.start()
+        session = harness.start_session("case")
+        harness.release_session("case")
+        assert harness.start_session("case") is session
+        assert [json.loads(line) for line in calls.read_text().splitlines()] == [
+            {"method": "session/release", "params": {"sessionId": "case"}},
+        ]
+    finally:
+        harness.close()
+
+
+def test_start_replaces_an_exited_runtime_without_replaying_a_request(tmp_path: Path) -> None:
+    """A completed handshake does not make an exited runtime reusable."""
+    launches = tmp_path / "launches.jsonl"
+    script = tmp_path / "exiting_runtime.py"
+    script.write_text(f"""
+import json
+import os
+import sys
+
+with open({str(launches)!r}, "a") as stream:
+    stream.write(json.dumps({{"pid": os.getpid()}}) + "\\n")
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"serverInfo": {{"name": "fake-runtime"}}}}}}), flush=True)
+        if len(open({str(launches)!r}).readlines()) == 1:
+            sys.exit(42)
+    elif method == "shutdown":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{}}}}), flush=True)
+        break
+""")
+    harness = DeepSeekHarness(
+        _launch_args=(sys.executable, str(script)),
+        request_timeout_seconds=2,
+        shutdown_timeout_seconds=0.1,
+    )
+    try:
+        harness.start()
+        first_pid = json.loads(launches.read_text().splitlines()[0])["pid"]
+        _wait_until(lambda: harness.pid is None, "the first runtime to exit")
+
+        harness.start()
+
+        rows = [json.loads(line) for line in launches.read_text().splitlines()]
+        assert len(rows) == 2
+        assert harness.pid == rows[1]["pid"]
+        assert rows[1]["pid"] != first_pid
+    finally:
+        harness.close()
+
+
+def test_start_replaces_a_runtime_whose_stdout_has_closed(tmp_path: Path) -> None:
+    """A live PID with a closed JSON-RPC channel is not an available runtime."""
+    launches = tmp_path / "launches.jsonl"
+    closed = tmp_path / "stdout-closed"
+    script = tmp_path / "closed_stdout_runtime.py"
+    script.write_text(f"""
+import json
+import os
+import sys
+import time
+
+with open({str(launches)!r}, "a") as stream:
+    stream.write(json.dumps({{"pid": os.getpid()}}) + "\\n")
+first = len(open({str(launches)!r}).readlines()) == 1
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"serverInfo": {{"name": "fake-runtime"}}}}}}), flush=True)
+        if first:
+            with open({str(closed)!r}, "w") as marker:
+                marker.write("closed")
+            os.close(sys.stdout.fileno())
+            time.sleep(30)
+    elif method == "shutdown":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{}}}}), flush=True)
+        break
+""")
+    harness = DeepSeekHarness(
+        _launch_args=(sys.executable, str(script)),
+        request_timeout_seconds=2,
+        shutdown_timeout_seconds=0.1,
+    )
+    try:
+        harness.start()
+        first_pid = json.loads(launches.read_text().splitlines()[0])["pid"]
+        _wait_until(closed.exists, "the first runtime to close stdout")
+        _wait_until(lambda: not harness.client.is_alive, "the transport to report closure")
+        assert harness.pid == first_pid
+
+        harness.start()
+
+        rows = [json.loads(line) for line in launches.read_text().splitlines()]
+        assert len(rows) == 2
+        assert harness.pid == rows[1]["pid"]
+        assert rows[1]["pid"] != first_pid
+    finally:
+        harness.close()
 
 
 def test_session_cwd_is_sent_and_frozen_without_changing_runtime_cwd(

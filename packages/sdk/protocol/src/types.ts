@@ -20,6 +20,9 @@ import type { SubagentStopReason } from '@deepseek-ai/dsh-subagent'
  */
 export const SDK_REQUEST_VIEW_CAPABILITY = 'request-view/dispatch-v1' as const
 
+/** Wire-stable capability token for releasing a durable, idle SDK session. */
+export const SDK_SESSION_RELEASE_CAPABILITY = 'session-release/v1' as const
+
 /** Parameters for the process-wide SDK handshake. */
 export interface InitializeParams {
   /** Working directory recorded on every SDK-created session's header. */
@@ -172,6 +175,20 @@ export interface SessionPromptResult {
   messageId: string
 }
 
+/** Confirmation that a session's live Agent and Session were released after durable readback. */
+export interface SessionReleaseParams {
+  /** Session whose live resources should be released. */
+  sessionId: string
+}
+
+/** Result of an idempotent session release. */
+export interface SessionReleaseResult {
+  /** The requested session. */
+  sessionId: string
+  /** True when no live Agent or Session remains in this runtime. */
+  released: true
+}
+
 /** One cancellation target. */
 export interface SessionCancelParams {
   /** Session whose active work must stop; a session that has not started is refused for later prompts. */
@@ -263,6 +280,8 @@ export interface HarnessSdkRequestMap {
   'initialize': { params: InitializeParams; result: InitializeResult }
   'session/prompt': { params: SessionPromptParams; result: SessionPromptResult }
   'session/cancel': { params: SessionCancelParams; result: SessionCancelResult }
+  /** Release a quiescent session after its complete event log is durable. */
+  'session/release': { params: SessionReleaseParams; result: SessionReleaseResult }
   /** List one session's recorded model dispatches. */
   'session/dispatches': { params: SessionDispatchesParams; result: SessionDispatchesResult }
   /** Rebuild one recorded dispatch's model input from its exact log prefix. */

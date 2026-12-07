@@ -13,7 +13,7 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { HarnessSdkJsonRpcServer } from '../src/index.ts'
 
 const history = [{ role: 'user' as const, content: 'My brother is 28.' }]
@@ -30,7 +30,11 @@ function textBlocks(value: unknown): string[] {
 }
 
 describe('two-phase history through a real Loader composition', () => {
-  it.each([false, true])('uses the APUS memory configuration (%s) to select the model context', async (memoryEnabled) => {
+  it.each([
+    { name: 'native history', memoryEnabled: false, indexConfirmed: true },
+    { name: 'indexed Continuum', memoryEnabled: true, indexConfirmed: true },
+    { name: 'unconfirmed Continuum index', memoryEnabled: true, indexConfirmed: false },
+  ])('uses the APUS memory configuration for $name', async ({ memoryEnabled, indexConfirmed }) => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-sdk-history-continuum-'))
     let context: Context | undefined
     let server: HarnessSdkJsonRpcServer | undefined
@@ -72,21 +76,46 @@ describe('two-phase history through a real Loader composition', () => {
         // Continuum's feature switch requires the Reflex service to be present.
         // The history write path does not call Jev; this test keeps that boundary local.
         rootContext.provide('jev', {})
+        rootContext.provide('sessionQuery', {
+          observeSession: async (id: SessionId) => {
+            const persistence = rootContext.get('sessionPersistence')
+            if (persistence === undefined) throw new Error('session persistence is unavailable')
+            const handle = await persistence.open(id, 'read')
+            try {
+              return { header: handle.header }
+            } finally {
+              await handle.close()
+            }
+          },
+        })
       })
-      const adapter = new MockAdapter([textResponse('28')])
+      const adapter = new MockAdapter([textResponse('28'), textResponse('28 again')])
       context.llm.registerAdapter(['recording'], adapter)
       server = new HarnessSdkJsonRpcServer(context, {
         request: async () => { throw new Error('unexpected host JSON-RPC request') },
         notify: () => {},
-      })
+      }, { recordLlmDispatch: true })
       await server.initialize({ cwd: root, provider: 'recording', model: 'recording' })
-      await server.prompt({
-        sessionId: `history-${memoryEnabled}`,
-        contentBlocks: [{ type: 'text', text: query }],
-        historyMessages: history,
-      })
-
       const sessionId = SessionId(`history-${memoryEnabled}`)
+      const prompt = {
+        sessionId: String(sessionId),
+        contentBlocks: [{ type: 'text' as const, text: query }],
+        historyMessages: history,
+      }
+      if (!indexConfirmed) {
+        const memory = context.continuumMemory
+        const originalController = memory.controller.bind(memory)
+        vi.spyOn(memory, 'controller').mockImplementation((agent) => {
+          const controller = originalController(agent)
+          vi.spyOn(controller, 'observe').mockReturnValue([])
+          return controller
+        })
+        await expect(server.prompt(prompt)).rejects.toThrow(/index/)
+        expect(adapter.requests).toHaveLength(0)
+        return
+      }
+      await server.prompt(prompt)
+
       const agent = context.agents.get(sessionId)
       if (agent === undefined) throw new Error('the Loader-created SDK Agent is missing')
       await agent.whenIdle()
@@ -95,8 +124,10 @@ describe('two-phase history through a real Loader composition', () => {
         && textBlocks(event.data.content).includes(query))
       if (currentQuery === undefined) throw new Error('the current query was not logged')
       const queued = events.filter(event => event.type === 'continuum/memory-index-queued')
-      const applied = events.filter(event => event.type === 'continuum/memory-index-rebuilt'
-        && event.data.scope === 'bounded')
+      const appliedRecords = events.flatMap((event) => {
+        if (event.type !== 'continuum/memory-index-rebuilt' || event.data.scope !== 'bounded') return []
+        return (event.data.appliedRecords ?? []).map(record => ({ seq: event.seq, recordId: record.recordId }))
+      })
       expect(adapter.requests).toHaveLength(1)
       const request = JSON.stringify(adapter.requests[0]!.messages)
       expect(request).toContain(query)
@@ -104,14 +135,46 @@ describe('two-phase history through a real Loader composition', () => {
       if (memoryEnabled) {
         expect(context.continuumMemory.state()).toMatchObject({ enabled: true, mode: 'active' })
         expect(queued).toHaveLength(1)
-        expect(applied.some(event => Number(event.seq) < Number(currentQuery.seq)
-          && (event.data.appliedRecords ?? []).some(record => String(record.recordId) === String(queued[0]!.data.recordId))))
-          .toBe(true)
+        expect(appliedRecords.some(record => Number(record.seq) < Number(currentQuery.seq)
+          && String(record.recordId) === String(queued[0]!.data.recordId))).toBe(true)
         expect(request).toContain('user: My brother is 28.')
         expect(request).not.toContain('"text":"My brother is 28."')
       } else {
         expect(queued).toHaveLength(0)
         expect(request).toContain('"text":"My brother is 28."')
+      }
+
+      const dispatch = events.findLast(event => event.type === 'llm/dispatch')
+      if (dispatch?.type !== 'llm/dispatch') throw new Error('the model dispatch was not recorded')
+      const persistedNextSeq = Number(agent.session.seq)
+      const beforeRelease = await server.requestView({
+        sessionId: String(sessionId), dispatchSeq: Number(dispatch.seq),
+      })
+      const released = await server.handleRequest('session/release', { sessionId: String(sessionId) })
+      expect(released).toEqual({ sessionId: String(sessionId), released: true })
+      expect(context.agents.get(sessionId)).toBeUndefined()
+
+      const afterRelease = await server.requestView({
+        sessionId: String(sessionId), dispatchSeq: Number(dispatch.seq),
+      })
+      expect(afterRelease).toEqual(beforeRelease)
+
+      await server.prompt({
+        sessionId: String(sessionId),
+        contentBlocks: [{ type: 'text', text: 'How old is my brother now?' }],
+      })
+      const resumed = context.agents.get(sessionId)
+      if (resumed === undefined) throw new Error('the persisted Agent was not resumed')
+      await resumed.whenIdle()
+      expect(adapter.requests).toHaveLength(2)
+      expect(Number(resumed.session.seq)).toBeGreaterThan(persistedNextSeq)
+      const secondRequest = JSON.stringify(adapter.requests[1]!.messages)
+      expect(secondRequest).toContain('How old is my brother now?')
+      if (memoryEnabled) {
+        expect(secondRequest).toContain('user: My brother is 28.')
+        expect(secondRequest).not.toContain('"text":"My brother is 28."')
+      } else {
+        expect(secondRequest).toContain('"text":"My brother is 28."')
       }
     } finally {
       await server?.shutdown()

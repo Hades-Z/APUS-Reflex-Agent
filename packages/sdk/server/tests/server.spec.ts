@@ -12,7 +12,7 @@ import AgentRegistry, { type Agent, type AgentHandle } from '@deepseek-ai/dsh-ag
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import SubagentRuntime, { type SubagentResult, type SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent'
@@ -204,6 +204,118 @@ describe('HarnessSdkJsonRpcServer', () => {
       expect(resume).toHaveBeenCalledOnce()
       expect(resume.mock.calls[0]?.[0].resumeSessionId).toBe('task')
       expect(followups.get('task')).toBe(1)
+    } finally {
+      await server.shutdown()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('releases a live session and resumes it from the persisted log on the next prompt', async () => {
+    const agents = new Map<string, Agent>()
+    const liveSessions = new Map<string, Session>()
+    const disposed: string[] = []
+    let agentStatus: 'idle' | 'running' = 'idle'
+    let pendingInput = false
+    // The durable log exists only after the first create wrote it.
+    let logged = false
+    const makeAgent = (sessionId: SessionId) => {
+      const session = Session.create(sessionId)
+      liveSessions.set(String(sessionId), session)
+      const agent = Object.assign({} as Agent, {
+        id: sessionId,
+        session,
+        inbox: {
+          get nextTurn() { return pendingInput ? [{}] : [] },
+          nextStep: [],
+        },
+        whenIdle: async () => {},
+        followup: () => {},
+      })
+      Object.defineProperty(agent, 'status', { get: () => agentStatus })
+      return agent
+    }
+    const create = vi.fn(async (options: { sessionId: SessionId }) => {
+      logged = true
+      const agent = makeAgent(options.sessionId)
+      agents.set(String(options.sessionId), agent)
+      return {
+        agent,
+        dispose: async () => {
+          disposed.push(String(options.sessionId))
+          agents.delete(String(options.sessionId))
+          liveSessions.delete(String(options.sessionId))
+        },
+      }
+    })
+    const resume = vi.fn(async (options: { resumeSessionId: SessionId }) => {
+      const agent = makeAgent(options.resumeSessionId)
+      agents.set(String(options.resumeSessionId), agent)
+      return { agent, dispose: async () => {} }
+    })
+    const ctx = new Context()
+    ctx.provide('agents', {
+      create,
+      resume,
+      get: (id: SessionId) => agents.get(String(id)),
+    })
+    ctx.provide('sessions', {
+      get: (id: SessionId) => liveSessions.get(String(id)),
+      flush: async () => true,
+    })
+    ctx.provide('sessionPersistence', {
+      open: async () => ({
+        read: async () => ({ events: [] }),
+        close: async () => {},
+      }),
+    })
+    ctx.provide('sessionQuery', {
+      observeSession: async (id: SessionId) => {
+        if (!logged) throw new Error(`session "${String(id)}" not found`)
+        return { header: { id, cwd: '/app/task' }, close: async () => {} }
+      },
+    })
+    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
+    Object.assign(server, { initialized: true })
+    const contentBlocks = [{ type: 'text' as const, text: 'work' }]
+    try {
+      await server.prompt({ sessionId: 'task', contentBlocks })
+      expect(create).toHaveBeenCalledOnce()
+      pendingInput = true
+      await expect(server.handleRequest('session/release', { sessionId: 'task' }))
+        .rejects.toThrow(/running or has pending input/)
+      expect(disposed).toEqual([])
+      pendingInput = false
+      agentStatus = 'running'
+      expect(agents.get('task')?.status).toBe('running')
+      await expect(server.handleRequest('session/release', { sessionId: 'task' }))
+        .rejects.toThrow(/running or has pending input/)
+      expect(disposed).toEqual([])
+      agentStatus = 'idle'
+
+      const released = await server.handleRequest('session/release', { sessionId: 'task' })
+      expect(released).toEqual({ sessionId: 'task', released: true })
+      expect(disposed).toEqual(['task'])
+
+      // The registry no longer owns the identity; the next prompt resumes the log.
+      await server.prompt({ sessionId: 'task', contentBlocks })
+      expect(resume).toHaveBeenCalledOnce()
+      expect(create).toHaveBeenCalledOnce()
+    } finally {
+      await server.shutdown()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('treats releasing an unknown session as already released without creating it', async () => {
+    const create = vi.fn()
+    const ctx = new Context()
+    ctx.provide('agents', { create, resume: vi.fn(), get: () => undefined })
+    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
+    Object.assign(server, { initialized: true })
+    try {
+      const released = await server.handleRequest('session/release', { sessionId: 'ghost' })
+      expect(released).toEqual({ sessionId: 'ghost', released: true })
+      expect(create).not.toHaveBeenCalled()
     } finally {
       await server.shutdown()
       await ctx.fiber.dispose()

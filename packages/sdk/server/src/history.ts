@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { NewMemoryRecord } from '@deepseek-ai/dsh-continuum'
-import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 
@@ -35,6 +35,9 @@ export function buildHistorySeed(messages: readonly StandardHistoryMessage[]): r
   if (messages.length === 0) return []
   draft.append('turn/start', { turn: 1 })
   draft.append('step/start', { turn: 1, step: 1 })
+  // The first surface node must be a protected system head; the agent loop's real
+  // system prompt replaces this empty placeholder when the current turn starts.
+  draft.append('system/message', { turn: 1, step: 1, message: createSystemMessage('') }, { surfaceOp: 'append' })
   for (const message of messages) {
     const content = [{ type: 'text' as const, text: message.content }]
     if (message.role === 'user') {

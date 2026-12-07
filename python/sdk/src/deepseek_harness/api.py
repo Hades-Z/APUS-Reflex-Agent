@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -7,8 +8,10 @@ from pathlib import Path
 from typing import Callable
 
 from .client import HarnessClient, HarnessConfig
-from .errors import SdkProtocolError
+from .errors import SdkProtocolError, TransportClosedError
 from .models import JsonObject, Notification
+
+SESSION_RELEASE_CAPABILITY = "session-release/v1"
 
 
 @dataclass(slots=True)
@@ -36,6 +39,7 @@ class DeepSeekHarnessConfig:
     shutdown_timeout_seconds: float | None = 1.0
     base_url: str | None = None
     api_key: str | None = None
+    history_import_timeout_seconds: float = 300.0
 
 
 @dataclass(slots=True)
@@ -67,6 +71,11 @@ class DeepSeekHarness:
                 "pass either DeepSeekHarnessConfig or keyword options, not both"
             )
         self.config = config or DeepSeekHarnessConfig(**kwargs)
+        if (
+            not math.isfinite(self.config.history_import_timeout_seconds)
+            or self.config.history_import_timeout_seconds <= 0
+        ):
+            raise ValueError("history_import_timeout_seconds must be finite and positive")
         cwd = str(Path(self.config.cwd or Path.cwd()).resolve())
         runtime_cwd = (
             str(Path(self.config.runtime_cwd).resolve())
@@ -91,12 +100,14 @@ class DeepSeekHarness:
                 initialize_timeout_seconds=self.config.initialize_timeout_seconds,
                 request_timeout_seconds=self.config.request_timeout_seconds,
                 shutdown_timeout_seconds=self.config.shutdown_timeout_seconds,
+                history_import_timeout_seconds=self.config.history_import_timeout_seconds,
             ),
             _launch_args=_launch_args,
         )
         self._initialized = False
         self._sessions: dict[str, Session] = {}
         self._session_lock = threading.Lock()
+        self._start_lock = threading.Lock()
 
     def __enter__(self) -> "DeepSeekHarness":
         self.start()
@@ -122,18 +133,47 @@ class DeepSeekHarness:
             return None
         return proc.pid
 
+    @property
+    def is_alive(self) -> bool:
+        """Whether the runtime process and its JSON-RPC transport are usable."""
+        return self._initialized and self._client.is_alive
+
+    @property
+    def capabilities(self) -> list[str]:
+        """Capabilities advertised by the current runtime handshake."""
+        return self._client.capabilities
+
+    def release_session(self, session_id: str) -> None:
+        """Release durable runtime state while retaining this client's event cursor.
+
+        The small Python Session wrapper remains cached so later runs do not
+        replay event sequences already returned to the caller.
+        """
+        if not session_id:
+            raise ValueError("release_session requires a non-empty session_id")
+        if not self.is_alive:
+            raise TransportClosedError("cannot release a session on an unavailable runtime")
+        if SESSION_RELEASE_CAPABILITY not in self.capabilities:
+            raise SdkProtocolError("runtime does not support durable session release")
+        self._client.session_release(session_id)
+
     def start(self) -> None:
-        if self._initialized:
-            return
-        self._client.start()
-        self._client.initialize(
-            cwd=self._cwd,
-            provider=self.config.provider,
-            model=self.config.model,
-            reasoning_effort=self.config.reasoning_effort,
-            max_tokens=self.config.max_tokens,
-        )
-        self._initialized = True
+        with self._start_lock:
+            if self.is_alive:
+                return
+            self._initialized = False
+            # An earlier initialize or an exited process must not satisfy the
+            # handshake of a replacement runtime. The client only starts and
+            # reaps the process; callers retain responsibility for their work.
+            self._client.start()
+            self._client.initialize(
+                cwd=self._cwd,
+                provider=self.config.provider,
+                model=self.config.model,
+                reasoning_effort=self.config.reasoning_effort,
+                max_tokens=self.config.max_tokens,
+            )
+            self._initialized = True
 
     def close(self) -> None:
         self._client.close()
@@ -174,11 +214,6 @@ class DeepSeekHarness:
             )
             self._sessions[identity] = session
             return session
-
-    @property
-    def capabilities(self) -> list[str]:
-        """Return the capability tokens the runtime advertised during the handshake."""
-        return self._client.capabilities
 
     def dispatches(self, session_id: str) -> JsonObject:
         """List one session's recorded model dispatches.

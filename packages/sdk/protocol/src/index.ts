@@ -10,7 +10,7 @@
 
 export { JsonRpcLineTransport, JsonRpcResponseError } from './transport.ts'
 export type { JsonRpcTransportPeer } from './transport.ts'
-export { SDK_REQUEST_VIEW_CAPABILITY } from './types.ts'
+export { SDK_REQUEST_VIEW_CAPABILITY, SDK_SESSION_RELEASE_CAPABILITY } from './types.ts'
 export type {
   HarnessSdkNotificationMap,
   HarnessSdkRequestMap,
@@ -30,6 +30,8 @@ export type {
   SessionEventNotification,
   SessionRequestViewParams,
   SessionRequestViewResult,
+  SessionReleaseParams,
+  SessionReleaseResult,
   SessionStatusNotification,
   SessionPromptParams,
   SessionPromptResult,
