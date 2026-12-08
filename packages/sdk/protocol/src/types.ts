@@ -212,6 +212,11 @@ export interface SessionEventNotification {
   sessionId: string
   /** The full session-log event envelope. */
   event: SessionEvent
+  /**
+   * Transport-only source phase. `history_replay` republishes a constructor seed
+   * for observation without running the Session's live admission listeners again.
+   */
+  sourcePhase?: 'history_replay'
 }
 
 /**

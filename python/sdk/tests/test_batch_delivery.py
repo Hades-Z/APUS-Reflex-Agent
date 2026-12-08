@@ -34,6 +34,7 @@ class _RecordingHarness:
         notifications = [
             Notification(method="session.event", payload={
                 "sessionId": session_id or "",
+                **({"sourcePhase": "history_replay"} if i == 0 else {}),
                 "event": {"type": "turn/start", "seq": i + 1, "time": i + 1, "data": {"turn": 1}},
             })
             for i in range(8)
@@ -87,6 +88,12 @@ def test_events_are_delivered_in_batches_with_stable_order() -> None:
         assert batches, "events should be delivered in batches"
         assert all(isinstance(batch, list) for batch in batches)
         delivered = [item["delivery_seq"] for batch in batches for item in batch]
+        bodies = [item for batch in batches for item in batch]
+        assert bodies[0]["source_phase"] == "history_replay"
+        assert "source_phase" not in bodies[1]
+        assert bodies[0]["event"] == {
+            "type": "turn/start", "seq": 1, "time": 1, "data": {"turn": 1},
+        }
         assert delivered == sorted(delivered)
         assert len(delivered) >= 8
     finally:

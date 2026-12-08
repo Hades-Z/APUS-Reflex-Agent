@@ -1245,6 +1245,10 @@ class HarnessService:
         if type(seq) is not int:
             run.delivery_error = "source event has no integer sequence"
             return
+        source_phase = payload.get("sourcePhase")
+        if source_phase not in (None, "history_replay"):
+            run.delivery_error = "source event has an unsupported source phase"
+            return
         self._record_progress(run, "executing", seq=seq)
         body = {
             "protocol_version": "2.0",
@@ -1270,6 +1274,8 @@ class HarnessService:
         )
         if parent:
             body["parent_session_id"] = parent
+        if source_phase is not None:
+            body["source_phase"] = source_phase
         self._deliver(run, body)
 
     def _deliver(self, run: _Run, body: dict[str, Any]) -> None:

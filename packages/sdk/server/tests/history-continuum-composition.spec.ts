@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { boot } from '@deepseek-ai/dsh-app-boot'
 import type { Context } from '@deepseek-ai/cordis'
+import type { SessionEventNotification } from '@deepseek-ai/dsh-sdk-protocol'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import ContinuumMemory from '@deepseek-ai/dsh-continuum'
@@ -94,9 +95,12 @@ describe('two-phase history through a real Loader composition', () => {
       })
       const adapter = new MockAdapter([textResponse('28'), textResponse('28 again')])
       context.llm.registerAdapter(['recording'], adapter)
+      const notifications: { method: string; params?: object }[] = []
       server = new HarnessSdkJsonRpcServer(context, {
         request: async () => { throw new Error('unexpected host JSON-RPC request') },
-        notify: () => {},
+        notify: (method, params) => {
+          notifications.push(params === undefined ? { method } : { method, params })
+        },
       }, { recordLlmDispatch: true })
       await server.initialize({ cwd: root, provider: 'recording', model: 'recording' })
       const sessionId = SessionId(`history-${memoryEnabled}`)
@@ -130,6 +134,20 @@ describe('two-phase history through a real Loader composition', () => {
         return (event.data.appliedRecords ?? []).map(record => ({ seq: event.seq, recordId: record.recordId }))
       })
       expect(adapter.requests).toHaveLength(1)
+      const historyIndexes = notifications.flatMap((notification, index) => {
+        if (notification.method !== 'session.event') return []
+        const payload = notification.params as SessionEventNotification
+        return payload.sourcePhase === 'history_replay' ? [index] : []
+      })
+      expect(historyIndexes).toHaveLength(12)
+      const firstMemoryIndex = notifications.findIndex((notification) => {
+        if (notification.method !== 'session.event') return false
+        const payload = notification.params as SessionEventNotification
+        return payload.event.type.startsWith('continuum/')
+      })
+      if (memoryEnabled) {
+        expect(firstMemoryIndex).toBeGreaterThan(Math.max(...historyIndexes))
+      }
       const request = JSON.stringify(adapter.requests[0]!.messages)
       expect(request).toContain(query)
 

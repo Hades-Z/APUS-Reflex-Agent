@@ -126,6 +126,9 @@
         # Core defaults execution admission to `off`; this profile uses `verified` to offer each closed step's assistant
         # and tool text to the existing admitter, which decides what becomes a record.
         executionAdmission: !!js 'process.env.CONTINUUM_EXECUTION_ADMISSION || "verified"'
+        # Independent replay judgements use bounded parallelism; record and
+        # result commits remain in source-step order.
+        historyReplayConcurrency: !!js 'Number(process.env.CONTINUUM_HISTORY_REPLAY_CONCURRENCY || 4)'
         # Retrieval tracing defaults to false in Core. Evaluation records these facts so its results retain the query,
         # lexical candidate and filter decisions; this recording switch does not change retrieval or model budgets.
         trace: true

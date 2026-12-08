@@ -1024,13 +1024,21 @@ export class HarnessSdkJsonRpcServer {
         ...this.maxTokens === undefined ? {} : { maxTokens: this.maxTokens },
       },
     })
-    if (history.length > 0 && memory) {
-      try {
-        await memory.admitReplayedHistory(handle.agent)
-      } catch (error) {
-        await handle.dispose()
-        throw error
+    try {
+      // Constructor seeds do not emit session/event. Republish their durable
+      // facts for the observation stream before replay creates any memory facts;
+      // direct transport notification deliberately does not run live listeners.
+      for (const event of seed ?? []) {
+        this.transport.notify('session.event', {
+          sessionId: String(handle.agent.session.id), event, sourcePhase: 'history_replay',
+        })
       }
+      if (history.length > 0 && memory) {
+        await memory.admitReplayedHistory(handle.agent)
+      }
+    } catch (error) {
+      await handle.dispose()
+      throw error
     }
     const rec: SessionRecord = { handle, cwd, agentPreset }
     this.sessions.set(sessionId, rec)
