@@ -23,6 +23,7 @@ import {
 import {
   installContinuumMemoryControllerContext,
   type ContinuumAdmissionCandidate,
+  type ContinuumExecutionCandidate,
   type ContinuumAdmittedMemory,
   type ContinuumMemoryContextConfig,
 } from './context.ts'
@@ -53,6 +54,8 @@ export interface ContinuumConfig extends ContinuumMemoryContextConfig {
   readonly executionAdmission?: ContinuumExecutionAdmissionMode
   readonly candidatePool?: MemoryCandidatePool
   readonly maxPool?: number
+  /** Maximum independent replay judgements in flight; record commits remain ordered. */
+  readonly historyReplayConcurrency?: number
   /** Record retrieval audit events; the schema supplies `false` when omitted. */
   readonly trace?: boolean
 }
@@ -75,6 +78,26 @@ interface MemoryProjection {
   readonly tags: Map<MemoryId, readonly string[]>
 }
 
+interface OpenStep {
+  readonly turn: number
+  readonly step: number
+  readonly seq: number
+  readonly signal: AbortSignal
+}
+
+interface ReplayJudgement {
+  readonly writeId: string
+  judge?: () => Promise<readonly ContinuumAdmittedMemory[]>
+  candidatesPublished?: boolean
+}
+
+interface ReplayStep extends ReplayJudgement {
+  readonly opened: OpenStep
+  readonly stepEndSeq: number
+  readonly sourceScan: ReturnType<typeof executionSourceScan>
+  readonly candidates: readonly ContinuumExecutionCandidate[]
+}
+
 /** Typed schema fields reusable by profile providers with their own defaults. */
 export const ContinuumConfigFields = {
   enabled: z.boolean().default(false).volatile(),
@@ -88,6 +111,8 @@ export const ContinuumConfigFields = {
   maxExcerptBytes: z.number().step(1).min(1).default(2048),
   maxTotalBytes: z.number().step(1).min(1).default(8192),
   maxPool: z.number().step(1).min(1).default(8),
+  /** Bounded parallelism for independent replay judgements; commits stay in source order. */
+  historyReplayConcurrency: z.number().step(1).min(1).default(4),
   /** Record retrieval audit events; configurable independently of the feature switch, never a numeric budget. */
   trace: z.boolean().default(false),
 }
@@ -250,6 +275,14 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   }
 
   async admitReplayedHistory(agent: Agent): Promise<void> {
+    const previous = this.admissions.get(agent)
+    const abort = previous?.abort ?? new AbortController()
+    const settled = Promise.resolve(previous?.settled).then(() => this.replayHistory(agent, abort.signal))
+    this.admissions.set(agent, { settled, abort })
+    await settled
+  }
+
+  private async replayHistory(agent: Agent, signal: AbortSignal): Promise<void> {
     const session = agent.session
     // Constructor seeds do not publish session/event. Replay their source facts
     // through the same admission methods used by live events, before the current
@@ -257,10 +290,6 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     // oxlint-disable-next-line typescript/no-deprecated -- Replay reads the newly created Agent's durable seed.
     const sources = session.snapshotEvents()
     for (const event of sources) {
-      if (event.type === 'step/start' || event.type === 'step/end') {
-        this.observeStep(session, event)
-        continue
-      }
       if (event.type !== 'user/message') continue
       try {
         this.admitUserMessage(session, event)
@@ -268,7 +297,91 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         this.ctx.logger.warn(`continuum replay admission failed: ${String(error)}`)
       }
     }
-    await this.whenSettled(agent)
+    await this.replayExecutionFacts(agent, sources, signal)
+  }
+
+  private async replayExecutionFacts(
+    agent: Agent,
+    sources: readonly SessionEvent[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    if ((this.config.executionAdmission ?? 'off') !== 'verified' || !this.state().enabled) return
+    const scope = this.config.scopes[0]
+    const admitter = this.ctx.get('continuumMemoryAdmitter')
+    const judgeExecution = admitter?.judgeExecution?.bind(admitter)
+    const steps: ReplayStep[] = []
+    let opened: OpenStep | undefined
+    for (const event of sources) {
+      if (event.type === 'step/start') {
+        opened = {
+          seq: Number(event.seq), turn: event.data.turn, step: event.data.step,
+          signal: this.turnSignals.get(agent) ?? new AbortController().signal,
+        }
+        continue
+      }
+      if (event.type !== 'step/end' || opened === undefined) continue
+      const step = opened
+      const stepEndSeq = Number(event.seq)
+      const sourceScan = executionSourceScan(sources, step.seq, stepEndSeq)
+      steps.push({
+        opened: step,
+        stepEndSeq,
+        writeId: randomUUID(),
+        sourceScan,
+        candidates: sourceScan.candidates,
+      })
+      opened = undefined
+    }
+
+    if (scope !== undefined && judgeExecution !== undefined) {
+      // Publish the candidates before the admitter can append its prepared and
+      // settled receipts. Parallel judgement keeps its real event times; the
+      // later commit reuses this candidate fact instead of appending another.
+      for (const step of steps) {
+        if (signal.aborted || step.opened.signal.aborted || step.candidates.length === 0) continue
+        const session = agent.session
+        const writeId = step.writeId
+        const triggerRef: MemoryWriteTriggerRef = {
+          sessionId: session.id, eventSeq: SessionSeq(step.stepEndSeq), eventType: 'step/end',
+        }
+        const window: MemoryWriteWindowFact = {
+          kind: 'execution', stepStartSeq: SessionSeq(step.opened.seq), stepEndSeq: SessionSeq(step.stepEndSeq),
+        }
+        step.candidatesPublished = this.writeExecutionCandidates(
+          agent, session, writeId, triggerRef, window, 'candidates_ready', undefined,
+          executionCandidateFacts(session, step.candidates), [], step.sourceScan,
+        )
+      }
+      const limit = this.config.historyReplayConcurrency ?? 4
+      let next = 0
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          const index = next
+          next += 1
+          const step = steps[index]
+          if (step === undefined) return
+          if (step.candidates.length === 0) continue
+          try {
+            const judged = await judgeExecution(agent, {
+              candidates: step.candidates,
+              isCurrent: () => !signal.aborted && !step.opened.signal.aborted
+                && !this.disposedAgents.has(agent) && this.state().enabled,
+              writeId: step.writeId,
+            }, signal)
+            step.judge = () => Promise.resolve(judged)
+          } catch (error: unknown) {
+            step.judge = () => Promise.reject(error instanceof Error ? error : new Error(String(error)))
+          }
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(limit, steps.length) }, () => worker()))
+    }
+
+    // Judgement may finish in any order; the original write path commits every
+    // record, decision and result in source-step order.
+    for (const step of steps) {
+      await this.admitStepFacts(agent, step.opened, step.stepEndSeq, scope, signal, step)
+    }
   }
 
   create(agent: Agent, record: NewMemoryRecord): MemoryRecord {
@@ -529,7 +642,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   /** Queue the execution-fact judgement for one closed step, chained after the Agent's earlier admissions. */
   private admitExecutionFacts(
     agent: Agent,
-    opened: { readonly turn: number; readonly step: number; readonly seq: number; readonly signal: AbortSignal },
+    opened: OpenStep,
     stepEndSeq: number,
   ): void {
     if ((this.config.executionAdmission ?? 'off') !== 'verified' || !this.state().enabled) return
@@ -551,15 +664,53 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
    * disposed Agent, a switched-off projection, or a failed judgement writes no record; the cancelled-turn check
    * reads the turn signal captured when the step opened, because the admission controller outlives the turn.
    */
+  /** Append one execution candidate receipt and report whether it was persisted. */
+  private writeExecutionCandidates(
+    agent: Agent,
+    session: Session,
+    writeId: string,
+    triggerRef: MemoryWriteTriggerRef,
+    window: MemoryWriteWindowFact,
+    status: MemoryWriteCandidatesEventData['status'],
+    reason: string | undefined,
+    candidateFacts: readonly MemoryWriteCandidateFact[],
+    exclusions: readonly MemoryWriteExclusionFact[],
+    scanned: ReturnType<typeof executionSourceScan> | undefined,
+  ): boolean {
+    // A disposed Agent's Session may already be detached; appending then would fork the log.
+    if (this.disposedAgents.has(agent) || !this.agentsBySession.has(session.id)) return false
+    // Coverage follows whether the scan ran, not the entry's status: a read window with no candidates is
+    // complete, while a branch that returned before reading must not claim either list is complete.
+    const unexamined = scanned?.unexaminedSourceSeqs ?? []
+    const coverage = scanned === undefined
+      ? { sourceWindowComplete: false, candidateListComplete: false, missingEvidence: [`${reason ?? status}: source window not inspected`] }
+      : unexamined.length === 0
+        ? { sourceWindowComplete: true, candidateListComplete: true, missingEvidence: [] }
+        : {
+          sourceWindowComplete: false, candidateListComplete: false,
+          missingEvidence: ['execution candidate limit stopped the scan before the window ended'],
+        }
+    return appendMemoryWriteCandidatesEvent(session, {
+      version: 1, writeId, origin: 'execution', status,
+      ...(reason === undefined ? {} : { reason }),
+      triggerRef, window, candidates: candidateFacts, exclusions,
+      ...(unexamined.length === 0 ? {} : {
+        unexaminedSourceRefs: unexamined.map(seq => sourceRefOf(session.id, SessionSeq(seq))),
+      }),
+      coverage,
+    }, warn(this.ctx)) !== undefined
+  }
+
   private async admitStepFacts(
     agent: Agent,
-    opened: { readonly turn: number; readonly step: number; readonly seq: number; readonly signal: AbortSignal },
+    opened: OpenStep,
     stepEndSeq: number,
     scope: string | undefined,
     signal: AbortSignal,
+    replay?: ReplayJudgement,
   ): Promise<void> {
     const session: Session = agent.session
-    const writeId = randomUUID()
+    const writeId = replay?.writeId ?? randomUUID()
     const triggerRef: MemoryWriteTriggerRef = { sessionId: session.id, eventSeq: SessionSeq(stepEndSeq), eventType: 'step/end' }
     const window: MemoryWriteWindowFact = { kind: 'execution', stepStartSeq: SessionSeq(opened.seq), stepEndSeq: SessionSeq(stepEndSeq) }
     // Defined before the closures so an early-return branch can never observe a binding in its temporal dead zone.
@@ -637,23 +788,13 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       return
     }
     const candidates = sourceScan().candidates
-    const offered: MemoryWriteCandidateFact[] = candidates.map(candidate => ({
-      candidateId: candidate.id,
-      sourceRefs: [sourceRefOf(session.id, SessionSeq(candidate.seq))],
-      normalization: {
-        textBlocksOnly: true, joinSeparator: '\n', trim: true,
-        // The scan keeps only a prefix of the event text; the source event remains the complete text.
-        sourceChars: sourceTextLength(session, candidate.seq) ?? candidate.content.length,
-        candidateChars: candidate.content.length,
-        truncated: (sourceTextLength(session, candidate.seq) ?? candidate.content.length) > candidate.content.length,
-      },
-    }))
+    const offered: MemoryWriteCandidateFact[] = executionCandidateFacts(session, candidates)
     if (candidates.length === 0) {
       candidatesEvent('skipped', 'no-candidates', [], [])
       finish({ turn: opened.turn, step: opened.step, outcome: 'skipped', reason: 'no-new-facts', candidateRecords: 0 }, empty)
       return
     }
-    candidatesEvent('candidates_ready', undefined, offered, [])
+    if (replay?.candidatesPublished !== true) candidatesEvent('candidates_ready', undefined, offered, [])
     // The projection's generation invalidates a proposal judged across a disable and re-enable.
     const projection = this.projectionFor(agent, this.switchConfig())
     const ticket = projection.controller.beginRead({ scopes: [scope] })
@@ -661,9 +802,11 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       !signal.aborted && !opened.signal.aborted && ticket !== undefined && projection.controller.isCurrent(ticket)
     let kept: readonly ContinuumAdmittedMemory[]
     try {
-      kept = await admitter.judgeExecution(agent, {
-        candidates, isCurrent, writeId,
-      }, signal)
+      kept = replay?.judge === undefined
+        ? await admitter.judgeExecution(agent, {
+          candidates, isCurrent, writeId,
+        }, signal)
+        : await replay.judge()
     } catch (error: unknown) {
       if (isCurrent()) {
         this.ctx.logger.warn(`continuum execution judge failed: ${String(error)}`)
@@ -962,6 +1105,22 @@ function writeResultOf(
     partialFailures,
     missingEvidence: offered.map(candidate => candidate.candidateId).filter(id => !reported.includes(id)),
   }
+}
+
+/** Normalize the execution candidates offered by either live or replay admission. */
+function executionCandidateFacts(
+  session: Session, candidates: readonly ContinuumExecutionCandidate[],
+): MemoryWriteCandidateFact[] {
+  return candidates.map(candidate => ({
+    candidateId: candidate.id,
+    sourceRefs: [sourceRefOf(session.id, SessionSeq(candidate.seq))],
+    normalization: {
+      textBlocksOnly: true, joinSeparator: '\n', trim: true,
+      sourceChars: sourceTextLength(session, candidate.seq) ?? candidate.content.length,
+      candidateChars: candidate.content.length,
+      truncated: (sourceTextLength(session, candidate.seq) ?? candidate.content.length) > candidate.content.length,
+    },
+  }))
 }
 
 /** Complete text length of the event that carries one execution candidate, or undefined when absent. */

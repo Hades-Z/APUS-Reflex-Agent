@@ -18,6 +18,7 @@ import ContinuumMemory, {
 } from '../src/service.ts'
 import {
   foldMemoryRecordEvents, type MemoryWriteCandidatesEventData, type MemoryWriteDecisionEventData,
+  type MemoryWriteResultEventData,
 } from '../src/persistence.ts'
 import { MemoryId, MemoryRecordStore } from '../src/records.ts'
 import type { ContinuumMemoryAdmitter } from '../src/context.ts'
@@ -36,6 +37,7 @@ const user = (text: string) => createUserMessage({ source: { kind: 'user' }, con
 interface HarnessOptions {
   readonly admitter?: ContinuumMemoryAdmitter
   readonly executionAdmission?: Config['executionAdmission']
+  readonly historyReplayConcurrency?: Config['historyReplayConcurrency']
   readonly admission?: Config['admission']
   /** Durability root; supplied only by restart cases. */
   readonly root?: string
@@ -63,6 +65,7 @@ async function harness(options: HarnessOptions = {}) {
   await ctx.plugin(ContinuumMemory, {
     enabled: true, mode: 'active', admission: options.admission ?? 'explicit', candidatePool: 'all', scopes: ['workspace'],
     maxCandidates: 8, maxExcerptBytes: 2048, maxTotalBytes: 8192, executionAdmission: options.executionAdmission ?? 'off',
+    ...(options.historyReplayConcurrency === undefined ? {} : { historyReplayConcurrency: options.historyReplayConcurrency }),
   })
   return { ctx, adapter, admitterFiber }
 }
@@ -120,6 +123,32 @@ async function seededAgent(ctx: Context, id: string, userText: string, assistant
   return handle.agent
 }
 
+/** Create several recorded turns without invoking the model. */
+async function seededConversation(ctx: Context, id: string, count: number) {
+  const draft = Session.create(SessionId(`${id}-draft`))
+  for (let turn = 1; turn <= count; turn++) {
+    draft.append('turn/start', { turn })
+    draft.append('step/start', { turn, step: 1 })
+    if (turn === 1) {
+      draft.append('system/message', {
+        turn, step: 1, message: createSystemMessage(''),
+      }, { surfaceOp: 'append' })
+    }
+    draft.append('user/message', user(`Question ${turn}`), { surfaceOp: 'append' })
+    draft.append('assistant/message', {
+      turn, step: 1, stream: [],
+      message: createAssistantMessage({
+        content: [{ type: 'text', text: `Recorded answer ${turn}` }],
+        source: { provider: 'imported-history', model: 'unknown' },
+      }),
+    }, { surfaceOp: 'append' })
+    draft.append('step/end', { turn, step: 1 })
+    draft.append('turn/end', { turn, reason: { kind: 'completed' } })
+  }
+  const handle = await ctx.agents.create({ sessionId: SessionId(id), seed: draft.snapshotEvents() })
+  return handle.agent
+}
+
 describe('Continuum execution admission', () => {
   it('admits a replayed user message through the normal write chain without a model call', async () => {
     const h = await harness({ admission: 'user-message' })
@@ -166,6 +195,58 @@ describe('Continuum execution admission', () => {
     expect(candidateEntries(agent.session).map(event => event.origin)).toContain('execution')
     expect(h.adapter.requests).toEqual([])
   })
+
+  it('overlaps replay judgements but settles their write chains in source order', async () => {
+    const gate = Promise.withResolvers<undefined>()
+    let calls = 0
+    let inFlight = 0
+    let maxInFlight = 0
+    const judge = vi.fn<NonNullable<ContinuumMemoryAdmitter['judgeExecution']>>(
+      async (agent, input, signal) => {
+        // The candidate fact must precede the admitter's own prepared/settled
+        // receipts; judging first would make the write chain read backwards.
+        expect(agent.session.snapshotEvents().some(event =>
+          event.type === 'continuum/memory-write-candidates'
+          && event.data.writeId === input.writeId)).toBe(true)
+        calls += 1
+        inFlight += 1
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        if (calls === 2) { gate.resolve(undefined) }
+        const abort = () => { gate.reject(new Error('replay cancelled')) }
+        signal?.addEventListener('abort', abort, { once: true })
+        try {
+          await gate.promise
+          return input.candidates.map(candidate => ({ id: candidate.id, tags: ['history'] }))
+        } finally {
+          signal?.removeEventListener('abort', abort)
+          inFlight -= 1
+        }
+      },
+    )
+    const h = await harness({
+      admission: 'explicit', executionAdmission: 'verified', admitter: keepAllExecution(judge),
+      historyReplayConcurrency: 2,
+    })
+    const agent = await seededConversation(h.ctx, 'replayed-parallel', 4)
+
+    await h.ctx.continuumMemory.admitReplayedHistory(agent)
+
+    expect(calls).toBe(4)
+    expect(maxInFlight).toBe(2)
+    const results = agent.session.snapshotEvents().filter(event =>
+      event.type === 'continuum/memory-write-result' && event.data.origin === 'execution')
+    expect(results).toHaveLength(4)
+    const replayCandidates = candidateEntries(agent.session).filter(entry => entry.origin === 'execution')
+    expect(replayCandidates).toHaveLength(4)
+    expect(new Set(replayCandidates.map(entry => entry.writeId)).size).toBe(4)
+    const triggerSeqs = agent.session.snapshotEvents().flatMap((event) => {
+      if (event.type !== 'continuum/memory-write-result' || event.data.origin !== 'execution') return []
+      const data: MemoryWriteResultEventData = event.data
+      return [Number(data.triggerRef!.eventSeq)]
+    })
+    expect(triggerSeqs).toEqual([...triggerSeqs].sort((left, right) => left - right))
+    expect(h.adapter.requests).toEqual([])
+  }, 2000)
 
   it('writes no judgement and no record while executionAdmission is off', async () => {
     const h = await harness()
