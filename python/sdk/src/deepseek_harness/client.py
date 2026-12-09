@@ -391,8 +391,12 @@ class HarnessClient:
             raise SdkProtocolError("session/request-view did not return a request view")
         return result
 
-    def session_release(self, session_id: str) -> None:
-        """Release one durable idle session and wait for its readback receipt.
+    def session_release(self, session_id: str, *, force: bool = False) -> None:
+        """Release one session, optionally cancelling active work first.
+
+        Ordinary release waits for in-flight prompts and requires an idle,
+        durable session. Forced release is reserved for cancellation failure:
+        it skips that wait so the runtime can dispose the session's live state.
 
         Prompt requests already in flight for this session are allowed to
         receive their enqueue receipt first. The runtime rejects release while
@@ -400,25 +404,26 @@ class HarnessClient:
         """
         if not session_id:
             raise ValueError("session_release requires a non-empty session_id")
-        with self._session_prompts_settled:
-            budget = self.config.request_timeout_seconds
-            if self._session_history_prompts_in_flight.get(session_id):
-                budget = max(budget or 0, self.config.history_import_timeout_seconds)
-            deadline = None if budget is None else time.monotonic() + budget
-            while self._session_prompts_in_flight.get(session_id):
-                if deadline is None:
-                    self._session_prompts_settled.wait()
-                    continue
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"session/release waited for an in-flight prompt on "
-                        f"{session_id!r} beyond its {budget}s request budget"
-                    )
-                self._session_prompts_settled.wait(remaining)
+        if not force:
+            with self._session_prompts_settled:
+                budget = self.config.request_timeout_seconds
+                if self._session_history_prompts_in_flight.get(session_id):
+                    budget = max(budget or 0, self.config.history_import_timeout_seconds)
+                deadline = None if budget is None else time.monotonic() + budget
+                while self._session_prompts_in_flight.get(session_id):
+                    if deadline is None:
+                        self._session_prompts_settled.wait()
+                        continue
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"session/release waited for an in-flight prompt on "
+                            f"{session_id!r} beyond its {budget}s request budget"
+                        )
+                    self._session_prompts_settled.wait(remaining)
         response = self.request(
             "session/release",
-            {"sessionId": session_id},
+            {"sessionId": session_id, **({"force": True} if force else {})},
             response_model=_SessionReleaseResponse,
         )
         if response.sessionId != session_id or response.released is not True:

@@ -109,6 +109,9 @@ class _Run:
     # sequence numbers: the receiver writes a contiguous run only, so skipping
     # one would hold every event after it.
     undelivered: list[dict[str, Any]] = field(default_factory=list)
+    undelivered_sizes: list[int] = field(default_factory=list)
+    undelivered_bytes: int = 0
+    outbox_backpressure: bool = False
     delivery_condition: threading.Condition = field(default_factory=threading.Condition)
     event_sender: threading.Thread | None = None
     result_sender: threading.Thread | None = None
@@ -493,6 +496,22 @@ class HarnessService:
         self._retry_delay = float(os.environ.get("DSH_DELIVERY_RETRY_DELAY_SEC", "0.1"))
         self._event_timeout = float(os.environ.get("DSH_EVENT_TIMEOUT_SEC", "5"))
         self._result_timeout = float(os.environ.get("DSH_CALLBACK_TIMEOUT_SEC", "10"))
+        self._max_outbox_bytes = int(os.environ.get("DSH_MAX_OUTBOX_BYTES", str(256 * 1024 * 1024)))
+        if self._max_outbox_bytes < 1:
+            raise ValueError("DSH_MAX_OUTBOX_BYTES must be positive")
+        session_reserve = int(os.environ.get("DSH_SESSION_OUTBOX_RESERVE_BYTES", str(8 * 1024 * 1024)))
+        if session_reserve < 1:
+            raise ValueError("DSH_SESSION_OUTBOX_RESERVE_BYTES must be positive")
+        raw_session_limit = os.environ.get("DSH_MAX_SESSIONS_PER_RUNTIME", "").strip()
+        self._max_sessions_per_runtime = (
+            int(raw_session_limit)
+            if raw_session_limit
+            else max(1, self._max_outbox_bytes // session_reserve)
+        )
+        if self._max_sessions_per_runtime < 1:
+            raise ValueError("DSH_MAX_SESSIONS_PER_RUNTIME must be positive")
+        self._outbox_bytes = 0
+        self._outbox_condition = threading.Condition()
         # 取消确认要等 worker 真正停下，而 SDK 的取消请求受调用方自己的请求预算
         # 约束；沿用投递超时会在慢确认时提前报“未停止”。DSH_CANCEL_WAIT_SEC 为
         # 显式上限，未设置时把投递超时与请求预算相加作为下限。
@@ -674,6 +693,9 @@ class HarnessService:
                     _rewrite_pending_outcome(run, settled)
             run.done.set()
             run.worker_done.set()
+            run.undelivered_sizes = [self._report_bytes(item) for item in run.undelivered]
+            run.undelivered_bytes = sum(run.undelivered_sizes)
+            self._outbox_bytes += run.undelivered_bytes
             self._runs[run.run_id] = run
             if run.request_id:
                 self._requests[run.request_id] = run.run_id
@@ -777,6 +799,12 @@ class HarnessService:
         _last_used, key = min(idle)
         usage = self._harnesses.pop(key)
         self._close_runtime(usage)
+
+    def _route_session_count_locked(self, route: tuple[str, ...]) -> int:
+        return sum(
+            1 for (session_route, _session_id), count in self._active_session_runs.items()
+            if session_route == route and count > 0
+        )
 
     def _route_is_busy(self, key: tuple[str, ...]) -> bool:
         """Whether any run this service accepted is still assigned to the route."""
@@ -883,6 +911,8 @@ class HarnessService:
             if run.worker is not None and run.worker is not threading.current_thread():
                 run.worker.join(timeout=self._result_timeout + 1)
         self._shutdown.set()
+        with self._outbox_condition:
+            self._outbox_condition.notify_all()
         for run in runs:
             with run.delivery_condition:
                 run.delivery_condition.notify_all()
@@ -982,7 +1012,13 @@ class HarnessService:
         )
         session_key = run.route, run.session_id
         with self._session_activity:
-            while session_key in self._releasing_sessions:
+            while (
+                session_key in self._releasing_sessions
+                or (
+                    session_key not in self._active_session_runs
+                    and self._route_session_count_locked(run.route) >= self._max_sessions_per_runtime
+                )
+            ):
                 self._session_activity.wait()
             previous = self._requests.get(request_id) if request_id else None
             if previous is not None:
@@ -1053,22 +1089,16 @@ class HarnessService:
                     )
                 run.worker_done.set()
                 release_last = False
-                if self._release_sessions_after_run:
-                    with self._session_activity:
-                        remaining = self._active_session_runs.get(session_key, 1) - 1
-                        if remaining > 0:
-                            self._active_session_runs[session_key] = remaining
-                        else:
-                            self._active_session_runs.pop(session_key, None)
+                with self._session_activity:
+                    remaining = self._active_session_runs.get(session_key, 1) - 1
+                    if remaining > 0:
+                        self._active_session_runs[session_key] = remaining
+                    else:
+                        self._active_session_runs.pop(session_key, None)
+                        if self._release_sessions_after_run:
                             self._releasing_sessions.add(session_key)
                             release_last = True
-                else:
-                    with self._session_activity:
-                        remaining = self._active_session_runs.get(session_key, 1) - 1
-                        if remaining > 0:
-                            self._active_session_runs[session_key] = remaining
-                        else:
-                            self._active_session_runs.pop(session_key, None)
+                    self._session_activity.notify_all()
                 self._finish_run(run, status, completed, error_message)
                 if release_last:
                     try:
@@ -1083,32 +1113,49 @@ class HarnessService:
         run.worker.start()
         return run_id
 
-    def _release_session_after_run(self, run: _Run, harness: Any) -> None:
-        """Release only after the final service run for this route/session settled."""
-        if harness is None:
-            state, error_message = "not_required", None
-        else:
-            try:
-                release = getattr(harness, "release_session", None)
-                if not callable(release):
-                    raise RuntimeError("harness client does not implement session release")
-                release(run.session_id)
-                state, error_message = "released", None
-            except Exception as error:  # noqa: BLE001 - release failure must not rewrite the run outcome
-                state = "failed"
-                error_message = f"{type(error).__name__}: {error}"
-                print(
-                    f"dsh-service: session release failed for run {run.run_id}: {error_message}",
-                    flush=True,
-                )
-        with self._lock:
+    def _release_session_after_run(self, run: _Run, harness: Any, *, force: bool = False) -> None:
+        """Release a session once, including after an unconfirmed cancellation."""
+        session_key = run.route, run.session_id
+        with self._session_activity:
+            while run.release_state == "releasing":
+                self._session_activity.wait(timeout=0.5)
+            if run.release_state == "released":
+                return
             related_runs = [
                 item for item in self._runs.values()
                 if item.route == run.route and item.session_id == run.session_id
             ]
             for item in related_runs:
-                item.release_state = state
-                item.release_error = error_message
+                item.release_state = "releasing"
+                item.release_error = None
+            self._releasing_sessions.add(session_key)
+        state = "failed"
+        error_message: str | None = None
+        try:
+            if harness is None:
+                state = "not_required"
+            else:
+                release = getattr(harness, "release_session", None)
+                if not callable(release):
+                    raise RuntimeError("harness client does not implement session release")
+                if force:
+                    release(run.session_id, force=True)
+                else:
+                    release(run.session_id)
+                state = "released"
+        except Exception as error:  # noqa: BLE001 - release failure must not rewrite the run outcome
+            error_message = f"{type(error).__name__}: {error}"
+            print(
+                f"dsh-service: session release failed for run {run.run_id}: {error_message}",
+                flush=True,
+            )
+        finally:
+            with self._session_activity:
+                for item in related_runs:
+                    item.release_state = state
+                    item.release_error = error_message
+                self._releasing_sessions.discard(session_key)
+                self._session_activity.notify_all()
         for item in related_runs:
             self._save_delivery(item)
 
@@ -1278,11 +1325,39 @@ class HarnessService:
             body["source_phase"] = source_phase
         self._deliver(run, body)
 
+    @staticmethod
+    def _report_bytes(body: dict[str, Any]) -> int:
+        return len(json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+
+    def _reserve_outbox(self, run: _Run, size: int) -> None:
+        """Block the producer while the service-wide event buffer is full."""
+        with self._outbox_condition:
+            while (
+                self._outbox_bytes > 0
+                and self._outbox_bytes + size > self._max_outbox_bytes
+                and not self._shutdown.is_set()
+            ):
+                run.outbox_backpressure = True
+                self._outbox_condition.wait(timeout=0.5)
+            run.outbox_backpressure = False
+            self._outbox_bytes += size
+
+    def _release_outbox(self, size: int) -> None:
+        with self._outbox_condition:
+            self._outbox_bytes -= size
+            if self._outbox_bytes < 0:
+                raise RuntimeError("event outbox byte accounting became negative")
+            self._outbox_condition.notify_all()
+
     def _deliver(self, run: _Run, body: dict[str, Any]) -> None:
+        size = self._report_bytes(body)
+        self._reserve_outbox(run, size)
         with run.delivery_condition:
             run.reported += 1
             body["delivery_seq"] = run.reported
             run.undelivered.append(body)
+            run.undelivered_sizes.append(size)
+            run.undelivered_bytes += size
             run.reports_closed = run.reports_closed or bool(body["final"])
             if run.event_delivery != "failed":
                 run.event_delivery = "pending"
@@ -1321,6 +1396,7 @@ class HarnessService:
                         run.event_delivery = "delivered"
                         return
                     batch = run.undelivered[:batch_size]
+                    batch_sizes = run.undelivered_sizes[:batch_size]
                 for report in batch:
                     self._attach_request_view(run, report)
                 sent = self._send_batch(
@@ -1333,11 +1409,15 @@ class HarnessService:
                 with run.delivery_condition:
                     if sent:
                         del run.undelivered[:len(batch)]
+                        del run.undelivered_sizes[:len(batch)]
+                        released_size = sum(batch_sizes)
+                        run.undelivered_bytes -= released_size
                         run.event_delivery = (
                             "pending" if run.undelivered else "delivered"
                         )
                         recovery_attempts = 0
                         self._save_delivery(run)
+                        self._release_outbox(released_size)
                         continue
                     run.event_delivery = "failed"
                     self._save_delivery(run)
@@ -1653,6 +1733,8 @@ class HarnessService:
                     "events": run.event_delivery,
                     "result": run.result_delivery,
                     "pending_events": len(run.undelivered),
+                    "pending_bytes": run.undelivered_bytes,
+                    "backpressure": run.outbox_backpressure,
                     "error": run.delivery_error,
                 }
         # `running` alone cannot distinguish a slow model call from a run that
@@ -1697,6 +1779,7 @@ class HarnessService:
             if run.cancel_state == "cancel-failed":
                 raise RuntimeError(run.error or "cancellation failed")
             return True
+        usage = None
         try:
             with self._start_lock:
                 usage = self._harnesses.get(run.route)
@@ -1709,8 +1792,11 @@ class HarnessService:
                 run.cancel_state = "cancel-failed"
                 run.error = f"cancellation failed: {type(error).__name__}: {error}"
                 self._save_delivery(run)
-            if run.worker_done.is_set():
-                self._finish_run(run, "failed")
+            if self._release_sessions_after_run:
+                self._release_session_after_run(
+                    run, usage.harness if usage is not None else None, force=True,
+                )
+            self._finish_run(run, "failed")
             raise RuntimeError(run.error) from error
         else:
             with self._lock:

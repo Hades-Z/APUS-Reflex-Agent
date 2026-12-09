@@ -143,11 +143,12 @@ class DeepSeekHarness:
         """Capabilities advertised by the current runtime handshake."""
         return self._client.capabilities
 
-    def release_session(self, session_id: str) -> None:
-        """Release durable runtime state while retaining this client's event cursor.
+    def release_session(self, session_id: str, *, force: bool = False) -> None:
+        """Release runtime state while retaining this client's event cursor.
 
         The small Python Session wrapper remains cached so later runs do not
-        replay event sequences already returned to the caller.
+        replay event sequences already returned to the caller. Forced release
+        cancels and disposes active work after an unconfirmed cancellation.
         """
         if not session_id:
             raise ValueError("release_session requires a non-empty session_id")
@@ -155,7 +156,7 @@ class DeepSeekHarness:
             raise TransportClosedError("cannot release a session on an unavailable runtime")
         if SESSION_RELEASE_CAPABILITY not in self.capabilities:
             raise SdkProtocolError("runtime does not support durable session release")
-        self._client.session_release(session_id)
+        self._client.session_release(session_id, force=force)
 
     def start(self) -> None:
         with self._start_lock:

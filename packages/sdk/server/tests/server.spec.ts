@@ -250,7 +250,14 @@ describe('HarnessSdkJsonRpcServer', () => {
     const resume = vi.fn(async (options: { resumeSessionId: SessionId }) => {
       const agent = makeAgent(options.resumeSessionId)
       agents.set(String(options.resumeSessionId), agent)
-      return { agent, dispose: async () => {} }
+      return {
+        agent,
+        dispose: async () => {
+          disposed.push(String(options.resumeSessionId))
+          agents.delete(String(options.resumeSessionId))
+          liveSessions.delete(String(options.resumeSessionId))
+        },
+      }
     })
     const ctx = new Context()
     ctx.provide('agents', {
@@ -300,6 +307,12 @@ describe('HarnessSdkJsonRpcServer', () => {
       await server.prompt({ sessionId: 'task', contentBlocks })
       expect(resume).toHaveBeenCalledOnce()
       expect(create).toHaveBeenCalledOnce()
+
+      agentStatus = 'running'
+      const forced = await server.handleRequest('session/release', { sessionId: 'task', force: true })
+      expect(forced).toEqual({ sessionId: 'task', released: true })
+      expect(disposed).toEqual(['task', 'task'])
+      expect(agents.has('task')).toBe(false)
     } finally {
       await server.shutdown()
       await ctx.fiber.dispose()

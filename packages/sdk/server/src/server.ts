@@ -75,7 +75,11 @@ function sessionReleaseParams(params: Record<string, unknown> | undefined): Sess
   if (typeof sessionId !== 'string' || sessionId === '') {
     throw new TypeError('session/release requires a non-empty sessionId')
   }
-  return { sessionId }
+  const force = params?.force
+  if (force !== undefined && typeof force !== 'boolean') {
+    throw new TypeError('session/release force must be a boolean')
+  }
+  return { sessionId, ...(force === undefined ? {} : { force }) }
 }
 
 /** Validate the wire params of one `session/cancel` request. */
@@ -527,8 +531,9 @@ export class HarnessSdkJsonRpcServer {
   }
 
   /**
-   * Release one idle SDK session after its committed log is durably readable.
-   * @param params - identity of the session to release.
+   * Release one SDK session; forced release cancels active work before disposal.
+   * Ordinary release still requires an idle session and durable log readback.
+   * @param params - identity of the session to release and whether to force disposal.
    * @returns confirmation that no live Agent or Session remains for the identity.
    */
   async release(params: SessionReleaseParams): Promise<SessionReleaseResult> {
@@ -538,7 +543,7 @@ export class HarnessSdkJsonRpcServer {
     if (this.releasingSessions.has(sessionId)) {
       throw new Error(`session "${sessionId}" release is already in progress`)
     }
-    if ((this.activePrompts.get(sessionId) ?? 0) > 0) {
+    if ((this.activePrompts.get(sessionId) ?? 0) > 0 && params.force !== true) {
       throw new Error(`session "${sessionId}" has a prompt request in progress`)
     }
     if (!this.sessions.has(sessionId) && !this.sessionCreations.has(sessionId)) {
@@ -548,7 +553,7 @@ export class HarnessSdkJsonRpcServer {
       throw new Error('session/release requires session storage, persistence and query services')
     }
     this.releasingSessions.add(sessionId)
-    const task = this.releaseSession(sessionId)
+    const task = this.releaseSession(sessionId, params.force === true)
     this.releaseTasks.add(task)
     try {
       return await task
@@ -558,13 +563,23 @@ export class HarnessSdkJsonRpcServer {
     }
   }
 
-  private async releaseSession(sessionId: string): Promise<SessionReleaseResult> {
+  private async releaseSession(sessionId: string, force: boolean): Promise<SessionReleaseResult> {
     const pending = this.sessionCreations.get(sessionId)
     if (pending !== undefined) await pending
     const record = this.sessions.get(sessionId)
     if (record === undefined) return { sessionId, released: true }
     this.assertLiveAgent(record, sessionId)
     const agent = record.handle.agent
+    if (force) {
+      // A failed cancellation cannot satisfy the idle barrier. Refuse any
+      // prompt still preparing, then let the handle dispose and await its own
+      // work instead of leaving this session registered forever.
+      this.cancelGenerations.set(sessionId, this.cancelGenerationOf(sessionId) + 1)
+      agent.cancel({ kind: 'user' })
+      await record.handle.dispose()
+      if (this.sessions.get(sessionId) === record) this.sessions.delete(sessionId)
+      return { sessionId, released: true }
+    }
     if (agent.status === 'running' || agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0) {
       throw new Error(`session "${sessionId}" is running or has pending input`)
     }

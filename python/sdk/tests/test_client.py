@@ -1696,9 +1696,11 @@ for line in sys.stdin:
         harness.start()
         session = harness.start_session("case")
         harness.release_session("case")
+        harness.release_session("case", force=True)
         assert harness.start_session("case") is session
         assert [json.loads(line) for line in calls.read_text().splitlines()] == [
             {"method": "session/release", "params": {"sessionId": "case"}},
+            {"method": "session/release", "params": {"sessionId": "case", "force": True}},
         ]
     finally:
         harness.close()

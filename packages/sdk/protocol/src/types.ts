@@ -179,6 +179,8 @@ export interface SessionPromptResult {
 export interface SessionReleaseParams {
   /** Session whose live resources should be released. */
   sessionId: string
+  /** Cancel and dispose active work instead of requiring an idle, durable session. */
+  force?: boolean
 }
 
 /** Result of an idempotent session release. */

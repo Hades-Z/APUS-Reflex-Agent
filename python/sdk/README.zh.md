@@ -30,7 +30,7 @@ with DeepSeekHarness(
 print(result.final_response)
 ```
 
-`DeepSeekHarness.release_session(session_id)` 会请求运行时释放一个空闲会话，并且只在完整日志可从持久化存储读取后确认成功。Python 的 `Session` wrapper 会保留，使其事件游标阻止下一轮重复上报旧事件；运行时随后从持久日志恢复同一会话。为 HTTP 服务设置 `DSH_RELEASE_SESSION_AFTER_RUN=true`，可在该路由上的最后一个并发运行结束后自动释放会话；默认值为 `false`。开启自动释放时，运行时必须声明 `session-release/v1`，否则当前任务会在提示词发送前失败。释放失败会单独记录，不会改写已完成的 run 结果。
+`DeepSeekHarness.release_session(session_id)` 会请求运行时释放一个空闲会话，并且只在完整日志可从持久化存储读取后确认成功。Python 的 `Session` wrapper 会保留，使其事件游标阻止下一轮重复上报旧事件；运行时随后从持久日志恢复同一会话。为 HTTP 服务设置 `DSH_RELEASE_SESSION_AFTER_RUN=true`，可在该路由上的最后一个并发运行结束后自动释放会话；默认值为 `false`。开启自动释放时，运行时必须声明 `session-release/v1`，否则当前任务会在提示词发送前失败。释放失败会单独记录，不会改写已完成的 run 结果。取消无法确认时，服务调用 `release_session(session_id, force=True)`：运行时拒绝已取消代次的后续投递，取消活动工作并 dispose 会话，不再让会话无限期留在注册表中。
 
 `DeepSeekHarness` 延迟启动运行时，并在调用 `close()` 或退出上下文管理器前复用该进程。首次 profile 握手通过 `initialize_timeout_seconds` 使用独立的 30 秒默认上限；普通轮次在未设置 `request_timeout_seconds` 时仍不设上限。超时诊断会指明所选 profile，并包含保留的运行时诊断。`cwd` 是 agent workspace；`runtime_cwd` 独立选择子进程工作目录。两者都会在启动前转成绝对路径。`provider`、`model`、可选的 `reasoning_effort` 和可选的正整数 `max_tokens` 通过 JSON-RPC 初始化发送。`base_url` 与 `api_key` 会显式覆盖子进程环境中的 `DEEPSEEK_BASE_URL` 与 `DEEPSEEK_API_KEY`。
 
@@ -77,6 +77,6 @@ with DeepSeekHarness(
 
 对于 APUS Continuum 回放，可调用 `latest_continuum_memory_decision(result.events)` 读取最新的 `continuum/memory-decision` 回执。该投影只在本地回放，不会调用 Jev 或重新检索；日志没有决策时返回 `None`。
 
-HTTP 服务使用 `DSH_REQUEST_TIMEOUT_SECONDS`（默认 30，必须为有限正数）限制控制请求和取消确认。携带非空历史的 `session/prompt` 使用独立的 `DSH_HISTORY_IMPORT_TIMEOUT_SECONDS`（默认 300，必须为有限正数）；普通提示仍使用控制请求预算。此上限不限制模型输出 token 数或整题运行时长；已完成 run 的取消请求仍返回其原完成状态。
+HTTP 服务使用 `DSH_REQUEST_TIMEOUT_SECONDS`（默认 30，必须为有限正数）限制控制请求和取消确认。携带非空历史的 `session/prompt` 使用独立的 `DSH_HISTORY_IMPORT_TIMEOUT_SECONDS`（默认 300，必须为有限正数）；普通提示仍使用控制请求预算。此上限不限制模型输出 token 数或整题运行时长；已完成 run 的取消请求仍返回其原完成状态。`DSH_MAX_OUTBOX_BYTES` 限制整个服务排队待发的源事件报告字节数（默认 268435456）。队列满时，事件生产者等待已投递批次释放容量；run 状态通过 `delivery_state.backpressure` 以及排队事件数和字节数报告这一等待。单个 runtime 的默认活动 Session 上限为 `DSH_MAX_OUTBOX_BYTES / DSH_SESSION_OUTBOX_RESERVE_BYTES`（后者默认 8388608，上限至少为 1）；`DSH_MAX_SESSIONS_PER_RUNTIME` 可显式覆盖这个推导值。新 Session 达到上限后等待容量，已经活动 Session 的后续 run 仍可受理。
 
 另见 [Python 教程](../../docs/user/guide/python-sdk.zh.md)、[可运行示例](examples/README.zh.md) 和 [运行时 wheel 包参考](../sdk-runtime/README.zh.md)。

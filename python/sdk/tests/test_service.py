@@ -158,6 +158,33 @@ def test_start_run_reuses_an_explicit_session_across_steps() -> None:
     ]
 
 
+def test_session_capacity_queues_a_second_session_until_one_finishes(monkeypatch) -> None:
+    monkeypatch.setenv("DSH_MAX_SESSIONS_PER_RUNTIME", "1")
+    harness = _FakeHarness()
+    service = _service(harness)
+    first = service.start_run({"instruction": "first", "session_id": "first"})
+    _wait_for(lambda: len(harness.prompts) == 1, "the first session to start")
+    accepted: list[str] = []
+
+    def start_second() -> None:
+        accepted.append(service.start_run({"instruction": "second", "session_id": "second"}))
+
+    second = threading.Thread(target=start_second, daemon=True)
+    second.start()
+    try:
+        time.sleep(0.05)
+        assert second.is_alive()
+        assert len(harness.prompts) == 1
+        harness.gate.set()
+        second.join(timeout=2)
+        assert not second.is_alive()
+        _wait_for(lambda: len(harness.prompts) == 2, "the queued session to start")
+        assert accepted and accepted[0] != first
+    finally:
+        harness.gate.set()
+        service.close()
+
+
 def test_start_run_defaults_to_one_fresh_session_per_run() -> None:
     harness = _FakeHarness()
     service = _service(harness)
@@ -411,6 +438,77 @@ def test_a_cancellation_failure_is_reported_and_never_claimed_as_success() -> No
     state = service.run_state(run_id)
     assert state["status"] == "failed"
     assert "cancellation failed" in state["error"]
+
+
+def test_a_cancellation_failure_still_releases_the_session_once(monkeypatch) -> None:
+    monkeypatch.setenv("DSH_RELEASE_SESSION_AFTER_RUN", "true")
+    harness = _FakeHarness()
+    harness.capabilities = [SESSION_RELEASE_CAPABILITY]
+    harness.cancel_failure = RuntimeError("agent did not stop")
+    releases: list[str] = []
+
+    def force_release(session_id: str, *, force: bool = False) -> None:
+        assert force is True
+        releases.append(session_id)
+
+    harness.release_session = force_release
+    service = HarnessService(
+        DeepSeekHarnessConfig(), harness_factory=lambda _config: harness,
+    )
+    run_id = service.start_run({"instruction": "stuck", "session_id": "stuck"})
+    _wait_for(lambda: len(harness.prompts) == 1, "the run to start")
+    try:
+        with pytest.raises(RuntimeError, match="agent did not stop"):
+            service.cancel(run_id)
+        assert releases == ["stuck"]
+        assert service.run_state(run_id)["session_release"] == "released"
+        harness.gate.set()
+        _wait_for(lambda: service._runs[run_id].worker_done.is_set(), "worker exit")
+        assert releases == ["stuck"]
+    finally:
+        harness.gate.set()
+        service.close()
+
+
+def test_outbox_capacity_blocks_a_producer_until_a_batch_is_delivered(monkeypatch) -> None:
+    monkeypatch.setenv("DSH_MAX_OUTBOX_BYTES", "1")
+    harness = _FakeHarness()
+    entered = threading.Event()
+    release = threading.Event()
+    delivered: list[dict[str, Any]] = []
+
+    class _Events:
+        def post(self, url, payload, timeout):
+            entered.set()
+            release.wait(timeout=3)
+            delivered.extend(payload if isinstance(payload, list) else [payload])
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(), harness_factory=lambda _: harness, event_callback=_Events(),
+    )
+    run_id = service.start_run({
+        "instruction": "work", "event_url": "http://autoeval.invalid/v1/events",
+    })
+    run = service._runs[run_id]
+    first = threading.Thread(target=service._deliver, args=(run, {"final": False}))
+    second = threading.Thread(target=service._deliver, args=(run, {"final": False}))
+    try:
+        first.start()
+        assert entered.wait(timeout=1)
+        second.start()
+        _wait_for(lambda: run.outbox_backpressure, "the second producer to apply backpressure")
+        assert second.is_alive()
+        assert run.reported == 1
+        release.set()
+        first.join(timeout=2)
+        second.join(timeout=2)
+        assert not first.is_alive() and not second.is_alive()
+        _wait_for(lambda: len(delivered) == 2, "both queued reports to drain")
+        assert service._outbox_bytes == 0
+    finally:
+        release.set()
+        harness.gate.set()
+        service.close()
 
 
 def test_a_finished_run_keeps_its_outcome_when_cancel_arrives_afterwards() -> None:
