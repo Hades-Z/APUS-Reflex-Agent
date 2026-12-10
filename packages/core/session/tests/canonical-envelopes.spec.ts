@@ -320,6 +320,17 @@ describe('canonical event-local surface metadata', () => {
     }
   })
 
+  it('does not write an ignorable marker on model-visible messages', () => {
+    const session = Session.create(id)
+    const event = session.append(
+      'user/message',
+      createUserMessage('message'),
+      { surfaceOp: 'append', ignorable: true } as never,
+    )
+    expect(event.ignorable).toBeUndefined()
+    expect(session.deriveMessages()).toEqual([event.data])
+  })
+
   it('requires system placement and preserves system data and source-event references on head replacements', () => {
     const session = Session.create(id)
     const data = { turn: 1, step: 1, message: createSystemMessage('head'), extra: { nested: true } }

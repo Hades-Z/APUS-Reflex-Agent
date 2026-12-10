@@ -27,13 +27,13 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
-async function harness(adapter: MockAdapter, maxParallelToolCalls?: number) {
+async function harness(adapter: MockAdapter, maxParallelToolCalls?: number, recordBodyEvidence = false) {
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, { personaPrefix: '' })
-  await ctx.plugin(ToolRuntime)
+  await ctx.plugin(ToolRuntime, { recordBodyEvidence })
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(AgentLoop, {
     agents: [],
@@ -337,6 +337,47 @@ describe('tool-call scheduler: execution-plan observation', () => {
 })
 
 describe('tool-call scheduler: model-order results despite out-of-order settlement', () => {
+  it.each([1, 2])('carries the persisted tool/call sequence into %i body calls', async (attempts) => {
+    const adapter = new MockAdapter([
+      multiCall([{ id: 'c1', name: 'link', args: { id: 'x' } }]),
+      textResponse('done'),
+    ])
+    const ctx = await harness(adapter, undefined, true)
+    const links: (number | undefined)[] = []
+    ctx.on('tools/execute', async (exec, next) => {
+      const first = await next()
+      return exec.name === 'link' && attempts === 2 ? next() : first
+    })
+    ctx.tools.register(defineContentToolFixture({
+      name: 'link',
+      description: 'Check the original proposal link.',
+      parameters: { id: { type: 'string', required: true } },
+      async execute(_args, exec) {
+        links.push(ctx.tools[TOOL_RUNTIME_SCHEDULER].proposalOf(exec))
+        if (attempts === 2 && links.length === 1) throw new Error('fixture execution failure')
+        return [{ type: 'text', text: 'done' }]
+      },
+    }))
+    const agent = await ctx.agentLoop.create(SessionId('proposal-test'), { provider: 'mock', model: 'mock' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+    const proposal = events(agent).find(event => event.type === 'tool/call')
+    expect(proposal).toBeDefined()
+    expect(links).toEqual(Array.from({ length: attempts }, () => proposal?.seq))
+    const evidence = events(agent).filter(event => event.type === 'tool/body-execution')
+    expect(evidence.map(event => event.data.phase)).toEqual(attempts === 1
+      ? ['entered', 'returned'] : ['entered', 'threw', 'entered', 'returned'])
+    expect(evidence.every(event => event.ignorable === true)).toBe(true)
+    expect(evidence.every(event => event.data.proposalSeq === proposal?.seq)).toBe(true)
+    const ids = evidence.filter(event => event.data.phase === 'entered').map(event => event.data.invocationId)
+    expect(new Set(ids).size).toBe(attempts)
+    for (const [i, id] of ids.entries()) {
+      expect(evidence[i * 2 + 1]?.data.invocationId).toBe(id)
+      expect(evidence[i * 2]?.data.arguments).toEqual({ status: 'unavailable', reason: 'not-recorded-by-policy' })
+    }
+    expect(JSON.stringify(evidence)).not.toContain('fixture execution failure')
+  })
+
   it('commits tool/result in model order even when a later call settles first', async () => {
     const adapter = new MockAdapter([
       multiCall([{ id: 'c1', name: 'p', args: { id: '1' } }, { id: 'c2', name: 'p', args: { id: '2' } }]),

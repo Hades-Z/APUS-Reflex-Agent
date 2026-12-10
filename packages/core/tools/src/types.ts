@@ -6,6 +6,7 @@
 
 import type { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm/types'
+import type { SessionSeq } from '@deepseek-ai/dsh-session'
 
 /** Payload recorded when one nested PTC mode Tool dispatch starts. */
 export interface PtcDispatchStartEventData {
@@ -123,8 +124,37 @@ export interface ApprovalUnavailableEventData {
   denyReason: string
 }
 
+/** One actual tool body attempt, independent of policy and rendered results. */
+export interface ToolBodyExecutionData {
+  readonly invocationId: string
+  readonly proposalSeq: SessionSeq
+  readonly callId: ToolCallId
+  readonly rootCallId?: ToolCallId
+  readonly parentCallId?: ToolCallId
+  readonly phase: 'entered' | 'returned' | 'threw'
+  readonly receiverId?: string
+  readonly symbolStatus?: 'unavailable'
+  readonly arguments?: { readonly status: 'unavailable'; readonly reason: string }
+  readonly outcome?: { readonly status: 'unavailable'; readonly reason: string }
+}
+
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
+    /**
+     * Records actual entry or settlement of an individual tool body, without
+     * storing execution values or changing the message surface.
+     * @param invocationId - identity unique to the actual attempt.
+     * @param proposalSeq - source sequence of the persisted proposal.
+     * @param callId - logical tool call identity.
+     * @param rootCallId - enclosing PTC root call, when applicable.
+     * @param parentCallId - immediate PTC parent call, when applicable.
+     * @param phase - tool body lifecycle phase.
+     * @param receiverId - runtime definition identity, on entry.
+     * @param symbolStatus - whether a source symbol is unavailable.
+     * @param arguments - reason arguments are unavailable, on entry.
+     * @param outcome - reason the returned or thrown value is unavailable.
+     */
+    'tool/body-execution': ToolBodyExecutionData
     /**
      * One sub-dispatch STARTING inside a `run_code` program: the parent
      * `run_code` call id, the opaque sub-call id (new calls use

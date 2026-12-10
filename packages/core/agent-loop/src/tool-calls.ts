@@ -169,9 +169,10 @@ async function runGroup(
   const startCall = async (index: number): Promise<void> => {
     // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded index
     const call = group[index]!
-    callSeqs[index] = appendToolCall(session, turn, step, call.block)
+    const proposalSeq = appendToolCall(session, turn, step, call.block)
+    callSeqs[index] = proposalSeq
     started++
-    const prepared = await ctx.tools[TOOL_RUNTIME_SCHEDULER].prepare(call.exec)
+    const prepared = await ctx.tools[TOOL_RUNTIME_SCHEDULER].prepare(call.exec, { seq: proposalSeq })
     throwSchedulerFailure()
     switch (prepared.kind) {
       case 'dispatch': {

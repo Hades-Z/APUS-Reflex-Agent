@@ -289,6 +289,15 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     // query is delivered; memory events appended during replay are not sources.
     // oxlint-disable-next-line typescript/no-deprecated -- Replay reads the newly created Agent's durable seed.
     const sources = session.snapshotEvents()
+    const started = process.env.DSH_HISTORY_DIAGNOSTICS === '1' ? performance.now() : undefined
+    const sample = started === undefined ? undefined : (phase: string, processed: number, total: number): void => {
+      const { heapUsed, heapTotal, external, rss } = process.memoryUsage()
+      process.stderr.write(`DSH_HISTORY_DIAG_ADMISSION ${JSON.stringify({
+        phase, processed, total, elapsedMs: Math.round(performance.now() - started), heapUsed, heapTotal, external, rss,
+      })}\n`)
+    }
+    sample?.('user_messages_start', 0, sources.length)
+    let users = 0
     for (const event of sources) {
       if (event.type !== 'user/message') continue
       try {
@@ -296,16 +305,20 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       } catch (error: unknown) {
         this.ctx.logger.warn(`continuum replay admission failed: ${String(error)}`)
       }
+      if (sample !== undefined && ++users % 256 === 0) sample('user_messages_progress', users, sources.length)
     }
-    await this.replayExecutionFacts(agent, sources, signal)
+    sample?.('user_messages_end', users, sources.length)
+    await this.replayExecutionFacts(agent, sources, signal, sample)
   }
 
   private async replayExecutionFacts(
     agent: Agent,
     sources: readonly SessionEvent[],
     signal: AbortSignal,
+    sample: ((phase: string, processed: number, total: number) => void) | undefined,
   ): Promise<void> {
     if ((this.config.executionAdmission ?? 'off') !== 'verified' || !this.state().enabled) return
+    sample?.('execution_scan_start', 0, sources.length)
     const scope = this.config.scopes[0]
     const admitter = this.ctx.get('continuumMemoryAdmitter')
     const judgeExecution = admitter?.judgeExecution?.bind(admitter)
@@ -330,10 +343,16 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         sourceScan,
         candidates: sourceScan.candidates,
       })
+      if (steps.length % 256 === 0) sample?.('execution_scan_progress', steps.length, sources.length)
       opened = undefined
     }
+    sample?.('execution_scan_end', steps.length, sources.length)
 
     if (scope !== undefined && judgeExecution !== undefined) {
+      let candidatesPublished = 0
+      let judgedSteps = 0
+      const stepsToJudge = sample === undefined ? 0 : steps.filter(step => step.candidates.length > 0).length
+      sample?.('execution_candidates_start', 0, stepsToJudge)
       // Publish the candidates before the admitter can append its prepared and
       // settled receipts. Parallel judgement keeps its real event times; the
       // later commit reuses this candidate fact instead of appending another.
@@ -351,7 +370,12 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           agent, session, writeId, triggerRef, window, 'candidates_ready', undefined,
           executionCandidateFacts(session, step.candidates), [], step.sourceScan,
         )
+        if (sample !== undefined && ++candidatesPublished % 256 === 0) {
+          sample('execution_candidates_progress', candidatesPublished, stepsToJudge)
+        }
       }
+      sample?.('execution_candidates_end', candidatesPublished, stepsToJudge)
+      sample?.('execution_judges_start', 0, stepsToJudge)
       const limit = this.config.historyReplayConcurrency ?? 4
       let next = 0
       const worker = async (): Promise<void> => {
@@ -372,16 +396,22 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           } catch (error: unknown) {
             step.judge = () => Promise.reject(error instanceof Error ? error : new Error(String(error)))
           }
+          if (sample !== undefined && ++judgedSteps % 256 === 0) sample('execution_judges_progress', judgedSteps, stepsToJudge)
         }
       }
       await Promise.all(Array.from({ length: Math.min(limit, steps.length) }, () => worker()))
+      sample?.('execution_judges_end', judgedSteps, stepsToJudge)
     }
 
     // Judgement may finish in any order; the original write path commits every
     // record, decision and result in source-step order.
+    let committedSteps = 0
+    sample?.('execution_commit_start', 0, steps.length)
     for (const step of steps) {
       await this.admitStepFacts(agent, step.opened, step.stepEndSeq, scope, signal, step)
+      if (sample !== undefined && ++committedSteps % 256 === 0) sample('execution_commit_progress', committedSteps, steps.length)
     }
+    sample?.('execution_commit_end', committedSteps, steps.length)
   }
 
   create(agent: Agent, record: NewMemoryRecord): MemoryRecord {

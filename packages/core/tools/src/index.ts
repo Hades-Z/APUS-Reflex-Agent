@@ -11,7 +11,8 @@ import type { ScopeKey, ScopeLayer, Scoped } from '@deepseek-ai/dsh-scope'
 import type { ToolCallId, ContentBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { Session, UserMessage } from '@deepseek-ai/dsh-session'
+import { randomUUID } from 'node:crypto'
+import type { Session, SessionSeq, UserMessage } from '@deepseek-ai/dsh-session'
 import { assertNever, deepFreeze, snapshotJsonValue, type JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { PromptSection, ToolProviderResult } from '@deepseek-ai/dsh-system-prompt'
 import type { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
@@ -490,9 +491,16 @@ export type ScheduledToolDispatch =
  * this is not a plugin extension point.
  * @internal
  */
+interface ToolProposalLink {
+  readonly seq: SessionSeq
+  readonly parentCallId?: ToolCallId
+}
+
 export interface ToolRuntimeScheduler {
   /** Materialize input, run the ordered pre-execute/guard gate, and decide what stage follows. */
-  prepare(exec: ToolExecutionInput): Promise<ScheduledToolPreparation>
+  prepare(exec: ToolExecutionInput, proposal?: ToolProposalLink): Promise<ScheduledToolPreparation>
+  /** Source sequence of the committed proposal in the owning session, when supplied by the scheduler. */
+  proposalOf(exec: ToolRunContext): SessionSeq | undefined
   /** Attribution declared by the definition that admitted `exec`, if any. */
   originOf(exec: ToolExecution): ToolOrigin | undefined
   /** Resolve one scope's presentation mode and the known names its model-facing catalog omits. */
@@ -777,6 +785,8 @@ export interface Config {
    * restores strictly serial dispatch. Must be a positive integer.
    */
   maxParallelSubCalls?: number
+  /** Record tool body identities and lifecycle without raw execution values. Defaults to false. */
+  recordBodyEvidence?: boolean
 }
 
 /**
@@ -898,11 +908,13 @@ export class ToolRuntime extends Service {
   static Config: z<Config> = z.object({
     mode: z.union(['native', 'ptc', 'both'] as const).default('native'),
     maxParallelSubCalls: z.natural().min(1).default(10),
+    recordBodyEvidence: z.boolean().default(false),
   })
 
   /** Internal staged view consumed by `dsh-agent-loop`'s parallel scheduler. */
   readonly [TOOL_RUNTIME_SCHEDULER]: ToolRuntimeScheduler = {
-    prepare: exec => this.prepareScheduledExecution(exec),
+    prepare: (exec, proposal) => this.prepareScheduledExecution(exec, proposal),
+    proposalOf: exec => this.proposals.get(exec)?.seq,
     originOf: exec => this.origins.get(exec),
     catalog: scope => this.catalogResolution(scope),
     dispatch: exec => this.dispatchScheduledExecution(exec),
@@ -912,6 +924,10 @@ export class ToolRuntime extends Service {
 
   /** Definition-declared owner attribution, keyed by the execution it admitted. */
   private readonly origins = new WeakMap<ToolExecution, ToolOrigin>()
+  /** Committed proposal links supplied only by the native and PTC schedulers. */
+  private readonly proposals = new WeakMap<ToolRunContext, ToolProposalLink>()
+  private readonly evidenceReceivers = new WeakMap<ToolDefinition, string>()
+  private readonly recordBodyEvidence: boolean
   /** Context deferred by a running tool body, keyed by its scheduler-owned execution. */
   private deferredContexts = new WeakMap<ToolRunContext, UserMessage[]>()
   /** Executions whose tool body declared the current turn complete. */
@@ -943,6 +959,7 @@ export class ToolRuntime extends Service {
     // optional-input type for direct (non-Loader) construction in tests.
     this.defaultMode = config.mode ?? 'native'
     this.maxParallelSubCalls = resolveMaxParallelSubCalls(config.maxParallelSubCalls)
+    this.recordBodyEvidence = config.recordBodyEvidence === true
     ctx.systemPrompt.tools(context => this.wireSchemas(context.scope))
     if (this.defaultMode !== 'native') {
       ctx.systemPrompt.section(this.collapseSection())
@@ -1629,11 +1646,20 @@ export class ToolRuntime extends Service {
   /**
    * Run the ordered pre-execute and monotonic guard stages for the scheduler.
    * @param input - the caller-supplied execution input.
+   * @param proposal - committed proposal in the owning session.
    * @returns the prepared execution plus the next scheduler stage.
    * @internal
    */
-  private async prepareScheduledExecution(input: ToolExecutionInput): Promise<ScheduledToolPreparation> {
-    return this.prepareExecution(input, prepared => prepared)
+  private async prepareScheduledExecution(
+    input: ToolExecutionInput,
+    proposal?: ToolProposalLink,
+  ): Promise<ScheduledToolPreparation> {
+    return this.prepareExecution(input, (prepared) => {
+      if (proposal !== undefined && prepared.kind === 'dispatch') {
+        this.proposals.set(prepared.exec, proposal)
+      }
+      return prepared
+    })
   }
 
   private async prepareExecution<T>(
@@ -1719,6 +1745,49 @@ export class ToolRuntime extends Service {
    * into any around-wrapper replacement. Cancellation never abandons the body:
    * a started promise reaches quiescence before its outcome becomes `ABORTED`.
    */
+  private async invokeToolBody(tool: ToolDefinition, exec: ToolRunContext): Promise<unknown> {
+    const proposal = this.proposals.get(exec)
+    const session = exec.agent?.session
+    if (!this.recordBodyEvidence || proposal === undefined || session === undefined) {
+      return tool.execute(exec.arguments, exec)
+    }
+    const receiverId = this.evidenceReceivers.get(tool) ?? randomUUID()
+    this.evidenceReceivers.set(tool, receiverId)
+    const identity = {
+      invocationId: randomUUID(), proposalSeq: proposal.seq, callId: exec.callId,
+      ...proposal.parentCallId === undefined ? {} : {
+        rootCallId: exec.rootCallId, parentCallId: proposal.parentCallId,
+      },
+    }
+    const unavailable = { status: 'unavailable', reason: 'not-recorded-by-policy' } as const
+    const observe = (data: import('./types.ts').ToolBodyExecutionData): void => {
+      try {
+        session.append('tool/body-execution', data, { ignorable: true })
+      } catch {
+        this.ctx.logger.warn('tools: failed to append tool body execution evidence')
+      }
+    }
+    const enter = () => observe({ ...identity, phase: 'entered', receiverId,
+      symbolStatus: 'unavailable', arguments: unavailable })
+    let pending: Promise<unknown>
+    try {
+      pending = tool.execute(exec.arguments, exec)
+    } catch (error: unknown) {
+      enter()
+      observe({ ...identity, phase: 'threw', outcome: unavailable })
+      throw error
+    }
+    enter()
+    try {
+      const value = await pending
+      observe({ ...identity, phase: 'returned', outcome: unavailable })
+      return value
+    } catch (error: unknown) {
+      observe({ ...identity, phase: 'threw', outcome: unavailable })
+      throw error
+    }
+  }
+
   private async dispatchToolBody(exec: MutableToolRunContext): Promise<ToolExecutionResult> {
     const state = this.cancellationStates.get(exec)
     /* v8 ignore next -- only registry-minted executions reach the staged scheduler methods */
@@ -1738,7 +1807,9 @@ export class ToolRuntime extends Service {
       state.bodyInvoked = true
       let returned: unknown
       try {
-        returned = await tool.execute(exec.arguments, exec)
+        returned = this.recordBodyEvidence
+          ? await this.invokeToolBody(tool, exec)
+          : await tool.execute(exec.arguments, exec)
       } catch (error: unknown) {
         // A throwing tool body is an ordinary failed call, not a pipeline failure.
         return toolErrorResult(error)

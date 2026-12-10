@@ -1026,7 +1026,21 @@ export class HarnessSdkJsonRpcServer {
       setup = async (agentCtx: Context) => { await presets.mount(agentCtx, agentPreset) }
     }
     const memory = this.ctx.get('continuumMemory') as HistoryContinuumMemory | undefined
+    const started = history.length > 0 && process.env.DSH_HISTORY_DIAGNOSTICS === '1'
+      ? performance.now() : undefined
+    let seedEvents = 0
+    let publishedEvents = 0
+    const sample = started === undefined ? undefined : (phase: string): void => {
+      const { heapUsed, heapTotal, external, rss } = process.memoryUsage()
+      process.stderr.write(`DSH_HISTORY_DIAG_NODE ${JSON.stringify({
+        phase, elapsedMs: Math.round(performance.now() - started), historyMessages: history.length,
+        seedEvents, publishedEvents, heapUsed, heapTotal, external, rss,
+      })}\n`)
+    }
+    sample?.('seed_start')
     const seed = history.length === 0 ? undefined : buildHistorySeed(history)
+    seedEvents = seed?.length ?? 0
+    sample?.('seed_end')
     const handle = await this.ctx.agents.create({
       sessionId: brandString<SessionId>(sessionId),
       meta: { cwd, ...agentPreset === undefined ? {} : { agentPreset } },
@@ -1039,6 +1053,7 @@ export class HarnessSdkJsonRpcServer {
         ...this.maxTokens === undefined ? {} : { maxTokens: this.maxTokens },
       },
     })
+    sample?.('agent_create_end')
     try {
       // Constructor seeds do not emit session/event. Republish their durable
       // facts for the observation stream before replay creates any memory facts;
@@ -1047,11 +1062,16 @@ export class HarnessSdkJsonRpcServer {
         this.transport.notify('session.event', {
           sessionId: String(handle.agent.session.id), event, sourcePhase: 'history_replay',
         })
+        if (sample !== undefined && ++publishedEvents % 2048 === 0) sample('publish_progress')
       }
+      sample?.('publish_end')
       if (history.length > 0 && memory) {
+        sample?.('admission_start')
         await memory.admitReplayedHistory(handle.agent)
+        sample?.('admission_end')
       }
     } catch (error) {
+      sample?.('replay_failed')
       await handle.dispose()
       throw error
     }

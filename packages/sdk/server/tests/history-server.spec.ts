@@ -114,6 +114,41 @@ describe('SDK history admission', () => {
     expect(memory.admitReplayedHistory).toHaveBeenCalledOnce()
   })
 
+  it('only emits aggregate replay diagnostics when enabled', async () => {
+    const write = vi.spyOn(process.stderr, 'write').mockReturnValue(true)
+    try {
+      vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '')
+      const { server } = setup(true)
+      await server.prompt({ sessionId: 'diagnostic-off', contentBlocks: prompt, historyMessages: history })
+      expect(write.mock.calls.filter(([line]) => String(line).startsWith('DSH_HISTORY_DIAG_NODE '))).toEqual([])
+
+      vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '1')
+      const enabled = setup(true)
+      await enabled.server.prompt({ sessionId: 'diagnostic-on', contentBlocks: prompt, historyMessages: history })
+      const lines = write.mock.calls.map(([line]) => String(line))
+        .filter(line => line.startsWith('DSH_HISTORY_DIAG_NODE '))
+      const records = lines.map(line => JSON.parse(line.slice('DSH_HISTORY_DIAG_NODE '.length)))
+      expect(records.map(record => record.phase)).toEqual([
+        'seed_start', 'seed_end', 'agent_create_end', 'publish_end', 'admission_start', 'admission_end',
+      ])
+      expect(records.map(record => record.historyMessages)).toEqual([2, 2, 2, 2, 2, 2])
+      expect(records.map(record => record.seedEvents)).toEqual([0, 7, 7, 7, 7, 7])
+      expect(records.map(record => record.publishedEvents)).toEqual([0, 0, 0, 7, 7, 7])
+      for (const record of records) {
+        expect(record).toEqual({
+          phase: expect.any(String), elapsedMs: expect.any(Number), historyMessages: 2,
+          seedEvents: expect.any(Number), publishedEvents: expect.any(Number),
+          heapUsed: expect.any(Number), heapTotal: expect.any(Number), external: expect.any(Number), rss: expect.any(Number),
+        })
+        expect(record.heapUsed).toBeGreaterThan(0)
+      }
+      expect(lines.join('')).not.toMatch(/diagnostic-on|brother/)
+    } finally {
+      vi.unstubAllEnvs()
+      write.mockRestore()
+    }
+  })
+
   it('rejects an unsupported history role at the JSON-RPC request boundary', async () => {
     const { create, server } = setup(false)
     await expect(server.handleRequest('session/prompt', {

@@ -66,6 +66,11 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
   private requestHandler: RequestHandler | undefined
   private notificationHandler: NotificationHandler | undefined
   private readonly pending = new Map<JsonRpcId, PendingRequest>()
+  private readonly sampleWrites = process.env.DSH_HISTORY_DIAGNOSTICS === '1'
+  private sampledFrames = 0
+  private sampledBytes = 0
+  private bufferedBytesPeak = 0
+  private writesRequiringDrain = 0
 
   constructor(
     private readonly input: Readable,
@@ -274,7 +279,20 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
   }
 
   private write(message: Record<string, unknown>): void {
-    this.output.write(`${JSON.stringify(message)}\n`)
+    const line = `${JSON.stringify(message)}\n`
+    const writable = this.output.write(line)
+    if (!this.sampleWrites) return
+    this.sampledFrames += 1
+    this.sampledBytes += Buffer.byteLength(line)
+    this.bufferedBytesPeak = Math.max(this.bufferedBytesPeak, this.output.writableLength)
+    if (!writable) this.writesRequiringDrain += 1
+    if (this.sampledFrames === 1 || this.sampledFrames % 2048 === 0) {
+      process.stderr.write(`DSH_HISTORY_DIAG_WIRE ${JSON.stringify({
+        frames: this.sampledFrames, frameBytes: this.sampledBytes,
+        bufferedBytes: this.output.writableLength, bufferedBytesPeak: this.bufferedBytesPeak,
+        writesRequiringDrain: this.writesRequiringDrain,
+      })}\n`)
+    }
   }
 
   private failPending(error: Error): void {

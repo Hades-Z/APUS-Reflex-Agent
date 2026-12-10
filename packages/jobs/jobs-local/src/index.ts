@@ -48,6 +48,20 @@ export interface JobSettledData {
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
     /**
+     * Records a background job after the registry has accepted it into an
+     * owning agent's session. It does not attest to progress or completion.
+     * @param jobId - the registry-issued job id.
+     * @param owner - the owning agent's id.
+     * @param kind - the job kind.
+     * @param label - the producer's display label.
+     */
+    'job/registered': {
+      readonly jobId: JobId
+      readonly owner: string
+      readonly kind: string
+      readonly label: string
+    }
+    /**
      * Durable record that one background job reached a terminal state,
      * appended to its owner's session at settlement. A job with no owning
      * agent has no session to record it in and appends nothing. Assert-only: a
@@ -315,6 +329,7 @@ export class LocalJobRegistry extends JobRegistry {
     // pump drains its sources once synchronously, and that drain may append
     // and announce output: a job's first event is always `registered`.
     this.emit({ type: 'registered', job: this.view(job) }, owner)
+    this.recordRegistered(job)
 
     // The producer's settlement or a registry-forced one ends the pump; the
     // pump's final drain then lands before this registry trims the ring.
@@ -646,6 +661,21 @@ export class LocalJobRegistry extends JobRegistry {
     // The ring's stream ends with settlement; the signal follows the committed
     // settlement so an observer that wakes on it reads the terminal state.
     this.emitOutput(job)
+  }
+
+  private recordRegistered(job: TrackedJob): void {
+    const owner = job.owner
+    if (owner === undefined) return
+    try {
+      owner.session.append('job/registered', {
+        jobId: job.id,
+        owner: owner.id,
+        kind: job.kind,
+        label: job.label,
+      }, { ignorable: true })
+    } catch (error: unknown) {
+      this.selfCtx.logger.warn(`jobs: failed to record registration for ${job.id}: ${String(error)}`)
+    }
   }
 
   /**
