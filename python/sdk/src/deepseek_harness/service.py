@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,14 +32,40 @@ from typing import Any, Callable
 from urllib.parse import SplitResult, urlsplit
 
 from .api import DeepSeekHarness, DeepSeekHarnessConfig, SESSION_RELEASE_CAPABILITY
+from .client import _HISTORY_DIAGNOSTIC_PERIOD, _write_history_diagnostic
 
-# A TH 1M continuation sends its whole recorded history with the run. Its five
-# tasks serialize to 1.8–3.3 MB, above the ordinary request bound; only
-# ``POST /v1/runs`` accepts this larger body, and every other route keeps the
-# default.
-_DEFAULT_REQUEST_BODY_BYTES = 1_048_576
+# The create-run route accepts complete two-phase history in one JSON body.
 _HISTORY_RUN_BODY_BYTES = 4 * 1024 * 1024
+_MIB = 1024 * 1024
 _PID_UNKNOWN = object()
+
+
+class _RequestTooLarge(ValueError):
+    def __init__(self, maximum_bytes: int) -> None:
+        super().__init__(f"request body exceeds {maximum_bytes} bytes")
+        self.maximum_bytes = maximum_bytes
+
+
+class _InputCapacityUnavailable(RuntimeError):
+    """No run was admitted; the caller may retry with the same request ID."""
+
+
+def _byte_limit(name: str, default: int, ceiling: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except ValueError as error:
+        raise ValueError(f"{name} must be an integer") from error
+    if not 1 <= value <= ceiling:
+        raise ValueError(f"{name} must be between 1 and {ceiling} bytes")
+    return value
+
+
+@dataclass
+class _OutboxDiagnostics:
+    enqueued_at: deque[float | None]
+    next_sample: float = 0.0
+    delivery_failures: int = 0
+    save_elapsed_ms: float = 0.0
 
 
 @dataclass
@@ -112,6 +139,7 @@ class _Run:
     undelivered_sizes: list[int] = field(default_factory=list)
     undelivered_bytes: int = 0
     outbox_backpressure: bool = False
+    outbox_diagnostics: _OutboxDiagnostics | None = None
     delivery_condition: threading.Condition = field(default_factory=threading.Condition)
     event_sender: threading.Thread | None = None
     result_sender: threading.Thread | None = None
@@ -482,6 +510,20 @@ class HarnessService:
         self._requests: dict[str, str] = {}
         self._lock = threading.Lock()
         self._session_activity = threading.Condition(self._lock)
+        self._accepting_runs = True
+        self._max_run_request_bytes = _byte_limit(
+            "DSH_MAX_RUN_REQUEST_BYTES", _HISTORY_RUN_BODY_BYTES, 64 * _MIB,
+        )
+        self._max_reading_run_bytes = _byte_limit(
+            "DSH_MAX_READING_RUN_BYTES", max(16 * _MIB, self._max_run_request_bytes), 1024 * _MIB,
+        )
+        self._max_pending_run_bytes = _byte_limit(
+            "DSH_MAX_PENDING_RUN_BYTES", 128 * _MIB, 1024 * _MIB,
+        )
+        if self._max_run_request_bytes > min(self._max_reading_run_bytes, self._max_pending_run_bytes):
+            raise ValueError("run input budgets must each admit one maximum-size request")
+        self._reading_run_bytes = 0
+        self._pending_run_bytes = 0
         self._active_session_runs: dict[tuple[tuple[str, ...], str], int] = {}
         self._releasing_sessions: set[tuple[tuple[str, ...], str]] = set()
         # Guards harness construction and its one-time start per route. Kept
@@ -496,6 +538,7 @@ class HarnessService:
         self._retry_delay = float(os.environ.get("DSH_DELIVERY_RETRY_DELAY_SEC", "0.1"))
         self._event_timeout = float(os.environ.get("DSH_EVENT_TIMEOUT_SEC", "5"))
         self._result_timeout = float(os.environ.get("DSH_CALLBACK_TIMEOUT_SEC", "10"))
+        self._history_diagnostics = os.environ.get("DSH_HISTORY_DIAGNOSTICS") == "1"
         self._max_outbox_bytes = int(os.environ.get("DSH_MAX_OUTBOX_BYTES", str(256 * 1024 * 1024)))
         if self._max_outbox_bytes < 1:
             raise ValueError("DSH_MAX_OUTBOX_BYTES must be positive")
@@ -901,6 +944,9 @@ class HarnessService:
         runtime subprocess. Leaving them to process exit leaks a runtime per
         route for as long as the service lives, so shutdown closes them all.
         """
+        with self._session_activity:
+            self._accepting_runs = False
+            self._session_activity.notify_all()
         with self._start_lock:
             usages, self._harnesses = list(self._harnesses.values()), {}
         for usage in usages:
@@ -923,7 +969,17 @@ class HarnessService:
                         timeout=max(self._event_timeout, self._result_timeout) + 1
                     )
 
-    def start_run(self, task: dict[str, Any]) -> str:
+    def _reserve_reading_run(self, request_bytes: int) -> None:
+        with self._lock:
+            if not self._accepting_runs or self._reading_run_bytes + request_bytes > self._max_reading_run_bytes:
+                raise _InputCapacityUnavailable("run request intake is temporarily full")
+            self._reading_run_bytes += request_bytes
+
+    def _release_reading_run(self, request_bytes: int) -> None:
+        with self._lock:
+            self._reading_run_bytes -= request_bytes
+
+    def start_run(self, task: dict[str, Any], *, request_bytes: int = 0) -> str:
         """Accept an immutable request identity and execute it once in its own Session."""
         instruction = task.get("instruction")
         messages = task.get("messages")
@@ -1012,22 +1068,33 @@ class HarnessService:
         )
         session_key = run.route, run.session_id
         with self._session_activity:
-            while (
-                session_key in self._releasing_sessions
-                or (
-                    session_key not in self._active_session_runs
-                    and self._route_session_count_locked(run.route) >= self._max_sessions_per_runtime
-                )
-            ):
-                self._session_activity.wait()
-            previous = self._requests.get(request_id) if request_id else None
-            if previous is not None:
-                if self._runs[previous].request_digest != digest:
-                    raise _RequestConflict(
-                        "request_id was already accepted with different task content"
-                    )
-                return previous
+            deadline = (
+                time.monotonic() + (self._config.request_timeout_seconds or 30)
+                if request_bytes else None
+            )
+            while True:
+                previous = self._requests.get(request_id) if request_id else None
+                if previous is not None:
+                    if self._runs[previous].request_digest != digest:
+                        raise _RequestConflict(
+                            "request_id was already accepted with different task content"
+                        )
+                    return previous
+                if not self._accepting_runs:
+                    raise _InputCapacityUnavailable("run intake is closed")
+                if self._pending_run_bytes + request_bytes > self._max_pending_run_bytes:
+                    raise _InputCapacityUnavailable("pending run input capacity is temporarily full")
+                if session_key not in self._releasing_sessions and (
+                    session_key in self._active_session_runs
+                    or self._route_session_count_locked(run.route) < self._max_sessions_per_runtime
+                ):
+                    break
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    raise _InputCapacityUnavailable("no Session slot became available in time")
+                self._session_activity.wait(timeout=remaining)
             self._persist_run(run)
+            self._pending_run_bytes += request_bytes
             self._runs[run_id] = run
             self._active_session_runs[session_key] = self._active_session_runs.get(session_key, 0) + 1
             if request_id:
@@ -1109,8 +1176,29 @@ class HarnessService:
                             self._session_activity.notify_all()
                 run.worker_done.set()
 
-        run.worker = threading.Thread(target=execute, name=f"run-{run_id}", daemon=True)
-        run.worker.start()
+        def execute_charged() -> None:
+            try:
+                execute()
+            finally:
+                with self._session_activity:
+                    self._pending_run_bytes -= request_bytes
+                    self._session_activity.notify_all()
+
+        run.worker = threading.Thread(target=execute_charged, name=f"run-{run_id}", daemon=True)
+        try:
+            run.worker.start()
+        except RuntimeError as error:
+            with self._session_activity:
+                self._pending_run_bytes -= request_bytes
+                remaining = self._active_session_runs[session_key] - 1
+                if remaining:
+                    self._active_session_runs[session_key] = remaining
+                else:
+                    self._active_session_runs.pop(session_key)
+                run.worker = None
+                self._session_activity.notify_all()
+            run.worker_done.set()
+            self._finish_run(run, "failed", error=f"run worker could not start: {type(error).__name__}")
         return run_id
 
     def _release_session_after_run(self, run: _Run, harness: Any, *, force: bool = False) -> None:
@@ -1349,10 +1437,32 @@ class HarnessService:
                 raise RuntimeError("event outbox byte accounting became negative")
             self._outbox_condition.notify_all()
 
+    def _sample_outbox(self, run: _Run, *, terminal: bool = False) -> None:
+        """Report queue counters while holding the run's delivery condition."""
+        diagnostics = run.outbox_diagnostics
+        if diagnostics is None:
+            return
+        now = time.monotonic()
+        if not terminal and now < diagnostics.next_sample:
+            return
+        diagnostics.next_sample = now + _HISTORY_DIAGNOSTIC_PERIOD
+        enqueued = diagnostics.enqueued_at[0] if diagnostics.enqueued_at else None
+        _write_history_diagnostic(
+            "event_outbox", pending_events=len(run.undelivered),
+            pending_reserved_bytes=run.undelivered_bytes,
+            oldest_pending_ms=-1 if enqueued is None else (now - enqueued) * 1000,
+            delivery_failures=diagnostics.delivery_failures,
+            save_elapsed_ms=diagnostics.save_elapsed_ms,
+        )
+
     def _deliver(self, run: _Run, body: dict[str, Any]) -> None:
         size = self._report_bytes(body)
         self._reserve_outbox(run, size)
         with run.delivery_condition:
+            if self._history_diagnostics:
+                if run.outbox_diagnostics is None:
+                    run.outbox_diagnostics = _OutboxDiagnostics(deque([None] * len(run.undelivered)))
+                run.outbox_diagnostics.enqueued_at.append(time.monotonic())
             run.reported += 1
             body["delivery_seq"] = run.reported
             run.undelivered.append(body)
@@ -1361,7 +1471,12 @@ class HarnessService:
             run.reports_closed = run.reports_closed or bool(body["final"])
             if run.event_delivery != "failed":
                 run.event_delivery = "pending"
+            diagnostics = run.outbox_diagnostics
+            save_started = time.monotonic() if diagnostics is not None else 0.0
             self._save_delivery(run)
+            if diagnostics is not None:
+                diagnostics.save_elapsed_ms = (time.monotonic() - save_started) * 1000
+                self._sample_outbox(run)
             if run.event_sender is None:
                 run.event_sender = threading.Thread(
                     target=self._send_events,
@@ -1410,6 +1525,10 @@ class HarnessService:
                     if sent:
                         del run.undelivered[:len(batch)]
                         del run.undelivered_sizes[:len(batch)]
+                        diagnostics = run.outbox_diagnostics
+                        if diagnostics is not None:
+                            for _ in batch:
+                                diagnostics.enqueued_at.popleft()
                         released_size = sum(batch_sizes)
                         run.undelivered_bytes -= released_size
                         run.event_delivery = (
@@ -1427,6 +1546,7 @@ class HarnessService:
                     run.delivery_condition.wait(timeout=self._delivery_failure_delay)
         finally:
             with run.delivery_condition:
+                self._sample_outbox(run, terminal=True)
                 if run.event_sender is threading.current_thread():
                     run.event_sender = None
 
@@ -1447,6 +1567,11 @@ class HarnessService:
                 return True
             except Exception as error:  # noqa: BLE001 - delivery never re-executes the run
                 run.delivery_error = type(error).__name__
+                diagnostics = run.outbox_diagnostics
+                if diagnostics is not None:
+                    with run.delivery_condition:
+                        diagnostics.delivery_failures += 1
+                        self._sample_outbox(run)
                 if attempt + 1 < self._delivery_attempts:
                     self._shutdown.wait(self._retry_delay * (2**attempt))
         return False
@@ -1885,21 +2010,61 @@ def _handler(service: HarnessService) -> type[BaseHTTPRequestHandler]:
             self.send_response(status)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(payload)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(payload)
 
-        def _body(self, *, maximum_bytes: int = _DEFAULT_REQUEST_BODY_BYTES) -> dict[str, Any]:
-            if self.headers.get("Transfer-Encoding"):
+        def _body_length(self, maximum_bytes: int) -> int:
+            if self.headers.get_all("Transfer-Encoding"):
                 raise ValueError("Transfer-Encoding is not supported")
-            length = int(self.headers.get("content-length") or 0)
-            if not 0 < length <= maximum_bytes:
-                raise ValueError(
-                    f"request body must contain 1 to {maximum_bytes} bytes"
-                )
-            parsed = json.loads(self.rfile.read(length))
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal():
+                raise ValueError("exactly one valid Content-Length is required")
+            length = int(lengths[0])
+            if length < 1:
+                raise ValueError("request body must not be empty")
+            if length > maximum_bytes:
+                raise _RequestTooLarge(maximum_bytes)
+            return length
+
+        def _body(self, length: int) -> dict[str, Any]:
+            # The budget is for the whole read, not renewed by each chunk.
+            timeout = self.connection.gettimeout()
+            deadline = time.monotonic() + (timeout or 30)
+            payload = bytearray()
+            try:
+                while len(payload) < length:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("request body read timed out")
+                    self.connection.settimeout(remaining)
+                    chunk = self.rfile.read1(min(length - len(payload), 64 * 1024))
+                    if not chunk:
+                        raise ValueError("request body is incomplete")
+                    payload.extend(chunk)
+            finally:
+                self.connection.settimeout(timeout)
+            parsed = json.loads(payload)
             if not isinstance(parsed, dict):
                 raise ValueError("request body must be a JSON object")
             return parsed
+
+        def _start_run(self) -> tuple[dict[str, Any], str]:
+            length = self._body_length(service._max_run_request_bytes)
+            service._reserve_reading_run(length)
+            try:
+                body = self._body(length)
+                if body.get("protocol_version") != "2.0":
+                    raise ValueError("protocol_version must be 2.0")
+                task = body.get("task")
+                if not isinstance(task, dict):
+                    raise ValueError("missing task object")
+                if not isinstance(task.get("request_id"), str) or not task["request_id"].strip():
+                    raise ValueError("task.request_id is required")
+                return task, service.start_run(task, request_bytes=length)
+            finally:
+                service._release_reading_run(length)
 
         def do_GET(self) -> None:  # noqa: N802 - name fixed by BaseHTTPRequestHandler
             if self.path == "/healthz":
@@ -1912,6 +2077,11 @@ def _handler(service: HarnessService) -> type[BaseHTTPRequestHandler]:
                 self._reply(200 if ready else 503, report)
                 return
             if not self._authorized():
+                return
+            if self.path == "/v1/capabilities":
+                self._reply(200, {"protocol_version": "2.0", "limits": {
+                    "max_run_request_bytes": service._max_run_request_bytes,
+                }})
                 return
             if self.path.startswith("/v1/runs/"):
                 run_id = self.path.rsplit("/", 1)[-1]
@@ -1928,22 +2098,7 @@ def _handler(service: HarnessService) -> type[BaseHTTPRequestHandler]:
                 return
             try:
                 if self.path == "/v1/runs":
-                    # A 1M continuation carries its history in this body. Only
-                    # this route accepts the larger history bound; every other
-                    # route keeps the default so an unrelated request cannot
-                    # grow without limit.
-                    body = self._body(maximum_bytes=_HISTORY_RUN_BODY_BYTES)
-                    if body.get("protocol_version") != "2.0":
-                        raise ValueError("protocol_version must be 2.0")
-                    task = body.get("task")
-                    if not isinstance(task, dict):
-                        raise ValueError("missing task object")
-                    if (
-                        not isinstance(task.get("request_id"), str)
-                        or not task["request_id"].strip()
-                    ):
-                        raise ValueError("task.request_id is required")
-                    run_id = service.start_run(task)
+                    task, run_id = self._start_run()
                     self._reply(
                         202,
                         {
@@ -1963,6 +2118,19 @@ def _handler(service: HarnessService) -> type[BaseHTTPRequestHandler]:
                     self._reply(200, {"run_id": run_id, "status": state["status"]})
                     return
                 self._reply(404, {"error": {"message": f"no route for {self.path}"}})
+            except _RequestTooLarge as error:
+                self.close_connection = True
+                self._reply(413, {"error": {
+                    "message": str(error), "max_request_bytes": error.maximum_bytes,
+                }})
+            except _InputCapacityUnavailable as error:
+                self.close_connection = True
+                self._reply(429, {"error": {
+                    "message": str(error), "code": "run_input_capacity", "retryable": True,
+                }, "accepted": False})
+            except TimeoutError:
+                self.close_connection = True
+                self._reply(408, {"error": {"message": "request body read timed out"}})
             except _RequestConflict as error:
                 self.close_connection = True
                 self._reply(409, {"error": {"message": str(error)}})

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import threading
 import time
@@ -508,6 +509,42 @@ def test_outbox_capacity_blocks_a_producer_until_a_batch_is_delivered(monkeypatc
     finally:
         release.set()
         harness.gate.set()
+        service.close()
+
+
+def test_outbox_diagnostics_report_queue_age_and_failed_attempts(monkeypatch, capsys) -> None:
+    from deepseek_harness.service import _Run
+
+    monkeypatch.setenv("DSH_HISTORY_DIAGNOSTICS", "1")
+    monkeypatch.setenv("DSH_DELIVERY_MAX_ATTEMPTS", "2")
+    attempts = 0
+
+    class _Events:
+        def post(self, url, payload, timeout):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError("hidden-diagnostic-payload")
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(), harness_factory=lambda _: _FakeHarness(), event_callback=_Events(),
+    )
+    run = _Run("run", "task", "instruction", "session", event_url="http://autoeval.invalid/v1/events")
+    try:
+        service._deliver(run, {"final": True, "body": "hidden-diagnostic-payload"})
+        _wait_for(lambda: run.event_sender is None, "delivery to settle")
+        assert attempts == 2
+        assert service._outbox_bytes == 0
+        captured = capsys.readouterr()
+        assert "hidden-diagnostic-payload" not in captured.err
+        samples = [json.loads(line.split(" ", 1)[1]) for line in captured.err.splitlines()
+                   if line.startswith("DSH_HISTORY_DIAG_PY ")]
+        assert samples[0]["pending_events"] == 1
+        assert samples[0]["oldest_pending_ms"] >= 0
+        assert samples[0]["pending_reserved_bytes"] > 0
+        assert samples[-1]["delivery_failures"] == 1
+        assert samples[-1]["pending_events"] == samples[-1]["pending_reserved_bytes"] == 0
+    finally:
         service.close()
 
 
@@ -4303,6 +4340,119 @@ def test_http_v2_routes_explicit_history_and_query_and_rejects_legacy_fields() -
         assert post({**identity, "request_id": "mixed-flat", "instruction": "flat"}) == 400
         assert len(harness.prompts) == 1
     finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        service.close()
+
+
+def test_http_run_body_limit_is_configurable_and_rejects_before_start(monkeypatch) -> None:
+    import http.client
+    import json
+    from http.server import ThreadingHTTPServer
+    from deepseek_harness.service import _handler
+
+    monkeypatch.setenv("DSH_MAX_RUN_REQUEST_BYTES", "1024")
+    harness = _FakeHarness()
+    harness.gate.set()
+    service = _service(harness)
+    service._api_token = "test-token"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(service))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+    headers = {"Authorization": "Bearer test-token", "Content-Type": "application/json"}
+    try:
+        conn.request("GET", "/v1/capabilities", headers=headers)
+        response = conn.getresponse()
+        response_body = json.loads(response.read())
+        assert response.status == 200 and response_body["limits"]["max_run_request_bytes"] == 1024
+        data = json.dumps({"protocol_version": "2.0", "task": {
+            "request_id": "limit-exact", "instruction": "a",
+        }}).encode().ljust(1024)
+        conn.request("POST", "/v1/runs", body=data + b" ", headers=headers)
+        response = conn.getresponse()
+        assert response.status == 413
+        assert json.loads(response.read())["error"]["max_request_bytes"] == 1024
+        assert harness.prompts == []
+        conn.request("POST", "/v1/runs", body=data, headers=headers)
+        response = conn.getresponse()
+        assert response.status == 202
+        response.read()
+        _wait_for(lambda: len(harness.prompts) == 1, "one exact-limit run")
+    finally:
+        conn.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        service.close()
+
+
+def test_http_run_capacity_releases_after_read_failure_and_worker_exit(monkeypatch) -> None:
+    import http.client
+    import json
+    from http.server import ThreadingHTTPServer
+    from deepseek_harness.service import _handler
+
+    for name in ("DSH_MAX_RUN_REQUEST_BYTES", "DSH_MAX_READING_RUN_BYTES", "DSH_MAX_PENDING_RUN_BYTES"):
+        monkeypatch.setenv(name, "1024")
+    harness = _FakeHarness()
+    service = _service(harness)
+    service._api_token = "test-token"
+    handler = _handler(service)
+    body_reader = handler._body
+    reading, release_read = threading.Event(), threading.Event()
+
+    def read_once(connection, length):
+        if connection.headers.get("X-Test-Interrupted"):
+            reading.set()
+            assert release_read.wait(3)
+            raise TimeoutError("simulated interrupted request body")
+        return body_reader(connection, length)
+
+    monkeypatch.setattr(handler, "_body", read_once)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def post(request_id, *, interrupted=False):
+        headers = {"Authorization": "Bearer test-token"}
+        if interrupted:
+            headers["X-Test-Interrupted"] = "1"
+        body = json.dumps({"protocol_version": "2.0", "task": {
+            "request_id": request_id, "instruction": "a",
+        }}).encode().ljust(1024)
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=4)
+        try:
+            conn.request("POST", "/v1/runs", body, headers)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    result = []
+    first = threading.Thread(target=lambda: result.append(post("interrupted", interrupted=True)))
+    first.start()
+    try:
+        assert reading.wait(2)
+        status, rejected = post("not-read")
+        assert status == 429 and rejected["accepted"] is False
+        release_read.set()
+        first.join(timeout=4)
+        assert result[0][0] == 408
+        status, accepted = post("active")
+        assert status == 202
+        assert harness.started_gate.wait(2)
+        assert post("active") == (status, accepted)
+        assert post("next")[0] == 429
+        assert service._requests.keys() == {"active"}
+        harness.gate.set()
+        service._runs[accepted["run_id"]].worker.join(timeout=2)
+        assert post("next")[0] == 202
+    finally:
+        release_read.set()
+        first.join(timeout=4)
+        harness.gate.set()
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)

@@ -5,6 +5,7 @@ import math
 import os
 import queue
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -26,6 +27,87 @@ from .models import (
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 NotificationFilter: TypeAlias = Callable[[Notification], bool]
+_NotificationItem: TypeAlias = Notification | BaseException
+_HISTORY_DIAGNOSTIC_PERIOD = 1.0
+
+
+def _write_history_diagnostic(stage: str, **metrics: float | int) -> None:
+    try:
+        print("DSH_HISTORY_DIAG_PY " + json.dumps({
+            "stage": stage, "timestamp_ms": time.time_ns() // 1_000_000, **metrics,
+        }), file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # A closed diagnostic stream must not interrupt runtime delivery.
+        pass
+
+
+@dataclass(slots=True)
+class _NotificationFrame:
+    notification: Notification
+    wire_bytes: int
+
+
+class _MeasuredNotificationQueue(queue.Queue[_NotificationItem | _NotificationFrame]):
+    """Count queued JSON-RPC frames under the queue's existing lock."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.items = self.wire_bytes = self.max_items = self.max_wire_bytes = 0
+        self.next_enqueue_sample = self.next_drain_sample = 0.0
+
+    def _put(self, item: _NotificationItem | _NotificationFrame) -> None:
+        super()._put(item)
+        if isinstance(item, _NotificationFrame):
+            self.items += 1
+            self.wire_bytes += item.wire_bytes
+            self.max_items = max(self.max_items, self.items)
+            self.max_wire_bytes = max(self.max_wire_bytes, self.wire_bytes)
+
+    def _get(self) -> _NotificationItem:
+        item = super()._get()
+        if isinstance(item, _NotificationFrame):
+            self.items -= 1
+            self.wire_bytes -= item.wire_bytes
+            return item.notification
+        return item
+
+    def get(self, block: bool = True, timeout: float | None = None) -> _NotificationItem:
+        item = super().get(block, timeout)
+        assert not isinstance(item, _NotificationFrame)
+        return item
+
+    def get_nowait(self) -> _NotificationItem:
+        return self.get(block=False)
+
+    def sample(self, stage: str, **metrics: float | int) -> None:
+        now = time.monotonic()
+        enqueue = stage == "notification_enqueue"
+        with self.mutex:
+            due = self.next_enqueue_sample if enqueue else self.next_drain_sample
+            if now < due:
+                return
+            if enqueue:
+                self.next_enqueue_sample = now + _HISTORY_DIAGNOSTIC_PERIOD
+            else:
+                self.next_drain_sample = now + _HISTORY_DIAGNOSTIC_PERIOD
+            snapshot = (self.items, self.wire_bytes, self.max_items, self.max_wire_bytes)
+        _write_history_diagnostic(
+            stage, queue_items=snapshot[0], queue_wire_bytes=snapshot[1],
+            max_queue_items=snapshot[2], max_queue_wire_bytes=snapshot[3], **metrics,
+        )
+
+
+_NotificationQueue: TypeAlias = queue.Queue[_NotificationItem] | _MeasuredNotificationQueue
+
+
+def _enqueue_notification(
+    inbox: _NotificationQueue, notification: Notification, wire_bytes: int,
+) -> None:
+    if isinstance(inbox, _MeasuredNotificationQueue):
+        inbox.put(_NotificationFrame(notification, wire_bytes))
+        inbox.sample("notification_enqueue")
+    else:
+        inbox.put(notification)
 
 
 @dataclass(slots=True)
@@ -68,10 +150,10 @@ class HarnessClient:
         # launch a process; see start().
         self._launch_lock = threading.Lock()
         self._responses: dict[str, queue.Queue[JsonValue | BaseException]] = {}
-        self._notifications: queue.Queue[Notification | BaseException] = queue.Queue()
+        self._history_diagnostics = os.environ.get("DSH_HISTORY_DIAGNOSTICS") == "1"
+        self._notifications = self._notification_queue()
         self._notification_subscribers: dict[
-            str,
-            tuple[queue.Queue[Notification | BaseException], NotificationFilter | None],
+            str, tuple[_NotificationQueue, NotificationFilter | None],
         ] = {}
         self._session_parents: dict[str, str] = {}
         # Prompt calls in progress per session, guarded by ``_lock``. A
@@ -86,6 +168,9 @@ class HarnessClient:
         self._stderr_thread: threading.Thread | None = None
         # Capability tokens the runtime advertised during ``initialize``.
         self._capabilities: list[str] = []
+
+    def _notification_queue(self) -> _NotificationQueue:
+        return _MeasuredNotificationQueue() if self._history_diagnostics else queue.Queue()
 
     @property
     def capabilities(self) -> list[str]:
@@ -133,7 +218,7 @@ class HarnessClient:
             self._transport_failure = None
             self._stderr_lines.clear()
             self._capabilities.clear()
-            self._notifications = queue.Queue()
+            self._notifications = self._notification_queue()
             self._requests = queue.Queue()
             with self._lock:
                 self._session_parents.clear()
@@ -519,7 +604,7 @@ class HarnessClient:
         notification_filter: NotificationFilter | None = None,
     ) -> "NotificationSubscription":
         subscription_id = str(uuid.uuid4())
-        notifications: queue.Queue[Notification | BaseException] = queue.Queue()
+        notifications = self._notification_queue()
         with self._lock:
             self._notification_subscribers[subscription_id] = (
                 notifications,
@@ -676,7 +761,9 @@ class HarnessClient:
                     message = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                self._handle_message(message)
+                self._handle_message(
+                    message, len(line.encode("utf-8")) if self._history_diagnostics else 0,
+                )
         except BaseException as exc:
             self._fail_waiters(exc)
         finally:
@@ -692,9 +779,45 @@ class HarnessClient:
         if proc is None or proc.stderr is None:
             return
         for line in proc.stderr:
-            self._stderr_lines.append(line.rstrip())
+            stripped = line.rstrip()
+            self._stderr_lines.append(stripped)
+            if not self._history_diagnostics or len(stripped) > 1024:
+                continue
+            prefix, _, body = stripped.partition(" ")
+            if prefix not in {"DSH_HISTORY_DIAG_NODE", "DSH_HISTORY_DIAG_WIRE", "DSH_HISTORY_DIAG_ADMISSION"}:
+                continue
+            try:
+                record = json.loads(body)
+            except json.JSONDecodeError:
+                continue
+            phase = record.get("phase") if isinstance(record, dict) else None
+            if not isinstance(record, dict) or (phase is not None and (not isinstance(phase, str) or phase not in {
+                "seed_start", "seed_end", "agent_create_end", "publish_progress", "publish_end",
+                "admission_start", "admission_end", "replay_failed", "user_messages_start",
+                "user_messages_progress", "user_messages_end", "execution_scan_start",
+                "execution_scan_progress", "execution_scan_end", "execution_candidates_start",
+                "execution_candidates_progress", "execution_candidates_end", "execution_judges_start",
+                "execution_judges_progress", "execution_judges_end", "execution_commit_start",
+                "execution_commit_progress", "execution_commit_end",
+            })):
+                continue
+            fields = {
+                key: record[key] for key in (
+                    "elapsedMs", "heapUsed", "heapTotal", "external", "rss", "historyMessages",
+                    "seedEvents", "publishedEvents", "frames", "frameBytes", "bufferedBytes",
+                    "bufferedBytesPeak", "writesRequiringDrain", "processed", "total",
+                ) if type(record.get(key)) is int
+            }
+            if fields:
+                if phase is not None:
+                    fields = {"phase": phase, **fields}
+                try:
+                    print(f"{prefix} {json.dumps(fields)}", file=sys.stderr, flush=True)
+                except OSError:
+                    # Diagnostics must not stop draining the child process's stderr.
+                    continue
 
-    def _handle_message(self, message: object) -> None:
+    def _handle_message(self, message: object, wire_bytes: int = 0) -> None:
         if not isinstance(message, dict):
             return
         msg_id = message.get("id")
@@ -746,10 +869,10 @@ class HarnessClient:
                     subscriber.put(exc)
                     continue
                 if matches:
-                    subscriber.put(notification)
+                    _enqueue_notification(subscriber, notification, wire_bytes)
                     delivered = True
             if not delivered:
-                self._notifications.put(notification)
+                _enqueue_notification(self._notifications, notification, wire_bytes)
 
     def _fail_waiters(self, exc: BaseException) -> None:
         with self._lock:
@@ -877,7 +1000,7 @@ class NotificationSubscription:
         self,
         client: HarnessClient,
         subscription_id: str,
-        notifications: queue.Queue[Notification | BaseException],
+        notifications: _NotificationQueue,
     ) -> None:
         self._client = client
         self._subscription_id = subscription_id
@@ -903,14 +1026,41 @@ class NotificationSubscription:
         return item
 
     def drain(self, on_notification: Callable[[Notification], None]) -> None:
-        while True:
-            try:
-                item = self._notifications.get_nowait()
-            except queue.Empty:
-                return
-            if isinstance(item, BaseException):
-                raise item
-            on_notification(item)
+        inbox = self._notifications
+        diagnostic = inbox if isinstance(inbox, _MeasuredNotificationQueue) else None
+        started = time.monotonic() if diagnostic is not None else 0.0
+        drained = 0
+        callback_elapsed = 0.0
+
+        def sample() -> None:
+            if diagnostic is not None and drained:
+                diagnostic.sample(
+                    "notification_drain", drained_items=drained,
+                    drain_elapsed_ms=(time.monotonic() - started) * 1000,
+                    callback_elapsed_ms=callback_elapsed * 1000,
+                )
+
+        try:
+            while True:
+                try:
+                    item = inbox.get_nowait()
+                except queue.Empty:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                if diagnostic is None:
+                    on_notification(item)
+                else:
+                    callback_started = time.monotonic()
+                    try:
+                        on_notification(item)
+                    finally:
+                        drained += 1
+                        callback_elapsed += time.monotonic() - callback_started
+                    if time.monotonic() - started >= _HISTORY_DIAGNOSTIC_PERIOD:
+                        sample()
+        finally:
+            sample()
 
 
 class _SessionPromptResponse(BaseModel):

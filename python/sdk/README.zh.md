@@ -77,6 +77,8 @@ with DeepSeekHarness(
 
 对于 APUS Continuum 回放，可调用 `latest_continuum_memory_decision(result.events)` 读取最新的 `continuum/memory-decision` 回执。该投影只在本地回放，不会调用 Jev 或重新检索；日志没有决策时返回 `None`。
 
+`POST /v1/runs` 接收单个带 `Content-Length` 的 JSON 请求体。`DSH_MAX_RUN_REQUEST_BYTES` 默认 4 MiB，最大可配置为 64 MiB；鉴权后的 `GET /v1/capabilities` 通过 `limits.max_run_request_bytes` 返回实际值。`DSH_MAX_READING_RUN_BYTES` 限制正在读取或检查受理条件的请求字节之和，默认 16 MiB，至少等于单请求上限。`DSH_MAX_PENDING_RUN_BYTES` 按原始请求字节计入已受理的 HTTP run，直到工作线程退出，默认 128 MiB。两项总预算均不得超过 1 GiB，也不得低于单请求上限。这些数值不是实际内存或待发事件占用。单请求超限返回 413；暂时缺少输入容量或 Session 名额时返回 429 和 `accepted: false`，调用方可在自身预算内用原 `request_id` 重试。
+
 HTTP 服务使用 `DSH_REQUEST_TIMEOUT_SECONDS`（默认 30，必须为有限正数）限制控制请求和取消确认。携带非空历史的 `session/prompt` 使用独立的 `DSH_HISTORY_IMPORT_TIMEOUT_SECONDS`（默认 300，必须为有限正数）；普通提示仍使用控制请求预算。此上限不限制模型输出 token 数或整题运行时长；已完成 run 的取消请求仍返回其原完成状态。`DSH_MAX_OUTBOX_BYTES` 限制整个服务排队待发的源事件报告字节数（默认 268435456）。队列满时，事件生产者等待已投递批次释放容量；run 状态通过 `delivery_state.backpressure` 以及排队事件数和字节数报告这一等待。单个 runtime 的默认活动 Session 上限为 `DSH_MAX_OUTBOX_BYTES / DSH_SESSION_OUTBOX_RESERVE_BYTES`（后者默认 8388608，上限至少为 1）；`DSH_MAX_SESSIONS_PER_RUNTIME` 可显式覆盖这个推导值。新 Session 达到上限后等待容量，已经活动 Session 的后续 run 仍可受理。
 
 另见 [Python 教程](../../docs/user/guide/python-sdk.zh.md)、[可运行示例](examples/README.zh.md) 和 [运行时 wheel 包参考](../sdk-runtime/README.zh.md)。

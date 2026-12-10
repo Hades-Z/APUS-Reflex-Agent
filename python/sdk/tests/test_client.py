@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import io
 import json
 import inspect
 import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,6 +20,39 @@ from deepseek_harness import (
     SdkProtocolError,
 )
 from deepseek_harness.errors import JsonRpcError, TransportClosedError
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_history_diagnostics_count_queued_frames_without_logging_payloads(
+    monkeypatch, capsys, enabled: bool
+) -> None:
+    monkeypatch.setenv("DSH_HISTORY_DIAGNOSTICS", "1" if enabled else "0")
+    client = HarnessClient()
+    raw = '{"method":"session.event","params":{"text":"私有正文"}}\n'
+    wire_bytes = len(raw.encode("utf-8"))
+    received: list[Notification] = []
+    monkeypatch.setattr(client, "_proc", SimpleNamespace(stdout=io.StringIO(raw * 2), poll=lambda: 0))
+    with client.subscribe_notifications() as subscription:
+        client._reader_loop()
+        with pytest.raises(TransportClosedError):
+            subscription.drain(received.append)
+    assert [notification.payload for notification in received] == [
+        {"text": "私有正文"}, {"text": "私有正文"},
+    ]
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "私有正文" not in captured.err
+    samples = [json.loads(line.split(" ", 1)[1]) for line in captured.err.splitlines()
+               if line.startswith("DSH_HISTORY_DIAG_PY ")]
+    if not enabled:
+        assert samples == []
+        return
+    drained = next(sample for sample in samples if sample["stage"] == "notification_drain")
+    assert drained["max_queue_items"] == 2
+    assert drained["max_queue_wire_bytes"] == 2 * wire_bytes
+    assert drained["queue_items"] == drained["queue_wire_bytes"] == 0
+    assert drained["drained_items"] == 2
+    assert drained["drain_elapsed_ms"] >= drained["callback_elapsed_ms"] >= 0
 
 
 def test_high_level_sdk_runs_turn_and_preserves_auto_review_errors(
