@@ -1008,6 +1008,7 @@ def test_pending_legacy_result_is_compacted_on_recovery_without_rerunning(
     recovered = HarnessService(
         config, harness_factory=refuse_execution, result_callback=_Sink()
     )
+    recovered._await_recovery(timeout=30.0)
     try:
         _wait_for(lambda: delivered, "recovered result")
         result = delivered[0]["result"]
@@ -1520,6 +1521,7 @@ def test_outbox_survives_service_restart_without_rerunning_the_task(
     recovered = HarnessService(
         config, harness_factory=refuse_execution, event_callback=_Events()
     )
+    recovered._await_recovery(timeout=30.0)
     try:
         _wait_for(
             lambda: any(p["final"] for p in delivered), "recovered final delivery"
@@ -2190,6 +2192,7 @@ def test_a_recovered_report_repeats_the_view_it_was_queued_with(
     recovered = HarnessService(
         config, harness_factory=refuse_execution, event_callback=_Events()
     )
+    recovered._await_recovery(timeout=30.0)
     try:
         _wait_for(
             lambda: any(e["event"]["type"] == "llm/dispatch" for e in delivered),
@@ -2271,6 +2274,7 @@ def test_a_none_view_decision_survives_restart_and_is_not_refetched(
     recovered = HarnessService(
         config, harness_factory=refuse_execution, event_callback=_Events()
     )
+    recovered._await_recovery(timeout=30.0)
     try:
         run = recovered._runs[run_id]
         assert run.request_views == {("root-native", 9): None}
@@ -2524,6 +2528,7 @@ def test_a_legacy_succeeded_state_with_an_error_finish_is_corrected_on_recovery(
         event_callback=_Sink(),
         result_callback=_Sink(),
     )
+    recovered._await_recovery(timeout=30.0)
     try:
         state = recovered.run_state("legacy-error-run", include_events=True)
         assert state["status"] == "failed"
@@ -2632,6 +2637,7 @@ def test_a_pending_legacy_result_report_is_corrected_with_the_recovered_status(
         event_callback=_Sink(),
         result_callback=_Sink(),
     )
+    recovered._await_recovery(timeout=30.0)
     try:
         assert recovered.run_state("legacy-pending-result")["status"] == "failed"
         _wait_for(lambda: bool(delivered), "the queued result report")
@@ -2786,6 +2792,7 @@ def test_a_pending_legacy_final_event_is_corrected_with_the_recovered_status(
         harness_factory=refuse_execution,
         event_callback=_Sink(),
     )
+    recovered._await_recovery(timeout=30.0)
     try:
         _wait_for(lambda: len(delivered) >= 2, "both queued events")
         # Only the terminal record carries an outcome; a source event keeps
@@ -2894,6 +2901,7 @@ def test_a_delivered_legacy_result_report_is_never_rewritten(tmp_path) -> None:
         harness_factory=refuse_execution,
         result_callback=_Sink(),
     )
+    recovered._await_recovery(timeout=30.0)
     try:
         state = recovered.run_state("legacy-delivered-result")
         assert state["status"] == "failed"
@@ -3128,6 +3136,7 @@ def test_a_state_already_corrected_to_failed_still_fixes_its_queued_drafts(
         event_callback=_Sink(),
         result_callback=_Sink(),
     )
+    recovered._await_recovery(timeout=30.0)
     try:
         _wait_for(lambda: len(delivered) >= 2, "both queued drafts")
         outcome = next(p for p in delivered if "status" in p)
@@ -3197,6 +3206,7 @@ def test_a_recovered_cancelled_run_is_not_rewritten_as_failed(tmp_path) -> None:
         DeepSeekHarnessConfig(dsh_home=str(home)),
         harness_factory=refuse_execution,
     )
+    recovered._await_recovery(timeout=30.0)
     try:
         assert recovered.run_state("legacy-cancelled")["status"] == "cancelled"
         record = json.loads((directory / "state.json").read_text())
@@ -3269,6 +3279,7 @@ def test_a_recovered_in_flight_cancellation_is_not_turned_into_a_turn_failure(
         DeepSeekHarnessConfig(dsh_home=str(home)),
         harness_factory=refuse_execution,
     )
+    recovered._await_recovery(timeout=30.0)
     try:
         assert recovered.run_state("stuck-cancelling")["status"] == "cancelling"
         record = json.loads((directory / "state.json").read_text())
@@ -4510,3 +4521,169 @@ def test_start_run_rejects_legacy_fields_beside_the_two_phase_input(legacy_field
         assert harness.prompts == []
     finally:
         service.close()
+
+
+def test_a_fully_delivered_run_is_not_rebuilt_on_startup(tmp_path) -> None:
+    """Rewriting hundreds of MB of settled history kept the service from listening."""
+    import json
+    import os
+
+    home = tmp_path / "home"
+    directory = home / "evaluation-runs" / "settled-run"
+    directory.mkdir(parents=True)
+    record = {
+        "protocol_version": "2.0",
+        "run_id": "settled-run",
+        "task_id": "case",
+        "session_id": "settled-session",
+        "instruction": "old task",
+        "callback_url": "http://b.invalid/jobs/one/backend-result",
+        "event_url": "http://a.invalid/v1/events",
+        "request_id": "",
+        "request_digest": "",
+        "evaluation_id": "eval",
+        "case_id": "case",
+        "run_user": "",
+        "cwd": "",
+        "agent_preset": "",
+        "model": "m",
+        "benchmark": "b",
+        "question_type": "unknown",
+        "dataset_version": "",
+        "dataset_sha256": "",
+        "reported": 2,
+        "undelivered": [],
+        "reports_closed": True,
+        "event_delivery": "delivered",
+        "result_delivery": "delivered",
+        "result_report": {"protocol_version": "2.0", "run_id": "settled-run"},
+        "result": {"final_response": "done", "finish_reason": "completed", "session_id": "settled-session"},
+        "error": None,
+        "release_state": "released",
+        "cancel_state": "none",
+        "terminal_status": "succeeded",
+        "done": True,
+    }
+    (directory / "state.json").write_text(json.dumps(record))
+
+    def refuse_execution(_):
+        raise AssertionError("a settled run must not start a harness")
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(home)),
+        harness_factory=refuse_execution,
+    )
+    try:
+        # Not registered means it was never rebuilt into memory.
+        assert "settled-run" not in service._runs
+        assert service._is_settled(record) is True
+    finally:
+        service.close()
+
+
+def test_a_run_whose_outcome_disagrees_with_its_turn_is_still_recovered(tmp_path) -> None:
+    """The settled shortcut must not skip the status correction."""
+    from deepseek_harness.service import HarnessService
+
+    record = {
+        "done": True,
+        "terminal_status": "succeeded",
+        "event_delivery": "delivered",
+        "result_delivery": "delivered",
+        "reports_closed": True,
+        "undelivered": [],
+        "release_state": "released",
+        "cancel_state": "none",
+        "result_report": None,
+        "result": {
+            "finish_reason": "error",
+            "events": [
+                {
+                    "type": "turn/end", "seq": 3, "time": 3,
+                    "data": {"turn": 1, "reason": {"kind": "error", "error": {"code": "AUTH", "status": 401}}},
+                }
+            ],
+        },
+    }
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path / "home")),
+        harness_factory=lambda _: None,
+    )
+    try:
+        assert service._is_settled(record) is False
+    finally:
+        service.close()
+
+
+def test_startup_recovery_does_not_block_listening(tmp_path) -> None:
+    """A large settled-or-pending history must not keep the service from serving.
+
+    The recovery pass reads every persisted run, so running it inline delays the
+    listening socket by however long that takes. It belongs on a worker thread:
+    runs that still need delivery are resumed, but only after the service can
+    answer.
+    """
+    import json
+    import threading
+    import time
+
+    home = tmp_path / "home"
+    directory = home / "evaluation-runs" / "pending-run"
+    directory.mkdir(parents=True)
+    (directory / "state.json").write_text(json.dumps({
+        "protocol_version": "2.0",
+        "run_id": "pending-run",
+        "task_id": "case",
+        "session_id": "pending-session",
+        "instruction": "old task",
+        "callback_url": "http://b.invalid/jobs/one/backend-result",
+        "event_url": "http://a.invalid/v1/events",
+        "request_id": "",
+        "request_digest": "",
+        "evaluation_id": "eval",
+        "case_id": "case",
+        "run_user": "",
+        "cwd": "",
+        "agent_preset": "",
+        "model": "m",
+        "benchmark": "b",
+        "question_type": "unknown",
+        "dataset_version": "",
+        "dataset_sha256": "",
+        "reported": 1,
+        "undelivered": [],
+        "reports_closed": False,
+        "event_delivery": "pending",
+        "result_delivery": "idle",
+        "result_report": None,
+        "result": {"final_response": "", "finish_reason": "completed", "session_id": "pending-session"},
+        "error": None,
+        "release_state": "not_required",
+        "cancel_state": "none",
+        "terminal_status": "succeeded",
+        "done": True,
+    }))
+
+    gate = threading.Event()
+    real_recover = HarnessService._recover_reports
+
+    def slow_recover(self):
+        gate.wait(5)
+        return real_recover(self)
+
+    HarnessService._recover_reports = slow_recover
+    try:
+        started = time.monotonic()
+        service = HarnessService(
+            DeepSeekHarnessConfig(dsh_home=str(home)),
+            harness_factory=lambda _: None,
+        )
+        elapsed = time.monotonic() - started
+        try:
+            assert elapsed < 2.0, f"construction waited for recovery ({elapsed:.1f}s)"
+            assert service._recovery_thread is not None
+        finally:
+            gate.set()
+            service.close()
+    finally:
+        HarnessService._recover_reports = real_recover

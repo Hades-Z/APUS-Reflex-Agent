@@ -579,9 +579,33 @@ class HarnessService:
         )
         home = config.dsh_home or os.environ.get("DSH_HOME", "").strip()
         self._run_store = Path(home) / "evaluation-runs" if home else None
+        # Recovery reads every persisted run; bound at runtime, not at startup.
+        self._recovery_thread: threading.Thread | None = None
         if self._run_store is not None:
             self._run_store.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self._recover_reports()
+            self._start_background_recovery()
+
+    def _start_background_recovery(self) -> None:
+        """Resume persisted runs without delaying the listening socket.
+
+        A deployment that has run for a while keeps hundreds of run records,
+        some with hundreds of megabytes of event history. Reading them inline
+        kept the service from answering for minutes, which from the caller's
+        side is indistinguishable from a hung Harness. The runs still resume —
+        just after the service can already accept work.
+        """
+        self._recovery_thread = threading.Thread(
+            target=self._recover_reports,
+            name="dsh-run-recovery",
+            daemon=True,
+        )
+        self._recovery_thread.start()
+
+    def _await_recovery(self, timeout: float) -> None:
+        """Wait for the startup pass; callers that need its result use this."""
+        thread = self._recovery_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout)
 
     def _persist_run(self, run: _Run) -> None:
         if self._run_store is None:
@@ -653,11 +677,54 @@ class HarnessService:
             finally:
                 pending.unlink(missing_ok=True)
 
+    def _is_settled(self, data: dict[str, Any]) -> bool:
+        """Whether a persisted run has no outstanding work on restart.
+
+        Conservative on purpose: every condition must be positively satisfied
+        from the stored state, so an unfamiliar or partially written record
+        still takes the full recovery path.
+
+        A run whose recorded outcome disagrees with the reason its own turn
+        ended is *not* settled: recovery rewrites it, and that correction must
+        not be skipped just because the deliveries already went out.
+        """
+        if not (
+            data.get("done") is True
+            and data.get("terminal_status") is not None
+            and data.get("event_delivery") == "delivered"
+            and data.get("result_delivery") == "delivered"
+            and data.get("reports_closed") is True
+            and not data.get("undelivered")
+            and data.get("release_state") in ("released", "not_required")
+            and data.get("cancel_state") in ("none", None)
+        ):
+            return False
+        result = data.get("result")
+        if not isinstance(result, dict):
+            return False
+        finish_reason = result.get("finish_reason")
+        if finish_reason is None:
+            return True
+        # Only skip when recovery would not change the recorded outcome. Any
+        # disagreement — including a reason recovery would fail outright — means
+        # this run still needs the full path.
+        settled, _error = _status_for_finish(
+            finish_reason, result.get("events"), self._max_tokens_as_success,
+        )
+        return settled == data.get("terminal_status")
+
     def _recover_reports(self) -> None:
         assert self._run_store is not None
         for path in self._run_store.glob("*/state.json"):
             data = json.loads(path.read_text(encoding="utf-8"))
             if data.get("protocol_version") != "2.0":
+                continue
+            # A run that finished, delivered both channels and released its
+            # Session has nothing left to recover. Rebuilding it here would read
+            # and rewrite its whole state — hundreds of megabytes each once the
+            # event history is in it — for no behavioural gain, and a few hundred
+            # such runs keep the service from ever listening.
+            if self._is_settled(data):
                 continue
             run = _Run(
                 run_id=path.parent.name,
@@ -947,6 +1014,9 @@ class HarnessService:
         with self._session_activity:
             self._accepting_runs = False
             self._session_activity.notify_all()
+        # Let the recovery pass finish before shutdown: it writes run state, and
+        # a half-written record would be recovered as damaged on the next start.
+        self._await_recovery(timeout=30.0)
         with self._start_lock:
             usages, self._harnesses = list(self._harnesses.values()), {}
         for usage in usages:
