@@ -27,7 +27,7 @@ import {
 import { assertNever, deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type { Scope } from '@deepseek-ai/dsh-scope'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import type { EpochHeader, RequestContextEventData, Session, SessionEventMap, SessionId, SessionSeq, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
+import type { EpochHeader, RequestContextEventData, RequestHistory, Session, SessionEventMap, SessionId, SessionSeq, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
 import { SessionSeq as toSessionSeq, canonicalHeader, headerEquals } from '@deepseek-ai/dsh-session'
 import { joinContextSections, joinPromptSections, renderContextSections, renderPromptSections } from '@deepseek-ai/dsh-system-prompt'
 import type { AssembledSection, PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
@@ -836,7 +836,11 @@ export class ReactLoopAgent implements Agent {
 
     // canonicalHeader is shallow; append logs a detached snapshot, not these local values.
     deepFreeze(header)
-    const boundaryMessages = session.deriveMessages()
+    const derivedMessages = session.deriveMessages()
+    const history = this.loopCtx.get('requestHistory') as RequestHistory | undefined
+    const boundaryMessages = history === undefined
+      ? derivedMessages
+      : history.project(session, derivedMessages, position)
     for (const message of boundaryMessages) {
       if (this.frozenMessages.has(message)) continue
       deepFreeze(message)
@@ -851,6 +855,7 @@ export class ReactLoopAgent implements Agent {
       sessionId: this.session.id,
       signal,
     }))
+    history?.assertRequestFits(request, contextWindow)
     return request
   }
 }

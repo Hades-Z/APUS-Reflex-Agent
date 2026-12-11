@@ -51,6 +51,8 @@ session.deriveMessages()         // the derived model history
 
 `turn/pre-step` 记录每个拟进入步骤的处置——`entered`、`rejected` 或 `cancelled`——以及为其领取的收件箱消息和获准入或被跳过的消息标识。与循环默认批次（已领取消息加投影后的运行时上下文）不同的已进入批次还会携带新增与移除的标识，以及前后摘要。`turn/end` 在拒绝监听器提供原因时原样重复其 `blockedReason`。`tool/result` 可携带产出工具定义声明的 `pluginOwner` 与 `executionBackend`；两者均为仅日志字段，定义未声明时缺失，分派前被跳过的调用也不携带。
 
+`RequestHistory` 是可选的请求历史视图服务。`NativeRequestHistory.project(session, messages)` 原样返回已经派生的消息，不追加或修改 Session。实现可以追加仅日志的投影证据，但不得修改既有事件或消息对象。`allowsSummaryCompaction(session)` 告知自动压力／溢出恢复是否可用摘要替换历史；原生提供方返回 true。`assertRequestFits(request, contextWindow)` 在完整请求组装后、流启动前执行；原生提供方保持提供方负责的溢出处理不变。AgentLoop 在未挂载该服务时直接使用 `deriveMessages()`。
+
 `developer/message` 存储工具添加名称，以及指向更早 `request/header` 的 `headerSeq` 引用。仅在存在添加块时必须携带该引用，每个名称必须在所引用的请求头中恰好对应一个完整模式。移除块仅记录工具名称，不携带请求头引用。重启、fork 和 surface 替换保留历史请求头；较早添加的定义不由当前注册表或最新请求头决定。`sourceEventSeqs` 继续描述派生来源及被替换节点。
 
 插件用 `@messageProjection` 声明修改内容的事件，并通过 `ctx.sessions.registerMessageProjection()` 注册纯处理器。Session 在接受事件前调用处理器，并缓存其不可变消息更新。缺少处理器时拒绝追加和恢复，卸载已经使用的处理器后也会拒绝读取缓存。独立构造函数和 `foldSurface(events, projections)` 必须显式接收处理器。重建函数将折叠结果的 `projectedMessages` 传给 `deriveEventMessage()`，实时实例方法自动应用相同的投影。[插件拥有消息投影](../../../.agents/notes/implemented/architecture/2026-09-11-plugin-owned-message-projections.zh.md)说明职责划分和离线装配。
