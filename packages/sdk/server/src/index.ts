@@ -32,6 +32,14 @@ export interface JsonRpcConfig {
    * runtimes unchanged until a deployment opts in.
    */
   recordLlmDispatch?: boolean
+  /** Enable the creation-only debug history replay method. Defaults to false. */
+  debugHistoryReplay?: boolean
+  /** Maximum replay messages per request; default 100000. */
+  debugHistoryMaxMessages?: number
+  /** Maximum UTF-8 bytes of the complete replay params; default 64 MiB. */
+  debugHistoryMaxBytes?: number
+  /** Maximum concurrent replays; additional callers wait. Default 4. */
+  debugHistoryMaxConcurrent?: number
   /** Transport input override; production uses `process.stdin`. */
   input?: Readable
   /** Transport output override; production uses `process.stdout`. */
@@ -43,6 +51,10 @@ export interface JsonRpcConfig {
 export const Config: Schema<JsonRpcConfig> = Schema.object({
   maxTokensAsSuccess: Schema.boolean().default(false),
   recordLlmDispatch: Schema.boolean().default(false),
+  debugHistoryReplay: Schema.boolean().default(false),
+  debugHistoryMaxMessages: Schema.number().step(1).min(1).default(100000),
+  debugHistoryMaxBytes: Schema.number().step(1).min(1).default(64 * 1024 * 1024),
+  debugHistoryMaxConcurrent: Schema.number().step(1).min(1).default(4),
 })
 
 /**
@@ -53,7 +65,14 @@ export const Config: Schema<JsonRpcConfig> = Schema.object({
  */
 export function apply(ctx: Context, config: JsonRpcConfig): void {
   // Cordis applies the schema default before invoking the plugin.
-  const resolvedConfig = config as JsonRpcConfig & { maxTokensAsSuccess: boolean; recordLlmDispatch: boolean }
+  const resolvedConfig = config as JsonRpcConfig & {
+    maxTokensAsSuccess: boolean
+    recordLlmDispatch: boolean
+    debugHistoryReplay: boolean
+    debugHistoryMaxMessages: number
+    debugHistoryMaxBytes: number
+    debugHistoryMaxConcurrent: number
+  }
   // Protocol shutdown owns the complete runtime process, so it must await the
   // root lifecycle (including persistence) before exiting.
   const rootFiber = ctx.root.fiber
@@ -68,6 +87,10 @@ export function apply(ctx: Context, config: JsonRpcConfig): void {
   const server = new HarnessSdkJsonRpcServer(ctx, transport, {
     maxTokensAsSuccess: resolvedConfig.maxTokensAsSuccess,
     recordLlmDispatch: resolvedConfig.recordLlmDispatch,
+    debugHistoryReplay: resolvedConfig.debugHistoryReplay,
+    debugHistoryMaxMessages: resolvedConfig.debugHistoryMaxMessages,
+    debugHistoryMaxBytes: resolvedConfig.debugHistoryMaxBytes,
+    debugHistoryMaxConcurrent: resolvedConfig.debugHistoryMaxConcurrent,
   })
 
   // Share one exit task so racing shutdown requests cannot dispose the root or

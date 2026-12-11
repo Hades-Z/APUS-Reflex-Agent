@@ -31,6 +31,7 @@
   config:
     maxTokensAsSuccess: !!js 'process.env.DSH_MAX_TOKENS_AS_SUCCESS === undefined ? true : JSON.parse(process.env.DSH_MAX_TOKENS_AS_SUCCESS)'
     recordLlmDispatch: true
+    debugHistoryReplay: true
 
 - insert:
     - id: agent-preset-registry

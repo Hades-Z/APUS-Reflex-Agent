@@ -74,6 +74,25 @@ describe('DeepSeekHarness', () => {
     expect(params).toMatchObject({ sessionId: 'task', cwd: '/app/task', agentPreset: 'benchmark-task' })
   })
 
+  it('forwards a debug history replay and returns its runtime receipt', async () => {
+    const directory = await tempDir('sdk-debug-replay-')
+    const recording = join(directory, 'replay.jsonl')
+    const harness = harnessWith({ FAKE_RECORD_REPLAY: recording })
+    const receipt = await harness.replayHistory({
+      replayId: 'request-1', sessionId: 'task',
+      historyMessages: [{ role: 'user', content: 'My brother is 28.' }],
+    })
+
+    expect(receipt).toMatchObject({
+      replayId: 'request-1', sessionId: 'task', replayedMessages: 1, canPrompt: true,
+    })
+    const params = JSON.parse((await readFile(recording, 'utf8')).trim()) as Record<string, unknown>
+    expect(params).toEqual({
+      replayId: 'request-1', sessionId: 'task',
+      historyMessages: [{ role: 'user', content: 'My brother is 28.' }],
+    })
+  })
+
   it('replays a Continuum memory decision receipt through the TypeScript SDK wire', async () => {
     const harness = harnessWith({ FAKE_CONTINUUM_RECEIPT: '1' })
     const result = await new HarnessSession(harness, 'owned').run('replay memory')

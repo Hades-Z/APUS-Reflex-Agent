@@ -26,7 +26,7 @@ class _VerboseHarness:
 
     def run(self, instruction: str, *, session_id=None, before_deliver=None,
             on_notification=None, cwd=None, agent_preset=None, exec_endpoint=None,
-            history_messages=None):
+            history_messages=None, replay_id=None):
         if before_deliver is not None:
             before_deliver()
         self.prompts.append((instruction, session_id or ""))

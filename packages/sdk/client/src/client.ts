@@ -16,6 +16,9 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import {
   JsonRpcLineTransport,
   JsonRpcResponseError,
+  parseDebugHistoryReplayResult,
+  type DebugHistoryReplayParams,
+  type DebugHistoryReplayResult,
   type InitializeParams,
   type InitializeResult,
   type SessionCancelParams,
@@ -358,6 +361,16 @@ export class HarnessClient {
     // tools, and tool history are the runtime's reconstruction, transported
     // verbatim.
     return result as SessionRequestViewResult
+  }
+
+  /**
+   * Replay recorded history through the explicitly enabled debug runtime method.
+   * @param params - replay identity, target Session, and ordered role/content messages.
+   * @returns the runtime's validated coverage and persistence receipt.
+   */
+  async replayHistory(params: DebugHistoryReplayParams): Promise<DebugHistoryReplayResult> {
+    const result = await this.request('debug/session/replay-history', { ...params })
+    return parseDebugHistoryReplayResult(result, params)
   }
 
   /**

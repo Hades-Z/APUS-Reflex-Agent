@@ -8,7 +8,7 @@
  * @module @deepseek-ai/dsh-sdk-protocol/types
  */
 
-import type { ContentBlock, ReasoningEffortId, RequestMessage, ToolHistory, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, FileBlock, ImageBlock, ReasoningEffortId, RequestMessage, TextBlock, ToolHistory, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { EpochHeader, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { SubagentStopReason } from '@deepseek-ai/dsh-subagent'
 
@@ -126,12 +126,96 @@ export interface SdkRequestViewRefusal {
   message: string
 }
 
+/** Existing durable text, image, or verbatim-file content accepted by controlled history replay. */
+export type SessionHistoryContentBlock = TextBlock | ImageBlock | FileBlock
+
 /** One standard role/content message used to seed a session before its current query. */
 export interface SessionHistoryMessage {
   /** Historical speaker role; current query is carried separately by contentBlocks. */
   role: 'user' | 'assistant'
-  /** Complete historical text, preserved in order. */
-  content: string
+  /** Complete historical text, or ordered text and durable attachment references, preserved verbatim. */
+  content: string | SessionHistoryContentBlock[]
+}
+
+/** Parameters for one explicitly enabled, creation-only debug history replay. */
+export interface DebugHistoryReplayParams {
+  /** Idempotency identity persisted with this replay and its receipt. */
+  replayId: string
+  /** Independent Session that receives the recorded history. */
+  sessionId: string
+  /** Ordered user/assistant source text; no model or tool call is replayed. */
+  historyMessages: SessionHistoryMessage[]
+  /** Session working directory, fixed when the Session is created. */
+  cwd?: string
+  /** Declared Agent composition to bind before publishing the Session. */
+  agentPreset?: string
+}
+
+/** Observed outcome of one debug history replay. */
+export interface DebugHistoryReplayResult {
+  replayId: string
+  sessionId: string
+  /** Number of source messages accepted into the native Session seed. */
+  replayedMessages: number
+  /** Number of closed historical turns reconstructed from those messages. */
+  replayedTurns: number
+  /** Candidate destinations observed in this replay's native memory-write results. */
+  admittedRecords: number
+  deduplicatedRecords: number
+  rejectedCandidates: number
+  failedCandidates: number
+  /** Distinct historical source events without user-message or execution examination evidence. */
+  uncoveredSources: number
+  /** Whether the native source events have a durable flush receipt. */
+  sourcePersistence: 'durable' | 'unverified'
+  /** Whether replay-produced lexical index updates are durable, pending, or not applicable. */
+  indexPersistence: 'durable' | 'pending' | 'unverified' | 'not-applicable'
+  /** Native-only or active Continuum admission applied to this replay. */
+  historyMode: 'native' | 'continuum-active'
+  /** True only when the receipt permits the separate current query to proceed. */
+  canPrompt: boolean
+}
+
+/** Parse and validate a replay receipt at a wire or durable-storage boundary. */
+export function parseDebugHistoryReplayResult(
+  value: unknown,
+  expected: { readonly replayId: string; readonly sessionId: string },
+): DebugHistoryReplayResult {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new TypeError('debug history replay receipt must be an object')
+  }
+  const record = value as Record<string, unknown>
+  const canPrompt = record.canPrompt
+  const sourcePersistence = record.sourcePersistence
+  const indexPersistence = record.indexPersistence
+  const historyMode = record.historyMode
+  const malformed = (): TypeError => new TypeError('debug history replay receipt is malformed or belongs to another replay')
+  const readCount = (key: string): number => {
+    const count = record[key]
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) throw malformed()
+    return count
+  }
+  if (record.replayId !== expected.replayId || record.sessionId !== expected.sessionId
+    || typeof canPrompt !== 'boolean'
+    || (sourcePersistence !== 'durable' && sourcePersistence !== 'unverified')
+    || (indexPersistence !== 'durable' && indexPersistence !== 'pending'
+      && indexPersistence !== 'unverified' && indexPersistence !== 'not-applicable')
+    || (historyMode !== 'native' && historyMode !== 'continuum-active')) throw malformed()
+  return {
+    replayId: expected.replayId,
+    sessionId: expected.sessionId,
+    replayedMessages: readCount('replayedMessages'),
+    replayedTurns: readCount('replayedTurns'),
+    admittedRecords: readCount('admittedRecords'),
+    deduplicatedRecords: readCount('deduplicatedRecords'),
+    rejectedCandidates: readCount('rejectedCandidates'),
+    failedCandidates: readCount('failedCandidates'),
+    uncoveredSources: readCount('uncoveredSources'),
+    sourcePersistence,
+    indexPersistence,
+    historyMode,
+    canPrompt,
+  }
 }
 
 /** One user turn on one SDK session. */
@@ -140,8 +224,6 @@ export interface SessionPromptParams {
   sessionId: string
   /** The prompt content blocks, sent verbatim as the user message. */
   contentBlocks: SdkPromptContentBlock[]
-  /** Optional ordered history admitted only when creating a new Session. */
-  historyMessages?: SessionHistoryMessage[]
   /** Session working directory; fixed on creation and independent of the runtime cwd. */
   cwd?: string
   /** Declared Agent composition to bind before publishing the session; fixed on creation. */
@@ -286,6 +368,8 @@ export interface HarnessSdkNotificationMap {
 export interface HarnessSdkRequestMap {
   'initialize': { params: InitializeParams; result: InitializeResult }
   'session/prompt': { params: SessionPromptParams; result: SessionPromptResult }
+  /** Replay recorded history only in an explicitly enabled debug runtime. */
+  'debug/session/replay-history': { params: DebugHistoryReplayParams; result: DebugHistoryReplayResult }
   'session/cancel': { params: SessionCancelParams; result: SessionCancelResult }
   /** Release a quiescent session after its complete event log is durable. */
   'session/release': { params: SessionReleaseParams; result: SessionReleaseResult }

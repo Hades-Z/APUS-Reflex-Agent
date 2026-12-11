@@ -7,6 +7,8 @@
 
 import type { ContentBlock, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {
+  DebugHistoryReplayParams,
+  DebugHistoryReplayResult,
   SdkDispatchRecord,
   SdkPromptContentBlock,
   SdkRequestView,
@@ -17,6 +19,8 @@ import type {
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 
 export type {
+  DebugHistoryReplayParams,
+  DebugHistoryReplayResult,
   SdkDispatchRecord,
   SdkRequestView,
   SdkRequestViewRefusal,

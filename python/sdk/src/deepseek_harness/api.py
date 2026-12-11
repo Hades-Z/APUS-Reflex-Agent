@@ -40,6 +40,9 @@ class DeepSeekHarnessConfig:
     base_url: str | None = None
     api_key: str | None = None
     history_import_timeout_seconds: float = 300.0
+    # Stable authenticated account id supplied by the host, when one exists.
+    # It is used only to group traces; it never enters the task prompt.
+    current_user_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -265,15 +268,19 @@ class DeepSeekHarness:
         before_deliver: Callable[[], None] | None = None,
         exec_endpoint: str | None = None,
         history_messages: list[JsonObject] | None = None,
+        replay_id: str | None = None,
     ) -> RunResult:
         """Run one current user turn, optionally seeding a new session from history.
 
         ``history_messages`` preserves the ordered user/assistant messages before
-        ``input``; ``input`` remains the separate current user turn.
+        ``input``; each content value is complete text or ordered durable blocks.
+        ``input`` remains the separate current user turn. ``replay_id``
+        supplies the runtime's durable idempotency identity; an omitted value
+        is generated for this call.
         """
         return self.start_session(session_id, cwd=cwd, agent_preset=agent_preset).run(
             input, on_notification=on_notification, before_deliver=before_deliver,
-            exec_endpoint=exec_endpoint, history_messages=history_messages,
+            exec_endpoint=exec_endpoint, history_messages=history_messages, replay_id=replay_id,
         )
 
 
@@ -312,11 +319,14 @@ class Session:
         before_deliver: Callable[[], None] | None = None,
         exec_endpoint: str | None = None,
         history_messages: list[JsonObject] | None = None,
+        replay_id: str | None = None,
     ) -> RunResult:
         """Run one current user turn, optionally seeding this session from history.
 
-        ``history_messages`` must contain the ordered turns before ``input``; it
-        cannot be added after this session already has history.
+        ``history_messages`` must contain the ordered turns before ``input``; each
+        content value is complete text or ordered durable blocks. History
+        cannot be added after this session already has history. The debug replay
+        receipt must explicitly permit the current query before it is sent.
         """
         content_blocks = normalize_input(input)
         notifications: list[Notification] = []
@@ -379,6 +389,20 @@ class Session:
         with self.harness.client.subscribe_session_notifications(
             self.id
         ) as subscription:
+            if history_messages:
+                replay = self.harness.client.debug_session_replay_history(
+                    self.id,
+                    history_messages,
+                    replay_id=replay_id or f"{self.id}:{uuid.uuid4()}",
+                    cwd=self.cwd,
+                    agent_preset=self.agent_preset,
+                    on_notification=collect,
+                )
+                if replay["canPrompt"] is not True:
+                    raise SdkProtocolError(
+                        f"debug history replay {replay['replayId']!r} returned canPrompt=false; "
+                        "the current query was not sent"
+                    )
             message_id = self.harness.client.session_prompt(
                 self.id,
                 content_blocks,
@@ -387,7 +411,6 @@ class Session:
                 notification_subscription=subscription,
                 before_deliver=before_deliver,
                 exec_endpoint=exec_endpoint,
-                history_messages=history_messages,
             )
 
             received = False

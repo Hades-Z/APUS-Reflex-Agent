@@ -656,36 +656,168 @@ for line in sys.stdin:
     assert notification.payload["sessionId"] == "main"
 
 
-def test_client_forwards_history_messages_separately_from_the_current_query(tmp_path):
-    script = tmp_path / "fake_history_bridge.py"
+def test_low_level_prompt_rejects_the_history_argument_without_starting() -> None:
+    client = HarnessClient()
+    with pytest.raises(TypeError, match="history_messages"):
+        client.session_prompt(
+            "main", [{"type": "text", "text": "current"}],
+            history_messages=[{"role": "user", "content": "historical"}],
+        )
+
+
+def test_session_run_replays_history_before_the_current_query(tmp_path: Path):
+    calls = tmp_path / "calls.jsonl"
+    script = tmp_path / "fake_two_phase_runtime.py"
     script.write_text(
         """
 import json
+import os
 import sys
 
-for line in sys.stdin:
-    msg = json.loads(line)
-    if msg.get("method") == "initialize":
-        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"serverInfo": {"name": "fake-dsh"}}}), flush=True)
-    elif msg.get("method") == "session/prompt":
-        params = msg.get("params") or {}
-        print(json.dumps({"jsonrpc": "2.0", "method": "history/observed", "params": {"historyMessages": params.get("historyMessages"), "contentBlocks": params["contentBlocks"]}}), flush=True)
-        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"messageId": "message-1"}}), flush=True)
-    elif msg.get("method") == "shutdown":
-        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
-        break
+with open(os.environ["CALLS"], "a") as stream:
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method = msg.get("method")
+        stream.write(json.dumps({"method": method, "params": msg.get("params")}) + "\\n")
+        stream.flush()
+        if method == "initialize":
+            result = {"serverInfo": {"name": "fake-dsh"}}
+        elif method == "debug/session/replay-history":
+            print(json.dumps({"jsonrpc": "2.0", "method": "session.event", "params": {
+                "sessionId": msg["params"]["sessionId"], "sourcePhase": "history_replay",
+                "event": {"type": "user/message", "seq": 0, "data": {"content": [{"type": "text", "text": "My brother is 28."}]}},
+            }}), flush=True)
+            result = {
+                "replayId": msg["params"]["replayId"], "sessionId": msg["params"]["sessionId"],
+                "replayedMessages": 1, "replayedTurns": 1, "admittedRecords": 1,
+                "deduplicatedRecords": 0, "rejectedCandidates": 0, "failedCandidates": 0,
+                "uncoveredSources": 0, "sourcePersistence": "durable", "indexPersistence": "durable",
+                "historyMode": "continuum-active", "canPrompt": True,
+            }
+        elif method == "session/prompt":
+            message_id = "message-current"
+            for event in [
+                {"type": "agent/inbox/spliced", "seq": 1, "data": {"inserted": [{"id": message_id}]}},
+                {"type": "assistant/message", "seq": 2, "data": {"message": {"content": [{"type": "text", "text": "current response"}]}}},
+                {"type": "turn/end", "seq": 3, "data": {"reason": {"kind": "completed"}}},
+            ]:
+                print(json.dumps({"jsonrpc": "2.0", "method": "session.event", "params": {
+                    "sessionId": msg["params"]["sessionId"], "event": event,
+                }}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "method": "session.status", "params": {
+                "sessionId": msg["params"]["sessionId"], "status": "idle",
+            }}), flush=True)
+            result = {"messageId": message_id}
+        elif method == "shutdown":
+            result = {}
+        else:
+            raise AssertionError(method)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+        if method == "shutdown":
+            break
 """.strip()
     )
-    history = [{"role": "user", "content": "My brother is 28."}]
-    with HarnessClient(_launch_args=(sys.executable, str(script))) as client:
-        client.initialize(provider="deepseek-official", cwd="/workspace", model="dsagent")
-        client.session_prompt(
-            "main", [{"type": "text", "text": "How old is my brother?"}],
-            history_messages=history,
+    history = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "My brother is 28. "},
+            {"type": "file", "attachment": {
+                "attachmentId": f"sha256:{'00' * 32}", "name": "fact.bin", "bytes": 4,
+            }},
+        ],
+    }]
+    with DeepSeekHarness(
+        _launch_args=(sys.executable, str(script)), env={"CALLS": str(calls)},
+    ) as harness:
+        result = harness.run(
+            "How old is my brother?", session_id="main",
+            history_messages=history, replay_id="request-1",
         )
-        notification = client.next_notification()
-    assert notification.payload["historyMessages"] == history
-    assert notification.payload["contentBlocks"] == [{"type": "text", "text": "How old is my brother?"}]
+
+    recorded = [json.loads(line) for line in calls.read_text().splitlines()]
+    assert [call["method"] for call in recorded] == [
+        "initialize", "debug/session/replay-history", "session/prompt", "shutdown",
+    ]
+    assert recorded[1]["params"]["historyMessages"] == history
+    assert recorded[1]["params"]["replayId"] == "request-1"
+    assert "historyMessages" not in recorded[2]["params"]
+    assert result.final_response == "current response"
+    assert [event["type"] for event in result.events] == [
+        "user/message", "agent/inbox/spliced", "assistant/message", "turn/end",
+    ]
+
+
+def test_session_run_refuses_current_query_when_replay_is_not_ready(tmp_path: Path):
+    calls = tmp_path / "calls.jsonl"
+    script = tmp_path / "fake_unready_replay.py"
+    script.write_text(
+        """
+import json
+import os
+import sys
+
+with open(os.environ["CALLS"], "a") as stream:
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method = msg.get("method")
+        stream.write(json.dumps({"method": method}) + "\\n")
+        stream.flush()
+        if method == "initialize":
+            result = {"serverInfo": {"name": "fake-dsh"}}
+        elif method == "debug/session/replay-history":
+            print(json.dumps({"jsonrpc": "2.0", "method": "session.event", "params": {
+                "sessionId": msg["params"]["sessionId"], "sourcePhase": "history_replay",
+                "event": {"type": "user/message", "seq": 0, "data": {"content": [{"type": "text", "text": "historical"}]}},
+            }}), flush=True)
+            result = {
+                "replayId": msg["params"]["replayId"], "sessionId": msg["params"]["sessionId"],
+                "replayedMessages": 1, "replayedTurns": 1, "admittedRecords": 1,
+                "deduplicatedRecords": 0, "rejectedCandidates": 0, "failedCandidates": 0,
+                "uncoveredSources": 0, "sourcePersistence": "durable", "indexPersistence": "unverified",
+                "historyMode": "continuum-active", "canPrompt": False,
+            }
+        elif method == "session/prompt":
+            message_id = "message-current"
+            for method_name, payload in [
+                ("session.event", {"sessionId": msg["params"]["sessionId"], "event": {
+                    "type": "agent/inbox/spliced", "seq": 1, "data": {"inserted": [{"id": message_id}]},
+                }}),
+                ("session.event", {"sessionId": msg["params"]["sessionId"], "event": {
+                    "type": "turn/end", "seq": 2, "data": {"reason": {"kind": "completed"}},
+                }}),
+                ("session.status", {"sessionId": msg["params"]["sessionId"], "status": "idle"}),
+            ]:
+                print(json.dumps({"jsonrpc": "2.0", "method": method_name, "params": payload}), flush=True)
+            result = {"messageId": message_id}
+        elif method == "shutdown":
+            result = {}
+        else:
+            raise AssertionError(method)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+        if method == "shutdown":
+            break
+""".strip()
+    )
+    observed = []
+    with (
+        DeepSeekHarness(
+            _launch_args=(sys.executable, str(script)), env={"CALLS": str(calls)},
+        ) as harness,
+        pytest.raises(SdkProtocolError, match="canPrompt"),
+    ):
+        harness.run(
+            "current", session_id="main", replay_id="request-unready",
+            history_messages=[{"role": "user", "content": "historical"}],
+            on_notification=observed.append,
+        )
+    assert any(
+        notification.payload.get("sourcePhase") == "history_replay"
+        for notification in observed
+    )
+    recorded = [json.loads(line) for line in calls.read_text().splitlines()]
+    assert [call["method"] for call in recorded] == [
+        "initialize", "debug/session/replay-history", "shutdown",
+    ]
 
 
 def test_client_keeps_unmatched_notifications_available_globally_while_subscribed() -> None:
@@ -1359,6 +1491,15 @@ for line in sys.stdin:
     method = message.get("method")
     if method == "initialize":
         result = {"serverInfo": {"name": "fake-runtime"}}
+    elif method == "debug/session/replay-history":
+        time.sleep(0.15)
+        result = {
+            "replayId": message["params"]["replayId"], "sessionId": message["params"]["sessionId"],
+            "replayedMessages": 1, "replayedTurns": 1, "admittedRecords": 0,
+            "deduplicatedRecords": 0, "rejectedCandidates": 0, "failedCandidates": 0,
+            "uncoveredSources": 0, "sourcePersistence": "durable", "indexPersistence": "not-applicable",
+            "historyMode": "native", "canPrompt": True,
+        }
     elif method == "session/prompt":
         time.sleep(0.15)
         result = {"messageId": "queued"}
@@ -1381,10 +1522,10 @@ for line in sys.stdin:
     try:
         client.start()
         client.initialize(provider="deepseek-official", cwd="/workspace", model="dsagent")
-        assert client.session_prompt(
-            "history", [{"type": "text", "text": "current"}],
-            history_messages=[{"role": "user", "content": "long history"}],
-        ) == "queued"
+        replay = client.debug_session_replay_history(
+            "history", [{"role": "user", "content": "long history"}], replay_id="history-request",
+        )
+        assert replay["canPrompt"] is True
         with pytest.raises(TimeoutError, match="session/prompt timed out"):
             client.session_prompt("ordinary", [{"type": "text", "text": "current"}])
     finally:

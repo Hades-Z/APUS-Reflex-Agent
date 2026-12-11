@@ -18,6 +18,7 @@
  * @module @deepseek-ai/dsh-sdk-jsonrpc-server/request-view
  */
 
+import type {} from '@deepseek-ai/dsh-continuum'
 import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions, RequestMessage, StreamChunk, ToolHistory, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { isAgentLoopRequest } from '@deepseek-ai/dsh-llm'
@@ -378,6 +379,16 @@ export async function buildRequestView(ctx: Context, query: RequestViewQuery): P
       `dispatch ${Number(query.dispatchSeq)} of session "${String(query.sessionId)}" has no request/header in its prefix`,
     )
   }
+  const derivedMessages = rebuilt.deriveMessages()
+  const historyProjection = facts.events.findLast((event): event is SessionEvent<'continuum/history-projection'> =>
+    event.type === 'continuum/history-projection'
+    && event.data.turn === facts.dispatch.data.turn && event.data.step === facts.dispatch.data.step)
+  const retained = historyProjection === undefined
+    ? undefined
+    : new Set(historyProjection.data.retainedMessageIds)
+  const messages = retained === undefined
+    ? derivedMessages
+    : derivedMessages.filter(message => retained.has(String(message.id)))
   return {
     sessionId: query.sessionId,
     dispatchSeq: facts.dispatch.seq,
@@ -385,7 +396,7 @@ export async function buildRequestView(ctx: Context, query: RequestViewQuery): P
     turn: facts.dispatch.data.turn,
     step: facts.dispatch.data.step,
     header,
-    messages: rebuilt.deriveMessages(),
+    messages,
     ...header.tools === undefined ? {} : { tools: header.tools },
     toolHistory: rebuilt.toolHistory(),
     ...facts.settlementSeq === undefined ? {} : { settlementSeq: facts.settlementSeq },

@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import type { SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session'
-import type { SessionDispatchesResult, SessionRequestViewResult } from '@deepseek-ai/dsh-sdk-protocol'
+import type { DebugHistoryReplayParams, DebugHistoryReplayResult, SessionDispatchesResult, SessionRequestViewResult } from '@deepseek-ai/dsh-sdk-protocol'
 import { createProcessHarnessClient, HarnessClient, isRecord, SdkProtocolError } from './client.ts'
 import type { RuntimeProcessOptions } from './launch.ts'
 import type { ContentBlock, DeepSeekHarnessOptions, HarnessNotification, RunResult, SdkPromptContentBlock } from './types.ts'
@@ -134,6 +134,16 @@ export class DeepSeekHarness implements AsyncDisposable {
   async requestView(sessionId: string, dispatchSeq: number): Promise<SessionRequestViewResult> {
     await this.start()
     return this.clientInstance.requestView(sessionId, dispatchSeq)
+  }
+
+  /**
+   * Replay recorded history before sending a separate current query through run().
+   * @param params - replay identity, target Session, and ordered role/content messages.
+   * @returns the runtime's coverage receipt; callers must honor canPrompt.
+   */
+  async replayHistory(params: DebugHistoryReplayParams): Promise<DebugHistoryReplayResult> {
+    await this.start()
+    return this.clientInstance.replayHistory(params)
   }
 
   /**

@@ -25,7 +25,7 @@ class _RecordingHarness:
 
     def run(self, instruction: str, *, session_id=None, before_deliver=None,
             on_notification=None, cwd=None, agent_preset=None, exec_endpoint=None,
-            history_messages=None):
+            history_messages=None, replay_id=None):
         if before_deliver is not None:
             before_deliver()
         self.prompts.append((instruction, session_id or ""))
@@ -81,7 +81,11 @@ def test_events_are_delivered_in_batches_with_stable_order() -> None:
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             state = service.run_state(run_id)
-            if state and state.get("delivery_state", {}).get("events") == "delivered":
+            if (
+                state
+                and state.get("delivery_state", {}).get("events") == "delivered"
+                and any(item.get("final") for batch in batches for item in batch)
+            ):
                 break
             time.sleep(0.02)
 
@@ -89,9 +93,10 @@ def test_events_are_delivered_in_batches_with_stable_order() -> None:
         assert all(isinstance(batch, list) for batch in batches)
         delivered = [item["delivery_seq"] for batch in batches for item in batch]
         bodies = [item for batch in batches for item in batch]
-        assert bodies[0]["source_phase"] == "history_replay"
-        assert "source_phase" not in bodies[1]
-        assert bodies[0]["event"] == {
+        assert bodies[0]["event"]["type"] == "run/start"
+        assert bodies[1]["source_phase"] == "history_replay"
+        assert "source_phase" not in bodies[2]
+        assert bodies[1]["event"] == {
             "type": "turn/start", "seq": 1, "time": 1, "data": {"turn": 1},
         }
         assert delivered == sorted(delivered)

@@ -1,21 +1,22 @@
 /** Standard role/content history replay for the native Session surface. */
 import { createAssistantMessage, createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { SessionHistoryContentBlock } from '@deepseek-ai/dsh-sdk-protocol'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 
 /** The Benchmark-neutral message shape accepted by the history boundary. */
 export interface StandardHistoryMessage {
   readonly role: 'user' | 'assistant'
-  readonly content: string
+  readonly content: string | readonly SessionHistoryContentBlock[]
 }
 
 function validate(messages: readonly StandardHistoryMessage[]): void {
   for (const message of messages) {
     // oxlint-disable-next-line typescript/no-unnecessary-condition -- JSON-RPC history is a runtime wire input.
     if (message.role !== 'user' && message.role !== 'assistant') throw new TypeError('history role must be user or assistant')
-    // Empty source text remains native history. The replay admission owner decides
-    // whether it is a memory candidate; no response content is generated here.
-    if (typeof message.content !== 'string') throw new TypeError('history content must be a string')
+    if (typeof message.content !== 'string' && !Array.isArray(message.content)) {
+      throw new TypeError('history content must be a string or durable content blocks')
+    }
   }
 }
 
@@ -46,7 +47,9 @@ export function buildHistorySeed(messages: readonly StandardHistoryMessage[]): r
         draft.append('system/message', { turn, step: 1, message: createSystemMessage('') }, { surfaceOp: 'append' })
       }
     }
-    const content = [{ type: 'text' as const, text: message.content }]
+    const content = typeof message.content === 'string'
+      ? [{ type: 'text' as const, text: message.content }]
+      : Array.from(message.content)
     if (message.role === 'user') {
       draft.append('user/message', createUserMessage({ content, source: { kind: 'user' } }), { surfaceOp: 'append' })
     } else {

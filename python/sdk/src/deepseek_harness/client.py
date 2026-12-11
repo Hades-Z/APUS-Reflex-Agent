@@ -12,9 +12,9 @@ import uuid
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, TypeAlias, TypeVar
+from typing import Callable, Literal, TypeAlias, TypeVar
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 from .errors import JsonRpcError, SdkProtocolError, TransportClosedError
 from .models import (
@@ -335,6 +335,70 @@ class HarnessClient:
                 ) from error
             raise
 
+    def debug_session_replay_history(
+        self,
+        session_id: str,
+        history_messages: list[JsonObject],
+        *,
+        replay_id: str,
+        cwd: str | None = None,
+        agent_preset: str | None = None,
+        on_notification: Callable[[Notification], None] | None = None,
+        notification_subscription: NotificationSubscription | None = None,
+    ) -> JsonObject:
+        """Replay recorded history through the explicitly enabled debug runtime method.
+
+        The returned receipt belongs to the runtime; the client validates its
+        identity, counts, persistence states, and boolean ``canPrompt`` without
+        manufacturing missing evidence.
+        """
+        if not session_id:
+            raise ValueError("debug history replay requires a non-empty session_id")
+        if not replay_id:
+            raise ValueError("debug history replay requires a non-empty replay_id")
+        payload: JsonObject = {
+            "sessionId": session_id,
+            "historyMessages": history_messages,
+            "replayId": replay_id,
+        }
+        if cwd is not None:
+            payload["cwd"] = cwd
+        if agent_preset is not None:
+            payload["agentPreset"] = agent_preset
+        with self._session_prompts_settled:
+            self._session_prompts_in_flight[session_id] = (
+                self._session_prompts_in_flight.get(session_id, 0) + 1
+            )
+            self._session_history_prompts_in_flight[session_id] = (
+                self._session_history_prompts_in_flight.get(session_id, 0) + 1
+            )
+        try:
+            response = self.request(
+                "debug/session/replay-history",
+                payload,
+                response_model=_DebugHistoryReplayResponse,
+                timeout_seconds=self.config.history_import_timeout_seconds,
+                on_notification=on_notification,
+                notification_filter=self._notification_belongs_to_session_tree(session_id),
+                notification_subscription=notification_subscription,
+            )
+        finally:
+            with self._session_prompts_settled:
+                history_remaining = self._session_history_prompts_in_flight.get(session_id, 1) - 1
+                if history_remaining > 0:
+                    self._session_history_prompts_in_flight[session_id] = history_remaining
+                else:
+                    self._session_history_prompts_in_flight.pop(session_id, None)
+                remaining = self._session_prompts_in_flight.get(session_id, 1) - 1
+                if remaining > 0:
+                    self._session_prompts_in_flight[session_id] = remaining
+                else:
+                    self._session_prompts_in_flight.pop(session_id, None)
+                    self._session_prompts_settled.notify_all()
+        if response.replayId != replay_id or response.sessionId != session_id:
+            raise SdkProtocolError("debug history replay confirmed a different replay or session")
+        return response.model_dump()
+
     def session_prompt(
         self,
         session_id: str,
@@ -343,19 +407,17 @@ class HarnessClient:
         cwd: str | None = None,
         agent_preset: str | None = None,
         on_notification: Callable[[Notification], None] | None = None,
-        notification_subscription: "NotificationSubscription | None" = None,
+        notification_subscription: NotificationSubscription | None = None,
         before_deliver: Callable[[], None] | None = None,
         exec_endpoint: str | None = None,
-        history_messages: list[JsonObject] | None = None,
     ) -> str:
-        """Return the queued message id without confirming a persistence flush.
+        """Return the queued current-input message id without confirming a flush.
 
-        ``history_messages`` seeds an ordered user/assistant history when the
-        session is first created; ``content_blocks`` remains the current user turn.
         ``before_deliver`` runs at the delivery point, after the prompt is
         registered as in flight and before its frame is written; raising there
         sends nothing. A caller that owns an automation interval uses it to
-        refuse work cancelled in the meantime.
+        refuse work cancelled in the meantime. Historical input is accepted only
+        by :meth:`debug_session_replay_history`.
         """
         payload: JsonObject = {"sessionId": session_id, "contentBlocks": content_blocks}
         if cwd is not None:
@@ -364,17 +426,10 @@ class HarnessClient:
             payload["agentPreset"] = agent_preset
         if exec_endpoint is not None:
             payload["execEndpoint"] = exec_endpoint
-        if history_messages is not None:
-            payload["historyMessages"] = history_messages
-        has_history = bool(history_messages)
         with self._session_prompts_settled:
             self._session_prompts_in_flight[session_id] = (
                 self._session_prompts_in_flight.get(session_id, 0) + 1
             )
-            if has_history:
-                self._session_history_prompts_in_flight[session_id] = (
-                    self._session_history_prompts_in_flight.get(session_id, 0) + 1
-                )
         try:
             if before_deliver is not None:
                 before_deliver()
@@ -382,9 +437,6 @@ class HarnessClient:
                 "session/prompt",
                 payload,
                 response_model=_SessionPromptResponse,
-                timeout_seconds=(
-                    self.config.history_import_timeout_seconds if has_history else None
-                ),
                 on_notification=on_notification,
                 notification_filter=self._notification_belongs_to_session_tree(
                     session_id
@@ -393,12 +445,6 @@ class HarnessClient:
             )
         finally:
             with self._session_prompts_settled:
-                if has_history:
-                    history_remaining = self._session_history_prompts_in_flight.get(session_id, 1) - 1
-                    if history_remaining > 0:
-                        self._session_history_prompts_in_flight[session_id] = history_remaining
-                    else:
-                        self._session_history_prompts_in_flight.pop(session_id, None)
                 remaining = self._session_prompts_in_flight.get(session_id, 1) - 1
                 if remaining > 0:
                     self._session_prompts_in_flight[session_id] = remaining
@@ -573,7 +619,7 @@ class HarnessClient:
         timeout_seconds: float | None = None,
         on_notification: Callable[[Notification], None] | None = None,
         notification_filter: NotificationFilter | None = None,
-        notification_subscription: "NotificationSubscription | None" = None,
+        notification_subscription: NotificationSubscription | None = None,
     ) -> ModelT:
         result = self._request_raw(
             method,
@@ -650,7 +696,7 @@ class HarnessClient:
         timeout_seconds: float | None = None,
         on_notification: Callable[[Notification], None] | None = None,
         notification_filter: NotificationFilter | None = None,
-        notification_subscription: "NotificationSubscription | None" = None,
+        notification_subscription: NotificationSubscription | None = None,
     ) -> JsonValue:
         request_id = str(uuid.uuid4())
         waiter: queue.Queue[JsonValue | BaseException] = queue.Queue(maxsize=1)
@@ -1061,6 +1107,24 @@ class NotificationSubscription:
                         sample()
         finally:
             sample()
+
+
+class _DebugHistoryReplayResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    replayId: str
+    sessionId: str
+    replayedMessages: int
+    replayedTurns: int
+    admittedRecords: int
+    deduplicatedRecords: int
+    rejectedCandidates: int
+    failedCandidates: int
+    uncoveredSources: int
+    sourcePersistence: Literal["durable", "unverified"]
+    indexPersistence: Literal["durable", "pending", "unverified", "not-applicable"]
+    historyMode: Literal["native", "continuum-active"]
+    canPrompt: StrictBool
 
 
 class _SessionPromptResponse(BaseModel):

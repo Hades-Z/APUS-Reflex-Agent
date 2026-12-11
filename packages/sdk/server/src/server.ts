@@ -9,7 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { isAbsolute, resolve } from 'node:path'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Agent, AgentHandle, AgentSetup } from '@deepseek-ai/dsh-agent'
-import { admitEncodedImages, type EncodedImageAttachment, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import { admitEncodedImages, type EncodedImageAttachment, type FileAttachmentRef, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { createUserMessage, ReasoningEffortId, type ContentBlock, type LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { carrierKeyOf, type Scoped } from '@deepseek-ai/dsh-scope'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
@@ -17,6 +17,8 @@ import type SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent'
 import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import type {
+  DebugHistoryReplayParams,
+  DebugHistoryReplayResult,
   InitializeParams,
   InitializeResult,
   JsonRpcTransportPeer,
@@ -26,6 +28,7 @@ import type {
   SessionDispatchesParams,
   SessionDispatchesResult,
   SessionEventNotification,
+  SessionHistoryContentBlock,
   SessionHistoryMessage,
   SessionPromptParams,
   SessionPromptResult,
@@ -38,7 +41,7 @@ import type {
   SubagentFinishedNotification,
   SubagentStartedNotification,
 } from '@deepseek-ai/dsh-sdk-protocol'
-import { SDK_REQUEST_VIEW_CAPABILITY, SDK_SESSION_RELEASE_CAPABILITY } from '@deepseek-ai/dsh-sdk-protocol'
+import { parseDebugHistoryReplayResult, SDK_REQUEST_VIEW_CAPABILITY, SDK_SESSION_RELEASE_CAPABILITY } from '@deepseek-ai/dsh-sdk-protocol'
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionMessageProjection } from '@deepseek-ai/dsh-session'
 import {
@@ -62,12 +65,20 @@ interface SettledObservations {
 /** The Continuum capability used by history admission; no production import is loaded when absent. */
 interface HistoryContinuumMemory {
   admitReplayedHistory(agent: Agent): Promise<void>
+  state?(): { readonly enabled: boolean; readonly mode: string }
 }
 
 interface SessionRecord {
   handle: AgentHandle
   cwd: string
   agentPreset: string | undefined
+}
+
+type SessionOpenParams = SessionPromptParams & { historyMessages?: SessionHistoryMessage[] }
+
+interface HistoryReplayRequest {
+  readonly fingerprint: string
+  readonly task: Promise<DebugHistoryReplayResult>
 }
 
 function sessionReleaseParams(params: Record<string, unknown> | undefined): SessionReleaseParams {
@@ -129,6 +140,14 @@ declare module '@deepseek-ai/dsh-session/types' {
       /** Last committed event seq the flush covered. */
       throughSeq: import('@deepseek-ai/dsh-session/types').SessionSeq
     }
+    /** Durable debug replay identity and receipt; log-only and never model-visible. */
+    'debug/history-replay': {
+      version: 1
+      replayId: string
+      /** Canonical JSON fingerprint of the accepted replay parameters. */
+      fingerprint: string
+      receipt: DebugHistoryReplayResult
+    }
   }
 }
 
@@ -142,6 +161,14 @@ export interface HarnessSdkJsonRpcServerOptions {
    * so dispatch records are not written and the capability is not advertised.
    */
   recordLlmDispatch?: boolean
+  /** Enable `debug/session/replay-history`; default false rejects before Session creation. */
+  debugHistoryReplay?: boolean
+  /** Maximum replay messages per request; default 100000. */
+  debugHistoryMaxMessages?: number
+  /** Maximum UTF-8 bytes of the complete replay params; default 64 MiB. */
+  debugHistoryMaxBytes?: number
+  /** Maximum concurrent replay operations; additional callers wait. Default 4. */
+  debugHistoryMaxConcurrent?: number
   /**
    * Message projections used when rebuilding request views. Defaults to the
    * store's registered projections; a log needing a projection outside this set
@@ -178,6 +205,110 @@ function requestViewParams(params: Record<string, unknown> | undefined): Session
   return { sessionId, dispatchSeq }
 }
 
+interface DebugHistoryLimits {
+  readonly maxMessages: number
+  readonly maxBytes: number
+  readonly maxConcurrent: number
+}
+
+/** Resolve and validate debug replay limits for both plugin and direct Server construction. */
+function debugHistoryLimits(options: HarnessSdkJsonRpcServerOptions): DebugHistoryLimits {
+  const resolved = {
+    maxMessages: options.debugHistoryMaxMessages ?? 100_000,
+    maxBytes: options.debugHistoryMaxBytes ?? 64 * 1024 * 1024,
+    maxConcurrent: options.debugHistoryMaxConcurrent ?? 4,
+  }
+  for (const [name, value] of Object.entries(resolved)) {
+    if (!Number.isSafeInteger(value) || value < 1) throw new TypeError(`${name} must be a positive safe integer`)
+  }
+  return resolved
+}
+
+const DEBUG_HISTORY_FIELDS = new Set(['replayId', 'sessionId', 'historyMessages', 'cwd', 'agentPreset'])
+
+/** Validate existing text and durable attachment blocks at the debug wire boundary. */
+function debugHistoryContent(content: unknown): SessionHistoryMessage['content'] {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) throw new TypeError('debug history content must be a string or an array of durable content blocks')
+  const blocks: readonly unknown[] = content
+  return Array.from(blocks, (block: unknown): SessionHistoryContentBlock => {
+    if (typeof block !== 'object' || block === null || Array.isArray(block)) {
+      throw new TypeError('debug history content block must be an object')
+    }
+    const type = 'type' in block ? block.type : undefined
+    if (type === 'text') {
+      const text = 'text' in block ? block.text : undefined
+      if (typeof text !== 'string') throw new TypeError('debug history text block requires a string')
+      return { type, text }
+    }
+    const attachment = 'attachment' in block ? block.attachment : undefined
+    if ((type !== 'image' && type !== 'file') || typeof attachment !== 'object' || attachment === null || Array.isArray(attachment)) {
+      throw new TypeError('debug history accepts only text, image, and file content blocks')
+    }
+    const attachmentId = 'attachmentId' in attachment ? attachment.attachmentId : undefined
+    const bytes = 'bytes' in attachment ? attachment.bytes : undefined
+    if (typeof attachmentId !== 'string' || typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0) {
+      throw new TypeError('debug history attachment reference is malformed')
+    }
+    if (type === 'file') {
+      const name = 'name' in attachment ? attachment.name : undefined
+      if (typeof name !== 'string') throw new TypeError('debug history file reference requires a name')
+      return { type, attachment: attachment as FileAttachmentRef }
+    }
+    const mediaType = 'mediaType' in attachment ? attachment.mediaType : undefined
+    const width = 'width' in attachment ? attachment.width : undefined
+    const height = 'height' in attachment ? attachment.height : undefined
+    if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(String(mediaType))
+      || typeof width !== 'number' || !Number.isSafeInteger(width) || width < 1
+      || typeof height !== 'number' || !Number.isSafeInteger(height) || height < 1) {
+      throw new TypeError('debug history image reference is malformed')
+    }
+    return { type, attachment: attachment as ImageAttachmentRef }
+  })
+}
+
+/** Validate the wire params of one `debug/session/replay-history` request. */
+function debugHistoryReplayParams(params: Record<string, unknown> | undefined): DebugHistoryReplayParams {
+  const unsupported = Object.keys(params ?? {}).filter(key => !DEBUG_HISTORY_FIELDS.has(key))
+  if (unsupported.length > 0) {
+    throw new TypeError(`debug history replay has unsupported fields: ${unsupported.join(', ')}`)
+  }
+  const replayId = params?.replayId
+  const sessionId = params?.sessionId
+  const rawHistory = params?.historyMessages
+  if (typeof replayId !== 'string' || replayId === '') {
+    throw new TypeError('debug/session/replay-history requires a non-empty replayId')
+  }
+  if (typeof sessionId !== 'string' || sessionId === '') {
+    throw new TypeError('debug/session/replay-history requires a non-empty sessionId')
+  }
+  if (!Array.isArray(rawHistory)) {
+    throw new TypeError('debug/session/replay-history requires a historyMessages array')
+  }
+  const historyMessages = rawHistory.map((message: unknown): SessionHistoryMessage => {
+    if (typeof message !== 'object' || message === null || Array.isArray(message)) {
+      throw new TypeError('debug history message must be an object')
+    }
+    const role = 'role' in message ? message.role : undefined
+    const content = debugHistoryContent('content' in message ? message.content : undefined)
+    if (role !== 'user' && role !== 'assistant') {
+      throw new TypeError('debug history role must be user or assistant')
+    }
+    return { role, content }
+  })
+  const cwd = params?.cwd
+  const agentPreset = params?.agentPreset
+  if (cwd !== undefined && typeof cwd !== 'string') throw new TypeError('debug history cwd must be a string')
+  if (agentPreset !== undefined && typeof agentPreset !== 'string') {
+    throw new TypeError('debug history agentPreset must be a string')
+  }
+  return {
+    replayId, sessionId, historyMessages,
+    ...cwd === undefined ? {} : { cwd },
+    ...agentPreset === undefined ? {} : { agentPreset },
+  }
+}
+
 function successStatus(reason: string, options: HarnessSdkJsonRpcServerOptions): 'ok' | 'error' {
   if (reason === 'completed') return 'ok'
   return reason === 'max-tokens' && options.maxTokensAsSuccess === true ? 'ok' : 'error'
@@ -196,6 +327,13 @@ export class HarnessSdkJsonRpcServer {
   private maxTokens: number | undefined
   private llmFiber: { dispose(): Promise<void> } | undefined
   private readonly sessions = new Map<string, SessionRecord>()
+  private readonly historyReplays = new Map<string, HistoryReplayRequest>()
+  private readonly replayLimits: DebugHistoryLimits
+  private activeHistoryReplays = 0
+  private readonly replayWaiters: {
+    resolve: () => void
+    reject: (error: Error) => void
+  }[] = []
   private readonly sessionCreations = new Map<string, Promise<SessionRecord>>()
   private readonly activePrompts = new Map<string, number>()
   private readonly releasingSessions = new Set<string>()
@@ -218,6 +356,7 @@ export class HarnessSdkJsonRpcServer {
     private readonly options: HarnessSdkJsonRpcServerOptions = {},
   ) {
     const serverOptions = this.options
+    this.replayLimits = debugHistoryLimits(this.options)
     if (serverOptions.recordLlmDispatch === true) {
       this.dispatchRecorder = installRequestDispatchRecorder(ctx)
     }
@@ -470,6 +609,245 @@ export class HarnessSdkJsonRpcServer {
     }
   }
 
+  private assertReplayInput(params: DebugHistoryReplayParams): void {
+    const unsupported = Object.keys(params).filter(key => !DEBUG_HISTORY_FIELDS.has(key))
+    if (unsupported.length > 0) {
+      throw new TypeError(`debug history replay has unsupported fields: ${unsupported.join(', ')}`)
+    }
+    if (!params.replayId || !params.sessionId) throw new TypeError('debug history replay requires replayId and sessionId')
+    if (params.cwd !== undefined && params.cwd !== this.cwd) {
+      throw new Error('debug history replay workspace must equal the initialized cwd')
+    }
+    if (params.historyMessages.length > this.replayLimits.maxMessages) {
+      throw new RangeError('debug history replay exceeds the message budget')
+    }
+    for (const message of params.historyMessages) debugHistoryContent(message.content)
+    const bytes = Buffer.byteLength(JSON.stringify(params))
+    if (bytes > this.replayLimits.maxBytes) {
+      throw new RangeError(`debug history replay uses ${bytes} bytes, above the ${this.replayLimits.maxBytes}-byte budget`)
+    }
+  }
+
+  private async claimReplaySlot(): Promise<void> {
+    if (this.activeHistoryReplays < this.replayLimits.maxConcurrent && this.replayWaiters.length === 0) {
+      this.activeHistoryReplays += 1
+      return
+    }
+    await new Promise<void>((resolve, reject) => {
+      this.replayWaiters.push({ resolve, reject })
+    })
+  }
+
+  private releaseReplaySlot(): void {
+    const next = this.replayWaiters.shift()
+    if (next !== undefined) next.resolve()
+    else this.activeHistoryReplays -= 1
+  }
+
+  /**
+   * Replay recorded role/content history into a new native Session without calling a model or tool.
+   * @param params - caller replay identity, target Session, and ordered source messages.
+   * @returns source counts and the durability state that controls whether a current query may follow.
+   */
+  async replayHistory(params: DebugHistoryReplayParams): Promise<DebugHistoryReplayResult> {
+    if (!this.initialized) throw new Error('SDK server is not initialized')
+    if (this.options.debugHistoryReplay !== true) throw new Error('debug history replay is disabled')
+    this.assertReplayInput(params)
+    const fingerprint = JSON.stringify({
+      sessionId: params.sessionId,
+      cwd: params.cwd ?? null,
+      agentPreset: params.agentPreset ?? null,
+      historyMessages: params.historyMessages.map(({ role, content }) => ({ role, content })),
+    })
+    const existing = this.historyReplays.get(params.replayId)
+    if (existing !== undefined) {
+      if (existing.fingerprint !== fingerprint) {
+        throw new Error(`replayId "${params.replayId}" was already used with different history parameters`)
+      }
+      return existing.task
+    }
+    const task = this.performOrRecoverReplay(params, fingerprint)
+    const entry = { fingerprint, task }
+    this.historyReplays.set(params.replayId, entry)
+    try {
+      return await task
+    } catch (error: unknown) {
+      if (this.historyReplays.get(params.replayId) === entry) this.historyReplays.delete(params.replayId)
+      throw error
+    }
+  }
+
+  private async performOrRecoverReplay(
+    params: DebugHistoryReplayParams,
+    fingerprint: string,
+  ): Promise<DebugHistoryReplayResult> {
+    let events: readonly SessionEvent[]
+    try {
+      events = await this.sessionEvents(SessionId(params.sessionId))
+    } catch (error: unknown) {
+      if (error instanceof RequestViewError && error.code === 'SESSION_NOT_FOUND') {
+        return this.performReplayHistory(params, fingerprint)
+      }
+      throw error
+    }
+    const records = events.filter(event => event.type === 'debug/history-replay'
+      && event.data.replayId === params.replayId)
+    if (records.length > 1) throw new Error(`replayId "${params.replayId}" has multiple durable receipts`)
+    const saved = records[0]
+    if (saved !== undefined) {
+      if (saved.type !== 'debug/history-replay') throw new TypeError('invalid replay receipt type')
+      if (saved.data.fingerprint !== fingerprint) {
+        throw new Error(`replayId "${params.replayId}" was already used with different history parameters`)
+      }
+      return parseDebugHistoryReplayResult(saved.data.receipt, params)
+    }
+    return this.performReplayHistory(params, fingerprint)
+  }
+
+  /** Verify every referenced object through the mounted attachment provider before creating an Agent. */
+  private async verifyReplayAttachments(messages: readonly SessionHistoryMessage[]): Promise<void> {
+    const blocks = messages.flatMap(message => typeof message.content === 'string' ? [] : message.content)
+    if (blocks.every(block => block.type === 'text')) return
+    const attachments = this.ctx.get('attachments')
+    if (attachments === undefined) throw new Error('debug history attachment references require ctx.attachments')
+    for (const block of blocks) {
+      if (block.type === 'text') continue
+      if (block.type === 'image') {
+        await attachments.readImage(block.attachment)
+        continue
+      }
+      for await (const chunk of attachments.readFileStream(block.attachment)) void chunk
+    }
+  }
+
+  private async performReplayHistory(
+    params: DebugHistoryReplayParams,
+    fingerprint: string,
+  ): Promise<DebugHistoryReplayResult> {
+    await this.claimReplaySlot()
+    if (this.shuttingDown || this.releasingSessions.has(params.sessionId)) {
+      this.releaseReplaySlot()
+      throw new Error(`session "${params.sessionId}" cannot accept replay during shutdown or release`)
+    }
+    this.activePrompts.set(params.sessionId, (this.activePrompts.get(params.sessionId) ?? 0) + 1)
+    try {
+      await this.verifyReplayAttachments(params.historyMessages)
+      const record = await this.getOrCreateSession({
+        sessionId: params.sessionId,
+        contentBlocks: [],
+        historyMessages: params.historyMessages,
+        ...params.cwd === undefined ? {} : { cwd: params.cwd },
+        ...params.agentPreset === undefined ? {} : { agentPreset: params.agentPreset },
+      })
+      await this.drainSettled(record.handle.agent, params.sessionId)
+      // The replay has no current query, so every turn/end here belongs to the constructor seed.
+      const events = await this.sessionEvents(SessionId(params.sessionId))
+      const lastSource = events.findLast(event => event.type === 'turn/end')
+      const flushed = events.findLast(event => event.type === 'session/flushed')
+      const sourcePersistence = flushed !== undefined
+        && (lastSource === undefined || Number(flushed.data.throughSeq) >= Number(lastSource.seq))
+        ? 'durable' : 'unverified'
+      const memory = this.ctx.get('continuumMemory') as HistoryContinuumMemory | undefined
+      const state = memory?.state?.()
+      const active = state?.enabled === true && state.mode === 'active'
+      const queued = new Set(events.flatMap(event => event.type === 'continuum/memory-index-queued'
+        ? [String(event.data.recordId)] : []))
+      const records = new Set(events.flatMap(event => event.type === 'continuum/memory-record'
+        && event.data.operation === 'create' ? [String(event.data.record.id)] : []))
+      const applied = new Set(events.flatMap(event => event.type === 'continuum/memory-index-rebuilt'
+        ? (event.data.appliedRecords ?? []).map(record => String(record.recordId)) : []))
+      const unconfirmed = [...records].filter(id => !applied.has(id))
+      const lastIndex = events.findLast(event => event.type === 'continuum/memory-index-queued'
+        || event.type === 'continuum/memory-index-rebuilt' || event.type === 'continuum/memory-index')
+      let indexPersistence: DebugHistoryReplayResult['indexPersistence'] = 'not-applicable'
+      if (active && records.size > 0) {
+        if (unconfirmed.some(id => !queued.has(id))) indexPersistence = 'unverified'
+        else if (unconfirmed.length > 0) indexPersistence = 'pending'
+        else if (flushed !== undefined && lastIndex !== undefined
+          && Number(flushed.data.throughSeq) >= Number(lastIndex.seq)) indexPersistence = 'durable'
+        else indexPersistence = 'unverified'
+      }
+      const candidateResults = events.flatMap(event => event.type === 'continuum/memory-write-result'
+        ? event.data.candidateResults : [])
+      const candidateWrites = events.flatMap(event => event.type === 'continuum/memory-write-candidates'
+        ? [event.data] : [])
+      const failedCandidates = candidateResults.filter(result => result.status !== 'record_accepted'
+        && result.status !== 'already_exists' && result.status !== 'rejected').length
+      const uncoveredSourceIds = new Set(candidateWrites.flatMap(write => (write.unexaminedSourceRefs ?? [])
+        .map(ref => `${String(ref.sessionId)}:${String(ref.eventSeq)}`)))
+      if (active) {
+        const examinedUsers = new Set(candidateWrites.flatMap(write => write.origin === 'user-message'
+          && write.triggerRef !== undefined
+          ? [`${String(write.triggerRef.sessionId)}:${String(write.triggerRef.eventSeq)}`] : []))
+        const executionWindows = candidateWrites.flatMap((write) => {
+          const window = write.window
+          if (write.origin !== 'execution' || window?.kind !== 'execution' || write.triggerRef === undefined
+            || String(write.triggerRef.sessionId) !== String(record.handle.agent.session.id)
+            || Number(write.triggerRef.eventSeq) !== Number(window.stepEndSeq)) return []
+          const unexamined = write.unexaminedSourceRefs ?? []
+          return [{
+            start: Number(window.stepStartSeq), end: Number(window.stepEndSeq),
+            complete: write.coverage.sourceWindowComplete && write.coverage.candidateListComplete
+              && write.coverage.missingEvidence.length === 0,
+            partial: unexamined.length > 0,
+            unexamined,
+          }]
+        })
+        for (const event of events) {
+          const ref = `${String(record.handle.agent.session.id)}:${String(event.seq)}`
+          if (event.type === 'user/message' && event.data.source.kind === 'user' && !examinedUsers.has(ref)) {
+            uncoveredSourceIds.add(ref)
+          }
+          if (event.type !== 'assistant/message' && event.type !== 'tool/result') continue
+          const seq = Number(event.seq)
+          const examined = executionWindows.some(window => window.start <= seq && seq <= window.end
+            && (window.complete || (window.partial && !window.unexamined.some(source =>
+              String(source.sessionId) === String(record.handle.agent.session.id) && Number(source.eventSeq) === seq))))
+          if (!examined) uncoveredSourceIds.add(ref)
+        }
+      }
+      const uncoveredSources = uncoveredSourceIds.size
+      const incompleteWrites = candidateWrites.some(write => write.status === 'failed'
+        || !write.coverage.sourceWindowComplete
+        || !write.coverage.candidateListComplete || write.coverage.missingEvidence.length > 0)
+        || events.some(event => event.type === 'continuum/memory-write-result'
+          && (event.data.missingEvidence.length > 0 || event.data.partialFailures.length > 0))
+      const receipt: DebugHistoryReplayResult = {
+        replayId: params.replayId,
+        sessionId: params.sessionId,
+        replayedMessages: params.historyMessages.length,
+        replayedTurns: events.filter(event => event.type === 'turn/start').length,
+        admittedRecords: candidateResults.filter(result => result.status === 'record_accepted').length,
+        deduplicatedRecords: candidateResults.filter(result => result.status === 'already_exists').length,
+        rejectedCandidates: candidateResults.filter(result => result.status === 'rejected').length,
+        failedCandidates,
+        uncoveredSources,
+        sourcePersistence,
+        indexPersistence,
+        historyMode: active ? 'continuum-active' : 'native',
+        canPrompt: sourcePersistence === 'durable' && indexPersistence !== 'pending' && indexPersistence !== 'unverified'
+          && failedCandidates === 0 && uncoveredSources === 0 && !incompleteWrites,
+      }
+      record.handle.agent.session.append('debug/history-replay', {
+        version: 1, replayId: params.replayId, fingerprint, receipt,
+      })
+      await this.drainSettled(record.handle.agent, params.sessionId)
+      const persisted = await this.sessionEvents(SessionId(params.sessionId))
+      const saved = persisted.findLast(event => event.type === 'debug/history-replay'
+        && event.data.replayId === params.replayId)
+      if (saved?.type !== 'debug/history-replay' || saved.data.fingerprint !== fingerprint
+        || JSON.stringify(saved.data.receipt) !== JSON.stringify(receipt)) {
+        throw new Error('debug history replay receipt failed its durable readback')
+      }
+      return parseDebugHistoryReplayResult(saved.data.receipt, params)
+    } finally {
+      const remaining = (this.activePrompts.get(params.sessionId) ?? 1) - 1
+      if (remaining > 0) this.activePrompts.set(params.sessionId, remaining)
+      else this.activePrompts.delete(params.sessionId)
+      this.releaseReplaySlot()
+    }
+  }
+
   /**
    * Queue one identified current user prompt after admitting its optional ordered history.
    * @param params - target session, current user content, and history for a new session.
@@ -477,6 +855,9 @@ export class HarnessSdkJsonRpcServer {
    */
   async prompt(params: SessionPromptParams): Promise<SessionPromptResult> {
     if (!this.initialized) throw new Error('SDK server is not initialized')
+    if ('historyMessages' in params) {
+      throw new TypeError('session/prompt accepts only current input; use debug/session/replay-history for historyMessages')
+    }
     const sessionId = params.sessionId
     if (this.releasingSessions.has(sessionId)) {
       throw new Error(`session "${sessionId}" is being released`)
@@ -831,6 +1212,10 @@ export class HarnessSdkJsonRpcServer {
     this.dispatchRecorder?.()
     this.dispatchRecorder = undefined
     this.sessions.clear()
+    this.historyReplays.clear()
+    for (const waiter of this.replayWaiters.splice(0)) {
+      waiter.reject(new Error('SDK server is shutting down'))
+    }
     this.cancelGenerations.clear()
     while (this.disposers.length > 0) {
       try {
@@ -862,10 +1247,12 @@ export class HarnessSdkJsonRpcServer {
       case 'initialize':
         return this.initialize(params as unknown as InitializeParams)
       case 'session/prompt':
-        if (params !== undefined && ('history' in params || 'messages' in params)) {
-          throw new TypeError('session/prompt requires historyMessages instead of history or messages')
+        if (params !== undefined && ('history' in params || 'messages' in params || 'historyMessages' in params)) {
+          throw new TypeError('session/prompt accepts only current input; use debug/session/replay-history for historyMessages')
         }
         return this.prompt(params as unknown as SessionPromptParams)
+      case 'debug/session/replay-history':
+        return this.replayHistory(debugHistoryReplayParams(params))
       case 'session/cancel':
         return this.cancel(cancelParams(params))
       case 'session/release':
@@ -881,7 +1268,7 @@ export class HarnessSdkJsonRpcServer {
     }
   }
 
-  private async getOrCreateSession(params: SessionPromptParams): Promise<SessionRecord> {
+  private async getOrCreateSession(params: SessionOpenParams): Promise<SessionRecord> {
     if (this.shuttingDown) throw new Error('SDK server is shutting down')
     const { sessionId, cwd, agentPreset } = params
     if (agentPreset !== undefined && (typeof agentPreset !== 'string' || agentPreset.trim() === '')) {
@@ -1002,7 +1389,7 @@ export class HarnessSdkJsonRpcServer {
     return rec
   }
 
-  private assertSessionOptions(record: SessionRecord, params: SessionPromptParams): SessionRecord {
+  private assertSessionOptions(record: SessionRecord, params: SessionOpenParams): SessionRecord {
     if (params.historyMessages !== undefined && params.historyMessages.length > 0) {
       throw new Error(`session "${params.sessionId}" already exists; history import is creation-only`)
     }

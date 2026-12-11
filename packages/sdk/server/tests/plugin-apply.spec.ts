@@ -13,6 +13,7 @@ import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-test
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import * as jsonrpc from '../src/index.ts'
 
 /**
@@ -73,6 +74,7 @@ async function mountPlugin(
     writeDelayMs?: number
     failFlush?: boolean
     recordLlmDispatch?: boolean
+    debugHistoryReplay?: boolean
     beforeServer?: (ctx: Context) => Promise<void> | void
   } = {},
 ): Promise<ApplyHarness> {
@@ -125,6 +127,7 @@ async function mountPlugin(
     output,
     exit,
     ...options.recordLlmDispatch === true ? { recordLlmDispatch: true } : {},
+    ...options.debugHistoryReplay === true ? { debugHistoryReplay: true } : {},
   })
 
   const frames = (): Record<string, unknown>[] =>
@@ -186,6 +189,73 @@ describe('dsh-sdk-jsonrpc-server plugin apply', () => {
       expect(harness.exits()).toEqual([])
     } finally {
       await harness.dispose()
+      await rm(storageDir, { recursive: true, force: true })
+    }
+  })
+
+  it('passes the debug history replay opt-in through the real stdio plugin', async () => {
+    const storageDir = await mkdtemp(join(tmpdir(), 'dsh-jsonrpc-apply-debug-replay-'))
+    vi.stubEnv('DEEPSEEK_API_KEY', 'test-key')
+    const harness = await mountPlugin(storageDir, { debugHistoryReplay: true })
+    try {
+      harness.send({ jsonrpc: '2.0', id: 'init-debug', method: 'initialize', params: { cwd: storageDir, provider: 'deepseek-official', model: 'apply-model' } })
+      await harness.waitForFrame(frame => frame.id === 'init-debug', 'debug initialize response')
+      harness.send({ jsonrpc: '2.0', id: 'replay-debug', method: 'debug/session/replay-history', params: {
+        replayId: 'replay-apply', sessionId: 'debug-apply', historyMessages: [
+          { role: 'user', content: 'Recorded fact.' },
+        ],
+      } })
+      const response = await harness.waitForFrame(frame => frame.id === 'replay-debug', 'debug replay response')
+      expect(response).toMatchObject({
+        jsonrpc: '2.0', id: 'replay-debug',
+        result: {
+          replayId: 'replay-apply', sessionId: 'debug-apply', replayedMessages: 1,
+          sourcePersistence: 'durable', historyMode: 'native', canPrompt: true,
+        },
+      })
+    } finally {
+      await harness.dispose()
+      await rm(storageDir, { recursive: true, force: true })
+    }
+  })
+
+  it('reads the same replay receipt after a real JSONL restart without recreating the Agent', async () => {
+    const storageDir = await mkdtemp(join(tmpdir(), 'dsh-jsonrpc-replay-restart-'))
+    vi.stubEnv('DEEPSEEK_API_KEY', 'test-key')
+    const params = {
+      replayId: 'replay-restart', sessionId: 'debug-restart',
+      historyMessages: [{ role: 'user', content: 'Durable historical fact.' }],
+    }
+    let firstResult: unknown
+    const first = await mountPlugin(storageDir, { debugHistoryReplay: true })
+    try {
+      first.send({ jsonrpc: '2.0', id: 'init-first', method: 'initialize', params: { cwd: storageDir, provider: 'deepseek-official', model: 'apply-model' } })
+      await first.waitForFrame(frame => frame.id === 'init-first', 'first initialize')
+      first.send({ jsonrpc: '2.0', id: 'replay-first', method: 'debug/session/replay-history', params })
+      const response = await first.waitForFrame(frame => frame.id === 'replay-first', 'first replay')
+      firstResult = response.result
+      expect(firstResult).toMatchObject({ canPrompt: true, sourcePersistence: 'durable' })
+    } finally {
+      await first.dispose()
+    }
+
+    const second = await mountPlugin(storageDir, { debugHistoryReplay: true })
+    try {
+      second.send({ jsonrpc: '2.0', id: 'init-second', method: 'initialize', params: { cwd: storageDir, provider: 'deepseek-official', model: 'apply-model' } })
+      await second.waitForFrame(frame => frame.id === 'init-second', 'second initialize')
+      second.send({ jsonrpc: '2.0', id: 'replay-second', method: 'debug/session/replay-history', params })
+      const replayed = await second.waitForFrame(frame => frame.id === 'replay-second', 'second replay')
+      expect(replayed.result, JSON.stringify(replayed)).toEqual(firstResult)
+      expect(second.ctx.agents.get(SessionId('debug-restart'))).toBeUndefined()
+
+      second.send({ jsonrpc: '2.0', id: 'replay-conflict', method: 'debug/session/replay-history', params: {
+        ...params, historyMessages: [{ role: 'user', content: 'Different historical fact.' }],
+      } })
+      const conflict = await second.waitForFrame(frame => frame.id === 'replay-conflict', 'restart conflict')
+      expect(conflict).toMatchObject({ error: { message: 'replayId "replay-restart" was already used with different history parameters' } })
+      expect(second.ctx.agents.get(SessionId('debug-restart'))).toBeUndefined()
+    } finally {
+      await second.dispose()
       await rm(storageDir, { recursive: true, force: true })
     }
   })

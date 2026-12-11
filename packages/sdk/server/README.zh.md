@@ -37,6 +37,10 @@ kind: "package-reference"
 |---|---|---|
 | `maxTokensAsSuccess` | `false` | 把 max-token 轮次或 subagent 终止报告为成功的 SDK 结果 |
 | `recordLlmDispatch` | `false` | 为每次 loop 构建的模型调用记录一条最小 `llm/dispatch` 事实，并提供只读请求视图方法 |
+| `debugHistoryReplay` | `false` | 提供仅在创建 Session 时可用的 `debug/session/replay-history`；关闭时在创建 Agent 前拒绝 |
+| `debugHistoryMaxMessages` | `100000` | 单次重放的最大历史消息数 |
+| `debugHistoryMaxBytes` | `67108864` | 完整重放参数的最大 UTF-8 字节数 |
+| `debugHistoryMaxConcurrent` | `4` | 同时执行的重放上限；超出者排队，shutdown 时拒绝 |
 
 profile 组合拥有每个根 agent 的工具。`input`、`output` 与 `exit` 是仅供测试的运行时传输钩子；生产环境使用进程 stdio 与 `process.exit`。生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-sdk-jsonrpc-server)是每个受支持字段的穷尽式真源。
 
@@ -46,7 +50,11 @@ Stdout 只承载 JSON-RPC 帧，客户端可以逐字节解析；诊断信息应
 
 ### SDK 客户端可以做什么
 
-`initialize` 是运行时就绪边界：服务器由 Loader 组合挂载时，会等待当前插件树完成所有加载任务后再响应，因此首次提示词能够看到 MCP 初始工具发现等异步同级能力。握手返回协议稳定标识 `deepseek-harness-sdk-runtime`。服务器会通过所选适配器校验提供方／模型路由与可选的非空 `reasoningEffort`，再保存这些值；省略时不会保存推理强度，因此模型保留自身默认值。可选的正整数 `maxTokens` 会成为每个 SDK 创建的 agent 及其进程内后代的请求输出上限，省略时则应用所选适配器或提供方路由的默认值。JSON-RPC 请求可能并发分派，因此在一次 `initialize` 成功完成之前，`session/prompt` 会拒绝；客户端必须等待握手完成后再发送提示词。已接受的提示词会把一条带标识的用户消息排入队列，并立即返回 `{ messageId }`；服务器随后把每个持久事实作为 `session.event`、把整个 agent 生命周期的每次状态转换作为 `session.status` 流式发出；当组合里还有尚未排空的事实来源时，`idle` 状态会等派发结算记录、排队中的记忆准入和 Session 日志落盘完成后才发出，并带上可选的 `settlement` 结果。它不会把某条助手消息或 `turn/end` 归属于某个提示词，同一会话上的独立请求可以继续排入更多工作。新会话可接收有序的 `historyMessages`。无论外围配置如何，服务器都建立相同的原生逐轮 Session 历史，不为已录制轮次生成新回答。组合挂载 Continuum 时，`admitReplayedHistory` 在当前 query 前应用其用户消息与执行准入配置；服务器不会替换原始历史 surface，也不会经显式 `create` 路径直写记录。已有会话拒绝非空历史，服务器也会拒绝旧的 `history` 和 `messages` 字段。持久化根目录与 persona 来自外围组合。只有挂载了会话存储、持久化与会话查询服务时，握手才会声明 `session-release/v1`。`session/release` 会拒绝仍在运行或有待处理输入的会话，等待结算，确认完整日志可读回后再 dispose 内存中的 Agent 与 Session；后续提示词会从持久日志恢复该会话。释放未知或已释放会话时返回相同的幂等成功结果。
+`initialize` 是运行时就绪边界：服务器由 Loader 组合挂载时，会等待当前插件树完成所有加载任务后再响应，因此首次提示词能够看到 MCP 初始工具发现等异步同级能力。握手返回协议稳定标识 `deepseek-harness-sdk-runtime`。服务器会通过所选适配器校验提供方／模型路由与可选的非空 `reasoningEffort`，再保存这些值；省略时不会保存推理强度，因此模型保留自身默认值。可选的正整数 `maxTokens` 会成为每个 SDK 创建的 agent 及其进程内后代的请求输出上限，省略时则应用所选适配器或提供方路由的默认值。JSON-RPC 请求可能并发分派，因此在一次 `initialize` 成功完成之前，`session/prompt` 会拒绝；客户端必须等待握手完成后再发送提示词。已接受的提示词会把一条带标识的用户消息排入队列，并立即返回 `{ messageId }`；服务器随后把每个持久事实作为 `session.event`、把整个 agent 生命周期的每次状态转换作为 `session.status` 流式发出；当组合里还有尚未排空的事实来源时，`idle` 状态会等派发结算记录、排队中的记忆准入和 Session 日志落盘完成后才发出，并带上可选的 `settlement` 结果。它不会把某条助手消息或 `turn/end` 归属于某个提示词，同一会话上的独立请求可以继续排入更多工作。普通 `session/prompt` 只接受当前输入，并拒绝 `historyMessages`。无论外围配置如何，服务器都建立相同的原生逐轮 Session 历史，不为已录制轮次生成新回答。组合挂载 Continuum 时，`admitReplayedHistory` 在当前 query 前应用其用户消息与执行准入配置；服务器不会替换原始历史 surface，也不会经显式 `create` 路径直写记录。已有会话拒绝非空历史，服务器也会拒绝旧的 `history` 和 `messages` 字段。持久化根目录与 persona 来自外围组合。只有挂载了会话存储、持久化与会话查询服务时，握手才会声明 `session-release/v1`。`session/release` 会拒绝仍在运行或有待处理输入的会话，等待结算，确认完整日志可读回后再 dispose 内存中的 Agent 与 Session；后续提示词会从持久日志恢复该会话。释放未知或已释放会话时返回相同的幂等成功结果。
+
+### Debug 历史重放
+
+开启 `debugHistoryReplay: true` 后，`debug/session/replay-history` 接收 `replayId`、`sessionId`、有序的 user/assistant `historyMessages` 和可选创建设置。它使用原生构造种子和已挂载 Continuum 的 `admitReplayedHistory` 策略，随后等待排队事实结算与 Session 落盘；历史轮次不生成模型响应，也不执行工具。回执报告来源消息数、轮次数、已接纳／去重／拒绝／失败候选数、未覆盖来源数、原文与词法索引持久化状态、历史模式及 `canPrompt`。持久化、索引确认、候选结算或来源覆盖不完整时，`canPrompt` 为 false，调用方不得再发送独立的当前 query。active 模式下，每条重放用户消息都需要用户消息写入回执，每条助手或工具来源都必须经过执行写入检查；回执缺失或来源被明确列为未检查时，该来源计入未覆盖数。该接口默认关闭，并在创建 Agent 前拒绝。重放 `cwd` 必须等于初始化工作区；未知字段和顶层附件声明会被拒绝，不会静默丢弃。有序 text/image/file 块可以引用已有的持久附件，但创建 Agent 前必须由已挂载的附件提供方逐个读回验证；缺少提供方或对象未知时失败关闭。消息数与完整 JSON 的 UTF-8 字节限制在创建前执行，超出并发上限的重放等待名额。`replayId` 同时在内存和仅作日志记录的 `debug/history-replay` 回执中作为幂等键：相同参数重试（包括真实重启后）返回原持久回执，不重复创建 Agent 或执行准入，不同参数则拒绝。失败尝试不缓存。
 
 ### 只读请求视图
 

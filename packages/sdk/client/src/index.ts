@@ -21,6 +21,8 @@ export type { NotificationSubscription } from './client.ts'
 export { JsonRpcResponseError } from '@deepseek-ai/dsh-sdk-protocol'
 export type {
   ContentBlock,
+  DebugHistoryReplayParams,
+  DebugHistoryReplayResult,
   SdkDispatchRecord,
   SdkPromptContentBlock,
   SdkRequestView,

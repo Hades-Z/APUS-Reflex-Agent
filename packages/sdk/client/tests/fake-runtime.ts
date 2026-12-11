@@ -322,6 +322,18 @@ reader.on('line', (line) => {
       respond(view)
       return
     }
+    case 'debug/session/replay-history': {
+      if (env.FAKE_RECORD_REPLAY !== undefined) appendFileSync(env.FAKE_RECORD_REPLAY, `${JSON.stringify(frame.params)}\n`)
+      const messages = Array.isArray(frame.params?.historyMessages) ? frame.params.historyMessages : []
+      respond({
+        replayId: frame.params?.replayId, sessionId: frame.params?.sessionId,
+        replayedMessages: messages.length, replayedTurns: messages.length,
+        admittedRecords: 0, deduplicatedRecords: 0, rejectedCandidates: 0, failedCandidates: 0,
+        uncoveredSources: 0, sourcePersistence: 'durable', indexPersistence: 'not-applicable',
+        historyMode: 'native', canPrompt: true,
+      })
+      return
+    }
     case 'session/prompt': {
       if (env.FAKE_RECORD_PROMPTS !== undefined) appendFileSync(env.FAKE_RECORD_PROMPTS, `${JSON.stringify(frame.params)}\n`)
       const sessionId = sessionIdOf(frame.params)

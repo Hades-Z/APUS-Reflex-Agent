@@ -26,6 +26,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -91,6 +92,9 @@ class _Run:
     event_url: str = ""
     case_id: str = ""
     run_user: str = ""
+    trace_user_id: str = ""
+    trace_user_id_source: str = ""
+    trigger_kind: str = "sdk"
     request_digest: str = ""
     cwd: str = ""
     agent_preset: str = ""
@@ -415,6 +419,31 @@ def _rewrite_pending_outcome(run: _Run, status: str) -> None:
             data["error"] = run.error
 
 
+_TRIGGER_KINDS = frozenset({"manual", "sdk", "schedule", "condition", "evaluation", "debug-replay"})
+
+
+def _trigger_kind_from_task(task: dict[str, Any], history: list[dict[str, str]] | None) -> str:
+    raw = task.get("trigger_kind")
+    if raw is not None and (not isinstance(raw, str) or raw not in _TRIGGER_KINDS):
+        raise ValueError(f"task.trigger_kind must be one of {sorted(_TRIGGER_KINDS)}")
+    if task.get("evaluation_id") or task.get("case_id"):
+        return "evaluation"
+    return raw or ("debug-replay" if history else "sdk")
+
+
+def _trace_identity(run: _Run) -> dict[str, str]:
+    """Keep evaluation coordinates on evaluation cases; plain runs use only run identity."""
+    is_case = bool(run.evaluation_id or run.case_id)
+    return {
+        "trace_kind": "evaluation_case" if is_case else "run",
+        "trigger_kind": run.trigger_kind,
+        "run_id": run.run_id,
+        "request_id": run.request_id,
+        "evaluation_id": (run.evaluation_id or run.request_id or run.run_id) if is_case else "",
+        "case_id": run.case_id if is_case else "",
+    }
+
+
 def _refuse_when_cancelled(run: _Run) -> Callable[[], None]:
     """Build the delivery-point check for one run's prompt."""
 
@@ -457,6 +486,12 @@ class HarnessService:
         # callback on purpose: a trace service that is down must not cost the
         # caller the outcome the run actually produced.
         self._event_callback = event_callback
+        raw_monitor_url = os.environ.get("DSH_MONITOR_EVENT_URL", "").strip()
+        self._default_event_url = (
+            _event_url_from_task({"event_url": raw_monitor_url}) if raw_monitor_url else ""
+        )
+        if self._default_event_url and isinstance(event_callback, _HttpSink):
+            event_callback.validate_target(self._default_event_url)
         self._result_callback = result_callback
         if release_sessions_after_run is None:
             raw_release = os.environ.get("DSH_RELEASE_SESSION_AFTER_RUN", "false").strip().lower()
@@ -511,8 +546,13 @@ class HarnessService:
         self._lock = threading.Lock()
         self._session_activity = threading.Condition(self._lock)
         self._accepting_runs = True
+        # The default stays 4 MiB, so a deployment that never asks for large
+        # history still rejects it. The ceiling admits history-replay benchmarks
+        # whose single case exceeds 64 MiB (LongMemEval-V2 small 77-94 MB,
+        # medium up to 561 MB); a deployment must also raise
+        # DSH_MAX_PENDING_RUN_BYTES and DSH_MAX_READING_RUN_BYTES to match.
         self._max_run_request_bytes = _byte_limit(
-            "DSH_MAX_RUN_REQUEST_BYTES", _HISTORY_RUN_BODY_BYTES, 64 * _MIB,
+            "DSH_MAX_RUN_REQUEST_BYTES", _HISTORY_RUN_BODY_BYTES, 1024 * _MIB,
         )
         self._max_reading_run_bytes = _byte_limit(
             "DSH_MAX_READING_RUN_BYTES", max(16 * _MIB, self._max_run_request_bytes), 1024 * _MIB,
@@ -627,6 +667,9 @@ class HarnessService:
                 "evaluation_id": run.evaluation_id,
                 "case_id": run.case_id,
                 "run_user": run.run_user,
+                "trace_user_id": run.trace_user_id,
+                "trace_user_id_source": run.trace_user_id_source,
+                "trigger_kind": run.trigger_kind,
                 "cwd": run.cwd,
                 "agent_preset": run.agent_preset,
                 "model": run.model,
@@ -739,6 +782,12 @@ class HarnessService:
                 evaluation_id=data["evaluation_id"],
                 case_id=data["case_id"],
                 run_user=data["run_user"],
+                trace_user_id=data.get("trace_user_id", ""),
+                trace_user_id_source=data.get("trace_user_id_source", ""),
+                trigger_kind=data.get("trigger_kind") or (
+                    "evaluation" if data["evaluation_id"] or data["case_id"]
+                    else "debug-replay" if data.get("history_import") else "sdk"
+                ),
                 cwd=data.get("cwd", ""),
                 agent_preset=data.get("agent_preset", ""),
                 model=data.get("model", ""),
@@ -1067,8 +1116,11 @@ class HarnessService:
                 if (not isinstance(message, dict) or set(message) != {"role", "content"}
                     or not isinstance(message["role"], str)
                     or message["role"] not in {"user", "assistant"}
-                    or not isinstance(message["content"], str)):
-                    raise ValueError("task.history_messages must contain only user/assistant role/content messages")
+                    or not isinstance(message["content"], (str, list))):
+                    raise ValueError(
+                        "task.history_messages must contain only user/assistant roles "
+                        "and text or durable content blocks"
+                    )
             if not isinstance(instruction, str) or not instruction.strip():
                 raise ValueError("task.current_user_query must be a nonempty string")
         elif messages is not None:
@@ -1089,6 +1141,26 @@ class HarnessService:
             raise ValueError(
                 "task.request_id must be a nonempty string of at most 256 characters"
             )
+        trace_user_id = task.get("trace_user_id")
+        if trace_user_id is not None and (
+            not isinstance(trace_user_id, str)
+            or not trace_user_id.strip()
+            or len(trace_user_id) > 256
+            or any(ord(character) < 32 or ord(character) == 127 for character in trace_user_id)
+        ):
+            raise ValueError(
+                "task.trace_user_id must be a nonempty string of at most 256 characters without control characters"
+            )
+        trace_user_id_source = "explicit" if trace_user_id is not None else ""
+        if trace_user_id is None:
+            account_user_id = (
+                self._config.current_user_id
+                or os.environ.get("DSH_CURRENT_USER_ID", "").strip()
+                or None
+            )
+            hour = datetime.now(UTC).strftime("%Y%m%d%H")
+            trace_user_id = f"{account_user_id}-{hour}" if account_user_id else hour
+            trace_user_id_source = "account-hour" if account_user_id else "hour-only"
         cwd = task.get("cwd", "")
         if not isinstance(cwd, str) or (cwd and not cwd.startswith("/")):
             raise ValueError("task.cwd must be an absolute task path")
@@ -1103,7 +1175,7 @@ class HarnessService:
         ).hexdigest()
         route = _route_from_task(task)
         callback_url = _callback_url_from_task(task)
-        event_url = _event_url_from_task(task)
+        event_url = _event_url_from_task(task) or self._default_event_url
         exec_endpoint = _exec_endpoint_from_task(task)
         for callback, url in (
             (self._result_callback, callback_url),
@@ -1128,6 +1200,9 @@ class HarnessService:
             event_url=event_url,
             case_id=str(task.get("case_id") or task.get("task_id") or ""),
             run_user=str(task.get("run_user") or ""),
+            trace_user_id=trace_user_id or "",
+            trace_user_id_source=trace_user_id_source,
+            trigger_kind=_trigger_kind_from_task(task, history),
             model=self._config_for(route).model,
             benchmark=str(task.get("benchmark") or ""),
             dataset_version=str(task.get("dataset_version") or ""),
@@ -1170,6 +1245,8 @@ class HarnessService:
             if request_id:
                 self._requests[request_id] = run_id
 
+        self._report_run_start(run)
+
         def execute() -> None:
             status = "cancelled"
             completed = None
@@ -1195,6 +1272,7 @@ class HarnessService:
                     deliver["exec_endpoint"] = run.exec_endpoint
                 if history is not None:
                     deliver["history_messages"] = history
+                    deliver["replay_id"] = run.request_id or run.run_id
                 if self._event_callback is not None and run.event_url:
                     deliver["on_notification"] = (
                         lambda notification: self._report_event(run, notification)
@@ -1423,6 +1501,43 @@ class HarnessService:
             return self._run_executing_stuck_after_seconds
         return None
 
+    def _report_run_start(self, run: _Run) -> None:
+        """Open the run's trace before any worker or native Session event starts."""
+        if self._event_callback is None or not run.event_url:
+            return
+        accepted_at = datetime.now(UTC)
+        body = {
+            "protocol_version": "2.0",
+            **_trace_identity(run),
+            "source_session_id": f"{run.session_id}:service",
+            "root_session_id": run.session_id,
+            "seq": 0,
+            "first_seq": 0,
+            "final": False,
+            "question": run.instruction,
+            "question_type": run.question_type,
+            "benchmark": run.benchmark,
+            "harness": "APUS",
+            "model": run.model,
+            "run_user": run.run_user,
+            "trace_user_id": run.trace_user_id,
+            "trace_user_id_source": run.trace_user_id_source,
+            "dataset_version": run.dataset_version,
+            "dataset_sha256": run.dataset_sha256,
+            "event": {
+                "type": "run/start",
+                "seq": 0,
+                "time": int(accepted_at.timestamp() * 1000),
+                "data": {
+                    "acceptedAt": accepted_at.isoformat(),
+                    "triggerKind": run.trigger_kind,
+                    "traceKind": "evaluation_case" if run.evaluation_id or run.case_id else "run",
+                    "historyReplay": run.history_import,
+                },
+            },
+        }
+        self._deliver(run, body)
+
     def _report_event(self, run: _Run, notification: Any) -> None:
         """Queue the unchanged source event; network I/O belongs to its sender."""
         if self._event_callback is None or not run.event_url:
@@ -1457,8 +1572,7 @@ class HarnessService:
         self._record_progress(run, "executing", seq=seq)
         body = {
             "protocol_version": "2.0",
-            "evaluation_id": run.evaluation_id or run.request_id or run.run_id,
-            "case_id": run.case_id,
+            **_trace_identity(run),
             "model": run.model,
             "harness": "APUS",
             "benchmark": run.benchmark,
@@ -1472,6 +1586,8 @@ class HarnessService:
             "final": False,
             "question": run.instruction,
             "run_user": run.run_user,
+            "trace_user_id": run.trace_user_id,
+            "trace_user_id_source": run.trace_user_id_source,
             "event": event,
         }
         parent = payload.get("parentSessionId") or run.session_parents.get(
@@ -1732,8 +1848,7 @@ class HarnessService:
         result = run.result or {}
         body = {
             "protocol_version": "2.0",
-            "evaluation_id": run.evaluation_id or run.request_id or run.run_id,
-            "case_id": run.case_id,
+            **_trace_identity(run),
             "model": run.model,
             "harness": "APUS",
             "benchmark": run.benchmark,
@@ -1747,6 +1862,8 @@ class HarnessService:
             "final": True,
             "question": run.instruction,
             "run_user": run.run_user,
+            "trace_user_id": run.trace_user_id,
+            "trace_user_id_source": run.trace_user_id_source,
             "event": {
                 "type": "run/end",
                 "seq": 1,

@@ -4,7 +4,7 @@ import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { NewMemoryRecord } from '@deepseek-ai/dsh-continuum'
 import type { Agent, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
 import type { SessionEventNotification } from '@deepseek-ai/dsh-sdk-protocol'
-import { HarnessSdkJsonRpcServer } from '../src/index.ts'
+import { HarnessSdkJsonRpcServer, type HarnessSdkJsonRpcServerOptions } from '../src/index.ts'
 
 const history = [
   { role: 'user' as const, content: 'My brother is 28.' },
@@ -17,7 +17,11 @@ afterEach(async () => {
   await Promise.all(servers.splice(0).map(server => server.shutdown()))
 })
 
-function setup(withMemory: boolean) {
+function setup(
+  withMemory: boolean,
+  debugHistoryReplay = true,
+  options: Partial<HarnessSdkJsonRpcServerOptions> = {},
+) {
   const agents = new Map<string, Agent>()
   const written: NewMemoryRecord[] = []
   const sequence: string[] = []
@@ -38,7 +42,7 @@ function setup(withMemory: boolean) {
       return record
     },
     whenSettled: vi.fn(async () => {}),
-    admitReplayedHistory: vi.fn(async () => { sequence.push('admit') }),
+    admitReplayedHistory: vi.fn(async (_agent: Agent) => { sequence.push('admit') }),
   }
   const create = vi.fn(async (options: CreateAgentOptions) => {
     const session = Session.create(options.sessionId, options.seed)
@@ -53,6 +57,21 @@ function setup(withMemory: boolean) {
   })
   const ctx = new Context()
   ctx.provide('agents', { create, get: (id: SessionId) => agents.get(String(id)) })
+  ctx.provide('sessions', {
+    get: (id: SessionId) => agents.get(String(id))?.session,
+    flush: async () => true,
+  })
+  ctx.provide('sessionPersistence', {
+    open: async (id: SessionId) => {
+      const agent = agents.get(String(id))
+      if (agent === undefined) throw new Error('unknown test session')
+      return {
+        header: agent.session.header,
+        read: async () => ({ events: agent.session.snapshotEvents() }),
+        close: async () => {},
+      }
+    },
+  })
   if (withMemory) ctx.provide('continuumMemory', memory)
   const server = new HarnessSdkJsonRpcServer(ctx, {
     request: async () => { throw new Error('unexpected host request') },
@@ -62,17 +81,105 @@ function setup(withMemory: boolean) {
         sequence.push(`event:${(params as SessionEventNotification).event.seq}`)
       }
     },
-  })
+  }, { debugHistoryReplay, ...options })
   Object.assign(server, { initialized: true })
   servers.push(server)
   return { create, written, agents, server, memory, notifications, sequence }
 }
 
+async function replayAndPrompt(server: HarnessSdkJsonRpcServer, sessionId: string): Promise<void> {
+  await server.replayHistory({ replayId: `replay-${sessionId}`, sessionId, historyMessages: history })
+  await server.prompt({ sessionId, contentBlocks: prompt })
+}
+
 describe('SDK history admission', () => {
+  it('rejects debug history replay unless the deployment explicitly enables it', async () => {
+    const { create, server } = setup(true, false)
+    await expect(server.handleRequest('debug/session/replay-history', {
+      replayId: 'replay-disabled', sessionId: 'debug-disabled', historyMessages: history,
+    })).rejects.toThrow(/debug history replay is disabled/)
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it('rejects historyMessages on the ordinary prompt wire', async () => {
+    const { create, server } = setup(false)
+    await expect(server.handleRequest('session/prompt', {
+      sessionId: 'ordinary-history', contentBlocks: prompt, historyMessages: history,
+    })).rejects.toThrow(/debug\/session\/replay-history/)
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it('rejects a foreign workspace and unsupported attachment fields before creation', async () => {
+    const { create, server } = setup(false)
+    await expect(server.replayHistory({
+      replayId: 'foreign-workspace', sessionId: 'foreign-workspace', historyMessages: history,
+      cwd: '/definitely-not-the-initialized-workspace',
+    })).rejects.toThrow(/workspace/)
+    await expect(server.handleRequest('debug/session/replay-history', {
+      replayId: 'attachments', sessionId: 'attachments', historyMessages: history,
+      attachments: [{ id: 'not-implemented' }],
+    })).rejects.toThrow(/attachments|unsupported/)
+    await expect(server.handleRequest('debug/session/replay-history', {
+      replayId: 'missing-store', sessionId: 'missing-store', historyMessages: [{
+        role: 'user', content: [{
+          type: 'file', attachment: { attachmentId: `sha256:${'00'.repeat(32)}`, name: 'fact.bin', bytes: 1 },
+        }],
+      }],
+    })).rejects.toThrow(/ctx\.attachments/)
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it('applies the complete UTF-8 byte budget at its exact boundary', async () => {
+    const params = {
+      replayId: 'byte-boundary', sessionId: 'byte-boundary',
+      historyMessages: [{ role: 'user', content: '原文🪶' }],
+    }
+    const bytes = Buffer.byteLength(JSON.stringify(params))
+    const exact = setup(false, true, { debugHistoryMaxBytes: bytes })
+    await exact.server.handleRequest('debug/session/replay-history', params)
+    expect(exact.create).toHaveBeenCalledOnce()
+
+    const over = setup(false, true, { debugHistoryMaxBytes: bytes - 1 })
+    await expect(over.server.handleRequest('debug/session/replay-history', params))
+      .rejects.toThrow(/byte/)
+    expect(over.create).not.toHaveBeenCalled()
+  })
+
+  it('rejects a replay above the configured message count before creation', async () => {
+    const { create, server } = setup(false, true, { debugHistoryMaxMessages: 1 })
+    await expect(server.replayHistory({
+      replayId: 'message-limit', sessionId: 'message-limit', historyMessages: history,
+    })).rejects.toThrow(/message/)
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it('queues concurrent replays above the configured active limit', async () => {
+    const pending = Promise.withResolvers<undefined>()
+    const { create, memory, server } = setup(true, true, { debugHistoryMaxConcurrent: 1 })
+    memory.admitReplayedHistory.mockImplementationOnce(() => pending.promise)
+    const first = server.replayHistory({
+      replayId: 'concurrent-a', sessionId: 'concurrent-a', historyMessages: history,
+    })
+    const second = server.replayHistory({
+      replayId: 'concurrent-b', sessionId: 'concurrent-b', historyMessages: history,
+    })
+    try {
+      await new Promise(resolve => setImmediate(resolve))
+      expect(create).toHaveBeenCalledOnce()
+      expect(memory.admitReplayedHistory).toHaveBeenCalledOnce()
+      pending.resolve(undefined)
+      await Promise.all([first, second])
+      expect(create).toHaveBeenCalledTimes(2)
+    } finally {
+      pending.resolve(undefined)
+      await Promise.allSettled([first, second])
+    }
+  })
+
   it('uses a native Session seed when Continuum is absent', async () => {
     const state = setup(false)
     const { create, agents, server } = state
-    await server.prompt({ sessionId: 'control', contentBlocks: prompt, historyMessages: history })
+    await replayAndPrompt(server, 'control')
     const options = create.mock.calls[0]?.[0]
     expect(options?.seed?.length).toBeGreaterThan(0)
     const text = agents.get('control')!.session.deriveMessages().flatMap(message => message.content)
@@ -83,7 +190,7 @@ describe('SDK history admission', () => {
 
   it('keeps native history visible and delegates replay admission without direct writes', async () => {
     const { memory, written, agents, server } = setup(true)
-    await server.prompt({ sessionId: 'replayed', contentBlocks: prompt, historyMessages: history })
+    await replayAndPrompt(server, 'replayed')
 
     const text = agents.get('replayed')!.session.deriveMessages().flatMap(message => message.content)
       .map(block => block.type === 'text' ? block.text : '').join('\n')
@@ -94,10 +201,66 @@ describe('SDK history admission', () => {
     expect(written).toEqual([])
   })
 
+  it('marks replayed assistant text uncovered without execution admission evidence', async () => {
+    const { server } = setup(true)
+
+    const replay = await server.replayHistory({
+      replayId: 'missing-execution', sessionId: 'missing-execution',
+      historyMessages: [{ role: 'assistant', content: 'Recorded answer without an admission receipt.' }],
+    })
+
+    expect(replay).toMatchObject({ replayedMessages: 1, uncoveredSources: 1, canPrompt: false })
+  })
+
+  it('counts only the source a partial execution window left unexamined', async () => {
+    const { memory, server } = setup(true)
+    memory.admitReplayedHistory.mockImplementation(async (agent) => {
+      const session = agent.session
+      const events = session.snapshotEvents()
+      const start = events.find(event => event.type === 'step/start')
+      const end = events.find(event => event.type === 'step/end')
+      const assistants = events.filter(event => event.type === 'assistant/message')
+      const first = assistants[0]
+      const second = assistants[1]
+      if (start?.type !== 'step/start' || end?.type !== 'step/end'
+        || first?.type !== 'assistant/message' || second?.type !== 'assistant/message') {
+        throw new Error('the public replay seed must contain one step with two assistant sources')
+      }
+      const firstText = first.data.message.content
+        .flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
+      session.append('continuum/memory-write-candidates', {
+        version: 1, writeId: 'partial-execution', origin: 'execution', status: 'candidates_ready',
+        triggerRef: { sessionId: session.id, eventSeq: end.seq, eventType: 'step/end' },
+        window: { kind: 'execution', stepStartSeq: start.seq, stepEndSeq: end.seq },
+        candidates: [{
+          candidateId: 'first', sourceRefs: [{ sessionId: session.id, eventSeq: first.seq }],
+          normalization: {
+            textBlocksOnly: true, joinSeparator: '\n', trim: true,
+            sourceChars: firstText.length, candidateChars: firstText.length, truncated: false,
+          },
+        }],
+        exclusions: [], unexaminedSourceRefs: [{ sessionId: session.id, eventSeq: second.seq }],
+        coverage: {
+          sourceWindowComplete: false, candidateListComplete: false,
+          missingEvidence: ['execution candidate limit stopped the scan before the window ended'],
+        },
+      })
+    })
+
+    const replay = await server.replayHistory({
+      replayId: 'partial-execution', sessionId: 'partial-execution', historyMessages: [
+        { role: 'assistant', content: 'First inspected answer.' },
+        { role: 'assistant', content: 'Second unread answer.' },
+      ],
+    })
+
+    expect(replay).toMatchObject({ replayedMessages: 2, uncoveredSources: 1, canPrompt: false })
+  })
+
   it('publishes every constructor seed before replay admission', async () => {
     const { memory, notifications, sequence, server } = setup(true)
 
-    await server.prompt({ sessionId: 'seed-events', contentBlocks: prompt, historyMessages: history })
+    await replayAndPrompt(server, 'seed-events')
 
     const seeds = notifications.flatMap((notification) => {
       if (notification.method !== 'session.event') return []
@@ -119,12 +282,12 @@ describe('SDK history admission', () => {
     try {
       vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '')
       const { server } = setup(true)
-      await server.prompt({ sessionId: 'diagnostic-off', contentBlocks: prompt, historyMessages: history })
+      await replayAndPrompt(server, 'diagnostic-off')
       expect(write.mock.calls.filter(([line]) => String(line).startsWith('DSH_HISTORY_DIAG_NODE '))).toEqual([])
 
       vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '1')
       const enabled = setup(true)
-      await enabled.server.prompt({ sessionId: 'diagnostic-on', contentBlocks: prompt, historyMessages: history })
+      await replayAndPrompt(enabled.server, 'diagnostic-on')
       const lines = write.mock.calls.map(([line]) => String(line))
         .filter(line => line.startsWith('DSH_HISTORY_DIAG_NODE '))
       const records = lines.map(line => JSON.parse(line.slice('DSH_HISTORY_DIAG_NODE '.length)))
@@ -150,10 +313,10 @@ describe('SDK history admission', () => {
   })
 
   it('rejects an unsupported history role at the JSON-RPC request boundary', async () => {
-    const { create, server } = setup(false)
-    await expect(server.handleRequest('session/prompt', {
+    const { create, server } = setup(false, true)
+    await expect(server.handleRequest('debug/session/replay-history', {
+      replayId: 'invalid-role',
       sessionId: 'invalid-role-history',
-      contentBlocks: prompt,
       historyMessages: [{ role: 'system', content: 'not a user/assistant history message' }],
     })).rejects.toThrow(/role/)
     expect(create).not.toHaveBeenCalled()

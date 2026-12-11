@@ -9,9 +9,12 @@
  */
 
 export { JsonRpcLineTransport, JsonRpcResponseError } from './transport.ts'
+export { parseDebugHistoryReplayResult } from './types.ts'
 export type { JsonRpcTransportPeer } from './transport.ts'
 export { SDK_REQUEST_VIEW_CAPABILITY, SDK_SESSION_RELEASE_CAPABILITY } from './types.ts'
 export type {
+  DebugHistoryReplayParams,
+  DebugHistoryReplayResult,
   HarnessSdkNotificationMap,
   HarnessSdkRequestMap,
   InitializeParams,
@@ -35,6 +38,7 @@ export type {
   SessionStatusNotification,
   SessionPromptParams,
   SessionPromptResult,
+  SessionHistoryContentBlock,
   SessionHistoryMessage,
   SubagentFinishedNotification,
   SubagentStartedNotification,

@@ -6,6 +6,7 @@ import json
 import sys
 import threading
 import time
+from datetime import UTC, datetime
 from typing import Any
 from dataclasses import dataclass
 
@@ -37,6 +38,7 @@ class _FakeHarness:
         self.started = 0
         self.prompts: list[tuple[str, str]] = []
         self.histories: list[list[dict[str, str]] | None] = []
+        self.replay_ids: list[str | None] = []
         self.cancelled: list[str] = []
         self.cancel_failure: Exception | None = None
         self.gate = threading.Event()
@@ -70,11 +72,13 @@ class _FakeHarness:
         agent_preset=None,
         exec_endpoint=None,
         history_messages=None,
+        replay_id=None,
     ) -> RunResult:
         self.requested_cwd = cwd
         self.requested_preset = agent_preset
         self.requested_exec_endpoint = exec_endpoint
         self.histories.append(history_messages)
+        self.replay_ids.append(replay_id)
         if before_deliver is not None:
             before_deliver()
         self.prompts.append((instruction, session_id or ""))
@@ -491,8 +495,8 @@ def test_outbox_capacity_blocks_a_producer_until_a_batch_is_delivered(monkeypatc
         "instruction": "work", "event_url": "http://autoeval.invalid/v1/events",
     })
     run = service._runs[run_id]
-    first = threading.Thread(target=service._deliver, args=(run, {"final": False}))
-    second = threading.Thread(target=service._deliver, args=(run, {"final": False}))
+    first = threading.Thread(target=service._deliver, args=(run, {"final": False, "marker": "first"}))
+    second = threading.Thread(target=service._deliver, args=(run, {"final": False, "marker": "second"}))
     try:
         first.start()
         assert entered.wait(timeout=1)
@@ -504,7 +508,10 @@ def test_outbox_capacity_blocks_a_producer_until_a_batch_is_delivered(monkeypatc
         first.join(timeout=2)
         second.join(timeout=2)
         assert not first.is_alive() and not second.is_alive()
-        _wait_for(lambda: len(delivered) == 2, "both queued reports to drain")
+        _wait_for(
+            lambda: {"first", "second"}.issubset({item.get("marker") for item in delivered}),
+            "both queued reports to drain",
+        )
         assert service._outbox_bytes == 0
     finally:
         release.set()
@@ -1099,6 +1106,149 @@ def test_events_are_reported_under_the_evaluation_that_sent_the_case() -> None:
     _wait_for(lambda: events, "at least one event to be reported")
 
     assert events[0]["evaluation_id"] == "eval-run-9"
+    assert events[0]["event"]["type"] == "run/start"
+    assert all(event["trace_kind"] == "evaluation_case" for event in events)
+    assert all(event["trigger_kind"] == "evaluation" for event in events)
+    assert all(event["request_id"] == "job-1" for event in events)
+    assert all(event["run_id"] for event in events)
+
+
+def test_explicit_trace_user_id_is_shared_by_events_and_run_end() -> None:
+    harness = _FakeHarness()
+    events: list[dict[str, Any]] = []
+
+    class _Events:
+        def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
+            items = payload if isinstance(payload, list) else [payload]
+            events.extend(items)
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(),
+        harness_factory=lambda _config: harness,
+        event_callback=_Events(),
+    )
+    service.start_run({
+        "instruction": "do it",
+        "case_id": "case-7",
+        "event_url": "http://autoeval.invalid/v1/events",
+        "trace_user_id": "eval-user-01",
+    })
+    harness.gate.set()
+    _wait_for(
+        lambda: any(item.get("event", {}).get("type") == "run/end" for item in events),
+        "the final event report",
+    )
+
+    assert events
+    assert all(item["trace_user_id"] == "eval-user-01" for item in events)
+    assert all(item["trace_user_id_source"] == "explicit" for item in events)
+
+
+def test_trace_user_id_defaults_from_the_account_and_creation_hour(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DSH_CURRENT_USER_ID", "alice")
+    harness = _FakeHarness()
+    events: list[dict[str, Any]] = []
+
+    class _Events:
+        def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
+            events.extend(payload if isinstance(payload, list) else [payload])
+
+    before = datetime.now(UTC).strftime("%Y%m%d%H")
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
+        harness_factory=lambda _config: harness,
+        event_callback=_Events(),
+    )
+    run_id = service.start_run({
+        "instruction": "do it",
+        "case_id": "case-7",
+        "event_url": "http://autoeval.invalid/v1/events",
+    })
+    harness.gate.set()
+    _wait_for(lambda: events, "the trace event")
+    after = datetime.now(UTC).strftime("%Y%m%d%H")
+    expected = {f"alice-{before}", f"alice-{after}"}
+
+    assert events[0]["trace_user_id"] in expected
+    assert events[0]["trace_user_id_source"] == "account-hour"
+    persisted = json.loads(
+        (tmp_path / "evaluation-runs" / run_id / "state.json").read_text(encoding="utf-8")
+    )
+    assert persisted["trace_user_id"] == events[0]["trace_user_id"]
+    assert persisted["trace_user_id_source"] == "account-hour"
+
+
+def test_trace_user_id_without_an_account_uses_only_the_utc_hour(monkeypatch) -> None:
+    monkeypatch.delenv("DSH_CURRENT_USER_ID", raising=False)
+    harness = _FakeHarness()
+    events: list[dict[str, Any]] = []
+
+    class _Events:
+        def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
+            events.extend(payload if isinstance(payload, list) else [payload])
+
+    before = datetime.now(UTC).strftime("%Y%m%d%H")
+    service = HarnessService(
+        DeepSeekHarnessConfig(), harness_factory=lambda _config: harness,
+        event_callback=_Events(),
+    )
+    service.start_run({
+        "instruction": "do it", "case_id": "case-7",
+        "event_url": "http://autoeval.invalid/v1/events",
+    })
+    harness.gate.set()
+    _wait_for(lambda: events, "the trace event")
+    after = datetime.now(UTC).strftime("%Y%m%d%H")
+
+    assert events[0]["trace_user_id"] in {before, after}
+    assert events[0]["trace_user_id_source"] == "hour-only"
+
+
+@pytest.mark.parametrize("value", ["", "   ", "line\nbreak", "x" * 257, 7])
+def test_invalid_trace_user_id_is_rejected_before_the_run_starts(value) -> None:
+    service = _service(_FakeHarness())
+    with pytest.raises(ValueError, match="trace_user_id"):
+        service.start_run({"instruction": "do it", "trace_user_id": value})
+
+
+def test_trace_user_id_is_reused_when_the_run_is_recovered(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DSH_CURRENT_USER_ID", "alice")
+    harness = _FakeHarness()
+    events: list[dict[str, Any]] = []
+
+    class _Events:
+        def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
+            events.extend(payload if isinstance(payload, list) else [payload])
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
+        harness_factory=lambda _config: harness,
+        event_callback=_Events(),
+    )
+    run_id = service.start_run({
+        "instruction": "do it", "case_id": "case-7",
+        "event_url": "http://autoeval.invalid/v1/events",
+    })
+    harness.gate.set()
+    _wait_for(lambda: events, "the trace event")
+    expected = events[0]["trace_user_id"]
+    service.close()
+
+    monkeypatch.delenv("DSH_CURRENT_USER_ID", raising=False)
+    recovered = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
+        harness_factory=lambda _config: _FakeHarness(),
+        event_callback=_Events(),
+    )
+    try:
+        _wait_for(lambda: recovered.run_state(run_id) is not None, "run recovery")
+        persisted = json.loads(
+            (tmp_path / "evaluation-runs" / run_id / "state.json").read_text(encoding="utf-8")
+        )
+        assert persisted["trace_user_id"] == expected
+        assert persisted["trace_user_id_source"] == "account-hour"
+    finally:
+        recovered.close()
 
 
 def test_a_failed_event_report_does_not_leave_a_gap_the_trace_can_never_fill() -> None:
@@ -1114,18 +1264,28 @@ def test_a_failed_event_report_does_not_leave_a_gap_the_trace_can_never_fill() -
     calls: list[int] = []
 
     class _FlakyEvents:
-        def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
-            for item in (payload if isinstance(payload, list) else [payload]):
-                calls.append(item["seq"])
-            if len(calls) == 2:
-                raise OSError("temporarily unreachable")
-            for item in (payload if isinstance(payload, list) else [payload]):
-                delivered.append(item["seq"])
+        def __init__(self) -> None:
+            self.failed = False
 
+        def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
+            items = payload if isinstance(payload, list) else [payload]
+            for item in items:
+                if item["event"]["type"] == "turn/start":
+                    calls.append(item["seq"])
+            if not self.failed and any(
+                item["event"]["type"] == "turn/start" and item["seq"] == 2 for item in items
+            ):
+                self.failed = True
+                raise OSError("temporarily unreachable")
+            for item in items:
+                if item["event"]["type"] == "turn/start":
+                    delivered.append(item["seq"])
+
+    events = _FlakyEvents()
     service = HarnessService(
         DeepSeekHarnessConfig(),
         harness_factory=lambda _config: harness,
-        event_callback=_FlakyEvents(),
+        event_callback=events,
     )
     harness.notifications = [
         Notification(
@@ -1154,10 +1314,11 @@ def test_a_failed_event_report_does_not_leave_a_gap_the_trace_can_never_fill() -
     harness.gate.set()
     _wait_for(lambda: len(delivered) >= 2, "the surviving events to be delivered")
 
-    # Sequence 2 was asked for again after failing, so the receiver never sees
-    # 1 then 3 with 2 missing. The closing report follows at the next number.
-    assert calls[:4] == [1, 2, 2, 3]
-    assert delivered[:3] == [1, 2, 3]
+    # The exact native sequence 2 failed once and was retried; batch boundaries
+    # may change, but no surviving source event is skipped or duplicated.
+    assert events.failed is True
+    assert calls.count(2) == 2
+    assert delivered == [1, 2, 3]
 
 
 def test_the_run_closes_its_trace_once_it_has_ended() -> None:
@@ -1315,13 +1476,14 @@ def test_event_source_sequence_is_distinct_from_delivery_sequence() -> None:
             {"instruction": "do it", "event_url": "http://a.invalid/v1/events"}
         )
         _wait_for(lambda: any(p["final"] for p in reports), "the final report")
-        native = [p for p in reports if not p["final"]]
+        native = [p for p in reports if not p["final"] and p["event"]["type"] != "run/start"]
+        assert reports[0]["event"]["type"] == "run/start"
         assert [(p["source_session_id"], p["seq"]) for p in native] == [
             ("root", 12),
             ("child", 1),
             ("root", 13),
         ]
-        assert [p["delivery_seq"] for p in reports] == [1, 2, 3, 4]
+        assert [p["delivery_seq"] for p in reports] == list(range(1, len(reports) + 1))
         assert [p["event"]["seq"] for p in native] == [12, 1, 13]
     finally:
         service.close()
@@ -1375,10 +1537,14 @@ def test_delivery_recovers_after_the_initial_attempt_budget_is_exhausted(
             self.delivered: list[dict[str, Any]] = []
 
         def post(self, url, payload, timeout):
-            self.attempts.extend(payload if isinstance(payload, list) else [payload])
+            items = payload if isinstance(payload, list) else [payload]
+            if items and all(item.get("event", {}).get("type") == "run/start" for item in items):
+                self.delivered.extend(items)
+                return
+            self.attempts.extend(items)
             if len(self.attempts) <= 2:
                 raise OSError("temporarily unavailable")
-            self.delivered.extend(payload if isinstance(payload, list) else [payload])
+            self.delivered.extend(items)
 
     events = _FlakySink()
     results = _FlakySink()
@@ -1408,7 +1574,8 @@ def test_delivery_recovers_after_the_initial_attempt_budget_is_exhausted(
         assert state["delivery_state"]["events"] == "delivered"
         assert state["delivery_state"]["result"] == "delivered"
         assert state["delivery_state"]["pending_events"] == 0
-        assert [p["delivery_seq"] for p in events.delivered] == [1, 2]
+        assert [p["delivery_seq"] for p in events.delivered] == list(range(1, len(events.delivered) + 1))
+        assert events.delivered[-1]["final"] is True
         assert all(p == results.attempts[0] for p in results.attempts)
         assert len(harness.prompts) == 1
     finally:
@@ -1425,8 +1592,10 @@ def test_delivery_recovery_is_bounded_and_preserves_the_outbox(monkeypatch) -> N
     class _Unavailable:
         def __init__(self) -> None:
             self.attempts: list[dict[str, Any]] = []
+            self.calls = 0
 
         def post(self, url, payload, timeout):
+            self.calls += 1
             self.attempts.extend(payload if isinstance(payload, list) else [payload])
             raise OSError("still unavailable")
 
@@ -1457,12 +1626,13 @@ def test_delivery_recovery_is_bounded_and_preserves_the_outbox(monkeypatch) -> N
             "bounded result recovery to stop",
             timeout=3,
         )
-        assert 2 <= len(events.attempts) <= 3
-        assert 2 <= len(results.attempts) <= 3
+        assert 2 <= events.calls <= 3
+        assert 2 <= results.calls <= 3
         state = service.run_state(run_id)
         assert state["delivery_state"]["events"] == "failed"
         assert state["delivery_state"]["result"] == "failed"
-        assert state["delivery_state"]["pending_events"] == 2
+        assert state["delivery_state"]["pending_events"] == len(run.undelivered) > 0
+        assert run.undelivered[0]["event"]["type"] == "run/start"
         assert len(harness.prompts) == 1
     finally:
         service.close()
@@ -1490,6 +1660,7 @@ def test_outbox_survives_service_restart_without_rerunning_the_task(
             "instruction": "do not repeat",
             "request_id": "restart-1",
             "event_url": "http://a.invalid/v1/events",
+            "trigger_kind": "schedule",
             "llm": {"api_key": "secret-test-value"},
         }
     )
@@ -1533,6 +1704,8 @@ def test_outbox_survives_service_restart_without_rerunning_the_task(
         )
         assert recovered.run_state(run_id)["status"] == "completed"
         assert len(harness.prompts) == 1
+        assert delivered[0]["event"]["type"] == "run/start"
+        assert all(item["trigger_kind"] == "schedule" for item in delivered)
     finally:
         recovered.close()
 
@@ -1586,11 +1759,15 @@ def test_cancelled_reports_wait_for_confirmation_and_worker_exit() -> None:
         assert cancel_called.wait(timeout=1)
         release_worker.set()
         _wait_for(lambda: service._runs[run_id].worker_done.is_set(), "worker exit")
-        assert reports == []
+        assert [item["event"]["type"] for item in reports] == ["run/start"]
         assert service.run_state(run_id)["status"] == "cancelling"
         confirm.set()
         cancel.join(timeout=2)
-        _wait_for(lambda: len(reports) == 2, "both terminal reports")
+        _wait_for(
+            lambda: any(item.get("final") for item in reports)
+            and any("status" in item for item in reports),
+            "both terminal reports",
+        )
         final = next(p for p in reports if p.get("final"))
         result = next(p for p in reports if "status" in p)
         assert final["event"]["data"]["status"] == "cancelled"
@@ -4274,6 +4451,121 @@ def test_wide_request_views_survive_concurrent_persistence(tmp_path) -> None:
         service.close()
 
 
+def test_default_monitor_reports_an_ordinary_run_without_task_event_url(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DSH_MONITOR_EVENT_URL", "http://monitor.invalid/v1/events")
+    harness = _FakeHarness()
+    harness.gate.set()
+    delivered: list[tuple[str, list[dict[str, Any]]]] = []
+
+    class _Sink:
+        def post(self, url, payload, timeout):
+            delivered.append((url, payload if isinstance(payload, list) else [payload]))
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
+        harness_factory=lambda _: harness,
+        event_callback=_Sink(),
+    )
+    try:
+        run_id = service.start_run({"instruction": "ordinary SDK task"})
+        _wait_for(
+            lambda: any(body.get("final") is True for _, batch in delivered for body in batch),
+            "the default monitor run/end",
+        )
+        assert {url for url, _ in delivered} == {"http://monitor.invalid/v1/events"}
+        bodies = [body for _, batch in delivered for body in batch]
+        assert all(body["trace_kind"] == "run" for body in bodies)
+        assert all(body["trigger_kind"] == "sdk" for body in bodies)
+        assert bodies[0]["event"]["type"] == "run/start"
+        assert bodies[-1]["event"]["type"] == "run/end"
+        assert {body["run_id"] for body in bodies} == {run_id}
+        assert all(body["case_id"] == "" and body["evaluation_id"] == "" for body in bodies)
+        stored = json.loads(
+            (tmp_path / "evaluation-runs" / run_id / "state.json").read_text()
+        )
+        assert stored["event_url"] == "http://monitor.invalid/v1/events"
+        assert any(
+            body.get("event", {}).get("type") == "turn/start"
+            for _, batch in delivered for body in batch
+        )
+    finally:
+        service.close()
+
+
+def test_default_monitor_must_be_approved_before_accepting_runs(monkeypatch) -> None:
+    from deepseek_harness.service import http_sink
+
+    monkeypatch.setenv("DSH_EVENT_CALLBACK_URLS", "http://monitor.invalid/v1/events")
+    monkeypatch.setenv("DSH_MONITOR_EVENT_URL", "http://unapproved.invalid/v1/events")
+    with pytest.raises(ValueError, match="not approved"):
+        HarnessService(DeepSeekHarnessConfig(), event_callback=http_sink("event"))
+
+    monkeypatch.setenv("DSH_MONITOR_EVENT_URL", "http://monitor.invalid/v1/events")
+    HarnessService(DeepSeekHarnessConfig(), event_callback=http_sink("event")).close()
+
+
+@pytest.mark.parametrize("trigger", ["", "unknown", 1])
+def test_invalid_trigger_kind_is_rejected_before_the_run_starts(trigger) -> None:
+    harness = _FakeHarness()
+    service = _service(harness)
+    try:
+        with pytest.raises(ValueError, match="trigger_kind"):
+            service.start_run({"instruction": "invalid trigger", "trigger_kind": trigger})
+        assert harness.started == 0
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("trigger", ["manual", "schedule", "condition", "debug-replay"])
+def test_run_start_and_end_share_an_explicit_trigger_kind(trigger) -> None:
+    harness = _FakeHarness()
+    harness.gate.set()
+    events: list[dict[str, Any]] = []
+
+    class _Events:
+        def post(self, url, payload, timeout):
+            events.extend(payload if isinstance(payload, list) else [payload])
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(), harness_factory=lambda _: harness, event_callback=_Events(),
+    )
+    try:
+        service.start_run({
+            "instruction": "triggered work", "trigger_kind": trigger,
+            "event_url": "http://monitor.invalid/v1/events",
+        })
+        _wait_for(lambda: events[-1].get("event", {}).get("type") == "run/end" if events else False, "run/end")
+        assert events[0]["event"]["type"] == "run/start"
+        assert all(event["trigger_kind"] == trigger for event in events)
+    finally:
+        service.close()
+
+
+def test_history_replay_defaults_to_debug_trigger() -> None:
+    harness = _FakeHarness()
+    harness.gate.set()
+    events: list[dict[str, Any]] = []
+
+    class _Events:
+        def post(self, url, payload, timeout):
+            events.extend(payload if isinstance(payload, list) else [payload])
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(), harness_factory=lambda _: harness, event_callback=_Events(),
+    )
+    try:
+        service.start_run({
+            "history_messages": [{"role": "user", "content": "historical"}],
+            "current_user_query": "current",
+            "event_url": "http://monitor.invalid/v1/events",
+        })
+        _wait_for(lambda: events[-1].get("event", {}).get("type") == "run/end" if events else False, "run/end")
+        assert events[0]["event"]["type"] == "run/start"
+        assert all(event["trigger_kind"] == "debug-replay" for event in events)
+    finally:
+        service.close()
+
+
 def test_start_run_accepts_explicit_history_and_current_user_query() -> None:
     """A historical user turn is not inferred to be the current query."""
     harness = _FakeHarness()
@@ -4281,7 +4573,12 @@ def test_start_run_accepts_explicit_history_and_current_user_query() -> None:
     service = _service(harness)
     history = [
         {"role": "user", "content": "My brother is 28."},
-        {"role": "assistant", "content": "I will remember that."},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "I will remember that. "},
+            {"type": "file", "attachment": {
+                "attachmentId": f"sha256:{'00' * 32}", "name": "fact.bin", "bytes": 4,
+            }},
+        ]},
         {"role": "user", "content": "Which music service do I use?"},
     ]
     query = "How old is my brother?"
@@ -4290,10 +4587,12 @@ def test_start_run_accepts_explicit_history_and_current_user_query() -> None:
             "history_messages": history,
             "current_user_query": query,
             "session_id": "case-two-phase",
+            "request_id": "request-two-phase",
         })
         _wait_for(lambda: len(harness.prompts) == 1, "the two-phase input to reach the harness")
         assert harness.prompts == [(query, "case-two-phase")]
         assert harness.histories == [history]
+        assert harness.replay_ids == ["request-two-phase"]
         _wait_for(lambda: service.run_state(run_id)["status"] == "completed", "the two-phase run to settle")
     finally:
         service.close()
@@ -4344,6 +4643,7 @@ def test_http_v2_routes_explicit_history_and_query_and_rejects_legacy_fields() -
         _wait_for(lambda: len(harness.prompts) == 1, "HTTP query to reach the harness")
         assert harness.prompts == [(query, "two-phase-session")]
         assert harness.histories == [history]
+        assert harness.replay_ids == ["two-phase-http"]
         assert post({"request_id": "old-messages", "messages": [
             {"role": "user", "content": "historical"},
             {"role": "user", "content": "query"},

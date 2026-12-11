@@ -13,12 +13,13 @@ import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
-import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionSeq, RequestHistory } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { currentSessionMessageProjections } from '@deepseek-ai/dsh-session-format-catalog/message-projections'
@@ -89,15 +90,8 @@ class RecordingAdapter extends LlmAdapter {
   }
 }
 
-function waitForIdle(ctx: Context, agent: Agent): Promise<void> {
-  return new Promise((resolve) => {
-    const dispose = ctx.on('agent/status', ({ agent: subject, status }) => {
-      if (subject === agent && status === 'idle') {
-        dispose()
-        resolve()
-      }
-    })
-  })
+async function waitForIdle(_ctx: Context, agent: Agent): Promise<void> {
+  await agent.whenIdle()
 }
 
 function send(agent: Agent, text: string): void {
@@ -171,6 +165,58 @@ describe('llm/stream dispatch facts', () => {
       dispose()
       await ctx.fiber.dispose()
     }
+  })
+
+  it('rebuilds the exact projected request instead of reviving omitted history', async () => {
+    class CurrentOnlyHistory extends RequestHistory {
+      override allowsSummaryCompaction(_session: Session): boolean {
+        return true
+      }
+
+      override assertRequestFits(): void { /* This fixture does not enforce a capacity policy. */ }
+
+      override project(session: Session, messages: readonly Message[], position: { turn: number; step: number }) {
+        const view = messages.filter(message => message.role === 'system' || message.content.some(
+          block => block.type === 'text' && block.text.includes('current query'),
+        ))
+        session.append('continuum/history-projection', {
+          version: 1, turn: position.turn, step: position.step,
+          retainedMessageIds: view.map(message => String(message.id)),
+          retainedCount: view.length, omittedCount: messages.length - view.length,
+          historyRetainTokens: 1,
+        })
+        return view
+      }
+    }
+    const adapter = new RecordingAdapter([textResponse('old answer'), textResponse('done')])
+    const ctx = await makeHarness(adapter)
+    const unrecord = installRequestDispatchRecorder(ctx)
+    new CurrentOnlyHistory(ctx)
+    const errors: unknown[] = []
+    ctx.on('agent/error', ({ error }) => { errors.push(error) })
+    const agent = await ctx.agentLoop.create(SessionId('dispatch-history-view'), { provider: 'mock', model: 'mock' })
+    send(agent, 'omitted old history')
+    await waitForIdle(ctx, agent)
+
+    send(agent, 'current query')
+    await waitForIdle(ctx, agent)
+    expect(errors).toEqual([])
+    const dispatch = dispatchesOf(agent.session).at(-1)
+    if (dispatch === undefined) {
+      const endings = sessionEvents(agent.session).filter(event => event.type === 'turn/end').map(event => event.data)
+      const steps = sessionEvents(agent.session).filter(event => event.type === 'turn/pre-step').map(event => event.data)
+      throw new Error(`expected one dispatch; errors=${JSON.stringify(errors)}; turnEnds=${JSON.stringify(endings)}; preSteps=${JSON.stringify(steps)}; types=${sessionEvents(agent.session).map(event => event.type).join(',')}`)
+    }
+    const view = await buildRequestView(ctx, {
+      sessionId: agent.session.id, dispatchSeq: dispatch.seq,
+      projections: currentSessionMessageProjections,
+    })
+    const textOf = (messages: readonly { content: readonly object[] }[]) => JSON.stringify(messages)
+    expect(textOf(view.messages)).toBe(textOf(adapter.requests.at(-1)!.messages))
+    expect(textOf(view.messages)).toContain('current query')
+    expect(textOf(view.messages)).not.toContain('omitted old history')
+    unrecord()
+    await ctx.fiber.dispose()
   })
 
   it('associates each dispatch with its real assistant settlement event', async () => {
