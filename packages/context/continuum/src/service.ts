@@ -27,6 +27,7 @@ import {
   type ContinuumAdmittedMemory,
   type ContinuumMemoryContextConfig,
 } from './context.ts'
+import { ContinuumRequestHistory } from './request-history.ts'
 import type { MemoryCandidatePool } from './retrieval.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -54,6 +55,8 @@ export interface ContinuumConfig extends ContinuumMemoryContextConfig {
   readonly executionAdmission?: ContinuumExecutionAdmissionMode
   readonly candidatePool?: MemoryCandidatePool
   readonly maxPool?: number
+  /** Maximum recent-history tokens retained by the active request-history view. */
+  readonly historyRetainTokens?: number
   /** Maximum independent replay judgements in flight; record commits remain ordered. */
   readonly historyReplayConcurrency?: number
   /** Record retrieval audit events; the schema supplies `false` when omitted. */
@@ -87,6 +90,7 @@ interface OpenStep {
 
 interface ReplayJudgement {
   readonly writeId: string
+  readonly sourceScan: ReturnType<typeof executionSourceScan>
   judge?: () => Promise<readonly ContinuumAdmittedMemory[]>
   candidatesPublished?: boolean
 }
@@ -94,7 +98,6 @@ interface ReplayJudgement {
 interface ReplayStep extends ReplayJudgement {
   readonly opened: OpenStep
   readonly stepEndSeq: number
-  readonly sourceScan: ReturnType<typeof executionSourceScan>
   readonly candidates: readonly ContinuumExecutionCandidate[]
 }
 
@@ -111,6 +114,8 @@ export const ContinuumConfigFields = {
   maxExcerptBytes: z.number().step(1).min(1).default(2048),
   maxTotalBytes: z.number().step(1).min(1).default(8192),
   maxPool: z.number().step(1).min(1).default(8),
+  /** Independent token budget for recent history in the active request view. */
+  historyRetainTokens: z.number().step(1).min(1).default(8192),
   /** Bounded parallelism for independent replay judgements; commits stay in source order. */
   historyReplayConcurrency: z.number().step(1).min(1).default(4),
   /** Record retrieval audit events; configurable independently of the feature switch, never a numeric budget. */
@@ -201,6 +206,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   constructor(ctx: Context, config: ContinuumConfig | ContinuumResolvedConfig) {
     super(ctx, 'continuumMemory')
     this.config = config
+    if (ctx.get('requestHistory') === undefined) new ContinuumRequestHistory(ctx, this, config)
     ctx.on('loader/volatile-update', () => { this.synchronizeControllers() })
     ctx.on('internal/service', (name) => {
       if (name === 'jev' || name === 'continuumMemoryAdmitter') this.synchronizeControllers()
@@ -322,69 +328,40 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const scope = this.config.scopes[0]
     const admitter = this.ctx.get('continuumMemoryAdmitter')
     const judgeExecution = admitter?.judgeExecution?.bind(admitter)
+    const limit = this.config.historyReplayConcurrency ?? 4
     const steps: ReplayStep[] = []
-    let opened: OpenStep | undefined
-    for (const event of sources) {
-      if (event.type === 'step/start') {
-        opened = {
-          seq: Number(event.seq), turn: event.data.turn, step: event.data.step,
-          signal: this.turnSignals.get(agent) ?? new AbortController().signal,
+    let scannedSteps = 0
+    let candidatesPublished = 0
+    let judgedSteps = 0
+    let committedSteps = 0
+    let windowNumber = 0
+    let firstStepReadyAt = 0
+    const settleWindow = async (): Promise<void> => {
+      let judgementsStarted = 0
+      let judgementsRejected = 0
+      let judgementsCancelled = 0
+      let dispatchAt = 0
+      if (scope !== undefined && judgeExecution !== undefined) {
+        const eligible = steps.filter(step => !signal.aborted && !step.opened.signal.aborted && step.candidates.length > 0)
+        // Each candidate fact must precede its own prepared and settled receipts.
+        for (const step of eligible) {
+          const session = agent.session
+          const triggerRef: MemoryWriteTriggerRef = {
+            sessionId: session.id, eventSeq: SessionSeq(step.stepEndSeq), eventType: 'step/end',
+          }
+          const window: MemoryWriteWindowFact = {
+            kind: 'execution', stepStartSeq: SessionSeq(step.opened.seq), stepEndSeq: SessionSeq(step.stepEndSeq),
+          }
+          step.candidatesPublished = this.writeExecutionCandidates(
+            agent, session, step.writeId, triggerRef, window, 'candidates_ready', undefined,
+            executionCandidateFacts(session, step.candidates), [], step.sourceScan,
+          )
+          if (++candidatesPublished % 256 === 0) sample?.('execution_candidates_progress', candidatesPublished, scannedSteps)
         }
-        continue
-      }
-      if (event.type !== 'step/end' || opened === undefined) continue
-      const step = opened
-      const stepEndSeq = Number(event.seq)
-      const sourceScan = executionSourceScan(sources, step.seq, stepEndSeq)
-      steps.push({
-        opened: step,
-        stepEndSeq,
-        writeId: randomUUID(),
-        sourceScan,
-        candidates: sourceScan.candidates,
-      })
-      if (steps.length % 256 === 0) sample?.('execution_scan_progress', steps.length, sources.length)
-      opened = undefined
-    }
-    sample?.('execution_scan_end', steps.length, sources.length)
-
-    if (scope !== undefined && judgeExecution !== undefined) {
-      let candidatesPublished = 0
-      let judgedSteps = 0
-      const stepsToJudge = sample === undefined ? 0 : steps.filter(step => step.candidates.length > 0).length
-      sample?.('execution_candidates_start', 0, stepsToJudge)
-      // Publish the candidates before the admitter can append its prepared and
-      // settled receipts. Parallel judgement keeps its real event times; the
-      // later commit reuses this candidate fact instead of appending another.
-      for (const step of steps) {
-        if (signal.aborted || step.opened.signal.aborted || step.candidates.length === 0) continue
-        const session = agent.session
-        const writeId = step.writeId
-        const triggerRef: MemoryWriteTriggerRef = {
-          sessionId: session.id, eventSeq: SessionSeq(step.stepEndSeq), eventType: 'step/end',
-        }
-        const window: MemoryWriteWindowFact = {
-          kind: 'execution', stepStartSeq: SessionSeq(step.opened.seq), stepEndSeq: SessionSeq(step.stepEndSeq),
-        }
-        step.candidatesPublished = this.writeExecutionCandidates(
-          agent, session, writeId, triggerRef, window, 'candidates_ready', undefined,
-          executionCandidateFacts(session, step.candidates), [], step.sourceScan,
-        )
-        if (sample !== undefined && ++candidatesPublished % 256 === 0) {
-          sample('execution_candidates_progress', candidatesPublished, stepsToJudge)
-        }
-      }
-      sample?.('execution_candidates_end', candidatesPublished, stepsToJudge)
-      sample?.('execution_judges_start', 0, stepsToJudge)
-      const limit = this.config.historyReplayConcurrency ?? 4
-      let next = 0
-      const worker = async (): Promise<void> => {
-        for (;;) {
-          const index = next
-          next += 1
-          const step = steps[index]
-          if (step === undefined) return
-          if (step.candidates.length === 0) continue
+        if (sample !== undefined) dispatchAt = performance.now()
+        await Promise.all(eligible.map(async (step) => {
+          if (signal.aborted || step.opened.signal.aborted) return
+          judgementsStarted += 1
           try {
             const judged = await judgeExecution(agent, {
               candidates: step.candidates,
@@ -394,24 +371,56 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
             }, signal)
             step.judge = () => Promise.resolve(judged)
           } catch (error: unknown) {
+            if (signal.aborted || step.opened.signal.aborted) judgementsCancelled += 1
+            else judgementsRejected += 1
             step.judge = () => Promise.reject(error instanceof Error ? error : new Error(String(error)))
           }
-          if (sample !== undefined && ++judgedSteps % 256 === 0) sample('execution_judges_progress', judgedSteps, stepsToJudge)
-        }
+          if (++judgedSteps % 256 === 0) sample?.('execution_judges_progress', judgedSteps, scannedSteps)
+        }))
       }
-      await Promise.all(Array.from({ length: Math.min(limit, steps.length) }, () => worker()))
-      sample?.('execution_judges_end', judgedSteps, stepsToJudge)
+      const commitAt = sample === undefined ? 0 : performance.now()
+      // A later window cannot prepare or judge until this one has committed in source order.
+      for (const step of steps) {
+        await this.admitStepFacts(agent, step.opened, step.stepEndSeq, scope, signal, step)
+        if (++committedSteps % 256 === 0) sample?.('execution_commit_progress', committedSteps, scannedSteps)
+      }
+      if (sample !== undefined) {
+        process.stderr.write(`DSH_HISTORY_DIAG_WINDOW ${JSON.stringify({
+          window: ++windowNumber, steps: steps.length, judgementsStarted, judgementsRejected, judgementsCancelled,
+          preDispatchMs: judgementsStarted === 0 ? 0 : Math.round(dispatchAt - firstStepReadyAt),
+          admitterMs: judgementsStarted === 0 ? 0 : Math.round(commitAt - dispatchAt),
+          commitMs: Math.round(performance.now() - commitAt),
+        })}\n`)
+      }
+      steps.length = 0
     }
 
-    // Judgement may finish in any order; the original write path commits every
-    // record, decision and result in source-step order.
-    let committedSteps = 0
-    sample?.('execution_commit_start', 0, steps.length)
-    for (const step of steps) {
-      await this.admitStepFacts(agent, step.opened, step.stepEndSeq, scope, signal, step)
-      if (sample !== undefined && ++committedSteps % 256 === 0) sample('execution_commit_progress', committedSteps, steps.length)
+    let opened: OpenStep | undefined
+    let sourceStart = 0
+    for (const [sourceIndex, event] of sources.entries()) {
+      if (signal.aborted) break
+      if (event.type === 'step/start') {
+        sourceStart = sourceIndex
+        opened = {
+          seq: Number(event.seq), turn: event.data.turn, step: event.data.step,
+          signal: this.turnSignals.get(agent) ?? new AbortController().signal,
+        }
+        continue
+      }
+      if (event.type !== 'step/end' || opened === undefined) continue
+      const stepEndSeq = Number(event.seq)
+      const sourceScan = executionSourceScan(sources.slice(sourceStart, sourceIndex + 1), opened.seq, stepEndSeq)
+      if (steps.length === 0 && sample !== undefined) firstStepReadyAt = performance.now()
+      steps.push({ opened, stepEndSeq, writeId: randomUUID(), sourceScan, candidates: sourceScan.candidates })
+      opened = undefined
+      if (++scannedSteps % 256 === 0) sample?.('execution_scan_progress', scannedSteps, sources.length)
+      if (steps.length === limit) await settleWindow()
     }
-    sample?.('execution_commit_end', committedSteps, steps.length)
+    if (steps.length > 0 && !signal.aborted) await settleWindow()
+    sample?.('execution_scan_end', scannedSteps, sources.length)
+    sample?.('execution_candidates_end', candidatesPublished, scannedSteps)
+    sample?.('execution_judges_end', judgedSteps, scannedSteps)
+    sample?.('execution_commit_end', committedSteps, scannedSteps)
   }
 
   create(agent: Agent, record: NewMemoryRecord): MemoryRecord {
@@ -517,7 +526,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     }
     const tags = new Map<MemoryId, readonly string[]>()
     // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-    const store = foldMemoryRecordEvents(agent.session.snapshotEvents(), new MemoryRecordStore(), tags)
+    const store = foldMemoryRecordEvents(
+      agent.session.snapshotEvents(), new MemoryRecordStore(), tags, agent.session.id,
+    )
     const controller = new ContinuumMemoryController(store, switchConfig)
     const projection = { controller, store, tags }
     this.projections.set(agent, projection)
@@ -747,8 +758,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     // Reading stays lazy: a step that returns before offering has not inspected its window and must not claim it did.
     let scanned: ReturnType<typeof executionSourceScan> | undefined
     const sourceScan = (): ReturnType<typeof executionSourceScan> => {
-      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-      scanned ??= executionSourceScan(session.snapshotEvents(), opened.seq, stepEndSeq)
+      // oxlint-disable-next-line typescript/no-deprecated -- The live path reads the source window on demand.
+      scanned ??= replay?.sourceScan ?? executionSourceScan(session.snapshotEvents(), opened.seq, stepEndSeq)
       return scanned
     }
     const candidatesEvent = (
@@ -1141,22 +1152,24 @@ function writeResultOf(
 function executionCandidateFacts(
   session: Session, candidates: readonly ContinuumExecutionCandidate[],
 ): MemoryWriteCandidateFact[] {
-  return candidates.map(candidate => ({
-    candidateId: candidate.id,
-    sourceRefs: [sourceRefOf(session.id, SessionSeq(candidate.seq))],
-    normalization: {
-      textBlocksOnly: true, joinSeparator: '\n', trim: true,
-      sourceChars: sourceTextLength(session, candidate.seq) ?? candidate.content.length,
-      candidateChars: candidate.content.length,
-      truncated: (sourceTextLength(session, candidate.seq) ?? candidate.content.length) > candidate.content.length,
-    },
-  }))
+  return candidates.map((candidate) => {
+    const seq = SessionSeq(candidate.seq)
+    const sourceChars = sourceTextLength(session, seq) ?? candidate.content.length
+    return {
+      candidateId: candidate.id,
+      sourceRefs: [sourceRefOf(session.id, seq)],
+      normalization: {
+        textBlocksOnly: true, joinSeparator: '\n', trim: true,
+        sourceChars, candidateChars: candidate.content.length,
+        truncated: sourceChars > candidate.content.length,
+      },
+    }
+  })
 }
 
 /** Complete text length of the event that carries one execution candidate, or undefined when absent. */
-function sourceTextLength(session: Session, seq: number): number | undefined {
-  // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-  const event = session.snapshotEvents().find(candidate => Number(candidate.seq) === seq)
+function sourceTextLength(session: Session, seq: SessionSeq): number | undefined {
+  const event = session.eventAt(seq)
   if (event === undefined) return undefined
   const content = event.type === 'assistant/message'
     ? event.data.message.content

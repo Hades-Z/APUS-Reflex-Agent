@@ -12,7 +12,7 @@ import type {
   CompactionResult,
   CompactionTrigger,
 } from '@deepseek-ai/dsh-compaction'
-import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { RequestHistory, Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
@@ -272,7 +272,7 @@ export class BasicCompactionEngine extends CompactionEngine {
    * @param trigger - normal step-boundary pressure or context-overflow recovery.
    * @param signal - live turn cancellation signal forwarded to summarization.
    * @param autoCaller - automatic hook that dispatched this trigger, when one did.
-   * @returns the latest summary compaction result, or `null` when no summary ran.
+   * @returns the latest summary compaction result, or `null` when no summary ran or the request-history policy disallows replacement.
    */
   override async compactIfNeeded(
     agent: Agent,
@@ -280,6 +280,8 @@ export class BasicCompactionEngine extends CompactionEngine {
     signal: AbortSignal,
     autoCaller: CompactionAutoCaller | null = null,
   ): Promise<CompactionResult | null> {
+    const history = this.ctx.get('requestHistory') as RequestHistory | undefined
+    if (history?.allowsSummaryCompaction(agent.session) === false) return null
     const target = routedTarget(agent.session)
     if (target === undefined) return null
     const policy = resolveTargetPolicy(this.config, target)

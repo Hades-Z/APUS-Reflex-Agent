@@ -24,7 +24,7 @@ import type {
   StreamChunk,
   TokenUsage,
 } from '@deepseek-ai/dsh-llm'
-import SessionStore, { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import SessionStore, { NativeRequestHistory, Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { agentEvents, type Agent, type RequestErrorAction } from '@deepseek-ai/dsh-agent'
@@ -643,6 +643,25 @@ describe('pressure measurement and retention', () => {
       reason: 'change',
     })
     await expect(compactIfNeeded(compact, session)).resolves.not.toBeNull()
+  })
+
+  it('preserves the native event history when the request view disallows summary compaction', async () => {
+    const ctx = createContext(1_000)
+    const compact = service({ auto: false, thresholdRatio: 0.5, retainRatio: 0.1 }, ctx)
+    const session = conversation(4)
+    const history = new NativeRequestHistory(ctx)
+    const denied = vi.spyOn(history, 'allowsSummaryCompaction').mockReturnValue(false)
+    const before = session.snapshotEvents()
+
+    await expect(compactIfNeeded(compact, session)).resolves.toBeNull()
+    await expect(compactIfNeeded(compact, session, 'context-overflow')).resolves.toBeNull()
+    expect(session.snapshotEvents()).toEqual(before)
+    expect(compact.calls).toHaveLength(0)
+
+    denied.mockRestore()
+    expect(history.allowsSummaryCompaction(session)).toBe(true)
+    await expect(compactIfNeeded(compact, session)).resolves.not.toBeNull()
+    expect(compact.calls.length).toBeGreaterThan(0)
   })
 
   it('gates pressure on the reserve the routed envelope records', async () => {

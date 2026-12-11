@@ -52,6 +52,9 @@
     },
     {
       "path": "../../goal/goal"
+    },
+    {
+      "path": "../../llm/token-meter"
     }
   ]
 }

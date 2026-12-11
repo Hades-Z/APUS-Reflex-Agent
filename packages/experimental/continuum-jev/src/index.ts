@@ -588,7 +588,7 @@ async function askBatch(
 /**
  * Rank, or with `threshold` selection filter, one bounded candidate batch without inventing memory IDs.
  * At most sixteen candidates receive independent relevance questions; `rank` keeps the rest in their original
- * positions and `threshold` keeps those of them that share a query term.
+ * positions and `threshold` excludes every unscored candidate.
  * @param jev - provider-neutral Jev service, or undefined when Reflex is not mounted.
  * @param config - resolved mode, selection, request budget, deadline and outbound privacy policy.
  * @param input - query and already authorized, budgeted candidates in baseline order.
@@ -696,7 +696,7 @@ export async function selectContinuumMemory(
   const rankedIds = [...ranked.map(item => item.id), ...unscored, ...baseline.filter(id => !inPool.has(id))]
   const minRelevance = config.minRelevance ?? 0.7
   const selected = threshold
-    ? [...ranked.filter(item => item.relevance >= minRelevance).map(item => item.id), ...unscored.filter(id => matched.includes(id))]
+    ? ranked.filter(item => item.relevance >= minRelevance).map(item => item.id)
     : rankedIds
   const preparedSeq = batch.preparedSeq
   return {

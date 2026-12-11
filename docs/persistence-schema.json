@@ -6943,6 +6943,114 @@
       }
     },
     {
+      "key": "event:continuum/history-projection",
+      "kind": "event",
+      "event": "continuum/history-projection",
+      "surface": false,
+      "digest": "27bb1c35295ef44c584e4b2ad38fed0d9e9b9881e4763db11e17cca2800db757",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "data",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "ignorable",
+                "type": 6,
+                "optional": true
+              },
+              {
+                "name": "seq",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "time",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "type",
+                "type": 7,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "historyRetainTokens",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "omittedCount",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "retainedCount",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "retainedMessageIds",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "step",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "turn",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "version",
+                "type": 5,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "array",
+            "element": 4
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "literal",
+            "value": 1
+          },
+          {
+            "kind": "literal",
+            "value": true
+          },
+          {
+            "kind": "literal",
+            "value": "continuum/history-projection"
+          }
+        ]
+      }
+    },
+    {
       "key": "event:continuum/memory-admission",
       "kind": "event",
       "event": "continuum/memory-admission",
@@ -13401,6 +13509,217 @@
           {
             "kind": "literal",
             "value": "continuum/task-receipt"
+          }
+        ]
+      }
+    },
+    {
+      "key": "event:debug/history-replay",
+      "kind": "event",
+      "event": "debug/history-replay",
+      "surface": false,
+      "digest": "6b4255e0113d686fcc788a973777582823018652d69a4bb313c6b9d3e9664647",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "data",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "ignorable",
+                "type": 16,
+                "optional": true
+              },
+              {
+                "name": "seq",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "time",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "type",
+                "type": 17,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "fingerprint",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "receipt",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "replayId",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "version",
+                "type": 15,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "admittedRecords",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "canPrompt",
+                "type": 5,
+                "optional": false
+              },
+              {
+                "name": "deduplicatedRecords",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "failedCandidates",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "historyMode",
+                "type": 6,
+                "optional": false
+              },
+              {
+                "name": "indexPersistence",
+                "type": 9,
+                "optional": false
+              },
+              {
+                "name": "rejectedCandidates",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "replayId",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "replayedMessages",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "replayedTurns",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "sessionId",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "sourcePersistence",
+                "type": 14,
+                "optional": false
+              },
+              {
+                "name": "uncoveredSources",
+                "type": 4,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "primitive",
+            "type": "boolean"
+          },
+          {
+            "kind": "union",
+            "types": [
+              7,
+              8
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "continuum-active"
+          },
+          {
+            "kind": "literal",
+            "value": "native"
+          },
+          {
+            "kind": "union",
+            "types": [
+              10,
+              11,
+              12,
+              13
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "durable"
+          },
+          {
+            "kind": "literal",
+            "value": "not-applicable"
+          },
+          {
+            "kind": "literal",
+            "value": "pending"
+          },
+          {
+            "kind": "literal",
+            "value": "unverified"
+          },
+          {
+            "kind": "union",
+            "types": [
+              10,
+              13
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": 1
+          },
+          {
+            "kind": "literal",
+            "value": true
+          },
+          {
+            "kind": "literal",
+            "value": "debug/history-replay"
           }
         ]
       }
@@ -31620,7 +31939,7 @@
       "kind": "event",
       "event": "tool/body-execution",
       "surface": false,
-      "digest": "b091acfcb9808570e98ec9e0ce21a598a4e83e6074a9c527f8dbc005af2a8422",
+      "digest": "94d59b546a149df3a5558d4773e23c30702710559eafc3d6068f077b6dc57a8a",
       "schema": {
         "root": 0,
         "nodes": [
@@ -31634,22 +31953,22 @@
               },
               {
                 "name": "ignorable",
-                "type": 10,
+                "type": 15,
                 "optional": true
               },
               {
                 "name": "seq",
-                "type": 9,
+                "type": 13,
                 "optional": false
               },
               {
                 "name": "time",
-                "type": 9,
+                "type": 13,
                 "optional": false
               },
               {
                 "name": "type",
-                "type": 11,
+                "type": 16,
                 "optional": false
               }
             ],
@@ -31665,12 +31984,12 @@
               },
               {
                 "name": "callId",
-                "type": 3,
+                "type": 4,
                 "optional": false
               },
               {
                 "name": "invocationId",
-                "type": 3,
+                "type": 4,
                 "optional": false
               },
               {
@@ -31680,48 +31999,70 @@
               },
               {
                 "name": "parentCallId",
-                "type": 3,
+                "type": 4,
                 "optional": true
               },
               {
                 "name": "phase",
-                "type": 5,
-                "optional": false
-              },
-              {
-                "name": "proposalSeq",
                 "type": 9,
                 "optional": false
               },
               {
+                "name": "proposalSeq",
+                "type": 13,
+                "optional": false
+              },
+              {
                 "name": "receiverId",
-                "type": 3,
+                "type": 4,
                 "optional": true
               },
               {
                 "name": "rootCallId",
-                "type": 3,
+                "type": 4,
+                "optional": true
+              },
+              {
+                "name": "sessionReadSeqs",
+                "type": 14,
+                "optional": true
+              },
+              {
+                "name": "sessionWriteSeqs",
+                "type": 14,
+                "optional": true
+              },
+              {
+                "name": "symbolRef",
+                "type": 4,
                 "optional": true
               },
               {
                 "name": "symbolStatus",
-                "type": 4,
+                "type": 5,
                 "optional": true
               }
             ],
             "indices": []
           },
           {
+            "kind": "union",
+            "types": [
+              3,
+              6
+            ]
+          },
+          {
             "kind": "object",
             "properties": [
               {
                 "name": "reason",
-                "type": 3,
+                "type": 4,
                 "optional": false
               },
               {
                 "name": "status",
-                "type": 4,
+                "type": 5,
                 "optional": false
               }
             ],
@@ -31736,11 +32077,35 @@
             "value": "unavailable"
           },
           {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "status",
+                "type": 7,
+                "optional": false
+              },
+              {
+                "name": "value",
+                "type": 8,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "literal",
+            "value": "recorded"
+          },
+          {
+            "kind": "opaque",
+            "reason": "unknown"
+          },
+          {
             "kind": "union",
             "types": [
-              6,
-              7,
-              8
+              10,
+              11,
+              12
             ]
           },
           {
@@ -31758,6 +32123,10 @@
           {
             "kind": "primitive",
             "type": "number"
+          },
+          {
+            "kind": "array",
+            "element": 13
           },
           {
             "kind": "literal",
@@ -44561,7 +44930,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryRecallDecisionReason"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:410"
+        "packages/context/continuum/src/persistence.ts:420"
       ]
     },
     {
@@ -44833,6 +45202,20 @@
       "sources": []
     },
     {
+      "digest": "05764bc1d1d84a37fd857871f5d28cd467ec34d939dde271368f3dd99a6c51e2",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "literal",
+            "value": "debug/history-replay"
+          }
+        ]
+      },
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "05a2796621b1ee6c03ef7abe560b25116bb4da4d592312117242a78415a32b04",
       "schema": {
         "root": 0,
@@ -45076,7 +45459,7 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:522"
+        "packages/context/continuum/src/persistence.ts:532"
       ]
     },
     {
@@ -46060,7 +46443,7 @@
       },
       "names": [],
       "sources": [
-        "packages/sdk/server/src/server.ts:127"
+        "packages/sdk/server/src/server.ts:137"
       ]
     },
     {
@@ -47531,7 +47914,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryWriteResultEventData"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:552"
+        "packages/context/continuum/src/persistence.ts:562"
       ]
     },
     {
@@ -48658,7 +49041,7 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:265"
+        "packages/context/continuum/src/persistence.ts:275"
       ]
     },
     {
@@ -48694,9 +49077,9 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:547",
-        "packages/context/continuum/src/persistence.ts:560",
-        "packages/context/continuum/src/persistence.ts:564"
+        "packages/context/continuum/src/persistence.ts:557",
+        "packages/context/continuum/src/persistence.ts:570",
+        "packages/context/continuum/src/persistence.ts:574"
       ]
     },
     {
@@ -49084,7 +49467,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryWriteDecisionEventData"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:590"
+        "packages/context/continuum/src/persistence.ts:600"
       ]
     },
     {
@@ -50153,6 +50536,20 @@
       ]
     },
     {
+      "digest": "1548fedba7d80b612d215cae7fb959be48ab302c01e40c0ab234ba9c51c0e1f9",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "literal",
+            "value": "unverified"
+          }
+        ]
+      },
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "15495614ccfa9cbdeefb0ec2abd76406435f4c6ff3dae42acae8e09ef42025c9",
       "schema": {
         "root": 0,
@@ -50251,6 +50648,174 @@
       },
       "names": [],
       "sources": []
+    },
+    {
+      "digest": "158c9689f8067e24725b3822a69467d0bda017b948bbfdc10b116f6e48f9dfe0",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "arguments",
+                "type": 1,
+                "optional": true
+              },
+              {
+                "name": "callId",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "invocationId",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "outcome",
+                "type": 1,
+                "optional": true
+              },
+              {
+                "name": "parentCallId",
+                "type": 3,
+                "optional": true
+              },
+              {
+                "name": "phase",
+                "type": 8,
+                "optional": false
+              },
+              {
+                "name": "proposalSeq",
+                "type": 12,
+                "optional": false
+              },
+              {
+                "name": "receiverId",
+                "type": 3,
+                "optional": true
+              },
+              {
+                "name": "rootCallId",
+                "type": 3,
+                "optional": true
+              },
+              {
+                "name": "sessionReadSeqs",
+                "type": 13,
+                "optional": true
+              },
+              {
+                "name": "sessionWriteSeqs",
+                "type": 13,
+                "optional": true
+              },
+              {
+                "name": "symbolRef",
+                "type": 3,
+                "optional": true
+              },
+              {
+                "name": "symbolStatus",
+                "type": 4,
+                "optional": true
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "union",
+            "types": [
+              2,
+              5
+            ]
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "reason",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "status",
+                "type": 4,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "literal",
+            "value": "unavailable"
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "status",
+                "type": 6,
+                "optional": false
+              },
+              {
+                "name": "value",
+                "type": 7,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "literal",
+            "value": "recorded"
+          },
+          {
+            "kind": "opaque",
+            "reason": "unknown"
+          },
+          {
+            "kind": "union",
+            "types": [
+              9,
+              10,
+              11
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "entered"
+          },
+          {
+            "kind": "literal",
+            "value": "returned"
+          },
+          {
+            "kind": "literal",
+            "value": "threw"
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "array",
+            "element": 12
+          }
+        ]
+      },
+      "names": [
+        "packages/core/tools/src/types.ts#ToolBodyExecutionData"
+      ],
+      "sources": [
+        "packages/core/tools/src/types.ts:128"
+      ]
     },
     {
       "digest": "1597a66640b002f2892daebdfa0cc574b0e8482bda15646537fd5266d50f33c8",
@@ -64053,7 +64618,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryRetrievalCandidateFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:182"
+        "packages/context/continuum/src/persistence.ts:192"
       ]
     },
     {
@@ -64154,7 +64719,7 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:467"
+        "packages/context/continuum/src/persistence.ts:477"
       ]
     },
     {
@@ -64410,7 +64975,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryScoredEventData"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:356"
+        "packages/context/continuum/src/persistence.ts:366"
       ]
     },
     {
@@ -64449,6 +65014,112 @@
           {
             "kind": "literal",
             "value": "file"
+          }
+        ]
+      },
+      "names": [],
+      "sources": []
+    },
+    {
+      "digest": "27bb1c35295ef44c584e4b2ad38fed0d9e9b9881e4763db11e17cca2800db757",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "data",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "ignorable",
+                "type": 6,
+                "optional": true
+              },
+              {
+                "name": "seq",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "time",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "type",
+                "type": 7,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "historyRetainTokens",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "omittedCount",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "retainedCount",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "retainedMessageIds",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "step",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "turn",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "version",
+                "type": 5,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "array",
+            "element": 4
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "literal",
+            "value": 1
+          },
+          {
+            "kind": "literal",
+            "value": true
+          },
+          {
+            "kind": "literal",
+            "value": "continuum/history-projection"
           }
         ]
       },
@@ -70596,7 +71267,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryParticipantFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:190"
+        "packages/context/continuum/src/persistence.ts:200"
       ]
     },
     {
@@ -70787,7 +71458,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryCandidateResultFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:529"
+        "packages/context/continuum/src/persistence.ts:539"
       ]
     },
     {
@@ -71490,7 +72161,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryInjectedEventData"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:393"
+        "packages/context/continuum/src/persistence.ts:403"
       ]
     },
     {
@@ -71734,7 +72405,7 @@
       },
       "names": [],
       "sources": [
-        "packages/sdk/server/src/request-view.ts:59"
+        "packages/sdk/server/src/request-view.ts:60"
       ]
     },
     {
@@ -72783,7 +73454,7 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:222"
+        "packages/context/continuum/src/persistence.ts:232"
       ]
     },
     {
@@ -73912,7 +74583,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryRetrievalRouteFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:197"
+        "packages/context/continuum/src/persistence.ts:207"
       ]
     },
     {
@@ -75023,7 +75694,7 @@
         "packages/core/tools/src/index.ts#ToolRestriction"
       ],
       "sources": [
-        "packages/core/tools/src/index.ts:796"
+        "packages/core/tools/src/index.ts:806"
       ]
     },
     {
@@ -81797,6 +82468,31 @@
       "sources": []
     },
     {
+      "digest": "42827418fa4918e9e27a157676578dc96e80e0d02f29dc382db316463436a96b",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "union",
+            "types": [
+              1,
+              2
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "durable"
+          },
+          {
+            "kind": "literal",
+            "value": "unverified"
+          }
+        ]
+      },
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "42864791a32ca8f201510d0c89284b4d2a54ba4881bac75b616da43bafc44bf8",
       "schema": {
         "root": 0,
@@ -86654,7 +87350,7 @@
         "packages/context/continuum/src/persistence.ts#MemorySelectedCandidateFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:308"
+        "packages/context/continuum/src/persistence.ts:318"
       ]
     },
     {
@@ -88294,7 +88990,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryWriteOrigin"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:459"
+        "packages/context/continuum/src/persistence.ts:469"
       ]
     },
     {
@@ -88342,7 +89038,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryIndexQueuedEventData"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:673"
+        "packages/context/continuum/src/persistence.ts:696"
       ]
     },
     {
@@ -90341,7 +91037,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryWriteExclusionFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:487"
+        "packages/context/continuum/src/persistence.ts:497"
       ]
     },
     {
@@ -90866,7 +91562,7 @@
         "packages/context/continuum/src/persistence.ts#MemorySelectorResultFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:285"
+        "packages/context/continuum/src/persistence.ts:295"
       ]
     },
     {
@@ -98124,124 +98820,6 @@
       "sources": []
     },
     {
-      "digest": "6460708e774302f398059a5271eaf2a5ba759b84e05c20882062236fd5adef8b",
-      "schema": {
-        "root": 0,
-        "nodes": [
-          {
-            "kind": "object",
-            "properties": [
-              {
-                "name": "arguments",
-                "type": 1,
-                "optional": true
-              },
-              {
-                "name": "callId",
-                "type": 2,
-                "optional": false
-              },
-              {
-                "name": "invocationId",
-                "type": 2,
-                "optional": false
-              },
-              {
-                "name": "outcome",
-                "type": 1,
-                "optional": true
-              },
-              {
-                "name": "parentCallId",
-                "type": 2,
-                "optional": true
-              },
-              {
-                "name": "phase",
-                "type": 4,
-                "optional": false
-              },
-              {
-                "name": "proposalSeq",
-                "type": 8,
-                "optional": false
-              },
-              {
-                "name": "receiverId",
-                "type": 2,
-                "optional": true
-              },
-              {
-                "name": "rootCallId",
-                "type": 2,
-                "optional": true
-              },
-              {
-                "name": "symbolStatus",
-                "type": 3,
-                "optional": true
-              }
-            ],
-            "indices": []
-          },
-          {
-            "kind": "object",
-            "properties": [
-              {
-                "name": "reason",
-                "type": 2,
-                "optional": false
-              },
-              {
-                "name": "status",
-                "type": 3,
-                "optional": false
-              }
-            ],
-            "indices": []
-          },
-          {
-            "kind": "primitive",
-            "type": "string"
-          },
-          {
-            "kind": "literal",
-            "value": "unavailable"
-          },
-          {
-            "kind": "union",
-            "types": [
-              5,
-              6,
-              7
-            ]
-          },
-          {
-            "kind": "literal",
-            "value": "entered"
-          },
-          {
-            "kind": "literal",
-            "value": "returned"
-          },
-          {
-            "kind": "literal",
-            "value": "threw"
-          },
-          {
-            "kind": "primitive",
-            "type": "number"
-          }
-        ]
-      },
-      "names": [
-        "packages/core/tools/src/types.ts#ToolBodyExecutionData"
-      ],
-      "sources": [
-        "packages/core/tools/src/types.ts:128"
-      ]
-    },
-    {
       "digest": "6463bf606a2d15cf0620e63a7460837fa22530c0d2d41d47af822474b898968f",
       "schema": {
         "root": 0,
@@ -98928,7 +99506,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryFilterCandidateFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:233"
+        "packages/context/continuum/src/persistence.ts:243"
       ]
     },
     {
@@ -101719,8 +102297,217 @@
         "packages/context/continuum/src/persistence.ts#MemoryIndexRebuiltEventData"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:642"
+        "packages/context/continuum/src/persistence.ts:665"
       ]
+    },
+    {
+      "digest": "6b4255e0113d686fcc788a973777582823018652d69a4bb313c6b9d3e9664647",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "data",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "ignorable",
+                "type": 16,
+                "optional": true
+              },
+              {
+                "name": "seq",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "time",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "type",
+                "type": 17,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "fingerprint",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "receipt",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "replayId",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "version",
+                "type": 15,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "admittedRecords",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "canPrompt",
+                "type": 5,
+                "optional": false
+              },
+              {
+                "name": "deduplicatedRecords",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "failedCandidates",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "historyMode",
+                "type": 6,
+                "optional": false
+              },
+              {
+                "name": "indexPersistence",
+                "type": 9,
+                "optional": false
+              },
+              {
+                "name": "rejectedCandidates",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "replayId",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "replayedMessages",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "replayedTurns",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "sessionId",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "sourcePersistence",
+                "type": 14,
+                "optional": false
+              },
+              {
+                "name": "uncoveredSources",
+                "type": 4,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "primitive",
+            "type": "boolean"
+          },
+          {
+            "kind": "union",
+            "types": [
+              7,
+              8
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "continuum-active"
+          },
+          {
+            "kind": "literal",
+            "value": "native"
+          },
+          {
+            "kind": "union",
+            "types": [
+              10,
+              11,
+              12,
+              13
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "durable"
+          },
+          {
+            "kind": "literal",
+            "value": "not-applicable"
+          },
+          {
+            "kind": "literal",
+            "value": "pending"
+          },
+          {
+            "kind": "literal",
+            "value": "unverified"
+          },
+          {
+            "kind": "union",
+            "types": [
+              10,
+              13
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": 1
+          },
+          {
+            "kind": "literal",
+            "value": true
+          },
+          {
+            "kind": "literal",
+            "value": "debug/history-replay"
+          }
+        ]
+      },
+      "names": [],
+      "sources": []
     },
     {
       "digest": "6b77739df1575a5deaf13f3a92b15ec7a494c41b7f3b0325826f2659fa3b9f91",
@@ -104516,7 +105303,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryWriteCandidatesEventData"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:493"
+        "packages/context/continuum/src/persistence.ts:503"
       ]
     },
     {
@@ -106133,7 +106920,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryFilterMessageFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:241"
+        "packages/context/continuum/src/persistence.ts:251"
       ]
     },
     {
@@ -109173,6 +109960,215 @@
       "sources": []
     },
     {
+      "digest": "7e09bd4cccfed1c7acd0f541be83a8b823ffbce38483b138774d0af8d9e9526c",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "fingerprint",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "receipt",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "replayId",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "version",
+                "type": 14,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "admittedRecords",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "canPrompt",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "deduplicatedRecords",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "failedCandidates",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "historyMode",
+                "type": 5,
+                "optional": false
+              },
+              {
+                "name": "indexPersistence",
+                "type": 8,
+                "optional": false
+              },
+              {
+                "name": "rejectedCandidates",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "replayId",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "replayedMessages",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "replayedTurns",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "sessionId",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "sourcePersistence",
+                "type": 13,
+                "optional": false
+              },
+              {
+                "name": "uncoveredSources",
+                "type": 3,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "primitive",
+            "type": "boolean"
+          },
+          {
+            "kind": "union",
+            "types": [
+              6,
+              7
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "continuum-active"
+          },
+          {
+            "kind": "literal",
+            "value": "native"
+          },
+          {
+            "kind": "union",
+            "types": [
+              9,
+              10,
+              11,
+              12
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "durable"
+          },
+          {
+            "kind": "literal",
+            "value": "unverified"
+          },
+          {
+            "kind": "literal",
+            "value": "not-applicable"
+          },
+          {
+            "kind": "literal",
+            "value": "pending"
+          },
+          {
+            "kind": "union",
+            "types": [
+              9,
+              10
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": 1
+          }
+        ]
+      },
+      "names": [],
+      "sources": [
+        "packages/sdk/server/src/server.ts:143"
+      ]
+    },
+    {
+      "digest": "7e3321e821fdebb4b46419a04ef7cd1fe956d00e4e50e1b3712cea3b43efdd32",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "status",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "value",
+                "type": 2,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "literal",
+            "value": "recorded"
+          },
+          {
+            "kind": "opaque",
+            "reason": "unknown"
+          }
+        ]
+      },
+      "names": [],
+      "sources": [
+        "packages/core/tools/src/types.ts:139",
+        "packages/core/tools/src/types.ts:146"
+      ]
+    },
+    {
       "digest": "7e53924020ca5bd9f100efbf4458ee0006ef7b85ae93e0f0cd33290882f1cc80",
       "schema": {
         "root": 0,
@@ -110650,7 +111646,7 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:660"
+        "packages/context/continuum/src/persistence.ts:683"
       ]
     },
     {
@@ -112249,6 +113245,20 @@
       "sources": []
     },
     {
+      "digest": "83933a034f8740b17f661f90e45db857efdf06b87efb5c19be5d34e9fb064fb0",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "literal",
+            "value": "native"
+          }
+        ]
+      },
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "839bf31f8034acf5fe4b9c762e919ab0304c32559bca43cdf7034a98c5bbfca4",
       "schema": {
         "root": 0,
@@ -112758,7 +113768,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryBudgetEventData"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:366"
+        "packages/context/continuum/src/persistence.ts:376"
       ]
     },
     {
@@ -116083,7 +117093,7 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:264"
+        "packages/context/continuum/src/persistence.ts:274"
       ]
     },
     {
@@ -116517,7 +117527,7 @@
       },
       "names": [],
       "sources": [
-        "packages/sdk/server/src/request-view.ts:47"
+        "packages/sdk/server/src/request-view.ts:48"
       ]
     },
     {
@@ -117399,7 +118409,7 @@
         "packages/context/continuum/src/persistence.ts#MemorySelectionRecord"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:380"
+        "packages/context/continuum/src/persistence.ts:390"
       ]
     },
     {
@@ -117532,7 +118542,7 @@
       },
       "names": [],
       "sources": [
-        "packages/core/tools/src/index.ts:35"
+        "packages/core/tools/src/index.ts:37"
       ]
     },
     {
@@ -117644,7 +118654,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryWriteCandidateFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:462"
+        "packages/context/continuum/src/persistence.ts:472"
       ]
     },
     {
@@ -117930,6 +118940,20 @@
           {
             "kind": "primitive",
             "type": "string"
+          }
+        ]
+      },
+      "names": [],
+      "sources": []
+    },
+    {
+      "digest": "91d677aeec41d6e01b1d93f6f659fa9a9ae917872db7e074b1e8362145dcb085",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "literal",
+            "value": "continuum/history-projection"
           }
         ]
       },
@@ -118555,6 +119579,209 @@
           {
             "kind": "literal",
             "value": "in_progress"
+          }
+        ]
+      },
+      "names": [],
+      "sources": []
+    },
+    {
+      "digest": "94d59b546a149df3a5558d4773e23c30702710559eafc3d6068f077b6dc57a8a",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "data",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "ignorable",
+                "type": 15,
+                "optional": true
+              },
+              {
+                "name": "seq",
+                "type": 13,
+                "optional": false
+              },
+              {
+                "name": "time",
+                "type": 13,
+                "optional": false
+              },
+              {
+                "name": "type",
+                "type": 16,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "arguments",
+                "type": 2,
+                "optional": true
+              },
+              {
+                "name": "callId",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "invocationId",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "outcome",
+                "type": 2,
+                "optional": true
+              },
+              {
+                "name": "parentCallId",
+                "type": 4,
+                "optional": true
+              },
+              {
+                "name": "phase",
+                "type": 9,
+                "optional": false
+              },
+              {
+                "name": "proposalSeq",
+                "type": 13,
+                "optional": false
+              },
+              {
+                "name": "receiverId",
+                "type": 4,
+                "optional": true
+              },
+              {
+                "name": "rootCallId",
+                "type": 4,
+                "optional": true
+              },
+              {
+                "name": "sessionReadSeqs",
+                "type": 14,
+                "optional": true
+              },
+              {
+                "name": "sessionWriteSeqs",
+                "type": 14,
+                "optional": true
+              },
+              {
+                "name": "symbolRef",
+                "type": 4,
+                "optional": true
+              },
+              {
+                "name": "symbolStatus",
+                "type": 5,
+                "optional": true
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "union",
+            "types": [
+              3,
+              6
+            ]
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "reason",
+                "type": 4,
+                "optional": false
+              },
+              {
+                "name": "status",
+                "type": 5,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "literal",
+            "value": "unavailable"
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "status",
+                "type": 7,
+                "optional": false
+              },
+              {
+                "name": "value",
+                "type": 8,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "literal",
+            "value": "recorded"
+          },
+          {
+            "kind": "opaque",
+            "reason": "unknown"
+          },
+          {
+            "kind": "union",
+            "types": [
+              10,
+              11,
+              12
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "entered"
+          },
+          {
+            "kind": "literal",
+            "value": "returned"
+          },
+          {
+            "kind": "literal",
+            "value": "threw"
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "array",
+            "element": 13
+          },
+          {
+            "kind": "literal",
+            "value": true
+          },
+          {
+            "kind": "literal",
+            "value": "tool/body-execution"
           }
         ]
       },
@@ -119238,7 +120465,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryWriteDecisionReason"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:577"
+        "packages/context/continuum/src/persistence.ts:587"
       ]
     },
     {
@@ -123762,7 +124989,7 @@
         "packages/context/continuum/src/persistence.ts#MemorySelectionInvalidFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:301"
+        "packages/context/continuum/src/persistence.ts:311"
       ]
     },
     {
@@ -127016,7 +128243,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryScoredCandidate"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:349"
+        "packages/context/continuum/src/persistence.ts:359"
       ]
     },
     {
@@ -132414,7 +133641,7 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:562"
+        "packages/context/continuum/src/persistence.ts:572"
       ]
     },
     {
@@ -135510,159 +136737,6 @@
       ]
     },
     {
-      "digest": "b091acfcb9808570e98ec9e0ce21a598a4e83e6074a9c527f8dbc005af2a8422",
-      "schema": {
-        "root": 0,
-        "nodes": [
-          {
-            "kind": "object",
-            "properties": [
-              {
-                "name": "data",
-                "type": 1,
-                "optional": false
-              },
-              {
-                "name": "ignorable",
-                "type": 10,
-                "optional": true
-              },
-              {
-                "name": "seq",
-                "type": 9,
-                "optional": false
-              },
-              {
-                "name": "time",
-                "type": 9,
-                "optional": false
-              },
-              {
-                "name": "type",
-                "type": 11,
-                "optional": false
-              }
-            ],
-            "indices": []
-          },
-          {
-            "kind": "object",
-            "properties": [
-              {
-                "name": "arguments",
-                "type": 2,
-                "optional": true
-              },
-              {
-                "name": "callId",
-                "type": 3,
-                "optional": false
-              },
-              {
-                "name": "invocationId",
-                "type": 3,
-                "optional": false
-              },
-              {
-                "name": "outcome",
-                "type": 2,
-                "optional": true
-              },
-              {
-                "name": "parentCallId",
-                "type": 3,
-                "optional": true
-              },
-              {
-                "name": "phase",
-                "type": 5,
-                "optional": false
-              },
-              {
-                "name": "proposalSeq",
-                "type": 9,
-                "optional": false
-              },
-              {
-                "name": "receiverId",
-                "type": 3,
-                "optional": true
-              },
-              {
-                "name": "rootCallId",
-                "type": 3,
-                "optional": true
-              },
-              {
-                "name": "symbolStatus",
-                "type": 4,
-                "optional": true
-              }
-            ],
-            "indices": []
-          },
-          {
-            "kind": "object",
-            "properties": [
-              {
-                "name": "reason",
-                "type": 3,
-                "optional": false
-              },
-              {
-                "name": "status",
-                "type": 4,
-                "optional": false
-              }
-            ],
-            "indices": []
-          },
-          {
-            "kind": "primitive",
-            "type": "string"
-          },
-          {
-            "kind": "literal",
-            "value": "unavailable"
-          },
-          {
-            "kind": "union",
-            "types": [
-              6,
-              7,
-              8
-            ]
-          },
-          {
-            "kind": "literal",
-            "value": "entered"
-          },
-          {
-            "kind": "literal",
-            "value": "returned"
-          },
-          {
-            "kind": "literal",
-            "value": "threw"
-          },
-          {
-            "kind": "primitive",
-            "type": "number"
-          },
-          {
-            "kind": "literal",
-            "value": true
-          },
-          {
-            "kind": "literal",
-            "value": "tool/body-execution"
-          }
-        ]
-      },
-      "names": [],
-      "sources": []
-    },
-    {
       "digest": "b0b0eb1b16490f6bee135b2377e8f8c39227974c799ad7d49ff418af23ecbc35",
       "schema": {
         "root": 0,
@@ -135824,7 +136898,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryWriteCoverage"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:480"
+        "packages/context/continuum/src/persistence.ts:490"
       ]
     },
     {
@@ -138596,6 +139670,20 @@
       "sources": []
     },
     {
+      "digest": "bb30a6bf20e74b50bafe268cf292a60022b4b21cafa483db88e3c4ff562962ef",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "literal",
+            "value": "recorded"
+          }
+        ]
+      },
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "bb5203683b133c162c75c2dd6b74669242786c25b94c9e4ecd64909368847ffa",
       "schema": {
         "root": 0,
@@ -139540,7 +140628,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryFilterFacts"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:259"
+        "packages/context/continuum/src/persistence.ts:269"
       ]
     },
     {
@@ -141542,7 +142630,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryRetrievalFacts"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:216"
+        "packages/context/continuum/src/persistence.ts:226"
       ]
     },
     {
@@ -144742,7 +145830,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryWriteTriggerRef"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:512"
+        "packages/context/continuum/src/persistence.ts:522"
       ]
     },
     {
@@ -144786,7 +145874,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryDropReasonFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:230"
+        "packages/context/continuum/src/persistence.ts:240"
       ]
     },
     {
@@ -146261,7 +147349,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryFactCoverage"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:279"
+        "packages/context/continuum/src/persistence.ts:289"
       ]
     },
     {
@@ -146630,7 +147718,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryFilterRuleFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:250"
+        "packages/context/continuum/src/persistence.ts:260"
       ]
     },
     {
@@ -147601,7 +148689,7 @@
         "packages/context/continuum/src/persistence.ts#MemorySelectionFacts"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:316"
+        "packages/context/continuum/src/persistence.ts:326"
       ]
     },
     {
@@ -148712,7 +149800,78 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:548"
+        "packages/context/continuum/src/persistence.ts:558"
+      ]
+    },
+    {
+      "digest": "d37b416fdc2cf7a57f23fc406a95ccb6099b8cda838962b4708d4c4cd429a872",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "historyRetainTokens",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "omittedCount",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "retainedCount",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "retainedMessageIds",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "step",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "turn",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "version",
+                "type": 4,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "array",
+            "element": 3
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "literal",
+            "value": 1
+          }
+        ]
+      },
+      "names": [
+        "packages/context/continuum/src/persistence.ts#HistoryProjectionEventData"
+      ],
+      "sources": [
+        "packages/context/continuum/src/persistence.ts:623"
       ]
     },
     {
@@ -150433,6 +151592,41 @@
           {
             "kind": "literal",
             "value": "baseline"
+          }
+        ]
+      },
+      "names": [],
+      "sources": []
+    },
+    {
+      "digest": "d65c5f3c5d8445e1178048264e90d570698d2948d30a9ba88993ead3a9472c2c",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "union",
+            "types": [
+              1,
+              2,
+              3,
+              4
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "durable"
+          },
+          {
+            "kind": "literal",
+            "value": "not-applicable"
+          },
+          {
+            "kind": "literal",
+            "value": "pending"
+          },
+          {
+            "kind": "literal",
+            "value": "unverified"
           }
         ]
       },
@@ -153601,7 +154795,7 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:319"
+        "packages/context/continuum/src/persistence.ts:329"
       ]
     },
     {
@@ -153921,6 +155115,71 @@
           {
             "kind": "literal",
             "value": "reasoningEffort"
+          }
+        ]
+      },
+      "names": [],
+      "sources": []
+    },
+    {
+      "digest": "d7a532e3742c4d006cf7db5e7fcfa4f20a0e4b9bcb5c6175f6532e88139f96d7",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "union",
+            "types": [
+              1,
+              4
+            ]
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "reason",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "status",
+                "type": 3,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "literal",
+            "value": "unavailable"
+          },
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "status",
+                "type": 5,
+                "optional": false
+              },
+              {
+                "name": "value",
+                "type": 6,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "literal",
+            "value": "recorded"
+          },
+          {
+            "kind": "opaque",
+            "reason": "unknown"
           }
         ]
       },
@@ -154372,7 +155631,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryAttemptResultFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:538"
+        "packages/context/continuum/src/persistence.ts:548"
       ]
     },
     {
@@ -155279,7 +156538,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryRecallDecisionEventData"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:427"
+        "packages/context/continuum/src/persistence.ts:437"
       ]
     },
     {
@@ -155360,7 +156619,7 @@
         "packages/context/continuum/src/persistence.ts#MemorySelectionDuplicateFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:294"
+        "packages/context/continuum/src/persistence.ts:304"
       ]
     },
     {
@@ -158547,6 +159806,31 @@
       "sources": []
     },
     {
+      "digest": "da738164a2f70a9faf7aecdd317856b50964e65c95b24b28a4e08c02a4f01fac",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "union",
+            "types": [
+              1,
+              2
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "continuum-active"
+          },
+          {
+            "kind": "literal",
+            "value": "native"
+          }
+        ]
+      },
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "dabc695ff273c6c193e6327410ac5d7fd1154744014c439f28b40588fa61ee07",
       "schema": {
         "root": 0,
@@ -159973,7 +161257,7 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:566"
+        "packages/context/continuum/src/persistence.ts:576"
       ]
     },
     {
@@ -160122,7 +161406,7 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:331"
+        "packages/context/continuum/src/persistence.ts:341"
       ]
     },
     {
@@ -161827,6 +163111,150 @@
       "sources": []
     },
     {
+      "digest": "e5ac0bc41aa39868e4b437fa79769348b596ff383c85b9a2928f1ea5d91aa10a",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "object",
+            "properties": [
+              {
+                "name": "admittedRecords",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "canPrompt",
+                "type": 2,
+                "optional": false
+              },
+              {
+                "name": "deduplicatedRecords",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "failedCandidates",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "historyMode",
+                "type": 3,
+                "optional": false
+              },
+              {
+                "name": "indexPersistence",
+                "type": 6,
+                "optional": false
+              },
+              {
+                "name": "rejectedCandidates",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "replayId",
+                "type": 11,
+                "optional": false
+              },
+              {
+                "name": "replayedMessages",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "replayedTurns",
+                "type": 1,
+                "optional": false
+              },
+              {
+                "name": "sessionId",
+                "type": 11,
+                "optional": false
+              },
+              {
+                "name": "sourcePersistence",
+                "type": 12,
+                "optional": false
+              },
+              {
+                "name": "uncoveredSources",
+                "type": 1,
+                "optional": false
+              }
+            ],
+            "indices": []
+          },
+          {
+            "kind": "primitive",
+            "type": "number"
+          },
+          {
+            "kind": "primitive",
+            "type": "boolean"
+          },
+          {
+            "kind": "union",
+            "types": [
+              4,
+              5
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "continuum-active"
+          },
+          {
+            "kind": "literal",
+            "value": "native"
+          },
+          {
+            "kind": "union",
+            "types": [
+              7,
+              8,
+              9,
+              10
+            ]
+          },
+          {
+            "kind": "literal",
+            "value": "durable"
+          },
+          {
+            "kind": "literal",
+            "value": "not-applicable"
+          },
+          {
+            "kind": "literal",
+            "value": "pending"
+          },
+          {
+            "kind": "literal",
+            "value": "unverified"
+          },
+          {
+            "kind": "primitive",
+            "type": "string"
+          },
+          {
+            "kind": "union",
+            "types": [
+              7,
+              10
+            ]
+          }
+        ]
+      },
+      "names": [
+        "packages/sdk/protocol/src/types.ts#DebugHistoryReplayResult"
+      ],
+      "sources": [
+        "packages/sdk/protocol/src/types.ts:152"
+      ]
+    },
+    {
       "digest": "e5d3828df1ec3e2a66879de0659e0f4866d9cfffc00825ee731a66f8a0c03d98",
       "schema": {
         "root": 0,
@@ -162718,7 +164146,7 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:520"
+        "packages/context/continuum/src/persistence.ts:530"
       ]
     },
     {
@@ -165304,7 +166732,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryCandidateResultStatus"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:525"
+        "packages/context/continuum/src/persistence.ts:535"
       ]
     },
     {
@@ -166353,6 +167781,20 @@
       ]
     },
     {
+      "digest": "f17d89e0fe4ac4c61127db17e7e2113c7e46a2fc22e8d190c406992f6f68202a",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "literal",
+            "value": "durable"
+          }
+        ]
+      },
+      "names": [],
+      "sources": []
+    },
+    {
       "digest": "f1996af2602e6f62b5ab179ca5c4af00d8753938b74cc6ef102de09e99e74a7e",
       "schema": {
         "root": 0,
@@ -166938,7 +168380,7 @@
         "packages/context/continuum/src/persistence.ts#MemoryRetrievalPolicyFact"
       ],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:206"
+        "packages/context/continuum/src/persistence.ts:216"
       ]
     },
     {
@@ -167141,9 +168583,23 @@
       },
       "names": [],
       "sources": [
-        "packages/core/tools/src/types.ts:137",
-        "packages/core/tools/src/types.ts:138"
+        "packages/core/tools/src/types.ts:140",
+        "packages/core/tools/src/types.ts:147"
       ]
+    },
+    {
+      "digest": "f520dd3b23aceaf1a6ad6cb2f024e50ed96ef1081ffb355bd8a2e8bf86e7ed83",
+      "schema": {
+        "root": 0,
+        "nodes": [
+          {
+            "kind": "literal",
+            "value": "continuum-active"
+          }
+        ]
+      },
+      "names": [],
+      "sources": []
     },
     {
       "digest": "f56c5b59ca0161310c338d31dd16cf14287ccd602ff4181058df178c1c286d7f",
@@ -167778,7 +169234,7 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:327"
+        "packages/context/continuum/src/persistence.ts:337"
       ]
     },
     {
@@ -168324,7 +169780,7 @@
       },
       "names": [],
       "sources": [
-        "packages/context/continuum/src/persistence.ts:521"
+        "packages/context/continuum/src/persistence.ts:531"
       ]
     },
     {

@@ -5,6 +5,7 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 import { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import { ContinuumMemoryController, MemoryId, MemoryRecordStore, installContinuumMemoryContext, installContinuumMemoryControllerContext } from '../src/index.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { appendMemoryRecordEvent, foldMemoryRecordEvents } from '../src/persistence.ts'
 
 function store(): MemoryRecordStore {
   const records = new MemoryRecordStore()
@@ -87,6 +88,30 @@ describe('Continuum recall source facts', () => {
 
     const injected = eventsOf(session, 'continuum/memory-injected').at(-1)?.data
     expect(injected?.['recallId']).toBe(recallId)
+  })
+
+  it.each(['live', 'reloaded'])('locates the exact native record read from a %s store', async (mode) => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    const session = Session.create(SessionId(`recall-record-${mode}`))
+    const records = store()
+    const record = records.get(MemoryId('migration'))
+    if (record === undefined) throw new Error('missing migration test record')
+    const committed = appendMemoryRecordEvent(session, 'create', record)
+    const active = mode === 'live' ? records : foldMemoryRecordEvents(
+      session.snapshotEvents(), new MemoryRecordStore(), undefined, session.id,
+    )
+    const controller = new ContinuumMemoryController(active, { enabled: true, mode: 'active', reflexMounted: true })
+    installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['workspace'] }),
+      { maxCandidates: 4, maxExcerptBytes: 200, maxTotalBytes: 1024, trace: true })
+    const request = user('When is the migration scheduled?')
+    await agentEvents(ctx, { session } as Agent).waterfall('agent/pre-step', {
+      messages: [request], turn: 1, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [request] }))
+    const retrieval = eventsOf(session, 'continuum/memory-retrieval').at(-1)?.data
+    expect(retrieval?.['retrievalFacts']).toMatchObject({ participants: [{ record: {
+      recordId: 'migration', revision: 1, recordSessionId: session.id, recordEventSeq: committed.seq,
+    } }] })
   })
 
   it.each([

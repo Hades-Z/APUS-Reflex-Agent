@@ -20,6 +20,7 @@ import ContinuumTasks, { TaskJournal, taskBindingProjection } from '../src/tasks
 import type { ContinuumTaskConfig } from '../src/tasks.ts'
 import * as taskSource from '../src/task-source.ts'
 import ContinuumTaskGuard from '../src/task-guard.ts'
+import ContinuumMemory from '../src/service.ts'
 import type { TaskPage } from '../src/task-pages.ts'
 
 const contexts: Context[] = []
@@ -95,6 +96,55 @@ it('compacts an already summarized span and continues the main loop with exact t
   expect(h.adapter.requests).toHaveLength(4)
   expect(isAgentLoopRequest(h.adapter.requests[3]!)).toBe(true)
   expect((await h.ctx.continuumTasks.snapshot(agent))?.entries[0]?.text).toBe(originalText)
+})
+
+it('keeps only the latest effective task snapshot in active bounded history', async () => {
+  const { root, workspace } = await locations()
+  const h = await runtime(root, workspace, [textResponse('old assistant answer'), textResponse('current assistant answer')])
+  await h.ctx.plugin(TokenMeter)
+  h.ctx.provide('jev', {})
+  await h.ctx.plugin(ContinuumMemory, {
+    enabled: true, mode: 'active', admission: 'user-message', scopes: ['workspace'], historyRetainTokens: 1,
+  })
+  const agent = await h.create('bounded-task-history')
+  agent.followup(user('Current task requirement.'))
+  await agent.whenIdle()
+  agent.followup(user('Current query.'))
+  await agent.whenIdle()
+
+  const request = h.adapter.requests[1]
+  expect(request).toBeDefined()
+  const taskSnapshots = request!.messages.filter(message => message.source?.kind === 'runtime-context')
+  expect(taskSnapshots).toHaveLength(1)
+  const text = request!.messages.flatMap(message => message.content)
+    .flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
+  expect(text).toContain('Current task requirement.')
+  expect(text).toContain('Current query.')
+  expect(text).not.toContain('old assistant answer')
+  const projection = agent.session.snapshotEvents().findLast(event => event.type === 'continuum/history-projection')
+  expect(projection?.data.retainedMessageIds).toContain(String(taskSnapshots[0]!.id))
+})
+
+it('rejects an oversized current task requirement before adapter dispatch', async () => {
+  const { root, workspace } = await locations()
+  const h = await runtime(root, workspace, [textResponse('must not be called')])
+  vi.spyOn(h.adapter, 'resolveModel').mockResolvedValue({
+    provider: 'recording', id: 'recording', name: 'recording',
+    context: { contextWindow: 40 }, defaultMaxTokens: 10,
+  })
+  await h.ctx.plugin(TokenMeter)
+  h.ctx.provide('jev', {})
+  await h.ctx.plugin(ContinuumMemory, {
+    enabled: true, mode: 'active', admission: 'user-message', scopes: ['workspace'], historyRetainTokens: 1,
+  })
+  const agent = await h.create('oversized-task-history')
+  agent.followup(user('x'.repeat(400)))
+  await agent.whenIdle()
+
+  expect(h.adapter.requests).toHaveLength(0)
+  expect(agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data.reason).toMatchObject({
+    kind: 'error', error: { code: 'CONTEXT_WINDOW_EXCEEDED' },
+  })
 })
 
 it('restores every old and long input into a distinct Session and pages exact text after a cold restart', async () => {

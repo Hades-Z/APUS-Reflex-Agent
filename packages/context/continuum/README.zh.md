@@ -13,6 +13,8 @@ kind: package-reference
 
 Session 事件使用现有 persistence backend；完成 `ctx.sessions.flush(session)` 后才具备持久化保证。准入默认显式执行；opt-in 的 `user-message` 和 `compaction` 模式记录带精确 Session 引用的人类消息。配套 `continuum-jev` service 提供 Reflex 选择、准入和回执。
 
+`ContinuumMemory` 装配可选的 `ContinuumRequestHistory`。只有双功能处于 `enabled` 且 `mode: active` 时，它才为每次模型请求生成有界历史视图：保留 system/developer 消息、本轮真实用户输入、当前 Goal 的当前修订、最新一条召回，以及 `historyRetainTokens`（默认 8192）预算内从尾部选取的近期消息；旧 Goal 修订和旧召回不会借近期尾部重新混入。视图保持原消息相对顺序，不改写 Session 原生日志；每次 active 请求追加 `continuum/history-projection` 记录实际保留的消息 ID，供 request-view 重放同一份请求。未启用或 Reflex 不可用时透传原生消息，不写投影事件。active 模式还拒绝自动摘要压缩，使压力与溢出恢复不能在生成该视图前替换历史。组装完成后，active 模式通过 `TokenMeter.measureRequest()` 计量实际消息与工具，加上已解析的 `maxTokens` 输出预留；已知窗口被超出时，在 dispatch 前抛出 `CONTEXT_WINDOW_EXCEEDED`。总量恰好等于窗口时允许发送；容量未知时不虚构超限结论。最新且仍包含 `continuum:task` 的 runtime-context 快照也属于必须保留的当前要求；旧任务快照不能借近期尾部回归。真实超窗验收和更多来源覆盖仍待完成。
+
 ## 目录
 
 - [使用本包](#use-this-package)
@@ -36,7 +38,7 @@ Session 事件使用现有 persistence backend；完成 `ctx.sessions.flush(sess
 
 `executionAdmission` 默认为 `off`，不写判断也不写记录。`verified` 会把每个已结束 step 产生的 assistant 与工具文本——从不包含 Continuum 自己的召回、索引或记录事件，也不包含被取消轮次的消息——交给挂载 admitter 的 `judgeExecution`；没有该方法时不写任何记录，判断未形成真实结论时也不写记录。每个受判断的 step 记录一条 `continuum/memory-write-decision` 事件；没有产生此类文本的 step、被取消的轮次，以及判断失败或已过期的 step 都不写记录。每个候选最多保留 16 384 个字符，一个 step 最多提供 32 个候选，因此大型工具结果不会变成无上限记录。候选上限使扫描提前停止时，`continuum/memory-write-candidates` 在 `unexaminedSourceRefs` 中列出窗口内尚未检查的 assistant 与工具来源，并把 `sourceWindowComplete`、`candidateListComplete` 记为 false；窗口已完整读取（包括恰好 32 个候选）时两者保持 true。在任何来源被读取之前就返回的 step（轮次被取消、没有 admitter、没有 scope）不写候选，并在 `missingEvidence` 中说明窗口未检查，而不是声称覆盖完整。执行记录的 id 为 `{sessionId}:execution:{stepEndSeq}:{eventSeq}`，重复判断不会重复创建记录，并且每条记录指向承载其文本的消息。写入链还记录它实际提供了什么、每个候选后来去了哪里。`continuum/memory-write-candidates` 说明入口（`user-message`、`compaction` 或 `execution`）、`writeId`、触发事件、扫描窗口、每个候选的来源事件与规范化（`textBlocksOnly`、`joinSeparator`、`trim`、来源与候选的 UTF-16 长度、`truncated`），以及检查过但未提供、附原因的每个来源；显式调用不写该事件，因为它没有做筛选。`continuum/memory-write-result` 说明每个候选的真实去向（`not_offered`、`rejected`、`already_exists`、`not_attempted`、`create_attempted`、`record_accepted`、`failed`、`cancelled` 或 `unverifiable`）、每次创建尝试在 store、append、索引与 L1 上各自的状态及失败阶段、已接受记录与索引事件的引用、它所结算的执行决策，以及该决策上报的计数与实际观察到的计数。记录、L1 与索引事件本身携带同一个 `writeId`、`origin`，并在产生它们的单次尝试上携带 `attemptId`，读者无需按相邻顺序猜测归属；`queued` 还记录快照 `revision`，`rebuilt` 记录它实际应用的版本及真实工作时间区间。这些事件仅用于日志：追加失败只告警，不会让写入失败或改变顺序。下一次 pre-step 读取与 `agent/turn-stopping` 都通过 `whenSettled(agent)` 等待该 Agent 排队的判断；它不设跨 Session 屏障，并在轮次本身被取消时停止等待。
 
-`admitReplayedHistory(agent)` 是新建 Agent 的历史准入接缝，其构造 seed 保存已录制轮次。由于构造 seed 不发布 `session/event`，该方法显式访问这些来源事件，并复用实时事件使用的用户消息准入与闭合 step 执行准入。原生历史 surface 保持不变，已录制轮次不产生模型调用；返回的 Promise 在排队的重放准入完成后结算，调用方应在投递当前 query 前调用它。独立执行判断通过 `historyReplayConcurrency`（默认 4）使用有界工作池；每个非空 step 先发布候选事实再开始判断，因此准入的 prepared 与 settled 回执位于所判断的候选之后，并保留真实事件时间。随后仍由原写入路径按来源 step 顺序提交记录、判断和结果，不重复追加候选。实时 step 保持原有串行准入链。
+`admitReplayedHistory(agent)` 是新建 Agent 的历史准入接缝，其构造 seed 保存已录制轮次。由于构造 seed 不发布 `session/event`，该方法显式访问这些来源事件，并复用实时事件使用的用户消息准入与闭合 step 执行准入。原生历史 surface 保持不变，已录制轮次不产生模型调用；返回的 Promise 在排队的重放准入完成后结算，调用方应在投递当前 query 前调用它。重放按顺序遍历种子事件，只在每个已结束 step 的范围内提取候选；候选的审计字段直接按事件序号读取来源。重放把已结束的 step 分成小批，每批最多 `historyReplayConcurrency` 步（默认 4）。每个有候选的 step 先发布候选再开始判断，准备与结算回执保留实际发生时间。同一批可以并行判断；记录、决定和结果按来源 step 的顺序提交，提交后才开始下一批。实时 step 仍串行准入。设置 `DSH_HISTORY_DIAGNOSTICS=1` 后，每批结算时，运行时向标准错误输出一条 `DSH_HISTORY_DIAG_WINDOW` 汇总，只含计数和耗时。`admitterMs` 包含准入器的存储操作，不是 HTTP 请求耗时。
 
 -----
 
@@ -68,6 +70,8 @@ Session 事件使用现有 persistence backend；完成 `ctx.sessions.flush(sess
 ## 生命周期与评测
 
 `ContinuumMemoryController` 负责 Reflex 专属开关、精确作用域授权和在途读取的 generation token。已提交的启用状态或模式变更会使待处理投影失效，包括关闭后重新开启的情况。Jev 服务卸载也会使在途读取失效，即使选择返回前已重新挂载；其他 Cordis 隔离域内的 Jev 绑定变化不会使本服务的读取失效。作用域变更会重新挂载服务，并使之前的投影失效。释放任一上下文 consumer 或其所属 Context 后，待完成的 pre-step hook 与 selector 结果均不能注入召回。Agent 释放时移除其控制器；服务释放时使全部控制器失效并解除引用。被拒绝的配置编辑不会影响当前投影。这些变更会保留持久记录；停用记录同样会使待处理投影失效。未接入 Reflex 时，`resolveContinuumMemorySwitch` 回到原版路径。挂载配套 selector 后，active 模式通过 Jev 对完整有界工作集排序并写入 `continuum/memory-decision`；回执记录生效的选择策略，调用方提供时同时记录检索上限和准入模式；shadow 模式调用 Jev 但保留 baseline 顺序。consumer 保留 selector 顺序、去重 ID、忽略未知 ID，并提供生命周期检查，阻止持久化屏障期间失效的请求继续外发。`summary` 从当前由 Session 支持的记录投影构建可丢弃的授权导航视图，`zoom` 返回节点的精确来源引用；两者都不创建第二套事实日志。`buildContinuumSummaryTree` 提供确定性的 scope/kind 导航，`measureContinuumStableCacheLayouts` 报告本地稳定前缀复用。本地摘要树/缓存实验生成在 `docs/feat-continuum-memory/continuum-ablation.json`，分别测量检索覆盖率与布局复用，不声称 provider 账单或服务端缓存命中。
+
+启用 `trace` 后，检索会报告实际使用的记忆快照在原生会话日志中的位置，前提是该快照已由所属会话接纳，或从其日志恢复。该位置标识记录版本，不是原始消息或索引快照的位置。没有原生位置的记录只保留标识和修订号。
 
 <a id="model-experience"></a>
 ## Model Experience

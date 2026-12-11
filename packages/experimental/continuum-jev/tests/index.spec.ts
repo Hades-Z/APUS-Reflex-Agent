@@ -78,6 +78,15 @@ describe('Continuum coverage-preserving relevance', () => {
     expect((await selectContinuumMemory(fake([0.5, 0.5]), config, input)).selectedIds).toEqual(['a', 'b'])
   })
 
+  it('does not backfill unscored lexical matches in threshold mode', async () => {
+    const provider = fake([0.9, ...Array.from({ length: 15 }, () => 0.1)])
+    const candidates = Array.from({ length: 17 }, (_, index) => ({ ...first, id: MemoryId(`m-${index}`) }))
+    const result = await selectContinuumMemory(provider, { ...config, selection: 'threshold', routeAbove: 17 }, { ...input, candidates })
+    expect(result.selectedIds).toEqual(['m-0'])
+    expect(result.evaluation.unscoredIds).toEqual(['m-16'])
+    expect(provider.calls).toHaveLength(1)
+  })
+
   it.each([
     { mode: 'local-only' as const },
     { mode: 'controlled' as const, approvedRemoteIds: ['other'], approvedRemoteDataClasses: ['workspace' as const] },

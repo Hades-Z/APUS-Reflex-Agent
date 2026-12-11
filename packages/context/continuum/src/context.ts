@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
-import type { Session } from '@deepseek-ai/dsh-session'
+import type { RequestHistory, Session } from '@deepseek-ai/dsh-session'
 // Type-only import: registers the `goal` Session projection state this reader consults.
 import type {} from '@deepseek-ai/dsh-goal/types'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -13,7 +13,7 @@ import {
   type MemoryRetrievalConfig, type MemoryRetrievalOutcome, type MemoryRetrievalReport, type MemoryWorkingSet,
 } from './retrieval.ts'
 import {
-  MAX_RECORDED_RECORDS, type MemoryExecutionCandidate, type MemoryFilterFacts, type MemoryFilterMessageFact,
+  MAX_RECORDED_RECORDS, memoryRecordPosition, type MemoryExecutionCandidate, type MemoryFilterFacts, type MemoryFilterMessageFact,
   type MemoryQueryFacts, type MemoryQueryMessageFact, type MemoryRecordRefFact, type MemoryRecallDecisionReason,
   type MemoryRecallQuerySource, type MemoryRetrievalFacts, type MemoryRetrievalLimits, type MemorySelectionFacts,
   type MemorySelectionRecord,
@@ -213,7 +213,11 @@ export function installContinuumMemoryContext(
       const { workingSet, report, facts } = retrieveMemoryWorkingSetWithReport(store, budget, query.text)
       const retrievalFacts = retrievalSourceFacts(facts, budget, undefined, startedAt,
         budget.index !== undefined && facts.candidatePool !== 'all')
-      const freshness = freshnessFacts(workingSet.candidates, recallComparisonMessages(agent.session, decision, messages), startedAt)
+      const freshness = freshnessFacts(
+        workingSet.candidates,
+        recallComparisonMessages(ctx, agent.session, decision, messages, { turn, step }),
+        startedAt,
+      )
       const kept = freshness.kept
       const alreadyPresentRecords = freshness.facts.alreadyPresentCount
       // Re-render from the kept candidates: the model must see exactly the records `recordIds` names.
@@ -309,7 +313,11 @@ export function installContinuumMemoryControllerContext(
       const retrievalFacts = retrievalSourceFacts(facts, requestedLimits, ticket.principal.scopes, readStartedAt,
         facts.candidatePool !== 'all')
       // A record whose text the request already carries is not injected again; the rest keep their order.
-      const freshness = freshnessFacts(workingSet.candidates, recallComparisonMessages(agent.session, decision, messages), Date.now())
+      const freshness = freshnessFacts(
+        workingSet.candidates,
+        recallComparisonMessages(ctx, agent.session, decision, messages, { turn, step }),
+        Date.now(),
+      )
       const fresh = freshness.kept
       const alreadyPresentRecords = freshness.facts.alreadyPresentCount
       // “检索事件是否真的写进了日志”决定回执能否省略查询依据。只看 trace 开关，
@@ -762,7 +770,7 @@ type MemorySelectionInvalid = MemorySelectionFacts['invalidSelections'] extends 
 
 /** Record identity from a record snapshot; the event reference is absent unless the caller resolved it. */
 function recordRefOf(record: { readonly id: MemoryId; readonly revision: number }): MemoryRecordRefFact {
-  return { recordId: String(record.id), revision: record.revision }
+  return { recordId: String(record.id), revision: record.revision, ...memoryRecordPosition(record) }
 }
 
 /** Complete retrieval facts from one read: participants, survivors, channel and exclusions. */
@@ -815,21 +823,33 @@ interface FreshnessOutcome {
 }
 
 /**
- * Collect the user-role messages visible to this pre-step: the current derived Session surface, then the downstream
+ * Collect the user-role messages visible to this pre-step: the Session history projected for this request, then the downstream
  * decision and claimed batch. Message ids remove duplicates without changing the model order. The persisted
  * `comparisonScope='pre_step_messages'` names this existing event field, not a claim that only the claimed batch ran.
+ * @param ctx - context that supplies the optional request-history provider.
+ * @param session - Session whose derived history is projected before duplicate detection.
+ * @param decision - downstream messages that remain independently visible.
+ * @param messages - messages claimed for this step.
+ * @param position - turn and step passed unchanged to the request-history provider.
  */
 function recallComparisonMessages(
+  ctx: Context,
   session: Session | undefined,
   decision: PreStepDecision,
   messages: readonly UserMessage[],
+  position: { readonly turn: number; readonly step: number },
 ): readonly UserMessage[] {
   const visible = new Map<string, UserMessage>()
   const add = (message: UserMessage): void => {
     const id = String(message.id)
     if (!visible.has(id)) visible.set(id, message)
   }
-  for (const message of session?.deriveMessages() ?? []) {
+  const derived = session?.deriveMessages() ?? []
+  const history = session === undefined ? undefined : ctx.get('requestHistory') as RequestHistory | undefined
+  const projected = session === undefined || history === undefined
+    ? derived
+    : history.project(session, derived, position)
+  for (const message of projected) {
     if (message.role === 'user') add(message)
   }
   for (const message of decision.kind === 'enter' ? decision.messages : []) add(message)

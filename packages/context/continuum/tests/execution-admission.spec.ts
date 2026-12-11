@@ -145,8 +145,7 @@ async function seededConversation(ctx: Context, id: string, count: number) {
     draft.append('step/end', { turn, step: 1 })
     draft.append('turn/end', { turn, reason: { kind: 'completed' } })
   }
-  const handle = await ctx.agents.create({ sessionId: SessionId(id), seed: draft.snapshotEvents() })
-  return handle.agent
+  return ctx.agents.create({ sessionId: SessionId(id), seed: draft.snapshotEvents() })
 }
 
 describe('Continuum execution admission', () => {
@@ -196,11 +195,43 @@ describe('Continuum execution admission', () => {
     expect(h.adapter.requests).toEqual([])
   })
 
+  it('reads replay sources a bounded number of times and offers each step its own text', async () => {
+    const offered: string[] = []
+    const h = await harness({
+      executionAdmission: 'verified',
+      admitter: keepAllExecution(async (_agent, input) => {
+        offered.push(...input.candidates.map(candidate => candidate.content))
+        return []
+      }),
+    })
+    const { agent } = await seededConversation(h.ctx, 'replayed-source-work', 12)
+    const sources = agent.session.snapshotEvents()
+    let sourceReads = 0
+    const observed = new Proxy(sources, {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key)) sourceReads += 1
+        return Reflect.get(target, key, receiver)
+      },
+    })
+    vi.spyOn(agent.session, 'snapshotEvents').mockReturnValueOnce(observed)
+
+    await h.ctx.continuumMemory.admitReplayedHistory(agent)
+
+    expect(offered).toEqual(Array.from({ length: 12 }, (_, index) => `Recorded answer ${index + 1}`))
+    const candidates = candidateEntries(agent.session)
+    expect(candidates.map(entry => entry.candidates[0]?.sourceRefs[0]?.eventSeq))
+      .toEqual(sources.flatMap(event => event.type === 'assistant/message' ? [event.seq] : []))
+    expect(candidates.every(entry => entry.coverage.sourceWindowComplete)).toBe(true)
+    expect(sourceReads).toBeLessThanOrEqual(3 * sources.length)
+  })
+
   it('overlaps replay judgements but settles their write chains in source order', async () => {
     const gate = Promise.withResolvers<undefined>()
     let calls = 0
     let inFlight = 0
     let maxInFlight = 0
+    const publishedAtStart: number[] = []
+    const committedAtStart: number[] = []
     const judge = vi.fn<NonNullable<ContinuumMemoryAdmitter['judgeExecution']>>(
       async (agent, input, signal) => {
         // The candidate fact must precede the admitter's own prepared/settled
@@ -208,6 +239,8 @@ describe('Continuum execution admission', () => {
         expect(agent.session.snapshotEvents().some(event =>
           event.type === 'continuum/memory-write-candidates'
           && event.data.writeId === input.writeId)).toBe(true)
+        publishedAtStart.push(candidateEntries(agent.session).length)
+        committedAtStart.push(decisions(agent.session).length)
         calls += 1
         inFlight += 1
         maxInFlight = Math.max(maxInFlight, inFlight)
@@ -227,12 +260,14 @@ describe('Continuum execution admission', () => {
       admission: 'explicit', executionAdmission: 'verified', admitter: keepAllExecution(judge),
       historyReplayConcurrency: 2,
     })
-    const agent = await seededConversation(h.ctx, 'replayed-parallel', 4)
+    const { agent } = await seededConversation(h.ctx, 'replayed-parallel', 4)
 
     await h.ctx.continuumMemory.admitReplayedHistory(agent)
 
     expect(calls).toBe(4)
     expect(maxInFlight).toBe(2)
+    expect(publishedAtStart).toEqual([2, 2, 4, 4])
+    expect(committedAtStart).toEqual([0, 0, 2, 2])
     const results = agent.session.snapshotEvents().filter(event =>
       event.type === 'continuum/memory-write-result' && event.data.origin === 'execution')
     expect(results).toHaveLength(4)
@@ -246,6 +281,51 @@ describe('Continuum execution admission', () => {
     })
     expect(triggerSeqs).toEqual([...triggerSeqs].sort((left, right) => left - right))
     expect(h.adapter.requests).toEqual([])
+  }, 2000)
+
+  it('aborts the active replay window on agent disposal without starting another', async () => {
+    const started = Promise.withResolvers<undefined>()
+    const sources: string[] = []
+    const attemptsAborted: string[] = []
+    const h = await harness({
+      executionAdmission: 'verified', historyReplayConcurrency: 2,
+      admitter: keepAllExecution(async (_agent, input, signal) => {
+        const text = input.candidates[0]!.content
+        sources.push(text)
+        return new Promise((_, reject) => {
+          signal.addEventListener('abort', () => {
+            attemptsAborted.push(text)
+            reject(signal.reason)
+          }, { once: true })
+          if (sources.length === 2) started.resolve()
+        })
+      }),
+    })
+    const handle = await seededConversation(h.ctx, 'replayed-disposed', 5)
+    vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '1')
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true)
+    try {
+      const replay = h.ctx.continuumMemory.admitReplayedHistory(handle.agent)
+      await started.promise
+      await handle.dispose()
+      await replay
+
+      expect(sources).toEqual(['Recorded answer 1', 'Recorded answer 2'])
+      expect(attemptsAborted).toEqual(sources)
+      expect(candidateEntries(handle.agent.session)).toHaveLength(2)
+      expect(decisions(handle.agent.session)).toEqual([])
+      expect(h.adapter.requests).toEqual([])
+      const prefix = 'DSH_HISTORY_DIAG_WINDOW '
+      const diagnostics = stderr.mock.calls.map(([line]) => String(line))
+        .filter(line => line.startsWith(prefix)).map(line => JSON.parse(line.slice(prefix.length)))
+      expect(diagnostics).toEqual([{
+        window: 1, steps: 2, judgementsStarted: 2, judgementsRejected: 0, judgementsCancelled: 2,
+        preDispatchMs: expect.any(Number), admitterMs: expect.any(Number), commitMs: expect.any(Number),
+      }])
+    } finally {
+      stderr.mockRestore()
+      vi.unstubAllEnvs()
+    }
   }, 2000)
 
   it('writes no judgement and no record while executionAdmission is off', async () => {

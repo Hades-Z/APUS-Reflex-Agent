@@ -178,6 +178,16 @@ export interface MemoryRecordRefFact {
   readonly recordEventSeq?: number
 }
 
+const recordPositions = new WeakMap<object, { recordSessionId: SessionId; recordEventSeq: SessionSeq }>()
+
+/** Locate the exact runtime snapshot's native record, when one was committed.
+ * @param record - immutable snapshot obtained from the record store.
+ * @returns Its recorded location, if available.
+ */
+export function memoryRecordPosition(record: object): Pick<MemoryRecordRefFact, 'recordSessionId' | 'recordEventSeq'> | undefined {
+  return recordPositions.get(record)
+}
+
 /** One candidate the read produced, with its exact excerpt window inside the record content. */
 export interface MemoryRetrievalCandidateFact {
   readonly record: MemoryRecordRefFact
@@ -609,6 +619,17 @@ export interface MemoryExecutionCandidate {
   readonly content: string
 }
 
+/** Exact message membership one Continuum request-history view adopted; log-only and never model-visible. */
+export interface HistoryProjectionEventData {
+  readonly version: 1
+  readonly turn: number
+  readonly step: number
+  readonly retainedMessageIds: readonly string[]
+  readonly retainedCount: number
+  readonly omittedCount: number
+  readonly historyRetainTokens: number
+}
+
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
     /** A source-backed Continuum record transition; log-only and never model-visible. */
@@ -635,6 +656,8 @@ declare module '@deepseek-ai/dsh-session/types' {
     'continuum/memory-write-candidates': MemoryWriteCandidatesEventData
     /** The real destination of every candidate one memory write trigger offered; log-only and never model-visible. */
     'continuum/memory-write-result': MemoryWriteResultEventData
+    /** Exact message membership one request-history view adopted; log-only and never model-visible. */
+    'continuum/history-projection': HistoryProjectionEventData
   }
 }
 
@@ -928,7 +951,7 @@ export function appendMemoryRecordEvent(
   previous?: MemoryRecordPredecessor,
   attribution?: MemoryWriteAttribution,
 ): SessionEvent<'continuum/memory-record'> {
-  return session.append('continuum/memory-record', {
+  const event = session.append('continuum/memory-record', {
     operation, record,
     ...(previous === undefined ? {} : { previous }),
     ...(operation === 'create' ? {} : { invalidatesReads: true as const }),
@@ -936,6 +959,8 @@ export function appendMemoryRecordEvent(
     ...(attribution?.attemptId === undefined ? {} : { attemptId: attribution.attemptId }),
     ...(attribution === undefined ? {} : { origin: attribution.origin }),
   })
+  recordPositions.set(record, { recordSessionId: session.id, recordEventSeq: event.seq })
+  return event
 }
 
 /** Which write trigger and attempt one record or index event belongs to. */
@@ -991,6 +1016,7 @@ export async function readMemorySourceEvents(
  * @param events - complete Session event stream in sequence order.
  * @param store - empty or partially rebuilt record store.
  * @param tags - receives each index entry's tags by record ID, when supplied.
+ * @param sessionId - identifies the native log containing the replayed record events.
  * @returns the supplied store after applying every Continuum transition.
  * @throws when an index entry's source is not a human message with text in this stream, or a repeated record create
  *   event does not repeat its record exactly.
@@ -999,7 +1025,13 @@ export function foldMemoryRecordEvents(
   events: readonly SessionEvent[],
   store: MemoryRecordStore,
   tags?: Map<MemoryId, readonly string[]>,
+  sessionId?: SessionId,
 ): MemoryRecordStore {
+  const locate = (record: MemoryRecord, seq: SessionSeq): void => {
+    if (sessionId !== undefined && !recordPositions.has(record)) {
+      recordPositions.set(record, { recordSessionId: sessionId, recordEventSeq: seq })
+    }
+  }
   let bySeq: Map<number, SessionEvent> | undefined
   for (const event of events) {
     if (event.type === 'continuum/memory-index') {
@@ -1026,9 +1058,10 @@ export function foldMemoryRecordEvents(
         // An exact repeat is idempotent replay; a differing one is a conflict,
         // never a silent overwrite.
         assertEquivalentRecord(existing, record)
+        locate(existing, event.seq)
         continue
       }
-      store.create(asNewRecord(record))
+      locate(store.create(asNewRecord(record)), event.seq)
       continue
     }
     if (operation === 'supersede') {
@@ -1037,6 +1070,7 @@ export function foldMemoryRecordEvents(
       if (previous === undefined) throw new Error(`memory ${record.supersedes} predecessor is missing`)
       const restored = store.supersede(record.supersedes, previous.revision, asNewRecord(record))
       assertRestoredRecord(restored, record)
+      locate(restored, event.seq)
       continue
     }
     const previous = store.get(record.id)
