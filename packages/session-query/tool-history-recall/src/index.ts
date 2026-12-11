@@ -1,9 +1,9 @@
 /**
- * Model-facing recall of conversation spans that compaction checkpoints replaced.
+ * Model-facing recall of original conversation from compaction checkpoints and source events.
  *
- * `history_read` pages through one checkpoint's original span and `history_search` scans every checkpoint's
- * originals for a literal string. Both read the current session's append-only log through
- * `ctx.sessionQuery`, so recall is a pure function of the log and its output lands as ordinary tool results.
+ * `history_read` pages through one checkpoint's original span or one source event, and `history_search` scans readable
+ * messages from the current session log. Both use `ctx.sessionQuery`, so recall is a pure function of the log and its
+ * output lands as ordinary tool results.
  *
  * @module @deepseek-ai/dsh-tool-history-recall
  */
@@ -11,13 +11,13 @@
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineTool, type GenericCallView, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-system-prompt'
-import { listCheckpoints, renderCheckpoint, type Checkpoint } from './transcript.ts'
+import { listCheckpoints, renderCheckpoint, renderSourceEvent, type Checkpoint } from './transcript.ts'
 
-export { listCheckpoints, renderCheckpoint } from './transcript.ts'
+export { listCheckpoints, renderCheckpoint, renderSourceEvent } from './transcript.ts'
 export type { Checkpoint } from './transcript.ts'
 
 /** Cordis plugin name used by Loader diagnostics. */
@@ -49,11 +49,10 @@ export const Config: z<Config, ResolvedConfig> = z.object({
 })
 
 const PROMPT_TEXT =
-  'Checkpoints that condense earlier conversation may end with a footer naming a checkpoint id, and recalled memories '
-  + 'name the event of their source message. The original messages are never lost: use history_read with a checkpoint '
-  + 'id or a source event to read them page by page, or history_search to find an exact string, value, path, or error '
-  + 'message across every checkpoint. Read the originals before relying on details that a checkpoint summary omits or '
-  + 'only paraphrases.'
+  'The session log preserves original conversation behind checkpoints and source-event views. Use history_read with a '
+  + 'checkpoint id or an authorized source event to page through the original message, or history_search to find a literal '
+  + 'string, value, path, or error across the session history; pass checkpoint to limit the search to one checkpoint. '
+  + 'Read originals before relying on details omitted from a summary or the current request view.'
 
 const TEXT_OUTPUT = {
   schema: { type: 'string' as const },
@@ -70,25 +69,30 @@ export function apply(ctx: Context, resolved: ResolvedConfig): void {
 
   ctx.tools.register(defineTool({
     name: 'history_read',
-    description: 'Read the original conversation that a compaction checkpoint replaced, one page at a time. '
-      + 'Name the checkpoint, or the source event of a recalled memory to start at that message.',
+    description: 'Read original conversation one page at a time. '
+      + 'Name a compaction checkpoint, or an authorized source event whether or not a checkpoint replaced it.',
     parameters: {
+      session_id: { type: 'string', description: 'Optional authorized source Session; defaults to the current Session.' },
       checkpoint: { type: 'integer', description: 'Checkpoint id from a checkpoint footer.' },
-      event: { type: 'integer', description: 'Source event seq of a recalled memory; reads the checkpoint that replaced it, from that message.' },
+      event: { type: 'integer', description: 'Source event seq to read; when a checkpoint replaced it, start at that message within the checkpoint.' },
       offset: { type: 'integer', description: 'Character offset to continue from. Omit to start at the beginning, or at the event.' },
     },
     output: TEXT_OUTPUT,
     isConcurrencySafe: () => true,
     execute: async (args, exec) => {
-      const events = await loadEvents(ctx, exec)
+      const events = await loadEvents(ctx, exec, args.session_id)
       if (args.checkpoint !== undefined && args.event === undefined) {
         return readCheckpoint(events, args.checkpoint, args.offset ?? 0, resolved.pageChars)
       }
       if (args.event === undefined || args.checkpoint !== undefined) {
         throw new HarnessError('name exactly one of checkpoint or event', 'HISTORY_RECALL_INVALID_TARGET')
       }
-      const located = locateEvent(events, args.event)
-      return readCheckpoint(events, located.checkpoint, args.offset ?? located.offset, resolved.pageChars)
+      const compacted = listCheckpoints(events).find(candidate => candidate.shadowedSeqs.some(seq => Number(seq) === args.event))
+      if (compacted !== undefined) {
+        const located = locateEvent(events, args.event)
+        return readCheckpoint(events, located.checkpoint, args.offset ?? located.offset, resolved.pageChars)
+      }
+      return readSourceEvent(events, args.event, args.offset ?? 0, resolved.pageChars)
     },
     presentCall: (args): GenericCallView => ({
       card: 'generic',
@@ -100,30 +104,58 @@ export function apply(ctx: Context, resolved: ResolvedConfig): void {
 
   ctx.tools.register(defineTool({
     name: 'history_search',
-    description: 'Find a literal, case-insensitive string in the original conversation behind every compaction checkpoint.',
+    description: 'Find a literal, case-insensitive string in readable messages from the current session log. '
+      + 'Without a checkpoint, search all of them; with one, search only that checkpoint\'s originals.',
     parameters: {
+      session_id: { type: 'string', description: 'Optional authorized source Session; defaults to the current Session.' },
       query: { type: 'string', required: true, description: 'Exact text to find, such as an error, value, or path.' },
       checkpoint: { type: 'integer', description: 'Limit the search to one checkpoint id. Omit to search all.' },
     },
     output: TEXT_OUTPUT,
     isConcurrencySafe: () => true,
-    execute: async (args, exec) => searchCheckpoints(
-      await loadEvents(ctx, exec), args.query, args.checkpoint, resolved),
+    execute: async (args, exec) => {
+      const events = await loadEvents(ctx, exec, args.session_id)
+      return args.checkpoint === undefined
+        ? searchHistory(events, args.query, resolved)
+        : searchCheckpoints(events, args.query, args.checkpoint, resolved)
+    },
     presentCall: (args): GenericCallView => ({
       card: 'generic',
       kind: 'search',
-      title: 'Search compacted history',
+      title: 'Search session history',
       rawInput: args.query,
     }),
   }))
 }
 
-async function loadEvents(ctx: Context, exec: ToolRunContext): Promise<readonly SessionEvent[]> {
+async function loadEvents(
+  ctx: Context,
+  exec: ToolRunContext,
+  requestedSession?: string,
+): Promise<readonly SessionEvent[]> {
   const agent = exec.agent
   if (agent === undefined) {
     throw new HarnessError('history recall requires an agent-bound caller', 'HISTORY_RECALL_NO_AGENT')
   }
-  const snapshot = await ctx.sessionQuery.readSession(agent.session.id)
+  const current = agent.session
+  if (requestedSession !== undefined && requestedSession.trim() === '') {
+    throw new HarnessError('session_id must be a non-empty string', 'HISTORY_RECALL_INVALID_SESSION')
+  }
+  const target = requestedSession === undefined ? current.id : requestedSession as Session['id']
+  if (target !== current.id) {
+    const cwd = current.header.cwd
+    if (cwd === undefined) {
+      throw new HarnessError('history recall target is not authorized for this workspace', 'HISTORY_RECALL_UNAUTHORIZED')
+    }
+    const authorized = await ctx.sessionQuery.filterSessions([
+      { kind: 'id', values: [target] },
+      { kind: 'cwd', values: [cwd] },
+    ], exec.signal)
+    if (authorized.length !== 1) {
+      throw new HarnessError('history recall target is not authorized for this workspace', 'HISTORY_RECALL_UNAUTHORIZED')
+    }
+  }
+  const snapshot = await ctx.sessionQuery.readSession(target)
   exec.signal.throwIfAborted()
   return snapshot.events
 }
@@ -180,6 +212,41 @@ export function readCheckpoint(events: readonly SessionEvent[], id: number, offs
 }
 
 /**
+ * Read one source event that was never replaced by a compaction checkpoint.
+ * @param events - complete current session log.
+ * @param seq - exact source event sequence.
+ * @param offset - character offset into its rendered message.
+ * @param pageChars - page size in characters.
+ * @returns one bounded page with a continuation target when more remains.
+ */
+function readSourceEvent(
+  events: readonly SessionEvent[],
+  seq: number,
+  offset: number,
+  pageChars: number,
+): string {
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new HarnessError('offset must be a non-negative integer', 'HISTORY_RECALL_INVALID_OFFSET')
+  }
+  const text = renderSourceEvent(events, seq)
+  if (text === undefined) {
+    throw new HarnessError(
+      `event #${seq} has no readable conversation message`,
+      'HISTORY_RECALL_UNKNOWN_EVENT',
+    )
+  }
+  if (offset > text.length) {
+    throw new HarnessError(`offset ${offset} is past the end (${text.length} characters)`, 'HISTORY_RECALL_INVALID_OFFSET')
+  }
+  const end = Math.min(text.length, offset + pageChars)
+  const header = `Source event #${seq}, characters ${offset}–${end} of ${text.length}:`
+  const footer = end < text.length
+    ? `[continue with history_read event ${seq} offset ${end}]`
+    : '[end of source event]'
+  return `${header}\n\n${text.slice(offset, end)}\n\n${footer}`
+}
+
+/**
  * Scan checkpoint originals for a literal, case-insensitive string.
  * @param events - complete current session log.
  * @param query - non-empty text to find.
@@ -224,6 +291,54 @@ export function searchCheckpoints(
   if (lines.length === 0) {
     return `No match (${coverage}). The search is literal; try a shorter exact fragment, or read a plausible `
       + 'checkpoint directly with history_read.'
+  }
+  return `${lines.join('\n')}\n\n(${coverage}). Read more around a match with history_read at its offset.`
+}
+
+/**
+ * Search every readable conversation message in the current Session log, including sources no checkpoint replaced.
+ * @param events - complete current session log.
+ * @param query - non-empty literal text to find.
+ * @param config - match count and snippet bounds.
+ * @returns matching source events with offsets and actual scan coverage.
+ */
+function searchHistory(
+  events: readonly SessionEvent[],
+  query: string,
+  config: Pick<ResolvedConfig, 'maxMatches' | 'snippetRadius'>,
+): string {
+  const needle = query.trim().toLowerCase()
+  if (needle.length === 0) {
+    throw new HarnessError('query must contain non-whitespace text', 'HISTORY_RECALL_INVALID_QUERY')
+  }
+  const lines: string[] = []
+  let scanned = 0
+  let matched = 0
+  let truncated = false
+  for (const event of events) {
+    const text = renderSourceEvent(events, event.seq)
+    if (text === undefined) continue
+    scanned += 1
+    const haystack = text.toLowerCase()
+    let eventMatched = false
+    for (let at = haystack.indexOf(needle); at !== -1; at = haystack.indexOf(needle, at + needle.length)) {
+      if (lines.length === config.maxMatches) {
+        truncated = true
+        break
+      }
+      eventMatched = true
+      const from = Math.max(0, at - config.snippetRadius)
+      const to = Math.min(text.length, at + needle.length + config.snippetRadius)
+      const snippet = text.slice(from, to).replace(/\s+/gu, ' ')
+      lines.push(`- event #${String(event.seq)} offset ${from}: …${snippet}…`)
+    }
+    if (eventMatched) matched += 1
+    if (truncated) break
+  }
+  const coverage = `scanned ${scanned} message(s), matched ${matched}${truncated ? ', truncated' : ''}`
+  if (lines.length === 0) {
+    return `No match (${coverage}). The search is literal; try a shorter exact fragment, or read a plausible `
+      + 'source event directly with history_read.'
   }
   return `${lines.join('\n')}\n\n(${coverage}). Read more around a match with history_read at its offset.`
 }

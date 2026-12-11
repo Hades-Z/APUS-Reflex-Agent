@@ -365,6 +365,46 @@ class HarnessClient:
             payload["cwd"] = cwd
         if agent_preset is not None:
             payload["agentPreset"] = agent_preset
+        response = self._history_request(
+            "debug/session/replay-history", session_id, payload, _DebugHistoryReplayResponse,
+            on_notification=on_notification, notification_subscription=notification_subscription,
+        )
+        if response.replayId != replay_id or response.sessionId != session_id:
+            raise SdkProtocolError("debug history replay confirmed a different replay or session")
+        return response.model_dump()
+
+    def open_native_history(
+        self,
+        session_id: str,
+        history_messages: list[JsonObject],
+        *,
+        cwd: str | None = None,
+        agent_preset: str | None = None,
+        on_notification: Callable[[Notification], None] | None = None,
+    ) -> None:
+        """Load ordered source messages into a new Session without memory admission."""
+        payload: JsonObject = {"sessionId": session_id, "historyMessages": history_messages}
+        if cwd is not None:
+            payload["cwd"] = cwd
+        if agent_preset is not None:
+            payload["agentPreset"] = agent_preset
+        response = self._history_request(
+            "session/open-native-history", session_id, payload, _NativeHistoryResponse,
+            on_notification=on_notification,
+        )
+        if response.sessionId != session_id:
+            raise SdkProtocolError("native history import confirmed a different session")
+
+    def _history_request(
+        self,
+        method: str,
+        session_id: str,
+        payload: JsonObject,
+        response_model: type[ModelT],
+        *,
+        on_notification: Callable[[Notification], None] | None = None,
+        notification_subscription: NotificationSubscription | None = None,
+    ) -> ModelT:
         with self._session_prompts_settled:
             self._session_prompts_in_flight[session_id] = (
                 self._session_prompts_in_flight.get(session_id, 0) + 1
@@ -373,10 +413,10 @@ class HarnessClient:
                 self._session_history_prompts_in_flight.get(session_id, 0) + 1
             )
         try:
-            response = self.request(
-                "debug/session/replay-history",
+            return self.request(
+                method,
                 payload,
-                response_model=_DebugHistoryReplayResponse,
+                response_model=response_model,
                 timeout_seconds=self.config.history_import_timeout_seconds,
                 on_notification=on_notification,
                 notification_filter=self._notification_belongs_to_session_tree(session_id),
@@ -395,9 +435,6 @@ class HarnessClient:
                 else:
                     self._session_prompts_in_flight.pop(session_id, None)
                     self._session_prompts_settled.notify_all()
-        if response.replayId != replay_id or response.sessionId != session_id:
-            raise SdkProtocolError("debug history replay confirmed a different replay or session")
-        return response.model_dump()
 
     def session_prompt(
         self,
@@ -1125,6 +1162,10 @@ class _DebugHistoryReplayResponse(BaseModel):
     indexPersistence: Literal["durable", "pending", "unverified", "not-applicable"]
     historyMode: Literal["native", "continuum-active"]
     canPrompt: StrictBool
+
+
+class _NativeHistoryResponse(BaseModel):
+    sessionId: str
 
 
 class _SessionPromptResponse(BaseModel):

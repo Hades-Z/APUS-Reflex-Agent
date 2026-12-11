@@ -54,6 +54,8 @@ Stdout 只承载 JSON-RPC 帧，客户端可以逐字节解析；诊断信息应
 
 ### Debug 历史重放
 
+关闭 debug 重放的原生运行时声明 `native-history/open-v1`。客户端可在新 Session 的当前问题之前调用 `session/open-native-history`，传入 `sessionId`、有序 `historyMessages` 和可选的 `cwd`、`agentPreset`。原生装载不调用历史模型或工具，不执行记忆准入，也不写 debug 回执。已有会话、其他工作区和不可读取的附件引用均会被拒绝。原生装载与 debug 重放共用输入和并发限额。当前问题仍通过 `session/prompt` 提交。
+
 开启 `debugHistoryReplay: true` 后，`debug/session/replay-history` 接收 `replayId`、`sessionId`、有序的 user/assistant `historyMessages` 和可选创建设置。它使用原生构造种子和已挂载 Continuum 的 `admitReplayedHistory` 策略，随后等待排队事实结算与 Session 落盘；历史轮次不生成模型响应，也不执行工具。回执报告来源消息数、轮次数、已接纳／去重／拒绝／失败候选数、未覆盖来源数、原文与词法索引持久化状态、历史模式及 `canPrompt`。持久化、索引确认、候选结算或来源覆盖不完整时，`canPrompt` 为 false，调用方不得再发送独立的当前 query。active 模式下，每条重放用户消息都需要用户消息写入回执，每条助手或工具来源都必须经过执行写入检查；回执缺失或来源被明确列为未检查时，该来源计入未覆盖数。该接口默认关闭，并在创建 Agent 前拒绝。重放 `cwd` 必须等于初始化工作区；未知字段和顶层附件声明会被拒绝，不会静默丢弃。有序 text/image/file 块可以引用已有的持久附件，但创建 Agent 前必须由已挂载的附件提供方逐个读回验证；缺少提供方或对象未知时失败关闭。消息数与完整 JSON 的 UTF-8 字节限制在创建前执行，超出并发上限的重放等待名额。`replayId` 同时在内存和仅作日志记录的 `debug/history-replay` 回执中作为幂等键：相同参数重试（包括真实重启后）返回原持久回执，不重复创建 Agent 或执行准入，不同参数则拒绝。失败尝试不缓存。
 
 ### 只读请求视图

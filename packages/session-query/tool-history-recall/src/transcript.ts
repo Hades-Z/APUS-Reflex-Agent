@@ -58,6 +58,16 @@ export function renderCheckpoint(events: readonly SessionEvent[], checkpoint: Ch
   return parts.join('\n\n')
 }
 
+/** Render one source event's readable conversation message without requiring a compaction checkpoint. */
+export function renderSourceEvent(events: readonly SessionEvent[], seq: number): string | undefined {
+  const event = events[seq]
+  if (event === undefined || Number(event.seq) !== seq) return undefined
+  const message = deriveEventMessage(event)
+  if (message === null) return undefined
+  const rendered = renderMessage(message)
+  return rendered === undefined ? undefined : `#${String(seq)} ${rendered}`
+}
+
 function renderMessage(message: Message): string | undefined {
   const body = message.content.map(renderBlock).filter(text => text.length > 0).join('\n')
   switch (message.role) {

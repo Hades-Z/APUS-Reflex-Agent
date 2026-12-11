@@ -30,7 +30,7 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import SplitResult, urlencode, urlsplit
 
 from .api import DeepSeekHarness, DeepSeekHarnessConfig, SESSION_RELEASE_CAPABILITY
 from .client import _HISTORY_DIAGNOSTIC_PERIOD, _write_history_diagnostic
@@ -39,6 +39,112 @@ from .client import _HISTORY_DIAGNOSTIC_PERIOD, _write_history_diagnostic
 _HISTORY_RUN_BODY_BYTES = 4 * 1024 * 1024
 _MIB = 1024 * 1024
 _PID_UNKNOWN = object()
+
+
+def _source_build_hash() -> str:
+    """Read the build identity from the checkout, when one is present."""
+    import subprocess
+
+    configured = os.environ.get("DSH_BUILD_HASH", "").strip()
+    if configured:
+        return configured
+    root = Path(__file__).resolve().parents[4]
+    if not (root / ".git").exists():
+        return "unverified"
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True,
+            text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unverified"
+    return result.stdout.strip() if result.returncode == 0 else "unverified"
+
+
+def _deployment_features(config: DeepSeekHarnessConfig) -> tuple[bool, bool, bool]:
+    """Read which optional harness paths this deployment actually mounts."""
+    memory = False
+    decisions = False
+    debug_replay = False
+    for patch in config.patches:
+        try:
+            text = Path(patch).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if "continuum-memory" in text and "enabled: false" not in text:
+            memory = True
+        if "continuum-jev" in text and 'mode: "off"' not in text:
+            decisions = True
+        if "debugHistoryReplay: true" in text:
+            debug_replay = True
+    if not config.patches:
+        # Direct SDK construction has no patch file to inspect. Keep the
+        # established debug route for this legacy shape; the native arm always
+        # has an explicit patch and therefore takes the native-history path.
+        debug_replay = True
+    return memory, decisions, debug_replay
+
+
+
+
+def _monitor_metadata(config: DeepSeekHarnessConfig) -> dict[str, Any]:
+    """Read only deployment facts approved for inclusion in trace records."""
+    raw = os.environ.get("DSH_MONITOR_RUN_METADATA", "").strip()
+    memory, decisions, _debug = _deployment_features(config)
+    derived = {
+        "instanceId": os.environ.get("DSH_INSTANCE_ID", "").strip() or config.profile,
+        "buildHash": _source_build_hash(),
+        "featureConfig": {
+            "unlimitedMemory": memory,
+            "instantDecisions": decisions,
+            "sha256": hashlib.sha256(json.dumps({
+                "unlimitedMemory": memory, "instantDecisions": decisions,
+                "admission": os.environ.get("CONTINUUM_MEMORY_ADMISSION", "user-message"),
+                "executionAdmission": os.environ.get("CONTINUUM_EXECUTION_ADMISSION", "verified"),
+                "historyRetainTokens": os.environ.get("CONTINUUM_HISTORY_RETAIN_TOKENS", "8192"),
+            }, sort_keys=True).encode()).hexdigest(),
+        },
+        "historyMode": "continuum-active" if memory and decisions else "native",
+        "outputBudget": config.max_tokens or int(os.environ.get("LLM_MAX_TOKENS", "8192")),
+    }
+    if not raw:
+        return derived
+
+    def digest(value: Any, lengths: tuple[int, ...]) -> bool:
+        return (isinstance(value, str) and len(value) in lengths
+                and all(char in "0123456789abcdef" for char in value))
+
+    def invalid() -> ValueError:
+        return ValueError("DSH_MONITOR_RUN_METADATA has invalid deployment fields")
+
+    try:
+        metadata = json.loads(raw)
+    except ValueError:
+        raise invalid() from None
+    if not isinstance(metadata, dict) or set(metadata) != {
+        "instanceId", "buildHash", "featureConfig", "historyMode", "outputBudget",
+    }:
+        raise invalid()
+    instance = metadata["instanceId"]
+    features = metadata["featureConfig"]
+    mode = metadata["historyMode"]
+    budget = metadata["outputBudget"]
+    if (not isinstance(instance, str) or not 1 <= len(instance) <= 128
+            or not all(char.isascii() and (char.isalnum() or char in "-_.") for char in instance)
+            or (not digest(metadata["buildHash"], (40, 64)) and metadata["buildHash"] != "unverified")
+            or not isinstance(features, dict)
+            or set(features) != {"unlimitedMemory", "instantDecisions", "sha256"}
+            or type(features["unlimitedMemory"]) is not bool
+            or type(features["instantDecisions"]) is not bool
+            or not digest(features["sha256"], (64,))
+            or mode not in ("native", "continuum-active")
+            or (mode == "continuum-active" and not (
+                features["unlimitedMemory"] and features["instantDecisions"]
+            ))
+            or type(budget) is not int or budget < 1):
+        raise invalid()
+    return metadata
+
 
 
 class _RequestTooLarge(ValueError):
@@ -100,6 +206,7 @@ class _Run:
     agent_preset: str = ""
     session_parents: dict[str, str] = field(default_factory=dict)
     model: str = ""
+    monitor_metadata: dict[str, Any] = field(default_factory=dict)
     benchmark: str = ""
     dataset_version: str = ""
     dataset_sha256: str = ""
@@ -149,6 +256,10 @@ class _Run:
     result_sender: threading.Thread | None = None
     reports_closed: bool = False
     event_delivery: str = "idle"
+    monitor_state: str = "idle"
+    monitor_accepted_through: int = 0
+    monitor_stored_through: int = 0
+    monitor_trace_id: str | None = None
     result_delivery: str = "idle"
     result_report: dict[str, Any] | None = None
     delivery_error: str | None = None
@@ -422,13 +533,13 @@ def _rewrite_pending_outcome(run: _Run, status: str) -> None:
 _TRIGGER_KINDS = frozenset({"manual", "sdk", "schedule", "condition", "evaluation", "debug-replay"})
 
 
-def _trigger_kind_from_task(task: dict[str, Any], history: list[dict[str, str]] | None) -> str:
+def _trigger_kind_from_task(task: dict[str, Any], history: list[dict[str, str]] | None, use_debug: bool = True) -> str:
     raw = task.get("trigger_kind")
     if raw is not None and (not isinstance(raw, str) or raw not in _TRIGGER_KINDS):
         raise ValueError(f"task.trigger_kind must be one of {sorted(_TRIGGER_KINDS)}")
     if task.get("evaluation_id") or task.get("case_id"):
         return "evaluation"
-    return raw or ("debug-replay" if history else "sdk")
+    return raw or ("debug-replay" if history and use_debug else "sdk")
 
 
 def _trace_identity(run: _Run) -> dict[str, str]:
@@ -477,6 +588,7 @@ class HarnessService:
         release_sessions_after_run: bool | None = None,
     ) -> None:
         self._config = config
+        _load_deployment_file()
         self._api_token = (
             api_token
             if api_token is not None
@@ -486,6 +598,7 @@ class HarnessService:
         # callback on purpose: a trace service that is down must not cost the
         # caller the outcome the run actually produced.
         self._event_callback = event_callback
+        self._monitor_metadata = _monitor_metadata(config)
         raw_monitor_url = os.environ.get("DSH_MONITOR_EVENT_URL", "").strip()
         self._default_event_url = (
             _event_url_from_task({"event_url": raw_monitor_url}) if raw_monitor_url else ""
@@ -673,6 +786,7 @@ class HarnessService:
                 "cwd": run.cwd,
                 "agent_preset": run.agent_preset,
                 "model": run.model,
+                "monitor_metadata": run.monitor_metadata,
                 "benchmark": run.benchmark,
                 "question_type": run.question_type,
                 "exec_endpoint": run.exec_endpoint,
@@ -682,6 +796,10 @@ class HarnessService:
                 "undelivered": run.undelivered,
                 "reports_closed": run.reports_closed,
                 "event_delivery": run.event_delivery,
+                "monitor_state": run.monitor_state,
+                "monitor_accepted_through": run.monitor_accepted_through,
+                "monitor_stored_through": run.monitor_stored_through,
+                "monitor_trace_id": run.monitor_trace_id,
                 "result_delivery": run.result_delivery,
                 "result_report": run.result_report,
                 "result": run.result,
@@ -735,6 +853,7 @@ class HarnessService:
             data.get("done") is True
             and data.get("terminal_status") is not None
             and data.get("event_delivery") == "delivered"
+            and (not data.get("monitor_accepted_through") or data.get("monitor_state") == "closed")
             and data.get("result_delivery") == "delivered"
             and data.get("reports_closed") is True
             and not data.get("undelivered")
@@ -791,6 +910,7 @@ class HarnessService:
                 cwd=data.get("cwd", ""),
                 agent_preset=data.get("agent_preset", ""),
                 model=data.get("model", ""),
+                monitor_metadata=data.get("monitor_metadata", {}),
                 benchmark=data.get("benchmark", ""),
                 dataset_version=data.get("dataset_version", ""),
                 dataset_sha256=data.get("dataset_sha256", ""),
@@ -800,6 +920,10 @@ class HarnessService:
                 undelivered=data["undelivered"],
                 reports_closed=data["reports_closed"],
                 event_delivery=data["event_delivery"],
+                monitor_state=data.get("monitor_state", "idle"),
+                monitor_accepted_through=data.get("monitor_accepted_through", 0),
+                monitor_stored_through=data.get("monitor_stored_through", 0),
+                monitor_trace_id=data.get("monitor_trace_id"),
                 result_delivery=data["result_delivery"],
                 result_report=data["result_report"],
                 result=data["result"],
@@ -858,7 +982,10 @@ class HarnessService:
             self._runs[run.run_id] = run
             if run.request_id:
                 self._requests[run.request_id] = run.run_id
-            if run.undelivered and self._event_callback is not None:
+            needs_receipt = run.reports_closed and run.monitor_state != "closed" and (
+                run.reported > 0 and run.monitor_accepted_through == run.reported
+            )
+            if self._event_callback is not None and (run.undelivered or needs_receipt):
                 run.event_sender = threading.Thread(
                     target=self._send_events,
                     args=(run,),
@@ -1202,8 +1329,9 @@ class HarnessService:
             run_user=str(task.get("run_user") or ""),
             trace_user_id=trace_user_id or "",
             trace_user_id_source=trace_user_id_source,
-            trigger_kind=_trigger_kind_from_task(task, history),
+            trigger_kind=_trigger_kind_from_task(task, history, _deployment_features(self._config)[2]),
             model=self._config_for(route).model,
+            monitor_metadata=self._monitor_metadata,
             benchmark=str(task.get("benchmark") or ""),
             dataset_version=str(task.get("dataset_version") or ""),
             dataset_sha256=str(task.get("dataset_sha256") or ""),
@@ -1533,6 +1661,7 @@ class HarnessService:
                     "triggerKind": run.trigger_kind,
                     "traceKind": "evaluation_case" if run.evaluation_id or run.case_id else "run",
                     "historyReplay": run.history_import,
+                    **run.monitor_metadata,
                 },
             },
         }
@@ -1657,6 +1786,7 @@ class HarnessService:
             run.reports_closed = run.reports_closed or bool(body["final"])
             if run.event_delivery != "failed":
                 run.event_delivery = "pending"
+                run.monitor_state = "queued"
             diagnostics = run.outbox_diagnostics
             save_started = time.monotonic() if diagnostics is not None else 0.0
             self._save_delivery(run)
@@ -1695,12 +1825,13 @@ class HarnessService:
                         return
                     if not run.undelivered:
                         run.event_delivery = "delivered"
-                        return
+                        break
                     batch = run.undelivered[:batch_size]
                     batch_sizes = run.undelivered_sizes[:batch_size]
+                    run.monitor_state = "delivering"
                 for report in batch:
                     self._attach_request_view(run, report)
-                sent = self._send_batch(
+                sent, durable = self._send_batch(
                     self._event_callback,
                     run.event_url,
                     batch,
@@ -1720,21 +1851,68 @@ class HarnessService:
                         run.event_delivery = (
                             "pending" if run.undelivered else "delivered"
                         )
+                        if durable:
+                            run.monitor_accepted_through = batch[-1]["delivery_seq"]
+                        run.monitor_state = "queued" if run.undelivered else "accepted"
                         recovery_attempts = 0
                         self._save_delivery(run)
                         self._release_outbox(released_size)
                         continue
                     run.event_delivery = "failed"
+                    run.monitor_state = "degraded" if run.reports_closed else "failed"
                     self._save_delivery(run)
                     if recovery_attempts >= self._delivery_recovery_attempts:
                         return
                     recovery_attempts += 1
                     run.delivery_condition.wait(timeout=self._delivery_failure_delay)
+            self._confirm_monitor_delivery(run)
         finally:
             with run.delivery_condition:
                 self._sample_outbox(run, terminal=True)
                 if run.event_sender is threading.current_thread():
                     run.event_sender = None
+
+    def _confirm_monitor_delivery(self, run: _Run) -> None:
+        """Read Hub receipts without resending a batch already in its journal."""
+        callback = self._event_callback
+        if (not isinstance(callback, _HttpSink) or run.monitor_state == "closed"
+                or not run.reported or run.monitor_accepted_through != run.reported):
+            return
+        identity = _trace_identity(run)
+        query = {"through": str(run.reported)}
+        if identity["trace_kind"] == "run":
+            query["run_id"] = run.run_id
+        else:
+            query.update(evaluation_id=identity["evaluation_id"], case_id=identity["case_id"])
+        for attempt in range(self._delivery_recovery_attempts + 1):
+            if self._shutdown.is_set():
+                return
+            try:
+                receipt = callback.receipt(run.event_url, query, timeout=self._event_timeout)
+            except (OSError, ValueError, RuntimeError):
+                receipt = None
+            if receipt is not None and receipt.get("through") == run.reported:
+                state = receipt.get("state")
+                trace_id = receipt.get("trace_id")
+                if state in ("stored", "closed") and isinstance(trace_id, str) and trace_id:
+                    with run.delivery_condition:
+                        if run.monitor_trace_id not in (None, trace_id):
+                            run.monitor_state = "degraded"
+                            run.delivery_error = "Hub returned conflicting trace identities"
+                            self._save_delivery(run)
+                            return
+                        run.monitor_state = state
+                        run.monitor_stored_through = run.reported
+                        run.monitor_trace_id = trace_id
+                        self._save_delivery(run)
+                    if state == "closed":
+                        return
+            if attempt < self._delivery_recovery_attempts:
+                self._shutdown.wait(self._delivery_failure_delay)
+        if not self._shutdown.is_set():
+            with run.delivery_condition:
+                run.monitor_state = "degraded"
+                self._save_delivery(run)
 
     def _send_batch(
         self,
@@ -1743,14 +1921,16 @@ class HarnessService:
         batch: list[dict[str, Any]],
         timeout: float,
         run: _Run,
-    ) -> bool:
-        """POST one ordered batch; a retry resends the whole batch, never a prefix."""
+    ) -> tuple[bool, bool]:
+        """Return HTTP success and whether the Hub confirmed journal storage."""
         for attempt in range(self._delivery_attempts):
             if self._shutdown.is_set():
-                return False
+                return False, False
             try:
-                callback.post(url, batch, timeout=timeout)
-                return True
+                ack = callback.post(url, batch, timeout=timeout)
+                durable = (isinstance(ack, dict) and ack.get("status") == "accepted"
+                           and ack.get("durable") is True and ack.get("count") == len(batch))
+                return True, durable
             except Exception as error:  # noqa: BLE001 - delivery never re-executes the run
                 run.delivery_error = type(error).__name__
                 diagnostics = run.outbox_diagnostics
@@ -1760,7 +1940,7 @@ class HarnessService:
                         self._sample_outbox(run)
                 if attempt + 1 < self._delivery_attempts:
                     self._shutdown.wait(self._retry_delay * (2**attempt))
-        return False
+        return False, False
 
     def _attach_request_view(self, run: _Run, body: dict[str, Any]) -> None:
         """Put the runtime's own request view on a dispatch report, or name the gap.
@@ -1870,6 +2050,7 @@ class HarnessService:
                 "time": int(time.time() * 1000),
                 "data": {
                     "status": status,
+                    **run.monitor_metadata,
                     "finish_reason": result.get("finish_reason"),
                     "final_response": result.get("final_response"),
                     "error": run.error,
@@ -2043,6 +2224,12 @@ class HarnessService:
             with run.delivery_condition:
                 state["delivery_state"] = {
                     "events": run.event_delivery,
+                    "monitor": {
+                        "state": run.monitor_state,
+                        "accepted_through": run.monitor_accepted_through,
+                        "stored_through": run.monitor_stored_through,
+                        "trace_id": run.monitor_trace_id,
+                    },
                     "result": run.result_delivery,
                     "pending_events": len(run.undelivered),
                     "pending_bytes": run.undelivered_bytes,
@@ -2117,6 +2304,31 @@ class HarnessService:
             return True
         finally:
             run.cancellation_done.set()
+
+
+def _load_deployment_file() -> None:
+    """Apply an optional deployment env file without replacing process values."""
+    candidates = [
+        os.environ.get("DSH_DEPLOYMENT_ENV_FILE", "").strip(),
+        "/workspace/deploy/monitor.env",
+        str(Path.cwd() / "deploy" / "monitor.env"),
+    ]
+    path = next((candidate for candidate in candidates if candidate and Path(candidate).is_file()), "")
+    if not path:
+        return
+    for raw in Path(path).read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key or not key.replace("_", "").isalnum():
+            continue
+        value = value.strip().strip("\"")
+        if os.environ.get(key) is None:
+            os.environ[key] = value
 
 
 def config_from_environment() -> DeepSeekHarnessConfig:
@@ -2395,7 +2607,19 @@ class _HttpSink:
             f"{self.kind} callback target is not approved by the deployment"
         )
 
-    def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
+    def post(self, url: str, payload: Any, timeout: float) -> dict[str, Any] | None:
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return self._request(url, timeout, body=body)
+
+    def receipt(self, url: str, query: dict[str, str], timeout: float) -> dict[str, Any] | None:
+        if self.kind != "event":
+            raise ValueError("only event callbacks provide receipts")
+        return self._request(url, timeout, query=query)
+
+    def _request(
+        self, url: str, timeout: float, *, body: bytes | None = None,
+        query: dict[str, str] | None = None,
+    ) -> dict[str, Any] | None:
         import urllib.error
         import urllib.request
 
@@ -2407,20 +2631,27 @@ class _HttpSink:
             ):
                 return None
 
-        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if query is not None:
+            url = f"{url}?{urlencode(query)}"
         headers = {"Content-Type": "application/json"}
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
-        request = urllib.request.Request(url, data=body, method="POST", headers=headers)
+        request = urllib.request.Request(url, data=body, headers=headers)
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirect()
         )
         try:
             with opener.open(request, timeout=timeout) as response:
-                if len(response.read(65_537)) > 65_536:
-                    raise RuntimeError(
-                        "callback response exceeds the acknowledgment limit"
-                    )
+                raw = response.read(65_537)
+                if len(raw) > 65_536:
+                    raise RuntimeError("callback response exceeds the acknowledgment limit")
+                if self.kind != "event" or not raw:
+                    return None
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    return None  # Older approved receivers may return an empty or plain-text 2xx.
+                return parsed if isinstance(parsed, dict) else None
         except urllib.error.HTTPError as error:
             raise RuntimeError(f"callback answered HTTP {error.code}") from error
 

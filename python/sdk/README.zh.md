@@ -73,7 +73,7 @@ with DeepSeekHarness(
 
 `HarnessClient` 会在运行时进程的整个生命周期内保留已发现的 subagent 谱系。在 `Session.run()` 期间，`RunResult.notifications` 与 `on_notification` 按协议顺序接收根会话和已知后代的通知，每个来源事件只出现一次。`RunResult.events` 只包含根会话事件，因此后代输出不会替换根响应。底层 `session_prompt()` 会立即返回已排队消息的 id；绕过 `Session.run()` 的调用方自行负责后续活动边界。
 
-新会话需要先前对话时，请在 `history_messages` 中按顺序传入 `role`/`content` 消息，并只把本轮 user 内容放入 `input`。历史 `content` 可以是完整字符串，也可以是由现有 text/image/file 块与持久附件引用组成的有序数组。SDK 先带 `replay_id`（缺省时生成）调用 `debug/session/replay-history`，只有运行时回执为 `canPrompt: true` 才通过普通 `session/prompt` 发送当前 query。HTTP 服务使用 `request_id`，缺省时使用 `run_id`，作为稳定的重放身份。历史重放要求运行时显式配置 `debugHistoryReplay: true`，不会重新调用历史模型或工具。后续复用会话时应省略 `history_messages`。
+新会话需要先前对话时，请在 `history_messages` 中按顺序传入 `role`/`content` 消息，并只把本轮 user 内容放入 `input`。历史 `content` 可以是完整字符串，也可以是由现有 text/image/file 块与持久附件引用组成的有序数组。运行时声明 `native-history/open-v1` 时，SDK 使用 `session/open-native-history` 装载原生 Session，不调用 debug。启用 debug 重放的运行时使用 `debug/session/replay-history`，携带 `replay_id`（缺省时生成），并要求回执为 `canPrompt: true`。两条路径都在历史就绪后通过独立的 `session/prompt` 提交当前问题。HTTP 服务使用 `request_id`，缺省时使用 `run_id`，作为稳定的重放身份。历史重放要求运行时显式配置 `debugHistoryReplay: true`，不会重新调用历史模型或工具。后续复用会话时应省略 `history_messages`。
 
 所选 home 保存 profile、插件与每个 profile 自有的持久资源。完整 `sdk` profile 使用其中的凭据、设置与会话存储；`sdk-minimal` 只使用自己的 JSONL 会话存储。需要隔离这些资源时应使用新的 home；独立工作应使用新的会话 ID。同时复用 harness 与会话 ID 会延续持久对话和会话资源。
 
@@ -81,7 +81,7 @@ with DeepSeekHarness(
 
 `POST /v1/runs` 接收单个带 `Content-Length` 的 JSON 请求体。`DSH_MAX_RUN_REQUEST_BYTES` 默认 4 MiB，最大可配置为 64 MiB；鉴权后的 `GET /v1/capabilities` 通过 `limits.max_run_request_bytes` 返回实际值。`DSH_MAX_READING_RUN_BYTES` 限制正在读取或检查受理条件的请求字节之和，默认 16 MiB，至少等于单请求上限。`DSH_MAX_PENDING_RUN_BYTES` 按原始请求字节计入已受理的 HTTP run，直到工作线程退出，默认 128 MiB。两项总预算均不得超过 1 GiB，也不得低于单请求上限。这些数值不是实际内存或待发事件占用。单请求超限返回 413；暂时缺少输入容量或 Session 名额时返回 429 和 `accepted: false`，调用方可在自身预算内用原 `request_id` 重试。
 
-`DSH_MONITOR_EVENT_URL` 配置部署级默认事件接收端，使未携带任务 `event_url` 的手动和 SDK run 也复用现有事件发送器、持久 outbox、重试与 `run/end` 上报。任务显式 `event_url` 优先。使用生产 HTTP sink 时，默认与任务选择的目标都必须匹配 `DSH_EVENT_CALLBACK_URLS` 中批准的路径；未获批准的默认值在服务构造时、受理任何 run 前拒绝。所选目标随 run 持久化，供 outbox 恢复。未设置该变量时不生成默认地址。
+`DSH_MONITOR_EVENT_URL` 配置部署级默认事件接收端，使未携带任务 `event_url` 的手动和 SDK run 也复用现有事件发送器、持久 outbox、重试与 `run/end` 上报。任务显式 `event_url` 优先。使用生产 HTTP sink 时，默认与任务选择的目标都必须匹配 `DSH_EVENT_CALLBACK_URLS` 中批准的路径；未获批准的默认值在服务构造时、受理任何 run 前拒绝。所选目标随 run 持久化，供 outbox 恢复。未设置该变量时不生成默认地址。获准的 Hub 确认批次已写入接收日志后，APUS 持久保存已受理的位置，并查询最终位置的回执。`delivery_state.monitor` 分别记录 Hub 已接管（`accepted`）、原始事件已写入 inbox（`stored`）和 Hub 已收口（`closed`）；收口不等于已从 Langfuse 读回。查询用尽重试次数仍未收口时记为 `degraded`；重启后可查询同一位置，不重跑任务、不重发已确认批次。旧接收端仅返回 HTTP 成功时，不据此判定已保存或已收口。
 
 每条源事件和 `run/end` 都携带 `run_id`、`request_id` 与 `trace_kind`。`run/start` 在 worker 启动前进入同一持久 outbox，以受理时间和 `trigger_kind` 开启轨迹。触发类型只允许 manual、sdk、schedule、condition、evaluation、debug-replay；有评测身份时强制为 evaluation，其他未显式声明的历史重放默认为 debug-replay，其余服务调用默认为 sdk。触发值持久化并在恢复后沿用。普通工作使用 `trace_kind=run`，评测字段为空；真实评测 case 使用 `trace_kind=evaluation_case`，保留 `(evaluation_id, case_id)` 坐标。`run_id` 和 `request_id` 通过既有 run 状态持久化，`trace_kind` 在每次上报时由保存的评测坐标重新推导；`trace_user_id` 仍只负责 Langfuse 用户分组。
 

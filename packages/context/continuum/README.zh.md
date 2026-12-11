@@ -13,7 +13,7 @@ kind: package-reference
 
 Session 事件使用现有 persistence backend；完成 `ctx.sessions.flush(session)` 后才具备持久化保证。准入默认显式执行；opt-in 的 `user-message` 和 `compaction` 模式记录带精确 Session 引用的人类消息。配套 `continuum-jev` service 提供 Reflex 选择、准入和回执。
 
-`ContinuumMemory` 装配可选的 `ContinuumRequestHistory`。只有双功能处于 `enabled` 且 `mode: active` 时，它才为每次模型请求生成有界历史视图：保留 system/developer 消息、本轮真实用户输入、当前 Goal 的当前修订、最新一条召回，以及 `historyRetainTokens`（默认 8192）预算内从尾部选取的近期消息；旧 Goal 修订和旧召回不会借近期尾部重新混入。视图保持原消息相对顺序，不改写 Session 原生日志；每次 active 请求追加 `continuum/history-projection` 记录实际保留的消息 ID，供 request-view 重放同一份请求。未启用或 Reflex 不可用时透传原生消息，不写投影事件。active 模式还拒绝自动摘要压缩，使压力与溢出恢复不能在生成该视图前替换历史。组装完成后，active 模式通过 `TokenMeter.measureRequest()` 计量实际消息与工具，加上已解析的 `maxTokens` 输出预留；已知窗口被超出时，在 dispatch 前抛出 `CONTEXT_WINDOW_EXCEEDED`。总量恰好等于窗口时允许发送；容量未知时不虚构超限结论。最新且仍包含 `continuum:task` 的 runtime-context 快照也属于必须保留的当前要求；旧任务快照不能借近期尾部回归。真实超窗验收和更多来源覆盖仍待完成。
+`ContinuumMemory` 装配可选的 `ContinuumRequestHistory`。只有双功能处于 `enabled` 且 `mode: active` 时，它才为每次模型请求生成有界历史视图：保留 system/developer 消息、本轮真实用户输入、当前 Goal 的当前修订、最新一条召回，以及 `historyRetainTokens`（默认 8192）预算内从尾部选取的近期消息；旧 Goal 修订和旧召回不会借近期尾部重新混入。发起工具调用的助手消息与紧随其后的工具结果一起计入近期预算。整组超出剩余预算，或未做到每个调用恰好对应一条结果时，不将该组发送给模型；原消息仍保存在 Session。视图保持原消息相对顺序，不改写 Session 原生日志；每次 active 请求追加 `continuum/history-projection` 记录实际保留的消息 ID，供 request-view 重放同一份请求。未启用或 Reflex 不可用时透传原生消息，不写投影事件。active 模式还拒绝自动摘要压缩，使压力与溢出恢复不能在生成该视图前替换历史。组装完成后，active 模式通过 `TokenMeter.measureRequest()` 计量实际消息与工具，加上已解析的 `maxTokens` 输出预留；已知窗口被超出时，在 dispatch 前抛出 `CONTEXT_WINDOW_EXCEEDED`。总量恰好等于窗口时允许发送；容量未知时不虚构超限结论。最新且仍包含 `continuum:task` 的 runtime-context 快照也属于必须保留的当前要求；旧任务快照不能借近期尾部回归。真实超窗验收和更多来源覆盖仍待完成。
 
 ## 目录
 

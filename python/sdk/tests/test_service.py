@@ -4453,6 +4453,14 @@ def test_wide_request_views_survive_concurrent_persistence(tmp_path) -> None:
 
 def test_default_monitor_reports_an_ordinary_run_without_task_event_url(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("DSH_MONITOR_EVENT_URL", "http://monitor.invalid/v1/events")
+    deployment = {
+        "instanceId": "test-arm",
+        "buildHash": "a" * 40,
+        "featureConfig": {"unlimitedMemory": True, "instantDecisions": True, "sha256": "b" * 64},
+        "historyMode": "continuum-active",
+        "outputBudget": 8192,
+    }
+    monkeypatch.setenv("DSH_MONITOR_RUN_METADATA", json.dumps(deployment))
     harness = _FakeHarness()
     harness.gate.set()
     delivered: list[tuple[str, list[dict[str, Any]]]] = []
@@ -4478,6 +4486,8 @@ def test_default_monitor_reports_an_ordinary_run_without_task_event_url(tmp_path
         assert all(body["trigger_kind"] == "sdk" for body in bodies)
         assert bodies[0]["event"]["type"] == "run/start"
         assert bodies[-1]["event"]["type"] == "run/end"
+        for body in (bodies[0], bodies[-1]):
+            assert {key: body["event"]["data"][key] for key in deployment} == deployment
         assert {body["run_id"] for body in bodies} == {run_id}
         assert all(body["case_id"] == "" and body["evaluation_id"] == "" for body in bodies)
         stored = json.loads(
@@ -4488,6 +4498,120 @@ def test_default_monitor_reports_an_ordinary_run_without_task_event_url(tmp_path
             body.get("event", {}).get("type") == "turn/start"
             for _, batch in delivered for body in batch
         )
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_monitor_requires_inbox_and_closure_receipts_over_http(tmp_path, monkeypatch, restart) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlsplit
+
+    from deepseek_harness.service import http_sink
+
+    state = {"receipt": "pending", "last_post": 0}
+    queries = []
+    posts = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def reply(self, code, body):
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        def do_POST(self):
+            assert self.headers["Authorization"] == "Bearer monitor-token"
+            batch = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            state["last_post"] = batch[-1]["delivery_seq"]
+            posts.extend(item["delivery_seq"] for item in batch)
+            self.reply(202, {"status": "accepted", "durable": True, "count": len(batch)})
+
+        def do_GET(self):
+            assert self.headers["Authorization"] == "Bearer monitor-token"
+            query = parse_qs(urlsplit(self.path).query)
+            queries.append(query)
+            if state["receipt"] == "pending":
+                self.reply(202, {"state": "pending"})
+            else:
+                self.reply(200, {
+                    "state": state["receipt"], "through": int(query["through"][0]),
+                    "trace_id": "trace-from-hub",
+                })
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_port}/v1/events"
+    monkeypatch.setenv("DSH_EVENT_CALLBACK_URLS", url)
+    monkeypatch.setenv("DSH_MONITOR_EVENT_URL", url)
+    monkeypatch.setenv("AUTOEVAL_CALLBACK_TOKEN", "monitor-token")
+    harness = _FakeHarness()
+    harness.gate.set()
+    monkeypatch.setenv("DSH_DELIVERY_RECOVERY_ATTEMPTS", "200")
+    monkeypatch.setenv("DSH_DELIVERY_RETRY_DELAY_SEC", "0.02")
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
+        harness_factory=lambda _: harness,
+        event_callback=http_sink("event"),
+    )
+    try:
+        run_id = service.start_run({"instruction": "monitored ordinary run", "request_id": "http-receipts"})
+
+        def monitor_state():
+            return service.run_state(run_id).get("delivery_state", {}).get("monitor", {})
+
+        _wait_for(lambda: bool(queries), "first receipt inquiry")
+        assert monitor_state()["state"] == "accepted"
+        through = state["last_post"]
+        assert through > 1
+        assert queries[0] == {"run_id": [run_id], "through": [str(through)]}
+        if restart:
+            service.close()
+            queries.clear()
+
+            def unexpected_run(_config):
+                pytest.fail("monitor recovery must not create another Harness")
+
+            service = HarnessService(
+                DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
+                harness_factory=unexpected_run,
+                event_callback=http_sink("event"),
+            )
+            _wait_for(lambda: bool(queries), "receipt inquiry after restart")
+            assert queries[0] == {"run_id": [run_id], "through": [str(through)]}
+        state["receipt"] = "stored"
+        _wait_for(lambda: monitor_state().get("state") == "stored", "durable inbox receipt")
+        state["receipt"] = "closed"
+        _wait_for(lambda: monitor_state().get("state") == "closed", "Hub closure receipt")
+        assert monitor_state() == {
+            "state": "closed", "accepted_through": through, "stored_through": through,
+            "trace_id": "trace-from-hub",
+        }
+        assert service.run_state(run_id)["status"] == "completed"
+        assert posts == list(range(1, through + 1))
+    finally:
+        service.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_monitor_deployment_file_supplies_default_url_and_instance(tmp_path, monkeypatch) -> None:
+    endpoint = tmp_path / "monitor.env"
+    endpoint.write_text(
+        "DSH_MONITOR_EVENT_URL=http://monitor.invalid/v1/events\nDSH_INSTANCE_ID=native-arm\n"
+    )
+    monkeypatch.setenv("DSH_DEPLOYMENT_ENV_FILE", str(endpoint))
+    monkeypatch.delenv("DSH_MONITOR_EVENT_URL", raising=False)
+    harness = _FakeHarness()
+    harness.gate.set()
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
+        harness_factory=lambda _: harness,
+    )
+    try:
+        assert service._default_event_url == "http://monitor.invalid/v1/events"
+        assert service._monitor_metadata["instanceId"] == "native-arm"
     finally:
         service.close()
 
@@ -4562,6 +4686,38 @@ def test_history_replay_defaults_to_debug_trigger() -> None:
         _wait_for(lambda: events[-1].get("event", {}).get("type") == "run/end" if events else False, "run/end")
         assert events[0]["event"]["type"] == "run/start"
         assert all(event["trigger_kind"] == "debug-replay" for event in events)
+    finally:
+        service.close()
+
+
+def test_two_phase_history_uses_the_native_arm_trigger_and_history_mode(tmp_path) -> None:
+    native_patch = tmp_path / "native.patch.yml"
+    native_patch.write_text(
+        "- id: continuum-memory\n  config:\n    enabled: false\n"
+        "- id: continuum-jev\n  config:\n    mode: \"off\"\n"
+    )
+    events = []
+
+    class _Events:
+        def post(self, url, payload, timeout):
+            events.extend(payload if isinstance(payload, list) else [payload])
+
+    harness = _FakeHarness()
+    harness.gate.set()
+    service = HarnessService(
+        DeepSeekHarnessConfig(patches=(str(native_patch),)),
+        harness_factory=lambda _: harness,
+        event_callback=_Events(),
+    )
+    try:
+        service.start_run({
+            "history_messages": [{"role": "user", "content": "old"}],
+            "current_user_query": "current",
+            "event_url": "http://monitor.invalid/v1/events",
+        })
+        _wait_for(lambda: events[-1].get("event", {}).get("type") == "run/end" if events else False, "native run/end")
+        assert events[0]["trigger_kind"] == "sdk"
+        assert events[0]["event"]["data"]["historyMode"] == "native"
     finally:
         service.close()
 

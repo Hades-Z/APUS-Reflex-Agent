@@ -112,8 +112,9 @@ describe('two-phase history through a real Loader composition', () => {
         notify: (method, params) => {
           notifications.push(params === undefined ? { method } : { method, params })
         },
-      }, { recordLlmDispatch: true, debugHistoryReplay: true })
-      await server.initialize({ cwd: root, provider: 'recording', model: 'recording' })
+      }, { recordLlmDispatch: true, debugHistoryReplay: memoryEnabled })
+      const initialized = await server.initialize({ cwd: root, provider: 'recording', model: 'recording' })
+      expect(initialized.capabilities?.includes('native-history/open-v1') ?? false).toBe(!memoryEnabled)
       const sessionId = SessionId(`history-${memoryEnabled}`)
       if (!indexConfirmed) {
         const memory = context.continuumMemory
@@ -124,38 +125,44 @@ describe('two-phase history through a real Loader composition', () => {
           return controller
         })
       }
-      const replayParams = {
-        replayId: `replay-${memoryEnabled}-${indexConfirmed}`,
-        sessionId: String(sessionId),
-        historyMessages: history,
+      if (memoryEnabled) {
+        const replayParams = {
+          replayId: `replay-${memoryEnabled}-${indexConfirmed}`,
+          sessionId: String(sessionId),
+          historyMessages: history,
+        }
+        const replay = await server.handleRequest('debug/session/replay-history', replayParams)
+        expect(replay).toMatchObject({
+          replayId: `replay-${memoryEnabled}-${indexConfirmed}`,
+          sessionId: String(sessionId),
+          replayedMessages: 3,
+          replayedTurns: 2,
+          admittedRecords: 3,
+          deduplicatedRecords: 0,
+          rejectedCandidates: 0,
+          failedCandidates: 0,
+          uncoveredSources: 0,
+          sourcePersistence: 'durable',
+          indexPersistence: indexConfirmed ? 'durable' : 'unverified',
+          historyMode: 'continuum-active',
+          canPrompt: indexConfirmed,
+        })
+        const replayedAgent = context.agents.get(sessionId)
+        const retry = await server.handleRequest('debug/session/replay-history', replayParams)
+        expect(retry).toEqual(replay)
+        expect(context.agents.get(sessionId)).toBe(replayedAgent)
+        const conflictingSessionId = `${String(sessionId)}-conflict`
+        await expect(server.handleRequest('debug/session/replay-history', {
+          ...replayParams,
+          sessionId: conflictingSessionId,
+          historyMessages: [{ role: 'user', content: 'Different source text.' }],
+        })).rejects.toThrow(/different history parameters/)
+        expect(context.agents.get(SessionId(conflictingSessionId))).toBeUndefined()
+      } else {
+        await expect(server.handleRequest('session/open-native-history', {
+          sessionId: String(sessionId), historyMessages: history,
+        })).resolves.toEqual({ sessionId: String(sessionId) })
       }
-      const replay = await server.handleRequest('debug/session/replay-history', replayParams)
-      expect(replay).toMatchObject({
-        replayId: `replay-${memoryEnabled}-${indexConfirmed}`,
-        sessionId: String(sessionId),
-        replayedMessages: 3,
-        replayedTurns: 2,
-        admittedRecords: memoryEnabled ? 3 : 0,
-        deduplicatedRecords: 0,
-        rejectedCandidates: 0,
-        failedCandidates: 0,
-        uncoveredSources: 0,
-        sourcePersistence: 'durable',
-        indexPersistence: memoryEnabled ? (indexConfirmed ? 'durable' : 'unverified') : 'not-applicable',
-        historyMode: memoryEnabled ? 'continuum-active' : 'native',
-        canPrompt: indexConfirmed,
-      })
-      const replayedAgent = context.agents.get(sessionId)
-      const retry = await server.handleRequest('debug/session/replay-history', replayParams)
-      expect(retry).toEqual(replay)
-      expect(context.agents.get(sessionId)).toBe(replayedAgent)
-      const conflictingSessionId = `${String(sessionId)}-conflict`
-      await expect(server.handleRequest('debug/session/replay-history', {
-        ...replayParams,
-        sessionId: conflictingSessionId,
-        historyMessages: [{ role: 'user', content: 'Different source text.' }],
-      })).rejects.toThrow(/different history parameters/)
-      expect(context.agents.get(SessionId(conflictingSessionId))).toBeUndefined()
       if (!indexConfirmed) {
         const agent = context.agents.get(sessionId)
         if (agent === undefined) throw new Error('the replayed Agent is missing')

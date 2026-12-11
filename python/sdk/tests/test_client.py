@@ -665,7 +665,8 @@ def test_low_level_prompt_rejects_the_history_argument_without_starting() -> Non
         )
 
 
-def test_session_run_replays_history_before_the_current_query(tmp_path: Path):
+@pytest.mark.parametrize("native", [False, True])
+def test_session_run_replays_history_before_the_current_query(tmp_path: Path, native: bool):
     calls = tmp_path / "calls.jsonl"
     script = tmp_path / "fake_two_phase_runtime.py"
     script.write_text(
@@ -681,19 +682,21 @@ with open(os.environ["CALLS"], "a") as stream:
         stream.write(json.dumps({"method": method, "params": msg.get("params")}) + "\\n")
         stream.flush()
         if method == "initialize":
-            result = {"serverInfo": {"name": "fake-dsh"}}
-        elif method == "debug/session/replay-history":
+            result = {"serverInfo": {"name": "fake-dsh"}, "capabilities": ["native-history/open-v1"] if os.environ["NATIVE"] == "1" else []}
+        elif method in ("debug/session/replay-history", "session/open-native-history"):
             print(json.dumps({"jsonrpc": "2.0", "method": "session.event", "params": {
                 "sessionId": msg["params"]["sessionId"], "sourcePhase": "history_replay",
                 "event": {"type": "user/message", "seq": 0, "data": {"content": [{"type": "text", "text": "My brother is 28."}]}},
             }}), flush=True)
             result = {
-                "replayId": msg["params"]["replayId"], "sessionId": msg["params"]["sessionId"],
+                "replayId": msg["params"].get("replayId"), "sessionId": msg["params"]["sessionId"],
                 "replayedMessages": 1, "replayedTurns": 1, "admittedRecords": 1,
                 "deduplicatedRecords": 0, "rejectedCandidates": 0, "failedCandidates": 0,
                 "uncoveredSources": 0, "sourcePersistence": "durable", "indexPersistence": "durable",
                 "historyMode": "continuum-active", "canPrompt": True,
             }
+            if method == "session/open-native-history":
+                result = {"sessionId": msg["params"]["sessionId"]}
         elif method == "session/prompt":
             message_id = "message-current"
             for event in [
@@ -727,7 +730,7 @@ with open(os.environ["CALLS"], "a") as stream:
         ],
     }]
     with DeepSeekHarness(
-        _launch_args=(sys.executable, str(script)), env={"CALLS": str(calls)},
+        _launch_args=(sys.executable, str(script)), env={"CALLS": str(calls), "NATIVE": str(int(native))},
     ) as harness:
         result = harness.run(
             "How old is my brother?", session_id="main",
@@ -736,10 +739,14 @@ with open(os.environ["CALLS"], "a") as stream:
 
     recorded = [json.loads(line) for line in calls.read_text().splitlines()]
     assert [call["method"] for call in recorded] == [
-        "initialize", "debug/session/replay-history", "session/prompt", "shutdown",
+        "initialize", "session/open-native-history" if native else "debug/session/replay-history",
+        "session/prompt", "shutdown",
     ]
     assert recorded[1]["params"]["historyMessages"] == history
-    assert recorded[1]["params"]["replayId"] == "request-1"
+    if native:
+        assert "replayId" not in recorded[1]["params"]
+    else:
+        assert recorded[1]["params"]["replayId"] == "request-1"
     assert "historyMessages" not in recorded[2]["params"]
     assert result.final_response == "current response"
     assert [event["type"] for event in result.events] == [

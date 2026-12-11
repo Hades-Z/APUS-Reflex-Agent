@@ -101,6 +101,23 @@ describe('SDK history admission', () => {
     expect(create).not.toHaveBeenCalled()
   })
 
+  it('opens native history without a debug receipt or memory admission', async () => {
+    const { agents, create, server } = setup(false, false)
+    const sessionId = 'native-history'
+    const params = { sessionId, historyMessages: history }
+    await expect(server.handleRequest('session/open-native-history', params)).resolves.toEqual({ sessionId })
+    const session = agents.get(sessionId)!.session
+    expect(session.deriveMessages().map(message => message.role)).toEqual(['user', 'assistant'])
+    expect(session.snapshotEvents().some(event => event.type === 'debug/history-replay')).toBe(false)
+    await expect(server.handleRequest('session/open-native-history', params)).rejects.toThrow(/creation-only/)
+    expect(create).toHaveBeenCalledTimes(1)
+    await server.prompt({ sessionId, contentBlocks: prompt })
+
+    const active = setup(true)
+    await expect(active.server.handleRequest('session/open-native-history', params)).rejects.toThrow(/native history/)
+    expect(active.create).not.toHaveBeenCalled()
+  })
+
   it('rejects historyMessages on the ordinary prompt wire', async () => {
     const { create, server } = setup(false)
     await expect(server.handleRequest('session/prompt', {

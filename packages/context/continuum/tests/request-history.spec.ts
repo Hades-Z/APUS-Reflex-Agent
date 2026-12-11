@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import LlmRuntime, { createAssistantMessage, createUserMessage, type GenerateOptions } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { ToolCallId, createAssistantMessage, createToolResultMessage, createUserMessage, type GenerateOptions } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SessionId, type RequestHistory, type Session } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -90,6 +90,72 @@ describe('Continuum request history', () => {
       turn: 2, step: 1,
       retainedMessageIds: projected.map(message => String(message.id)),
     })
+  })
+
+  it('retains a complete parallel tool group or none of it at the history budget boundary', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(TokenMeter)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(Jev, { endpoint: 'http://127.0.0.1:1', model: 'jev-test' })
+    const ids = [ToolCallId('left'), ToolCallId('right')]
+    const call = createAssistantMessage({
+      content: ids.map(id => ({ type: 'tool-call' as const, id, name: 'read', arguments: '{}' })),
+      source: { provider: 'test', model: 'test' },
+    })
+    const results = ids.map(callId => createToolResultMessage({
+      callId, content: [{ type: 'text', text: 'result' }], isError: false,
+    }))
+    const group = [call, ...results]
+    const budget = group.reduce((sum, message) => sum + ctx.tokenMeter.estimateMessage(message), 0)
+    const session = ctx.sessions.create(SessionId('tool-group-budget'))
+    const query = user('current query')
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', query, { surfaceOp: 'append' })
+    session.append('step/start', { turn: 1, step: 1 })
+    session.append('assistant/message', {
+      turn: 1, step: 1, stream: [], message: call,
+    }, { surfaceOp: 'append' })
+    for (const message of results) {
+      session.append('tool/result', { turn: 1, step: 1, message }, { surfaceOp: 'append' })
+    }
+    session.append('step/end', { turn: 1, step: 1 })
+    const native = session.deriveMessages()
+    expect(native).toEqual([query, ...group])
+
+    const plugin = await ctx.plugin(ContinuumMemory, {
+      enabled: true, mode: 'active', admission: 'user-message', scopes: ['workspace'],
+      historyRetainTokens: budget - 1,
+    })
+    const limitedHistory = ctx.get('requestHistory') as RequestHistory
+    expect(limitedHistory.project(session, native, { turn: 1, step: 2 })).toEqual([query])
+    expect(session.deriveMessages()).toEqual(native)
+    expect(session.snapshotEvents().findLast(event => event.type === 'continuum/history-projection')?.data)
+      .toMatchObject({ retainedMessageIds: [query.id], omittedCount: 3 })
+    await plugin.dispose()
+    await ctx.plugin(ContinuumMemory, {
+      enabled: true, mode: 'active', admission: 'user-message', scopes: ['workspace'],
+      historyRetainTokens: budget,
+    })
+    const history = ctx.get('requestHistory') as RequestHistory
+    const position = { turn: 1, step: 2 }
+    expect(history.project(session, native, position)).toEqual(native)
+
+    const [left, right] = results
+    const repeated = createToolResultMessage({
+      callId: ids[0]!, content: [{ type: 'text', text: 'extra result' }], isError: false,
+    })
+    const recall = createUserMessage({
+      content: [{ type: 'text', text: 'selected original' }],
+      source: { kind: 'continuum-memory', form: 'recall', version: 1, recordIds: ['selected'] },
+    })
+    expect(history.project(session, [query, repeated, call, ...results], position)).toEqual(native)
+    expect(history.project(session, [query, call, left!, recall, right!], position)).toEqual([query, recall])
+    expect(history.project(session, [query, call, left!, repeated], position)).toEqual([query])
+    expect(history.project(session, [query, call], position)).toEqual([query])
   })
 
   it('allows an exact capacity fit and rejects one token less', async () => {

@@ -12,6 +12,7 @@ from .errors import SdkProtocolError, TransportClosedError
 from .models import JsonObject, Notification
 
 SESSION_RELEASE_CAPABILITY = "session-release/v1"
+_NATIVE_HISTORY_CAPABILITY = "native-history/open-v1"
 
 
 @dataclass(slots=True)
@@ -389,7 +390,12 @@ class Session:
         with self.harness.client.subscribe_session_notifications(
             self.id
         ) as subscription:
-            if history_messages:
+            if history_messages and _NATIVE_HISTORY_CAPABILITY in self.harness.capabilities:
+                self.harness.client.open_native_history(
+                    self.id, history_messages, cwd=self.cwd, agent_preset=self.agent_preset,
+                    on_notification=collect,
+                )
+            elif history_messages:
                 replay = self.harness.client.debug_session_replay_history(
                     self.id,
                     history_messages,

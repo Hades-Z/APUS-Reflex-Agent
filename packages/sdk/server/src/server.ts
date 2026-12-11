@@ -75,6 +75,7 @@ interface SessionRecord {
 }
 
 type SessionOpenParams = SessionPromptParams & { historyMessages?: SessionHistoryMessage[] }
+type NativeHistoryParams = Omit<DebugHistoryReplayParams, 'replayId'>
 
 interface HistoryReplayRequest {
   readonly fingerprint: string
@@ -224,7 +225,8 @@ function debugHistoryLimits(options: HarnessSdkJsonRpcServerOptions): DebugHisto
   return resolved
 }
 
-const DEBUG_HISTORY_FIELDS = new Set(['replayId', 'sessionId', 'historyMessages', 'cwd', 'agentPreset'])
+const NATIVE_HISTORY_FIELDS = new Set(['sessionId', 'historyMessages', 'cwd', 'agentPreset'])
+const DEBUG_HISTORY_FIELDS = new Set(['replayId', ...NATIVE_HISTORY_FIELDS])
 
 /** Validate existing text and durable attachment blocks at the debug wire boundary. */
 function debugHistoryContent(content: unknown): SessionHistoryMessage['content'] {
@@ -274,16 +276,20 @@ function debugHistoryReplayParams(params: Record<string, unknown> | undefined): 
     throw new TypeError(`debug history replay has unsupported fields: ${unsupported.join(', ')}`)
   }
   const replayId = params?.replayId
-  const sessionId = params?.sessionId
-  const rawHistory = params?.historyMessages
   if (typeof replayId !== 'string' || replayId === '') {
     throw new TypeError('debug/session/replay-history requires a non-empty replayId')
   }
+  return { ...historyImportParams(params), replayId }
+}
+
+function historyImportParams(params: Record<string, unknown> | undefined): NativeHistoryParams {
+  const sessionId = params?.sessionId
+  const rawHistory = params?.historyMessages
   if (typeof sessionId !== 'string' || sessionId === '') {
-    throw new TypeError('debug/session/replay-history requires a non-empty sessionId')
+    throw new TypeError('history import requires a non-empty sessionId')
   }
   if (!Array.isArray(rawHistory)) {
-    throw new TypeError('debug/session/replay-history requires a historyMessages array')
+    throw new TypeError('history import requires a historyMessages array')
   }
   const historyMessages = rawHistory.map((message: unknown): SessionHistoryMessage => {
     if (typeof message !== 'object' || message === null || Array.isArray(message)) {
@@ -303,7 +309,7 @@ function debugHistoryReplayParams(params: Record<string, unknown> | undefined): 
     throw new TypeError('debug history agentPreset must be a string')
   }
   return {
-    replayId, sessionId, historyMessages,
+    sessionId, historyMessages,
     ...cwd === undefined ? {} : { cwd },
     ...agentPreset === undefined ? {} : { agentPreset },
   }
@@ -458,6 +464,7 @@ export class HarnessSdkJsonRpcServer {
     this.maxTokens = params.maxTokens
     this.initialized = true
     const capabilities = [
+      ...(this.canOpenNativeHistory() ? ['native-history/open-v1'] : []),
       ...(this.dispatchRecorder === undefined ? [] : [SDK_REQUEST_VIEW_CAPABILITY]),
       ...(this.canReleaseSessions() ? [SDK_SESSION_RELEASE_CAPABILITY] : []),
     ]
@@ -609,12 +616,12 @@ export class HarnessSdkJsonRpcServer {
     }
   }
 
-  private assertReplayInput(params: DebugHistoryReplayParams): void {
-    const unsupported = Object.keys(params).filter(key => !DEBUG_HISTORY_FIELDS.has(key))
+  private assertHistoryInput(params: NativeHistoryParams, fields: ReadonlySet<string>): void {
+    const unsupported = Object.keys(params).filter(key => !fields.has(key))
     if (unsupported.length > 0) {
       throw new TypeError(`debug history replay has unsupported fields: ${unsupported.join(', ')}`)
     }
-    if (!params.replayId || !params.sessionId) throw new TypeError('debug history replay requires replayId and sessionId')
+    if (!params.sessionId) throw new TypeError('history import requires sessionId')
     if (params.cwd !== undefined && params.cwd !== this.cwd) {
       throw new Error('debug history replay workspace must equal the initialized cwd')
     }
@@ -652,7 +659,8 @@ export class HarnessSdkJsonRpcServer {
   async replayHistory(params: DebugHistoryReplayParams): Promise<DebugHistoryReplayResult> {
     if (!this.initialized) throw new Error('SDK server is not initialized')
     if (this.options.debugHistoryReplay !== true) throw new Error('debug history replay is disabled')
-    this.assertReplayInput(params)
+    if (!params.replayId) throw new TypeError('debug history replay requires replayId')
+    this.assertHistoryInput(params, DEBUG_HISTORY_FIELDS)
     const fingerprint = JSON.stringify({
       sessionId: params.sessionId,
       cwd: params.cwd ?? null,
@@ -702,6 +710,38 @@ export class HarnessSdkJsonRpcServer {
       return parseDebugHistoryReplayResult(saved.data.receipt, params)
     }
     return this.performReplayHistory(params, fingerprint)
+  }
+
+  private canOpenNativeHistory(): boolean {
+    const memory = this.ctx.get('continuumMemory') as HistoryContinuumMemory | undefined
+    const state = memory?.state?.()
+    return this.options.debugHistoryReplay !== true && !(state?.enabled && state.mode === 'active')
+  }
+
+  private async openNativeHistory(params: NativeHistoryParams): Promise<{ sessionId: string }> {
+    if (!this.initialized) throw new Error('SDK server is not initialized')
+    if (!this.canOpenNativeHistory()) throw new Error('native history import requires a native profile')
+    this.assertHistoryInput(params, NATIVE_HISTORY_FIELDS)
+    if (params.historyMessages.length === 0) throw new TypeError('native history import requires at least one message')
+    await this.claimReplaySlot()
+    if (this.shuttingDown || this.releasingSessions.has(params.sessionId)) {
+      this.releaseReplaySlot()
+      throw new Error('native history import is unavailable during shutdown or release')
+    }
+    this.activePrompts.set(params.sessionId, (this.activePrompts.get(params.sessionId) ?? 0) + 1)
+    try {
+      await this.verifyReplayAttachments(params.historyMessages)
+      const record = await this.getOrCreateSession({
+        ...params, contentBlocks: [],
+      })
+      await this.drainSettled(record.handle.agent, params.sessionId)
+      return { sessionId: params.sessionId }
+    } finally {
+      const remaining = (this.activePrompts.get(params.sessionId) ?? 1) - 1
+      if (remaining > 0) this.activePrompts.set(params.sessionId, remaining)
+      else this.activePrompts.delete(params.sessionId)
+      this.releaseReplaySlot()
+    }
   }
 
   /** Verify every referenced object through the mounted attachment provider before creating an Agent. */
@@ -1251,6 +1291,11 @@ export class HarnessSdkJsonRpcServer {
           throw new TypeError('session/prompt accepts only current input; use debug/session/replay-history for historyMessages')
         }
         return this.prompt(params as unknown as SessionPromptParams)
+      case 'session/open-native-history': {
+        const unsupported = Object.keys(params ?? {}).filter(key => !NATIVE_HISTORY_FIELDS.has(key))
+        if (unsupported.length > 0) throw new TypeError('native history import has unsupported fields')
+        return this.openNativeHistory(historyImportParams(params))
+      }
       case 'debug/session/replay-history':
         return this.replayHistory(debugHistoryReplayParams(params))
       case 'session/cancel':

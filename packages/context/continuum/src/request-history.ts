@@ -1,10 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
-import { RequestHistory, type Session } from '@deepseek-ai/dsh-session'
+import type { AssistantMessage, GenerateOptions, Message, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { canonicalHeader, RequestHistory, type Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-goal'
-import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import type TokenMeter from '@deepseek-ai/dsh-token-meter'
+import { estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import type { ContinuumMemorySwitchDecision } from './policy.ts'
 
 /** Identify task snapshots across the merge-extensible message-source package boundary. */
@@ -15,14 +16,41 @@ function hasTaskSection(message: Message): boolean {
     && 'name' in section && section.name === 'continuum:task')
 }
 
+function toolCallIds(message: AssistantMessage): ToolCallId[] {
+  return message.content.flatMap(block => block.type === 'tool-call' ? [block.id] : [])
+}
+
+/** Check one assistant message and the contiguous results that follow it. */
+function isCompleteToolGroup(group: readonly Message[]): boolean {
+  const [assistant, ...results] = group
+  if (assistant?.role !== 'assistant') return false
+  const calls = toolCallIds(assistant)
+  const unanswered = new Set(calls)
+  return calls.length === results.length && unanswered.size === calls.length
+    && results.every(result => result.role === 'tool' && unanswered.delete(result.toolCallId))
+}
+
+/** Price an assembled request when the optional meter service is absent. */
+function estimateRequestWithoutMeter(request: GenerateOptions): number {
+  const header = canonicalHeader({
+    config: { provider: request.provider, model: request.model },
+    ...request.tools !== undefined ? { tools: request.tools } : {},
+  })
+  return estimateToolsTokens(header)
+    + request.messages.reduce((total, message) => total + estimateMessage(message), 0)
+}
+
 /** Continuum's bounded per-request history without changing the Session log. */
 export class ContinuumRequestHistory extends RequestHistory {
+  private readonly meter: TokenMeter | undefined
+
   constructor(
     ctx: Context,
     private readonly memory: { state(): ContinuumMemorySwitchDecision },
     private readonly config: { readonly historyRetainTokens?: number },
   ) {
     super(ctx)
+    this.meter = ctx.get('tokenMeter')
   }
 
   override allowsSummaryCompaction(_session: Session): boolean {
@@ -33,9 +61,7 @@ export class ContinuumRequestHistory extends RequestHistory {
   override assertRequestFits(request: GenerateOptions, contextWindow: number | undefined): void {
     const state = this.memory.state()
     if (!state.enabled || state.mode !== 'active' || contextWindow === undefined) return
-    const meter = this.ctx.get('tokenMeter')
-    if (meter === undefined) throw new Error('Continuum active request capacity requires ctx.tokenMeter')
-    const inputTokens = meter.measureRequest(request)
+    const inputTokens = this.meter?.measureRequest(request) ?? estimateRequestWithoutMeter(request)
     const outputTokens = request.maxTokens ?? 0
     const totalTokens = inputTokens + outputTokens
     if (totalTokens <= contextWindow) return
@@ -89,20 +115,34 @@ export class ContinuumRequestHistory extends RequestHistory {
     }
     if (latestRecall !== undefined) mandatory.add(latestRecall)
 
-    const meter: TokenMeter | undefined = this.ctx.get('tokenMeter')
-    if (meter === undefined) throw new Error('Continuum active request history requires ctx.tokenMeter')
     const recent = new Set<string>()
     let remaining = retainTokens
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const message = messages[index]
-      if (message === undefined) continue
-      const id = String(message.id)
-      if (mandatory.has(id)) continue
-      // A stale goal, older recall, or superseded task snapshot never returns through the recent tail.
-      if (message.source.kind === 'goal' || message.source.kind === 'continuum-memory' || hasTaskSection(message)) continue
-      const cost = meter.estimateMessage(message)
+    for (let end = messages.length; end > 0;) {
+      let start = end - 1
+      const message = messages[start]
+      if (message === undefined) {
+        end = start
+        continue
+      }
+      if (message.role === 'tool') {
+        while (start > 0 && messages[start - 1]?.role === 'tool') start -= 1
+        const previous = messages[start - 1]
+        if (previous?.role === 'assistant' && toolCallIds(previous).length > 0) start -= 1
+      }
+      const group = messages.slice(start, end)
+      end = start
+      if (message.role === 'tool') {
+        // Dropping a broken group preserves the order and IDs of every surviving message.
+        if (!isCompleteToolGroup(group)) continue
+      } else {
+        if (message.role === 'assistant' && toolCallIds(message).length > 0) continue
+        if (mandatory.has(String(message.id))) continue
+        // A stale goal, older recall, or superseded task snapshot never returns through the recent tail.
+        if (message.source.kind === 'goal' || message.source.kind === 'continuum-memory' || hasTaskSection(message)) continue
+      }
+      const cost = group.reduce((total, member) => total + (this.meter?.estimateMessage(member) ?? estimateMessage(member)), 0)
       if (cost > remaining) break
-      recent.add(id)
+      for (const member of group) recent.add(String(member.id))
       remaining -= cost
     }
     const view = messages.filter(message => mandatory.has(String(message.id)) || recent.has(String(message.id)))

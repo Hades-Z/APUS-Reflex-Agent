@@ -221,9 +221,11 @@ describe('history recall over compaction checkpoints', () => {
 
     const outer = text(await mounted.call('history_read', { checkpoint: second }))
     expect(outer).toContain(`checkpoint c${first}`)
+    const source = mounted.session.snapshotEvents().find(event => event.type === 'tool/result'
+      && event.data.message.content.some(block => block.type === 'text' && block.text.includes('ERR_ANCHOR_1')))!
     const found = text(await mounted.call('history_search', { query: 'err_anchor_1' }))
-    expect(found).toContain(`- c${first} offset`)
-    expect(found).toMatch(/scanned 2 checkpoint\(s\), matched 1/u)
+    expect(found).toContain(`- event #${String(source.seq)} offset`)
+    expect(found).toMatch(/matched 1/u)
   })
 
   it('limits a search to one checkpoint and reports truncation', async () => {
@@ -234,7 +236,7 @@ describe('history recall over compaction checkpoints', () => {
     const limited = text(await mounted.call('history_search', { query: 'ERR_ANCHOR', checkpoint }))
     expect(limited).toMatch(/scanned 1 checkpoint\(s\), matched 1, truncated/u)
     const none = text(await mounted.call('history_search', { query: 'never-written' }))
-    expect(none).toContain('No match (scanned 1 checkpoint(s), matched 0)')
+    expect(none).toMatch(/No match \(scanned \d+ message\(s\), matched 0\)/u)
   })
 
   it('rejects unknown checkpoints, bad offsets, blank queries, and agent-less callers', async () => {
@@ -259,7 +261,7 @@ describe('history recall over compaction checkpoints', () => {
     expect(errorCode(agentless)).toBe('HISTORY_RECALL_NO_AGENT')
   })
 
-  it('reads from the message of a recalled source event, and rejects ambiguous or uncompacted targets', async () => {
+  it('reads from a recalled source event and rejects ambiguous targets', async () => {
     const mounted = await mount()
     appendTurns(mounted.session, 1, 3)
     const checkpoint = await compactHead(mounted, 6)
@@ -270,9 +272,42 @@ describe('history recall over compaction checkpoints', () => {
     expect(page.split('\n\n')[1]).toMatch(new RegExp(`^#${second.seq} User: request 2:`, 'u'))
     expect(page).not.toContain('request 1:')
     const later = mounted.session.snapshotEvents().findLast(event => event.type === 'user/message')!
-    expect(errorCode(await mounted.call('history_read', { event: later.seq }))).toBe('HISTORY_RECALL_UNKNOWN_EVENT')
+    const laterPage = await mounted.call('history_read', { event: later.seq })
+    expect(errorCode(laterPage)).toBeUndefined()
+    expect(text(laterPage)).toContain(`Source event #${String(later.seq)}`)
     expect(errorCode(await mounted.call('history_read', { event: second.seq, checkpoint }))).toBe('HISTORY_RECALL_INVALID_TARGET')
     expect(errorCode(await mounted.call('history_read', {}))).toBe('HISTORY_RECALL_INVALID_TARGET')
+  })
+
+  it('reads an authorized source session and refuses an unauthorized one', async () => {
+    const mounted = await mount()
+    const other = mounted.ctx.sessions.create(SessionId('other'), { meta: { createdAt: 2, cwd: '/work' } })
+    const event = other.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'OTHER_SECRET fact' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const read = await mounted.call('history_read', { session_id: 'other', event: event.seq })
+    expect(JSON.stringify(read)).toContain('OTHER_SECRET fact')
+    const found = await mounted.call('history_search', { session_id: 'other', query: 'OTHER_SECRET' })
+    expect(JSON.stringify(found)).toContain('OTHER_SECRET')
+    const denied = await mounted.call('history_read', { session_id: 'outside', event: event.seq })
+    expect(JSON.stringify(denied)).toContain('HISTORY_RECALL_UNAUTHORIZED')
+  })
+
+  it('reads and searches a source event that no checkpoint replaced', async () => {
+    const mounted = await mount()
+    appendTurns(mounted.session, 1, 2)
+    const target = mounted.session.snapshotEvents()
+      .find(event => event.type === 'user/message' && event.data.content.some(
+        block => block.type === 'text' && block.text.startsWith('request 1:'),
+      ))!
+
+    const page = text(await mounted.call('history_read', { event: target.seq }))
+    expect(page).toContain(`Source event #${target.seq}`)
+    expect(page).toContain('User: request 1:')
+
+    const found = text(await mounted.call('history_search', { query: 'ERR_ANCHOR_2' }))
+    expect(found).toContain('ERR_ANCHOR_2')
+    expect(found).toMatch(/matched 1/u)
   })
 
   it('presents each call by its target and marks both tools safe to run concurrently', async () => {
@@ -281,7 +316,7 @@ describe('history recall over compaction checkpoints', () => {
     const search = mounted.ctx.tools.get('history_search')
     expect(read?.presentCall?.({ checkpoint: 7 })).toMatchObject({ kind: 'read', title: 'Recall checkpoint c7' })
     expect(read?.presentCall?.({ event: 12 })).toMatchObject({ kind: 'read', title: 'Recall event #12' })
-    expect(search?.presentCall?.({ query: 'ERR' })).toMatchObject({ kind: 'search', title: 'Search compacted history', rawInput: 'ERR' })
+    expect(search?.presentCall?.({ query: 'ERR' })).toMatchObject({ kind: 'search', title: 'Search session history', rawInput: 'ERR' })
     expect(read?.isConcurrencySafe?.({ checkpoint: 7 })).toBe(true)
     expect(search?.isConcurrencySafe?.({ query: 'ERR' })).toBe(true)
     expect(text(await mounted.call('history_read', { checkpoint: 1 }))).toContain('known checkpoints: (none)')

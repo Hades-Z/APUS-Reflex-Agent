@@ -1,5 +1,5 @@
 ---
-description: "面向模型的工具：读回并搜索压缩检查点背后的原始对话，供需要无损长会话的智能体开发者使用。"
+description: "面向模型的工具：按检查点或来源事件读回并搜索当前会话的原始对话，供需要无损长会话的智能体开发者使用。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-使用 `dsh-tool-history-recall` 让模型找回被压缩替换的对话。`history_read` 逐页读取某个检查点背后的原始消息，`history_search` 在所有检查点的原文中查找字面字符串。两者都读取当前会话只追加的日志，因此压缩后的会话不会丢失模型曾经看到的任何内容。请与配置了 `recallFooter: true` 的 `dsh-compaction-basic` 配合使用，它会在每个检查点末尾写入这些工具接受的 id。
+使用 `dsh-tool-history-recall` 让模型找回被压缩替换或因请求视图未采用的对话。`history_read` 逐页读取一个检查点的原始区间，或一个已授权来源事件的可渲染消息；`history_search` 默认扫描当前 Session 的可渲染消息，指定 `checkpoint` 时只查该检查点的原文。两者只读现有日志，不新建事实源。附件原字节仍归附件存储，文本摘要或 OCR 不替代附件。
 
 ## 目录
 
@@ -43,8 +43,8 @@ kind: "package-reference"
 
 | 工具 | 模型得到的内容 |
 |---|---|
-| `history_read` | 检查点原始区间的一页，按 `User:`、`Assistant:`、`Tool result:` 渲染并带事件序号，外加下一页偏移或结束标记。用 `event` 代替 `checkpoint` 时，选择替换了该事件的检查点，并从该消息开始这一页；两者都给或都不给会报错 |
-| `history_search` | 不区分大小写的字面匹配片段，标注检查点 id 与偏移，外加扫描、命中、截断计数 |
+| `history_read` | 检查点原始区间或单个来源事件的一页，按 `User:`、`Assistant:`、`Tool result:` 渲染并带事件序号，外加下一页偏移或结束标记。用 `event` 时，若该事件属于检查点，就从其在检查点中的位置开始；否则直接读取该事件。两者都给或都不给会报错 |
+| `history_search` | 不区分大小写的字面匹配片段。默认标注来源事件序号与偏移；指定检查点时标注检查点 id，并只扫描其原文。结果包含扫描、命中和截断计数 |
 
 替换了更早检查点的检查点会连同其脚注一起渲染那个更早的检查点，因此更早的区间仍可经由它到达。推理块被省略，因为提供方不会把它们作为对话重发。
 
@@ -62,14 +62,14 @@ kind: "package-reference"
 
 ### 设计
 
-会话日志已经保存了每个被替换的事件，每个 `compaction/summary` 事件记录了 `shadowedSeqs`。召回是该日志的纯函数：没有新存储、索引或模型调用，因此无密钥回放保持确定。偏移指向渲染后区间的字符位置，相同日志渲染结果相同。设计遵循[可召回压缩提案](../../../.agents/notes/proposed/feature/2026-07-06-recallable-compaction.zh.md)；其中冻结索引存根与独立状态检查点未在此实现。
+会话日志保存了被替换事件，每个 `compaction/summary` 记录 `shadowedSeqs`；来源事件渲染还覆盖没有被检查点替换的可渲染消息。召回是该日志的纯函数：没有新存储、索引或模型调用，因此无密钥回放保持确定。偏移指向渲染后区间的字符位置，相同日志渲染结果相同。设计遵循[可召回压缩提案](../../../.agents/notes/proposed/feature/2026-07-06-recallable-compaction.zh.md)；其中冻结索引存根与独立状态检查点未在此实现。
 
 ### 源码地图
 
 | 文件 | 作用 |
 |---|---|
 | [`src/index.ts`](src/index.ts) | 插件入口：配置、提示段、两个工具、分页与搜索操作 |
-| [`src/transcript.ts`](src/transcript.ts) | 检查点列举与对话渲染 |
+| [`src/transcript.ts`](src/transcript.ts) | 检查点列举、来源事件定位与对话渲染 |
 
 </details>
 
@@ -96,7 +96,7 @@ kind: "package-reference"
 ##### 召回指引
 
 ```markdown
-Checkpoints that condense earlier conversation may end with a footer naming a checkpoint id, and recalled memories name the event of their source message. The original messages are never lost: use history_read with a checkpoint id or a source event to read them page by page, or history_search to find an exact string, value, path, or error message across every checkpoint. Read the originals before relying on details that a checkpoint summary omits or only paraphrases.
+The session log preserves original conversation behind checkpoints and source-event views. Use history_read with a checkpoint id or an authorized source event to page through the original message, or history_search to find a literal string, value, path, or error across the session history; pass checkpoint to limit the search to one checkpoint. Read originals before relying on details omitted from a summary or the current request view.
 ```
 
 #### Token 影响
