@@ -245,7 +245,7 @@ describe('LocalJobRegistry.start', () => {
     const work = producer({ owner })
     const id = ctx.jobs.start(work.spec)
     try {
-      expect(seen.map(event => [event.type, event.job.status])).toEqual([
+      expect(seen.map(event => [event.type, 'job' in event ? event.job.status : undefined])).toEqual([
         ['registered', 'running'], ['stopping', 'stopping'],
       ])
     } finally {

@@ -297,7 +297,7 @@ describe('Continuum execution admission', () => {
             attemptsAborted.push(text)
             reject(signal.reason)
           }, { once: true })
-          if (sources.length === 2) started.resolve()
+          if (sources.length === 2) started.resolve(undefined)
         })
       }),
     })

@@ -324,7 +324,7 @@ describe('canonical event-local surface metadata', () => {
     const session = Session.create(id)
     const event = session.append(
       'user/message',
-      createUserMessage('message'),
+      createUserMessage({ content: [{ type: 'text', text: 'message' }], source: { kind: 'user' } }),
       { surfaceOp: 'append', ignorable: true } as never,
     )
     expect(event.ignorable).toBeUndefined()
