@@ -1,0 +1,68 @@
+---
+description: "Queue and retry AutoEval event delivery for registered native Session runs."
+kind: "package-reference"
+---
+
+# @deepseek-ai/dsh-session-telemetry-autoeval
+
+English | [中文](README.zh.md)
+
+## Summary
+
+You can send one registered root Session's ledger in source order and retry the same batch when receipt evidence is missing. An accepted batch advances the delivery cursor but does not certify inbox storage or trace closure. A run without registration does not produce an AutoEval event.
+
+## Table of Contents
+
+- [Use this package](#use-this-package)
+- [Understand the implementation](#understand-the-implementation)
+- [Model Experience](#model-experience)
+- [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
+
+-----
+
+<a id="use-this-package"></a>
+## Use this package
+
+A host composition supplies a storage provider, a bounded handoff queue, and a sink. It appends and reads back the native run intent before delivering the first turn and records the business outcome after that run's final ledger event. The [backend test](tests/backend.spec.ts) shows this sequence with real Session capture and an isolated sink.
+
+Leave `summaryRequestBytes` unset unless the approved receiver may receive the model-facing request for a compaction summary. With this byte limit set, the backend attaches a view only for a single observed adapter dispatch whose snapshot passes the mounted redaction rules unchanged. The view can include conversation history and tool schemas. Recovery from the Session log alone cannot restore a missing view.
+
+The host can reopen a persisted send queue by its original root Session and run ID. Recovery checks the original intent. If the delivery index already records a terminal outcome and its timestamp but the queue lacks its end event, recovery enqueues that same outcome before resuming delivery. If the index has no terminal checkpoint, recovery checks the original bound message and its durable turn end. For a root-only run with a verified source cursor, it also reads missing root events from the Session and applies the mounted redaction rules before enqueueing them. Recovery stops at the bound turn end. It does not reconstruct missing child streams, cross another run's intent, or use a synthetic repair or fork end as evidence of a business outcome. Recovery does not run the task again. Automatic delivery is opt-in. The host sets the attempt limit, retry delay, and per-attempt timeout. After the limit, the queue retains the batch and pauses automatic sends. When a receipt transport is configured, it queries only after the final batch is durably accepted. A failed closure check leaves the accepted events untouched.
+
+-----
+
+<a id="understand-the-implementation"></a>
+## Understand the implementation
+
+<details>
+<summary>Capture and delivery</summary>
+
+[The backend](src/index.ts) uses the existing Session telemetry coordinator. [The queue](src/outbox.ts) persists delivery order and the in-flight batch separately from Session execution. A rejected or uncertain receipt never advances the cursor. A separate receipt lookup can confirm storage or closure for the exact accepted position. It does not resend events. The backend forwards the native event markers with the payload returned by the telemetry redaction policy.
+
+</details>
+
+-----
+
+<a id="model-experience"></a>
+## Model Experience
+
+- **Model sees:** No prompt, tool, message, or model route change.
+- **Token impact:** None.
+- **KV cache impact:** None.
+
+## Known Limitations and Deferred Work
+
+<a id="known-limitations-and-deferred-work"></a>
+
+- The private package has no default profile entry. A host can explicitly mount the `./mount` entry with an approved endpoint, a private queue directory, and validated limits. The host can use the [HTTP transport](src/http.ts) with an explicitly approved events endpoint. The transport does not follow redirects and bounds response bytes and wait time.
+- The backend binds newly created subagent Sessions to the run their live parent owns at creation. Existing or restored child Sessions do not inherit a new run. Producer integration and recovery of child bindings are not available through this backend.
+
+<a id="dev-note"></a>
+### Dev Note
+
+<details>
+<summary>Working context for maintainers</summary>
+
+None.
+
+</details>

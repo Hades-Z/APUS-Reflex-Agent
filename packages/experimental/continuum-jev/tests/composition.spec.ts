@@ -21,6 +21,47 @@ import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-a
 import ContinuumJev from '../src/index.ts'
 import { expect, it, vi } from 'vitest'
 
+it.each([{}, { selection: 'rank' }, { selection: 'threshold' }] as const)('mounts an active Loader entry with selection %j', async (selection) => {
+  const root = await mkdtemp(join(tmpdir(), 'continuum-active-config-'))
+  let ctx: Context | undefined
+  try {
+    const configPath = join(root, 'cordis.yml')
+    await writeFile(configPath, JSON.stringify([
+      { id: 'continuum-jev', name: 'cordis:relevance', config: { mode: 'active', ...selection } },
+    ]))
+    ctx = await boot('test', configPath, [], (context) => {
+      context.loader.builtins.relevance = ContinuumJev
+    })
+    expect(ctx.get('continuumMemorySelector')).toBeDefined()
+  } finally {
+    await ctx?.fiber.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it.each([
+  ['off', 'rank', 0.25], ['shadow', 'rank', 0.65], ['active', 'rank', 0.82], ['active', 'threshold', 0.82],
+] as const)('reports mounted %s selection settings', async (mode, selection, minRelevance) => {
+  const root = await mkdtemp(join(tmpdir(), 'continuum-selection-facts-'))
+  let ctx: Context | undefined
+  try {
+    const configPath = join(root, 'cordis.yml')
+    await writeFile(configPath, JSON.stringify([
+      { id: 'continuum-jev', name: 'cordis:relevance', config: { mode, selection, minRelevance } },
+    ]))
+    ctx = await boot('continuum-selection-facts', configPath, [], (context) => {
+      context.loader.builtins.relevance = ContinuumJev
+    })
+    expect(ctx.get('continuumMemorySelector')?.runtimeConfiguration?.()).toEqual({ mode, selection, minRelevance })
+    const entry = [...ctx.loader.entries()].find(row => row.options.id === 'continuum-jev')
+    await entry?.fiber?.dispose()
+    expect(ctx.get('continuumMemorySelector')).toBeUndefined()
+  } finally {
+    await ctx?.fiber.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['openjev', 'invalidate'], ['openjev', 'missing'], ['openjev', 'mismatch'], ['openjev', 'read-error'], ['openjev', 'flush-error'], ['openjev', 'unload-prepared'], ['openjev', 'unload-inflight']] as const)('prepares %s evidence durably with %s', async (protocol, scenario) => {
   const invalidate = scenario === 'invalidate'
   const pendingInvalidation = invalidate || scenario === 'unload-prepared'
@@ -80,7 +121,7 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['openjev', 'invalidate'], [
         endpoint: `http://127.0.0.1:${address.port}`, providerId: 'fixture-provider', model: 'fixture-model', protocol, effort: 'high',
       } },
       { id: 'continuum-jev', name: 'cordis:relevance', config: {
-        mode: 'active', timeoutMs: 5000, maxRequestBytes: 32768, sessionDataClasses: ['workspace'],
+        mode: 'active', selection: 'threshold', timeoutMs: 5000, maxRequestBytes: 32768, sessionDataClasses: ['workspace'],
         privacyPolicy: { mode: 'controlled', approvedRemoteIds: ['fixture-provider'], approvedRemoteDataClasses: ['workspace'] },
       } },
       { id: 'continuum-memory', name: 'cordis:memory', config: {
@@ -152,11 +193,10 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['openjev', 'invalidate'], [
     if (scenario !== 'rank') {
       expect(requests).toHaveLength(scenario === 'unload-inflight' ? 1 : 0)
       const recalls = adapter.requests[1]?.messages.filter(message => message.source?.kind === 'continuum-memory') ?? []
-      if (invalidate) expect(recalls).toEqual([])
-      else expect(recalls[0]?.source).toMatchObject({ recordIds: ['a', 'b'] })
+      expect(recalls).toEqual([])
       const receipts = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-decision')
       expect(receipts.map(event => event.data.evaluation?.phase)).toEqual(['prepared', 'settled'])
-      expect(receipts[1]?.data).toMatchObject({ failure: pendingInvalidation || scenario === 'unload-inflight' ? 'invalidated' : 'persistence-unavailable', selectedIds: ['a', 'b'] })
+      expect(receipts[1]?.data).toMatchObject({ failure: pendingInvalidation || scenario === 'unload-inflight' ? 'invalidated' : 'persistence-unavailable', selectedIds: [] })
       return
     }
     const diagnostics = agent.session.snapshotEvents().slice(-5)
@@ -164,15 +204,15 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['openjev', 'invalidate'], [
     expect(Object.keys(requests[0]!.questions)).toEqual(['m0', 'm1'])
     expect(requests[0]!.effort).toBe(protocol === 'openjev' ? 'high' : undefined)
     const recall = adapter.requests[1]?.messages.find(message => message.source?.kind === 'continuum-memory')
-    expect(recall?.source).toMatchObject({ recordIds: ['b', 'a'] })
+    expect(recall?.source).toMatchObject({ recordIds: ['b'] })
     const text = recall?.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n') ?? ''
     expect(text).toContain('Release date is Friday.')
-    expect(text).toContain('Release PIN is 7319.')
+    expect(text).not.toContain('Release PIN is 7319.')
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2048)
     const receipts = agent.session.snapshotEvents().flatMap(event => event.type === 'continuum/memory-decision' ? [event] : [])
     expect(receipts.map(event => event.data.evaluation?.phase)).toEqual(['prepared', 'settled'])
     expect(receipts[1]?.data.evaluation?.preparedSeq).toBe(receipts[0]?.seq)
-    expect(receipts[1]?.data.selectedIds).toEqual(['b', 'a'])
+    expect(receipts[1]?.data.selectedIds).toEqual(['b'])
     await ctx.sessions.flush(agent.session)
     await using persisted = await ctx.sessionPersistence.open(sessionId, 'read')
     const replay = await persisted.read()

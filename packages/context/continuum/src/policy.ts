@@ -181,9 +181,10 @@ export class ContinuumMemoryController {
    * @param session - Session that owns the record log; when present the index
    *   queue and rebuild are recorded as events.
    * @param attribution - the write trigger the queued snapshot belongs to.
+   * @param alreadyQueued - a prior durable queue event covers this exact record revision.
    * @returns the index events this call appended, for the caller's write result.
    */
-  observe(record: MemoryRecord, session?: Session, attribution?: MemoryWriteAttribution): MemoryIndexObservation {
+  observe(record: MemoryRecord, session?: Session, attribution?: MemoryWriteAttribution, alreadyQueued = false): MemoryIndexObservation {
     const observed: SessionEvent<'continuum/memory-index-rebuilt' | 'continuum/memory-index-queued'>[] = []
     if (session !== undefined && this.coldStart !== undefined) {
       // The first write is the first moment this Session accepts index events;
@@ -196,7 +197,7 @@ export class ContinuumMemoryController {
     }
     this.index.enqueue(record)
     const pending = this.index.pendingCount()
-    if (session !== undefined) {
+    if (session !== undefined && !alreadyQueued) {
       observed.push(appendMemoryIndexQueuedEvent(session, record.id, pending, {
         revision: record.revision, ...(attribution === undefined ? {} : { writeId: attribution.writeId }),
       }))

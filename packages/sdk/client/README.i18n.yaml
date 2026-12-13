@@ -23,9 +23,12 @@
 /deepseek-ai-dsh-sdk-client/use-this-package/lower-level-control-with-harnessclient:
   en: 69addd816715e5d5
   zh: 2b31ac1f853da2e4
+/deepseek-ai-dsh-sdk-client/use-this-package/debug-history-replay:
+  en: d1022388b6a478df
+  zh: 91350ed33d0f85d2
 /deepseek-ai-dsh-sdk-client/use-this-package/recorded-dispatches-and-request-views:
-  en: 331b8efcb2603396
-  zh: 4da6a315d294451c
+  en: 562d3a28258b81c6
+  zh: 623df217d29b6b71
 /deepseek-ai-dsh-sdk-client/understand-the-implementation:
   en: 8773f50c51da85f0
   zh: 4649ebc69357deb0

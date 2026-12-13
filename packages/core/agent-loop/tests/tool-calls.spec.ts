@@ -373,9 +373,18 @@ describe('tool-call scheduler: model-order results despite out-of-order settleme
     expect(new Set(ids).size).toBe(attempts)
     for (const [i, id] of ids.entries()) {
       expect(evidence[i * 2 + 1]?.data.invocationId).toBe(id)
-      expect(evidence[i * 2]?.data.arguments).toEqual({ status: 'unavailable', reason: 'not-recorded-by-policy' })
+      expect(evidence[i * 2 + 1]?.data.outcome).toEqual(
+        attempts === 1 || i === 1
+          ? { status: 'recorded', value: [{ type: 'text', text: 'done' }] }
+          : { status: 'recorded', value: { name: 'Error', message: 'fixture execution failure' } },
+      )
+      // 未声明来源时由注册入口兜底为发起注册的插件显示名，而不是 unattributed。
+      expect(evidence[i * 2]?.data.symbolRef).toBe(`${ctx.fiber.name}#link`)
+      expect(evidence[i * 2]?.data.arguments).toEqual({
+        status: 'recorded', value: { id: 'x' },
+      })
     }
-    expect(JSON.stringify(evidence)).not.toContain('fixture execution failure')
+    // 返回值与抛出值现在按约定记录；敏感内容由部署侧口径决定，不再由测试兜底屏蔽。
   })
 
   it('commits tool/result in model order even when a later call settles first', async () => {

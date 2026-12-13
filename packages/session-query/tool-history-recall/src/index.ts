@@ -15,7 +15,7 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineTool, type GenericCallView, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-system-prompt'
-import { listCheckpoints, renderCheckpoint, renderSourceEvent, type Checkpoint } from './transcript.ts'
+import { listCheckpoints, renderCheckpoint, renderSourceEvent, type Checkpoint, type TranscriptAttachment } from './transcript.ts'
 
 export { listCheckpoints, renderCheckpoint, renderSourceEvent } from './transcript.ts'
 export type { Checkpoint } from './transcript.ts'
@@ -81,8 +81,10 @@ export function apply(ctx: Context, resolved: ResolvedConfig): void {
     isConcurrencySafe: () => true,
     execute: async (args, exec) => {
       const events = await loadEvents(ctx, exec, args.session_id)
-      if (args.checkpoint !== undefined && args.event === undefined) {
-        return readCheckpoint(events, args.checkpoint, args.offset ?? 0, resolved.pageChars)
+      const checkpoint = args.checkpoint
+      if (checkpoint !== undefined && args.event === undefined) {
+        return readWithAttachments(ctx, exec.signal, resolved.pageChars, (chars, collect) =>
+          readCheckpoint(events, checkpoint, args.offset ?? 0, chars, collect))
       }
       if (args.event === undefined || args.checkpoint !== undefined) {
         throw new HarnessError('name exactly one of checkpoint or event', 'HISTORY_RECALL_INVALID_TARGET')
@@ -90,9 +92,12 @@ export function apply(ctx: Context, resolved: ResolvedConfig): void {
       const compacted = listCheckpoints(events).find(candidate => candidate.shadowedSeqs.some(seq => Number(seq) === args.event))
       if (compacted !== undefined) {
         const located = locateEvent(events, args.event)
-        return readCheckpoint(events, located.checkpoint, args.offset ?? located.offset, resolved.pageChars)
+        return readWithAttachments(ctx, exec.signal, resolved.pageChars, (chars, collect) =>
+          readCheckpoint(events, located.checkpoint, args.offset ?? located.offset, chars, collect))
       }
-      return readSourceEvent(events, args.event, args.offset ?? 0, resolved.pageChars)
+      const sequence = args.event
+      return readWithAttachments(ctx, exec.signal, resolved.pageChars, (chars, collect) =>
+        readSourceEvent(events, sequence, args.offset ?? 0, chars, collect))
     },
     presentCall: (args): GenericCallView => ({
       card: 'generic',
@@ -127,6 +132,8 @@ export function apply(ctx: Context, resolved: ResolvedConfig): void {
     }),
   }))
 }
+
+type PageAttachment = (attachment: TranscriptAttachment) => void
 
 async function loadEvents(
   ctx: Context,
@@ -191,14 +198,17 @@ export function locateEvent(events: readonly SessionEvent[], seq: number): { rea
  * @param id - checkpoint id (its `compaction/summary` seq).
  * @param offset - character offset into the rendered span.
  * @param pageChars - page size in characters.
+ * @param collect - receives attachment references whose marker starts on this page.
  * @returns the page with a header and, when more remains, the next offset.
  */
-export function readCheckpoint(events: readonly SessionEvent[], id: number, offset: number, pageChars: number): string {
+export function readCheckpoint(
+  events: readonly SessionEvent[], id: number, offset: number, pageChars: number, collect?: PageAttachment,
+): string {
   if (!Number.isSafeInteger(offset) || offset < 0) {
     throw new HarnessError('offset must be a non-negative integer', 'HISTORY_RECALL_INVALID_OFFSET')
   }
   const checkpoint = findCheckpoint(listCheckpoints(events), id)
-  const text = renderCheckpoint(events, checkpoint)
+  const text = renderCheckpoint(events, checkpoint, pageAttachmentCollector(offset, pageChars, collect))
   if (offset > text.length) {
     throw new HarnessError(`offset ${offset} is past the end (${text.length} characters)`, 'HISTORY_RECALL_INVALID_OFFSET')
   }
@@ -217,6 +227,7 @@ export function readCheckpoint(events: readonly SessionEvent[], id: number, offs
  * @param seq - exact source event sequence.
  * @param offset - character offset into its rendered message.
  * @param pageChars - page size in characters.
+ * @param collect - receives attachment references whose marker starts on this page.
  * @returns one bounded page with a continuation target when more remains.
  */
 function readSourceEvent(
@@ -224,11 +235,12 @@ function readSourceEvent(
   seq: number,
   offset: number,
   pageChars: number,
+  collect?: PageAttachment,
 ): string {
   if (!Number.isSafeInteger(offset) || offset < 0) {
     throw new HarnessError('offset must be a non-negative integer', 'HISTORY_RECALL_INVALID_OFFSET')
   }
-  const text = renderSourceEvent(events, seq)
+  const text = renderSourceEvent(events, seq, pageAttachmentCollector(offset, pageChars, collect))
   if (text === undefined) {
     throw new HarnessError(
       `event #${seq} has no readable conversation message`,
@@ -244,6 +256,53 @@ function readSourceEvent(
     ? `[continue with history_read event ${seq} offset ${end}]`
     : '[end of source event]'
   return `${header}\n\n${text.slice(offset, end)}\n\n${footer}`
+}
+
+function pageAttachmentCollector(offset: number, pageChars: number, collect: PageAttachment | undefined): PageAttachment | undefined {
+  if (collect === undefined) return undefined
+  return (attachment) => {
+    if (attachment.offset >= offset && attachment.offset < offset + pageChars) collect(attachment)
+  }
+}
+
+async function readWithAttachments(
+  ctx: Context, signal: AbortSignal, pageChars: number, render: (chars: number, collect: PageAttachment) => string,
+): Promise<string> {
+  const refs: TranscriptAttachment[] = []
+  const original = render(pageChars, ref => refs.push(ref))
+  if (refs.length === 0) return original
+  const textChars = Math.floor(pageChars / 2)
+  refs.length = 0
+  const page = render(textChars, ref => refs.push(ref))
+  if (refs.length === 0) return page
+  const title = 'Attachment readback on this page:'
+  const lines = [title]
+  const store = ctx.get('attachments')
+  let left = pageChars - textChars - title.length - 64
+  for (const [index, ref] of refs.entries()) {
+    const label = `event #${ref.seq}, block ${ref.index} (${ref.block.type}): `
+    left -= label.length + 'unsupported'.length + 1
+    if (left < 0) {
+      lines.push(`${refs.length - index} more references were not checked on this page.`)
+      break
+    }
+    signal.throwIfAborted()
+    let status: 'readable' | 'missing' | 'unsupported' | 'unverified' = 'unsupported'
+    if (store !== undefined) {
+      try {
+        if (ref.block.type === 'image') await store.readImage(ref.block.attachment, signal)
+        else for await (const bytes of store.readFileStream(ref.block.attachment, signal)) void bytes
+        status = 'readable'
+      } catch (error: unknown) {
+        signal.throwIfAborted()
+        if (error instanceof Error && 'code' in error && error.code === 'ATTACHMENT_NOT_FOUND') status = 'missing'
+        else if (!(error instanceof Error && 'code' in error && error.code === 'ATTACHMENT_FILES_UNSUPPORTED')) status = 'unverified'
+      }
+    }
+    signal.throwIfAborted()
+    lines.push(`${label}${status}`)
+  }
+  return `${page}\n\n${lines.join('\n')}`
 }
 
 /**

@@ -46,6 +46,13 @@ FROM deps AS builder
 COPY . .
 RUN pnpm run build
 
+# The service reports a verified artifact digest from this manifest. For an
+# authorized copied update, stage the candidate manifest separately and run
+# `pnpm run runtime-build-manifest --adopt <candidate>` in /workspace after
+# copying the files. Adoption verifies the candidate against the receiver's
+# bytes before replacing this manifest.
+ENV DSH_RUNTIME_MANIFEST=/workspace/.artifacts/runtime-build-manifest.json
+
 # The runtime installs the SDK that drives that build, and nothing else.
 FROM builder AS runtime
 RUN python3 -m venv /opt/venv \

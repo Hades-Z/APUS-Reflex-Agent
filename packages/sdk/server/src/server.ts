@@ -7,26 +7,34 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { isAbsolute, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Agent, AgentHandle, AgentSetup } from '@deepseek-ai/dsh-agent'
-import { admitEncodedImages, type EncodedImageAttachment, type FileAttachmentRef, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import { admitEncodedImages, isAttachmentError, type EncodedImageAttachment, type FileAttachmentRef, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { createUserMessage, ReasoningEffortId, type ContentBlock, type LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { carrierKeyOf, type Scoped } from '@deepseek-ai/dsh-scope'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
+// Type-only: declares the compaction session events this replay reads and writes.
+import type {} from '@deepseek-ai/dsh-compaction'
 import type SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent'
 import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import type {
   DebugHistoryReplayParams,
   DebugHistoryReplayResult,
+  DebugReplayAttachmentCounts,
+  DeploymentFacts,
   InitializeParams,
   InitializeResult,
   JsonRpcTransportPeer,
+  RuntimeConfigurationFacts,
   SdkSessionSettlement,
   SessionCancelParams,
   SessionCancelResult,
   SessionDispatchesParams,
   SessionDispatchesResult,
+  SessionMonitorContext,
+  SessionMonitorStatusResult,
   SessionEventNotification,
   SessionHistoryContentBlock,
   SessionHistoryMessage,
@@ -41,9 +49,9 @@ import type {
   SubagentFinishedNotification,
   SubagentStartedNotification,
 } from '@deepseek-ai/dsh-sdk-protocol'
-import { parseDebugHistoryReplayResult, SDK_REQUEST_VIEW_CAPABILITY, SDK_SESSION_RELEASE_CAPABILITY } from '@deepseek-ai/dsh-sdk-protocol'
-import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
-import type { Session, SessionEvent, SessionMessageProjection } from '@deepseek-ai/dsh-session'
+import { parseDebugHistoryReplayResult, SDK_NATIVE_REPLAY_PRESSURE_CAPABILITY, SDK_REQUEST_VIEW_CAPABILITY, SDK_SESSION_MONITOR_CAPABILITY, SDK_SESSION_RELEASE_CAPABILITY } from '@deepseek-ai/dsh-sdk-protocol'
+import { canonicalHeader, headerEquals, openReplayTurn, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { EpochHeader, Session, SessionEvent, SessionMessageProjection } from '@deepseek-ai/dsh-session'
 import {
   buildRequestView,
   installRequestDispatchRecorder,
@@ -51,7 +59,7 @@ import {
   RequestViewUnsupportedError,
   type RequestDispatchRecorder,
 } from './request-view.ts'
-import { buildHistorySeed } from './history.ts'
+import { buildHistorySeed, HistoryReplayWriter, isReplaySource } from './history.ts'
 
 /**
  * The one Continuum surface this server needs: the promise that an Agent's
@@ -64,8 +72,115 @@ interface SettledObservations {
 
 /** The Continuum capability used by history admission; no production import is loaded when absent. */
 interface HistoryContinuumMemory {
-  admitReplayedHistory(agent: Agent): Promise<void>
+  admitReplayedHistory(agent: Agent, scope?: { readonly replayId: string; readonly afterSeq: SessionSeq }): Promise<void>
   state?(): { readonly enabled: boolean; readonly mode: string }
+  runtimeConfiguration?(): NonNullable<RuntimeConfigurationFacts['memory']>
+}
+
+type ReplayAttachment = Extract<SessionHistoryContentBlock, { type: 'file' | 'image' }>
+
+interface SdkNativeMonitorStatus {
+  statusForSession?(sessionId: string, runId: string): Omit<SessionMonitorStatusResult, 'sessionId' | 'runId'> | undefined
+}
+
+interface SdkNativePromptMonitor {
+  trackTurn(session: Session, identity: SessionMonitorContext, messageId: string): Promise<void>
+  finish(runId: string, status: 'failed' | 'cancelled'): Promise<void>
+}
+
+interface SdkNativeReplayMonitor extends SdkNativePromptMonitor {
+  beginReplay(session: Session, identity: SessionMonitorContext): Promise<void>
+  assertReplayRunAvailable(root: string, identity: SessionMonitorContext): void
+  bindReplayTurn(session: Session, identity: SessionMonitorContext, messageId: string): Promise<void>
+  resumeReplay(
+    session: Session, identity: SessionMonitorContext, events: readonly SessionEvent[], firstSource: number,
+    isHistorySource: (event: SessionEvent) => boolean,
+  ): Promise<() => void>
+}
+
+function parseSdkMonitorContext(value: unknown, sessionId: string): SessionMonitorContext | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new TypeError('monitorContext must be an object')
+  const input = value as Record<string, unknown>
+  if (input.rootSessionId !== sessionId) throw new TypeError('monitorContext rootSessionId must match the prompt Session')
+  const string = (item: unknown): item is string => typeof item === 'string' && !!item.trim()
+    && Array.from(item).length <= 256 && !/[\u0000-\u001f\u007f]/.test(item)
+  const {
+    runId, traceUserId, triggerKind, evaluationId, caseId, requestId, traceUserIdSource,
+    benchmark, datasetVersion, datasetSha256, runUser, harness,
+  } = input
+  // Manual, schedule and condition are registered by their owning producers, not by SDK callers.
+  if (input.version !== 1 || !string(runId) || !string(traceUserId) || (triggerKind !== 'sdk' && triggerKind !== 'evaluation' && triggerKind !== 'debug-replay')) {
+    throw new TypeError('invalid SDK monitor identity')
+  }
+  if ((requestId !== undefined && !string(requestId)) || (benchmark !== undefined && !string(benchmark))
+    || (datasetVersion !== undefined && !string(datasetVersion))
+    || (datasetSha256 !== undefined && !string(datasetSha256)) || (runUser !== undefined && !string(runUser))
+    || (harness !== undefined && !string(harness))
+    || (traceUserIdSource !== undefined && traceUserIdSource !== 'explicit'
+      && traceUserIdSource !== 'account-hour' && traceUserIdSource !== 'hour-only')) {
+    throw new TypeError('invalid SDK monitor request or attribution')
+  }
+  const identity: SessionMonitorContext = { version: 1, rootSessionId: sessionId, runId, traceUserId, triggerKind,
+    ...(requestId === undefined ? {} : { requestId }),
+    ...(traceUserIdSource === undefined ? {} : { traceUserIdSource }),
+    ...(benchmark === undefined ? {} : { benchmark }),
+    ...(datasetVersion === undefined ? {} : { datasetVersion }),
+    ...(datasetSha256 === undefined ? {} : { datasetSha256 }),
+    ...(runUser === undefined ? {} : { runUser }),
+    ...(harness === undefined ? {} : { harness }),
+  }
+  if (triggerKind === 'evaluation') {
+    if (!string(evaluationId) || !string(caseId)) throw new TypeError('evaluation monitoring requires a real evaluationId and caseId')
+    return { ...identity, evaluationId, caseId }
+  }
+  if (evaluationId !== undefined || caseId !== undefined) throw new TypeError('ordinary SDK monitoring cannot claim evaluation coordinates')
+  return identity
+}
+
+interface RuntimeJevSelector {
+  runtimeConfiguration?(): Omit<NonNullable<RuntimeConfigurationFacts['jev']>, 'enabled'>
+}
+
+interface BootRuntimeFacts {
+  readonly instanceId: DeploymentFacts['instanceId']
+  artifactIdentity(): Pick<DeploymentFacts, 'sourceCommit' | 'worktreeState' | 'artifactDigest'>
+}
+
+/** The Reflex switch the handshake reads; no production import is loaded when absent. */
+interface RuntimeReflex {
+  isEnabled?(): boolean
+}
+
+/**
+ * The one compaction surface history replay uses, declared structurally:
+ * servers without an automatic pressure policy replay sources without
+ * compacting, and those without a route cannot claim pressure succeeded.
+ */
+interface ReplayCompaction {
+  replayPressurePolicyIdentity?(target: { provider: string; model: string }): string
+  assessPressure?(agent: Agent, signal?: AbortSignal): Promise<{
+    routeKnown: boolean
+    totalTokens: number
+    thresholdTokens?: number
+    required: boolean
+    compactable: boolean
+    reason?: 'route-unknown' | 'below-threshold' | 'no-safe-range' | 'summary-disabled'
+  }>
+  compactIfNeeded(agent: Agent, trigger: 'pressure', signal: AbortSignal): Promise<{
+    compactionId: string
+    endSeq: SessionSeq
+  } | null>
+}
+
+/** Durable pressure evidence attached to one replayed turn's progress record. */
+interface ReplayPressureProgress {
+  pressureTokens?: number
+  thresholdTokens?: number
+  pressureOutcome: 'below-threshold' | 'compacted' | 'failed'
+  pressureFailure?: 'route-unknown' | 'assessment-failed' | 'no-safe-range' | 'summary-disabled' | 'compaction-failed' | 'still-pressured'
+  compactionId?: string
+  compactionThroughSeq?: SessionSeq
 }
 
 interface SessionRecord {
@@ -76,6 +191,24 @@ interface SessionRecord {
 
 type SessionOpenParams = SessionPromptParams & { historyMessages?: SessionHistoryMessage[] }
 type NativeHistoryParams = Omit<DebugHistoryReplayParams, 'replayId'>
+
+interface ReplayFingerprint {
+  readonly input: string
+  readonly configuration: string
+}
+
+function encodeReplayFingerprint(identity: ReplayFingerprint): string {
+  return `v2:${identity.input}:${identity.configuration}`
+}
+
+function assertReplayFingerprint(saved: string, identity: ReplayFingerprint, replayId: string): void {
+  const storedInput = saved.startsWith('v2:') ? saved.split(':')[1]
+    : saved.startsWith('{') ? createHash('sha256').update(saved).digest('hex') : saved
+  if (storedInput !== identity.input) throw new Error(`replayId "${replayId}" was already used with different history parameters`)
+  if (saved.startsWith('v2:') && saved !== encodeReplayFingerprint(identity)) {
+    throw new Error(`replayId "${replayId}" was already used with a different replay configuration`)
+  }
+}
 
 interface HistoryReplayRequest {
   readonly fingerprint: string
@@ -122,6 +255,16 @@ async function durablePromptContent(ctx: Context, blocks: SessionPromptParams['c
     : block)
 }
 
+interface ReplayPressureProgress {
+  pressureTokens?: number
+  thresholdTokens?: number
+  pressureOutcome: 'below-threshold' | 'compacted' | 'failed'
+  pressureFailure?: 'route-unknown' | 'assessment-failed' | 'no-safe-range' | 'summary-disabled' | 'compaction-failed' | 'still-pressured'
+  compactionId?: string
+  compactionThroughSeq?: SessionSeq
+  pressureEvidence?: 'inferred-from-closed-turn'
+}
+
 /** Recover the delegating parent from the service-owned scoped carrier. */
 function subagentParentOf(carrier: Scoped<SubagentRuntime>): Agent {
   return carrierKeyOf(carrier) as Agent
@@ -140,6 +283,22 @@ declare module '@deepseek-ai/dsh-session/types' {
       sessionId: import('@deepseek-ai/dsh-session/types').SessionId
       /** Last committed event seq the flush covered. */
       throughSeq: import('@deepseek-ai/dsh-session/types').SessionSeq
+    }
+    /** Accepted replay identity and immutable input summary. Log-only. */
+    'debug/history-replay-intent': {
+      version: 1
+      replayId: string
+      fingerprint: string
+      messageCount: number
+      monitorRunId?: string
+    }
+    /** Durable source boundary after the corresponding historical turn settles. Log-only. */
+    'debug/history-replay-progress': Partial<ReplayPressureProgress> & {
+      version: 1
+      replayId: string
+      nextMessageIndex: number
+      throughSeq: SessionSeq
+      closedTurn: number
     }
     /** Durable debug replay identity and receipt; log-only and never model-visible. */
     'debug/history-replay': {
@@ -186,6 +345,28 @@ export interface HarnessSdkJsonRpcServerOptions {
 }
 
 /** Validate the wire params of one `session/dispatches` request. */
+/** Route facts a replayed history records so native pressure policy can price its window. */
+function replayRouteHeader(agent: Agent): EpochHeader {
+  const { provider, model, maxTokens, reasoningEffort } = agent.options
+  if (!provider || !model) throw new Error('native history replay requires a provider and model for pressure compaction')
+  return canonicalHeader({ config: {
+    provider, model,
+    ...maxTokens === undefined ? {} : { maxTokens },
+    ...reasoningEffort === undefined ? {} : { reasoningEffort },
+  } })
+}
+
+/** Append the replay's route snapshot inside the historical turn that is open. */
+function emitReplayRouteHeader(agent: Agent): void {
+  const header = replayRouteHeader(agent)
+  const current = agent.session.requestHeader()
+  if (current !== undefined) {
+    if (!headerEquals(current, header)) throw new Error('native history replay route differs from its stored request header')
+    return
+  }
+  agent.session.append('request/header', { header, reason: 'resume', startsSeries: true })
+}
+
 function dispatchesParams(params: Record<string, unknown> | undefined): SessionDispatchesParams {
   const sessionId = params?.sessionId
   if (typeof sessionId !== 'string' || sessionId === '') {
@@ -226,7 +407,7 @@ function debugHistoryLimits(options: HarnessSdkJsonRpcServerOptions): DebugHisto
 }
 
 const NATIVE_HISTORY_FIELDS = new Set(['sessionId', 'historyMessages', 'cwd', 'agentPreset'])
-const DEBUG_HISTORY_FIELDS = new Set(['replayId', ...NATIVE_HISTORY_FIELDS])
+const DEBUG_HISTORY_FIELDS = new Set(['replayId', 'monitorContext', ...NATIVE_HISTORY_FIELDS])
 
 /** Validate existing text and durable attachment blocks at the debug wire boundary. */
 function debugHistoryContent(content: unknown): SessionHistoryMessage['content'] {
@@ -279,7 +460,9 @@ function debugHistoryReplayParams(params: Record<string, unknown> | undefined): 
   if (typeof replayId !== 'string' || replayId === '') {
     throw new TypeError('debug/session/replay-history requires a non-empty replayId')
   }
-  return { ...historyImportParams(params), replayId }
+  const history = historyImportParams(params)
+  const monitorContext = parseSdkMonitorContext(params?.monitorContext, history.sessionId)
+  return { ...history, replayId, ...(monitorContext === undefined ? {} : { monitorContext }) }
 }
 
 function historyImportParams(params: Record<string, unknown> | undefined): NativeHistoryParams {
@@ -334,6 +517,11 @@ export class HarnessSdkJsonRpcServer {
   private llmFiber: { dispose(): Promise<void> } | undefined
   private readonly sessions = new Map<string, SessionRecord>()
   private readonly historyReplays = new Map<string, HistoryReplayRequest>()
+  private readonly replaySessions = new Map<string, { controller: AbortController; task: Promise<DebugHistoryReplayResult> }>()
+  private readonly replayPromptGates = new Map<string, boolean>()
+  private readonly replayMonitorRuns = new Map<string, string>()
+  private readonly replayPromptAttachments = new Map<string, readonly ReplayAttachment[]>()
+  private readonly monitoringPromptStarts = new Set<string>()
   private readonly replayLimits: DebugHistoryLimits
   private activeHistoryReplays = 0
   private readonly replayWaiters: {
@@ -367,7 +555,11 @@ export class HarnessSdkJsonRpcServer {
       this.dispatchRecorder = installRequestDispatchRecorder(ctx)
     }
     this.disposers.push(ctx.on('session/event', (session, event) => {
-      const payload: SessionEventNotification = { sessionId: String(session.id), event }
+      const sessionId = String(session.id)
+      const payload: SessionEventNotification = {
+        sessionId, event,
+        ...(this.replaySessions.has(sessionId) && isReplaySource(event) ? { sourcePhase: 'history_replay' as const } : {}),
+      }
       this.transport.notify('session.event', payload)
     }))
     this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
@@ -465,13 +657,63 @@ export class HarnessSdkJsonRpcServer {
     this.initialized = true
     const capabilities = [
       ...(this.canOpenNativeHistory() ? ['native-history/open-v1'] : []),
+      ...(this.options.debugHistoryReplay === true && this.nativePressureActive()
+        ? [SDK_NATIVE_REPLAY_PRESSURE_CAPABILITY] : []),
       ...(this.dispatchRecorder === undefined ? [] : [SDK_REQUEST_VIEW_CAPABILITY]),
       ...(this.canReleaseSessions() ? [SDK_SESSION_RELEASE_CAPABILITY] : []),
+      ...(this.nativeMonitorMounted() ? [SDK_SESSION_MONITOR_CAPABILITY] : []),
     ]
+    const runtimeFeatures = this.runtimeFeatures()
+    const runtimeConfiguration = this.runtimeConfiguration(runtimeFeatures.decisions)
+    const bootFacts = this.ctx.get('runtimeFacts') as BootRuntimeFacts | undefined
+    const deploymentFacts: DeploymentFacts | undefined = bootFacts === undefined ? undefined : {
+      version: 1,
+      instanceId: bootFacts.instanceId,
+      ...bootFacts.artifactIdentity(),
+      historyMode: runtimeFeatures.memory ? 'continuum-active' : 'native',
+      ...(runtimeConfiguration === undefined ? {} : { runtimeConfiguration }),
+      initializedRoute: {
+        provider, model,
+        ...(params.maxTokens === undefined ? {} : { outputBudget: params.maxTokens }),
+      },
+    }
     return {
       serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '0.0.1' },
       ...(capabilities.length === 0 ? {} : { capabilities }),
+      runtimeFeatures,
+      ...(runtimeConfiguration === undefined ? {} : { runtimeConfiguration }),
+      ...(deploymentFacts === undefined ? {} : { deploymentFacts }),
     }
+  }
+
+  private runtimeConfiguration(decisions: boolean): RuntimeConfigurationFacts | undefined {
+    const memory = (this.ctx.get('continuumMemory') as HistoryContinuumMemory | undefined)?.runtimeConfiguration?.()
+    const selector = (this.ctx.get('continuumMemorySelector') as RuntimeJevSelector | undefined)?.runtimeConfiguration?.()
+    if (memory === undefined && selector === undefined) return undefined
+    return {
+      version: 1,
+      ...(memory === undefined ? {} : { memory }),
+      ...(selector === undefined ? {} : { jev: { ...selector, enabled: decisions } }),
+    }
+  }
+
+  /**
+   * Read the optional features this composition actually mounted, not what a
+   * profile file appears to request. Absent services report `false` because
+   * their behaviour is not present in this runtime.
+   */
+  private runtimeFeatures(): { readonly memory: boolean; readonly decisions: boolean } {
+    const memory = (this.ctx.get('continuumMemory') as HistoryContinuumMemory | undefined)?.state?.()
+    const reflex = this.ctx.get('jev') as RuntimeReflex | undefined
+    return {
+      memory: memory?.enabled === true && memory.mode === 'active',
+      decisions: reflex?.isEnabled?.() === true,
+    }
+  }
+
+  private nativeMonitorMounted(): boolean {
+    const monitor = this.ctx.get('sessionNativeMonitor') as Partial<SdkNativePromptMonitor> | undefined
+    return monitor?.trackTurn !== undefined && monitor.finish !== undefined
   }
 
   private canReleaseSessions(): boolean {
@@ -590,7 +832,7 @@ export class HarnessSdkJsonRpcServer {
    * @param sessionId - the session to read.
    * @returns contiguous events from seq 0.
    */
-  private async sessionEvents(sessionId: SessionId): Promise<readonly SessionEvent[]> {
+  private async sessionEvents(sessionId: SessionId, propagateOpenFailure = false): Promise<readonly SessionEvent[]> {
     const sessions = this.ctx.get('sessions')
     if (sessions === undefined) throw new Error('request views require the session store')
     const persistence = this.ctx.get('sessionPersistence')
@@ -600,7 +842,8 @@ export class HarnessSdkJsonRpcServer {
     let handle
     try {
       handle = await persistence.open(sessionId, 'read')
-    } catch (_error: unknown) {
+    } catch (error: unknown) {
+      if (propagateOpenFailure) throw error
       // Every open failure on this path means the recorded session cannot be
       // read at all: it is gone, or storage refused it.
       throw new RequestViewError(
@@ -635,13 +878,30 @@ export class HarnessSdkJsonRpcServer {
     }
   }
 
-  private async claimReplaySlot(): Promise<void> {
+  private async claimReplaySlot(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
     if (this.activeHistoryReplays < this.replayLimits.maxConcurrent && this.replayWaiters.length === 0) {
       this.activeHistoryReplays += 1
       return
     }
     await new Promise<void>((resolve, reject) => {
-      this.replayWaiters.push({ resolve, reject })
+      const abort = () => {
+        const index = this.replayWaiters.indexOf(waiter)
+        if (index >= 0) this.replayWaiters.splice(index, 1)
+        reject(signal?.reason)
+      }
+      const waiter = {
+        resolve: () => {
+          signal?.removeEventListener('abort', abort)
+          resolve()
+        },
+        reject: (error: Error) => {
+          signal?.removeEventListener('abort', abort)
+          reject(error)
+        },
+      }
+      this.replayWaiters.push(waiter)
+      signal?.addEventListener('abort', abort, { once: true })
     })
   }
 
@@ -658,58 +918,118 @@ export class HarnessSdkJsonRpcServer {
    */
   async replayHistory(params: DebugHistoryReplayParams): Promise<DebugHistoryReplayResult> {
     if (!this.initialized) throw new Error('SDK server is not initialized')
+    if (this.shuttingDown) throw new Error('SDK server is shutting down')
     if (this.options.debugHistoryReplay !== true) throw new Error('debug history replay is disabled')
     if (!params.replayId) throw new TypeError('debug history replay requires replayId')
     this.assertHistoryInput(params, DEBUG_HISTORY_FIELDS)
-    const fingerprint = JSON.stringify({
-      sessionId: params.sessionId,
-      cwd: params.cwd ?? null,
-      agentPreset: params.agentPreset ?? null,
-      historyMessages: params.historyMessages.map(({ role, content }) => ({ role, content })),
-    })
+    const monitorContext = parseSdkMonitorContext(params.monitorContext, params.sessionId)
+    if (monitorContext?.triggerKind === 'sdk') throw new TypeError('replay monitoring requires debug-replay or evaluation triggerKind')
+    if (monitorContext !== undefined) this.replayMonitor()
+    if (monitorContext !== undefined) params = { ...params, monitorContext }
+    const target = { provider: this.provider, model: this.model }
+    const pressure = this.nativePressureActive()
+    const compaction = pressure ? this.ctx.get('compaction') as ReplayCompaction | undefined : undefined
+    const identity: ReplayFingerprint = {
+      input: createHash('sha256').update(JSON.stringify({
+        sessionId: params.sessionId,
+        cwd: params.cwd ?? null,
+        agentPreset: params.agentPreset ?? null,
+        historyMessages: params.historyMessages.map(({ role, content }) => ({ role, content })),
+        ...(monitorContext === undefined ? {} : { monitorContext }),
+      })).digest('hex'),
+      configuration: createHash('sha256').update(JSON.stringify({
+        ...target, cwd: this.cwd, maxTokens: this.maxTokens, reasoningEffort: this.reasoningEffort,
+        memory: this.runtimeFeatures().memory,
+        pressure, policy: compaction?.replayPressurePolicyIdentity?.(target),
+      })).digest('hex'),
+    }
+    const fingerprint = encodeReplayFingerprint(identity)
     const existing = this.historyReplays.get(params.replayId)
     if (existing !== undefined) {
-      if (existing.fingerprint !== fingerprint) {
-        throw new Error(`replayId "${params.replayId}" was already used with different history parameters`)
-      }
+      assertReplayFingerprint(existing.fingerprint, identity, params.replayId)
       return existing.task
     }
-    const task = this.performOrRecoverReplay(params, fingerprint)
+    if (this.replaySessions.has(params.sessionId) || (this.activePrompts.get(params.sessionId) ?? 0) > 0) {
+      throw new Error(`session "${params.sessionId}" is busy with a prompt or replay`)
+    }
+    const controller = new AbortController()
+    const task = this.performOrRecoverReplay(params, identity, controller.signal)
+    this.replaySessions.set(params.sessionId, { controller, task })
     const entry = { fingerprint, task }
     this.historyReplays.set(params.replayId, entry)
     try {
-      return await task
+      const receipt = await task
+      if (!receipt.canPrompt && this.historyReplays.get(params.replayId) === entry) {
+        this.historyReplays.delete(params.replayId)
+      }
+      return receipt
     } catch (error: unknown) {
       if (this.historyReplays.get(params.replayId) === entry) this.historyReplays.delete(params.replayId)
       throw error
+    } finally {
+      this.replaySessions.delete(params.sessionId)
     }
   }
 
   private async performOrRecoverReplay(
     params: DebugHistoryReplayParams,
-    fingerprint: string,
+    identity: ReplayFingerprint,
+    signal: AbortSignal,
   ): Promise<DebugHistoryReplayResult> {
-    let events: readonly SessionEvent[]
-    try {
-      events = await this.sessionEvents(SessionId(params.sessionId))
-    } catch (error: unknown) {
-      if (error instanceof RequestViewError && error.code === 'SESSION_NOT_FOUND') {
-        return this.performReplayHistory(params, fingerprint)
+    const events = await this.readReplayEvents(SessionId(params.sessionId))
+    const records = events?.filter(event => event.type === 'debug/history-replay') ?? []
+    const saved = records.at(-1)
+    if (saved !== undefined) {
+      for (const record of records) {
+        if (record.data.replayId !== params.replayId) {
+          throw new Error(`replayId "${params.replayId}" was already used with different history parameters`)
+        }
+        assertReplayFingerprint(record.data.fingerprint, identity, params.replayId)
+        if (record !== saved && record.data.receipt.canPrompt) {
+          throw new Error(`session "${params.sessionId}" has multiple durable replay receipts after completion`)
+        }
       }
+      const receipt = parseDebugHistoryReplayResult(saved.data.receipt, params)
+      this.replayPromptGates.set(params.sessionId, receipt.canPrompt)
+      if (receipt.canPrompt) return receipt
+      const recoverable = receipt.historyMode === 'continuum-active'
+        ? receipt.indexPersistence === 'pending' || receipt.indexPersistence === 'unverified'
+          || receipt.failedCandidates > 0 || receipt.uncoveredSources > 0 || receipt.sourcePersistence !== 'durable'
+          || events?.some(event => event.type === 'continuum/memory-write-result'
+            && (event.data.partialFailures.length > 0 || event.data.missingEvidence.length > 0)) === true
+        : this.nativePressureActive() && events?.some(event => event.type === 'debug/history-replay-progress'
+          && event.data.replayId === params.replayId && event.data.pressureOutcome === 'failed') === true
+      if (!recoverable) return receipt
+    }
+    signal.throwIfAborted()
+    return this.performReplayHistory(params, identity, signal, events)
+  }
+
+  private async readReplayEvents(sessionId: SessionId): Promise<readonly SessionEvent[] | undefined> {
+    try {
+      return await this.sessionEvents(sessionId, true)
+    } catch (error: unknown) {
+      // Only the persistence provider's missing-session error permits creation.
+      if (error instanceof Error && error.name === 'SessionPersistenceNotFoundError') return undefined
       throw error
     }
-    const records = events.filter(event => event.type === 'debug/history-replay'
-      && event.data.replayId === params.replayId)
-    if (records.length > 1) throw new Error(`replayId "${params.replayId}" has multiple durable receipts`)
-    const saved = records[0]
-    if (saved !== undefined) {
-      if (saved.type !== 'debug/history-replay') throw new TypeError('invalid replay receipt type')
-      if (saved.data.fingerprint !== fingerprint) {
-        throw new Error(`replayId "${params.replayId}" was already used with different history parameters`)
-      }
-      return parseDebugHistoryReplayResult(saved.data.receipt, params)
+  }
+
+  private replaySourceEvents(
+    events: readonly SessionEvent[], params: DebugHistoryReplayParams, identity: ReplayFingerprint,
+  ): readonly SessionEvent[] {
+    const intents = events.filter(event => event.type === 'debug/history-replay-intent')
+    const intent = intents[0]
+    if (intents.length !== 1 || intent?.type !== 'debug/history-replay-intent') {
+      throw new Error(`session "${params.sessionId}" already exists without an owned replay intent; use a new session`)
     }
-    return this.performReplayHistory(params, fingerprint)
+    const savedVersion: number = intent.data.version
+    if (savedVersion !== 1 || intent.data.replayId !== params.replayId
+      || intent.data.messageCount !== params.historyMessages.length) {
+      throw new Error(`replayId "${params.replayId}" was already used with different history parameters`)
+    }
+    assertReplayFingerprint(intent.data.fingerprint, identity, params.replayId)
+    return events.slice(Number(intent.seq) + 1)
   }
 
   private canOpenNativeHistory(): boolean {
@@ -745,51 +1065,298 @@ export class HarnessSdkJsonRpcServer {
   }
 
   /** Verify every referenced object through the mounted attachment provider before creating an Agent. */
-  private async verifyReplayAttachments(messages: readonly SessionHistoryMessage[]): Promise<void> {
+  private async verifyReplayAttachments(
+    messages: readonly SessionHistoryMessage[], signal?: AbortSignal,
+  ): Promise<DebugReplayAttachmentCounts> {
     const blocks = messages.flatMap(message => typeof message.content === 'string' ? [] : message.content)
-    if (blocks.every(block => block.type === 'text')) return
+    return this.verifyReplayAttachmentRefs(blocks.filter(block => block.type === 'image' || block.type === 'file'), signal)
+  }
+
+  private async verifyReplayAttachmentRefs(
+    blocks: readonly ReplayAttachment[], signal?: AbortSignal,
+  ): Promise<DebugReplayAttachmentCounts> {
+    const total = blocks.length
+    if (total === 0) return { total, missing: 0, unverified: 0 }
     const attachments = this.ctx.get('attachments')
-    if (attachments === undefined) throw new Error('debug history attachment references require ctx.attachments')
-    for (const block of blocks) {
-      if (block.type === 'text') continue
-      if (block.type === 'image') {
-        await attachments.readImage(block.attachment)
-        continue
+    let missing = 0
+    let unverified = 0
+    if (attachments === undefined) {
+      unverified = total
+    } else {
+      for (const block of blocks) {
+        signal?.throwIfAborted()
+        try {
+          if (block.type === 'image') await attachments.readImage(block.attachment, signal)
+          else for await (const chunk of attachments.readFileStream(block.attachment, signal)) void chunk
+        } catch (error: unknown) {
+          signal?.throwIfAborted()
+          if (isAttachmentError(error) && error.code === 'ATTACHMENT_NOT_FOUND') missing += 1
+          else unverified += 1
+        }
       }
-      for await (const chunk of attachments.readFileStream(block.attachment)) void chunk
+    }
+    const counts = { total, missing, unverified }
+    if (missing > 0 || unverified > 0) {
+      const message = attachments === undefined
+        ? 'debug history attachment references require ctx.attachments'
+        : 'debug history attachment verification failed'
+      throw Object.assign(new Error(message), { data: { canPrompt: false, attachments: counts } })
+    }
+    return counts
+  }
+
+  private async assertReadableReplayAttachments(blocks: readonly ReplayAttachment[]): Promise<void> {
+    try {
+      await this.verifyReplayAttachmentRefs(blocks)
+    } catch (cause: unknown) {
+      throw new Error('a replay attachment is currently not readable; current query was not sent', { cause })
+    }
+  }
+
+  private ensureReplayRouteHeader(agent: Agent): boolean {
+    const stored = agent.session.requestHeader()
+    if (stored !== undefined) {
+      if (!headerEquals(stored, replayRouteHeader(agent))) {
+        throw new Error('native history replay route differs from its stored request header')
+      }
+      return true
+    }
+    emitReplayRouteHeader(agent)
+    return true
+  }
+  /** Whether memory is off and a native pressure policy is mounted for replayed history. */
+  private nativePressureActive(): boolean {
+    const state = (this.ctx.get('continuumMemory') as HistoryContinuumMemory | undefined)?.state?.()
+    return !(state?.enabled === true && state.mode === 'active')
+      && (this.ctx.get('compaction') as ReplayCompaction | undefined)?.assessPressure !== undefined
+  }
+
+  /** Recover pressure facts only from the replay prefix held under the Session write claim. */
+  private recoveredReplayPressure(
+    events: readonly SessionEvent[], turn: number, stepEndSeq: SessionSeq, closedThroughSeq?: SessionSeq,
+  ): ReplayPressureProgress | undefined {
+    const first = events[0]?.seq
+    if (first === undefined) return undefined
+    const stepIndex = stepEndSeq - first
+    if (stepIndex < 0 || stepIndex >= events.length) return undefined
+    let turnIndex = stepIndex
+    while (turnIndex >= 0 && events[turnIndex]?.type !== 'turn/start') turnIndex -= 1
+    const turnEvents = events.slice(turnIndex + 1, closedThroughSeq === undefined ? undefined : closedThroughSeq - first)
+    const start = turnEvents.findLast(event => event.type === 'compaction/start')
+    const close = turnEvents.findLast(event => event.type === 'compaction/end')
+    const summary = turnEvents.findLast(event => event.type === 'compaction/summary')
+    const failed = { pressureOutcome: 'failed', pressureFailure: 'compaction-failed' } as const
+    if (start === undefined && close === undefined && summary === undefined) {
+      if (closedThroughSeq === undefined) return undefined
+      if (turnEvents.some(event => event.type === 'debug/history-replay-progress' && event.data.pressureOutcome === 'failed')) return failed
+      return { pressureOutcome: 'below-threshold', pressureEvidence: 'inferred-from-closed-turn' }
+    }
+    if (start === undefined || close === undefined || start.seq <= stepEndSeq || close.seq <= start.seq
+      || start.data.compactionId !== close.data.compactionId || start.data.trigger !== 'pressure'
+      || start.data.turn !== turn || close.data.turn !== turn) return failed
+    const matchingSummary = summary?.data.compactionId === start.data.compactionId ? summary : undefined
+    if (close.data.error !== undefined) {
+      // A failed model call without a durable summary can be retried in an open turn.
+      return closedThroughSeq === undefined && summary === undefined ? undefined : failed
+    }
+    if (matchingSummary === undefined || matchingSummary.seq <= start.seq || matchingSummary.seq >= close.seq
+      || close.data.generationAdvanced === false) return failed
+    const replacement = events[matchingSummary.seq + 1 - first]
+    const { shadowedRange, shadowedSeqs } = matchingSummary.data
+    if (replacement?.type !== 'user/message' || replacement.data.source.kind !== 'compact-checkpoint'
+      || replacement.seq >= close.seq || typeof replacement.surfaceOp !== 'object' || replacement.surfaceOp.op !== 'replace'
+      || replacement.surfaceOp.startSeq !== shadowedRange.start || replacement.surfaceOp.endSeq !== shadowedRange.end
+      || shadowedSeqs[0] !== shadowedRange.start || shadowedSeqs.at(-1) !== shadowedRange.end
+      || shadowedSeqs.some((seq, index) => {
+        const previous = shadowedSeqs[index - 1]
+        return seq < first || seq >= start.seq || (previous !== undefined && seq <= previous)
+      })
+      || replacement.sourceEventSeqs?.length !== shadowedSeqs.length + 2
+      || replacement.sourceEventSeqs[0] !== start.seq || replacement.sourceEventSeqs[1] !== matchingSummary.seq
+      || !shadowedSeqs.every((seq, index) => replacement.sourceEventSeqs?.[index + 2] === seq)
+      || events.some(event => event.type === 'debug/history-replay-progress' && event.data.compactionId === close.data.compactionId)) return failed
+    return { pressureOutcome: 'compacted', compactionId: close.data.compactionId, compactionThroughSeq: close.seq }
+  }
+
+  private async compactReplayedTurn(
+    engine: ReplayCompaction, agent: Agent, signal: AbortSignal,
+  ): Promise<ReplayPressureProgress> {
+    if (!this.ensureReplayRouteHeader(agent)) return { pressureOutcome: 'failed', pressureFailure: 'route-unknown' }
+    let pressure
+    try {
+      pressure = await engine.assessPressure?.(agent, signal)
+    } catch (error) {
+      signal.throwIfAborted()
+      this.ctx.logger.warn('native history replay pressure assessment failed', error)
+      return { pressureOutcome: 'failed', pressureFailure: 'assessment-failed' }
+    }
+    if (pressure === undefined || !pressure.routeKnown || pressure.thresholdTokens === undefined) {
+      return { pressureOutcome: 'failed', pressureFailure: 'route-unknown' }
+    }
+    const counts = { pressureTokens: pressure.totalTokens, thresholdTokens: pressure.thresholdTokens }
+    if (!pressure.required) return { ...counts, pressureOutcome: 'below-threshold' }
+    if (!pressure.compactable) {
+      const pressureFailure = pressure.reason === 'summary-disabled' ? 'summary-disabled' : 'no-safe-range'
+      return { ...counts, pressureOutcome: 'failed', pressureFailure }
+    }
+    const generation = agent.session.surface.replaceGeneration
+    try {
+      const result = await engine.compactIfNeeded(agent, 'pressure', signal)
+      if (result === null && agent.session.surface.replaceGeneration <= generation) {
+        return { ...counts, pressureOutcome: 'failed', pressureFailure: 'compaction-failed' }
+      }
+      const bracket = result === null ? {} : { compactionId: result.compactionId, compactionThroughSeq: result.endSeq }
+      const after = await engine.assessPressure?.(agent, signal)
+      if (after === undefined || after.required || !after.routeKnown) {
+        return { ...counts, ...bracket, pressureOutcome: 'failed', pressureFailure: 'still-pressured' }
+      }
+      return { ...counts, ...bracket, pressureOutcome: 'compacted' }
+    } catch (error) {
+      signal.throwIfAborted()
+      this.ctx.logger.warn('native history replay compaction failed', error)
+      return { ...counts, pressureOutcome: 'failed', pressureFailure: 'compaction-failed' }
     }
   }
 
   private async performReplayHistory(
     params: DebugHistoryReplayParams,
-    fingerprint: string,
+    identity: ReplayFingerprint,
+    signal: AbortSignal,
+    prefix?: readonly SessionEvent[],
   ): Promise<DebugHistoryReplayResult> {
-    await this.claimReplaySlot()
+    const digest = encodeReplayFingerprint(identity)
+    await this.claimReplaySlot(signal)
     if (this.shuttingDown || this.releasingSessions.has(params.sessionId)) {
       this.releaseReplaySlot()
       throw new Error(`session "${params.sessionId}" cannot accept replay during shutdown or release`)
     }
     this.activePrompts.set(params.sessionId, (this.activePrompts.get(params.sessionId) ?? 0) + 1)
     try {
-      await this.verifyReplayAttachments(params.historyMessages)
-      const record = await this.getOrCreateSession({
-        sessionId: params.sessionId,
-        contentBlocks: [],
-        historyMessages: params.historyMessages,
-        ...params.cwd === undefined ? {} : { cwd: params.cwd },
-        ...params.agentPreset === undefined ? {} : { agentPreset: params.agentPreset },
-      })
+      signal.throwIfAborted()
+      const attachments = await this.verifyReplayAttachments(params.historyMessages, signal)
+      signal.throwIfAborted()
+      const writer = new HistoryReplayWriter(params.replayId, params.historyMessages)
+      const started = process.env.DSH_HISTORY_DIAGNOSTICS === '1' ? performance.now() : undefined
+      const sample = started === undefined ? undefined : (phase: string): void => {
+        const { heapUsed, heapTotal, external, rss } = process.memoryUsage()
+        process.stderr.write(`DSH_HISTORY_DIAG_NODE ${JSON.stringify({
+          phase, elapsedMs: Math.round(performance.now() - started), historyMessages: params.historyMessages.length,
+          heapUsed, heapTotal, external, rss,
+        })}\n`)
+      }
+      sample?.('replay_start')
+      const cwd = params.cwd ?? this.cwd
+      const generation = this.cancelGenerationOf(params.sessionId)
+      const continueReplay = () => {
+        signal.throwIfAborted()
+        if (this.shuttingDown || this.releasingSessions.has(params.sessionId)
+          || generation !== this.cancelGenerationOf(params.sessionId)) throw new Error('debug history replay was interrupted')
+      }
+      let sourceEvents: readonly SessionEvent[] = []
+      let record: SessionRecord
+      if (prefix === undefined) {
+        record = await this.createSession(params.sessionId, cwd, params.agentPreset)
+        continueReplay()
+        record.handle.agent.session.append('debug/history-replay-intent', {
+          version: 1, replayId: params.replayId, fingerprint: digest, messageCount: params.historyMessages.length,
+          ...(params.monitorContext === undefined ? {} : { monitorRunId: params.monitorContext.runId }),
+        }, { ignorable: true })
+        this.replayPromptGates.set(params.sessionId, false)
+        const intent = await this.readReplayEvents(SessionId(params.sessionId))
+        if (intent === undefined) throw new Error('debug history replay intent failed its durable readback')
+        sourceEvents = this.replaySourceEvents(intent, params, identity)
+      } else {
+        sourceEvents = this.replaySourceEvents(prefix, params, identity)
+        writer.verifyPrefix(sourceEvents)
+        this.replayPromptGates.set(params.sessionId, false)
+        const monitorIdentity = params.monitorContext
+        let capturedPrefix: readonly SessionEvent[] | undefined
+        const recoverMonitor: AgentSetup | undefined = monitorIdentity === undefined ? undefined : async (agentCtx, agent) => {
+          const through = capturedPrefix?.at(-1)?.seq
+          if (capturedPrefix === undefined || through === undefined) throw new Error('monitored replay prefix was not checked under the write claim')
+          const firstSource = sourceEvents.find(isReplaySource)?.seq ?? Number(through) + 1
+          const start = sourceEvents[0]?.seq ?? Number(through) + 1
+          const cleanup = await this.replayMonitor().resumeReplay(agent.session, monitorIdentity, capturedPrefix, firstSource,
+            event => event.seq >= start && isReplaySource(event))
+          agentCtx.effect(() => cleanup)
+        }
+        record = this.sessions.get(params.sessionId) ?? await this.resumeSession(params.sessionId, cwd, params.agentPreset, (events) => {
+          sourceEvents = this.replaySourceEvents(events, params, identity)
+          writer.verifyPrefix(sourceEvents)
+          capturedPrefix = events
+          return true
+        }, recoverMonitor)
+      }
+      continueReplay()
+      const memory = this.ctx.get('continuumMemory') as HistoryContinuumMemory | undefined
+      const state = memory?.state?.()
+      const active = state?.enabled === true && state.mode === 'active'
+      const compaction = active ? undefined : this.ctx.get('compaction') as ReplayCompaction | undefined
+      const agent = record.handle.agent
+      if (params.monitorContext !== undefined) {
+        await this.replayMonitor().beginReplay(agent.session, params.monitorContext)
+        continueReplay()
+      }
+      const pressureEnabled = compaction?.assessPressure !== undefined
+      if (this.nativePressureActive() && prefix !== undefined && openReplayTurn(sourceEvents)) {
+        emitReplayRouteHeader(agent)
+      }
+      let pressure: ReplayPressureProgress | undefined
+      let failedAt: { turn: number; nextMessageIndex: number; progressSeq: SessionSeq } | undefined
+      const capture = this.ctx.get('sessionNativeMonitor') as {
+        withReplaySource?(session: Session, append: () => SessionEvent): SessionEvent
+      } | undefined
+      const captureSource = capture?.withReplaySource?.bind(capture, agent.session)
+      await writer.write(agent.session, sourceEvents, async (nextMessageIndex, throughSeq, closedTurn) => {
+        continueReplay()
+        await this.drainSettled(agent, params.sessionId)
+        continueReplay()
+        agent.session.append('debug/history-replay-progress', {
+          version: 1, replayId: params.replayId, nextMessageIndex, throughSeq, closedTurn, ...pressure,
+        }, { ignorable: true })
+        pressure = undefined
+        await this.drainSettled(agent, params.sessionId)
+        continueReplay()
+      }, pressureEnabled ? async (turn, nextMessageIndex, stepEndSeq, closedThroughSeq) => {
+        continueReplay()
+        pressure = this.recoveredReplayPressure(sourceEvents, turn, stepEndSeq, closedThroughSeq)
+          ?? await this.compactReplayedTurn(compaction, agent, signal)
+        continueReplay()
+        if (pressure.pressureOutcome !== 'failed') return true
+        const progress = agent.session.append('debug/history-replay-progress', {
+          version: 1, replayId: params.replayId, nextMessageIndex, throughSeq: stepEndSeq,
+          closedTurn: turn - 1, ...pressure,
+        }, { ignorable: true })
+        failedAt = { turn, nextMessageIndex, progressSeq: progress.seq }
+        return false
+      } : undefined, captureSource)
+      if (failedAt !== undefined) {
+        await this.drainSettled(agent, params.sessionId)
+        continueReplay()
+        const stored = await this.sessionEvents(agent.session.id, true)
+        const recorded = stored.some(event => event.seq === failedAt?.progressSeq
+          && event.type === 'debug/history-replay-progress' && event.data.pressureOutcome === 'failed')
+        return {
+          sessionId: params.sessionId, replayId: params.replayId, replayedMessages: failedAt.nextMessageIndex,
+          replayedTurns: failedAt.turn - 1, admittedRecords: 0, deduplicatedRecords: 0, rejectedCandidates: 0,
+          failedCandidates: 0, uncoveredSources: 0, sourcePersistence: recorded ? 'durable' : 'unverified',
+          indexPersistence: 'not-applicable', historyMode: 'native', attachments, canPrompt: false,
+        }
+      }
+      const intent = prefix?.find(event => event.type === 'debug/history-replay-intent')
+      if (intent !== undefined) {
+        await memory?.admitReplayedHistory(agent, { replayId: params.replayId, afterSeq: intent.seq })
+      }
       await this.drainSettled(record.handle.agent, params.sessionId)
-      // The replay has no current query, so every turn/end here belongs to the constructor seed.
-      const events = await this.sessionEvents(SessionId(params.sessionId))
+      continueReplay()
+      sample?.('replay_sources_durable')
+      // Reconstruct the completed replay from the stored sources and admission facts.
+      const events = await this.sessionEvents(SessionId(params.sessionId), true)
       const lastSource = events.findLast(event => event.type === 'turn/end')
       const flushed = events.findLast(event => event.type === 'session/flushed')
       const sourcePersistence = flushed !== undefined
         && (lastSource === undefined || Number(flushed.data.throughSeq) >= Number(lastSource.seq))
         ? 'durable' : 'unverified'
-      const memory = this.ctx.get('continuumMemory') as HistoryContinuumMemory | undefined
-      const state = memory?.state?.()
-      const active = state?.enabled === true && state.mode === 'active'
       const queued = new Set(events.flatMap(event => event.type === 'continuum/memory-index-queued'
         ? [String(event.data.recordId)] : []))
       const records = new Set(events.flatMap(event => event.type === 'continuum/memory-record'
@@ -807,10 +1374,11 @@ export class HarnessSdkJsonRpcServer {
           && Number(flushed.data.throughSeq) >= Number(lastIndex.seq)) indexPersistence = 'durable'
         else indexPersistence = 'unverified'
       }
-      const candidateResults = events.flatMap(event => event.type === 'continuum/memory-write-result'
-        ? event.data.candidateResults : [])
-      const candidateWrites = events.flatMap(event => event.type === 'continuum/memory-write-candidates'
-        ? [event.data] : [])
+      const latestResults = newestReplayWrites(events.flatMap(event => event.type === 'continuum/memory-write-result'
+        ? [event.data] : []))
+      const candidateResults = latestResults.flatMap(result => result.candidateResults)
+      const candidateWrites = newestReplayWrites(events.flatMap(event => event.type === 'continuum/memory-write-candidates'
+        ? [event.data] : []))
       const failedCandidates = candidateResults.filter(result => result.status !== 'record_accepted'
         && result.status !== 'already_exists' && result.status !== 'rejected').length
       const uncoveredSourceIds = new Set(candidateWrites.flatMap(write => (write.unexaminedSourceRefs ?? [])
@@ -847,11 +1415,12 @@ export class HarnessSdkJsonRpcServer {
         }
       }
       const uncoveredSources = uncoveredSourceIds.size
+      const settledWrites = new Set(latestResults.map(result => result.writeId))
       const incompleteWrites = candidateWrites.some(write => write.status === 'failed'
+        || (write.status === 'candidates_ready' && !settledWrites.has(write.writeId))
         || !write.coverage.sourceWindowComplete
         || !write.coverage.candidateListComplete || write.coverage.missingEvidence.length > 0)
-        || events.some(event => event.type === 'continuum/memory-write-result'
-          && (event.data.missingEvidence.length > 0 || event.data.partialFailures.length > 0))
+        || latestResults.some(result => result.missingEvidence.length > 0 || result.partialFailures.length > 0)
       const receipt: DebugHistoryReplayResult = {
         replayId: params.replayId,
         sessionId: params.sessionId,
@@ -865,21 +1434,28 @@ export class HarnessSdkJsonRpcServer {
         sourcePersistence,
         indexPersistence,
         historyMode: active ? 'continuum-active' : 'native',
+        attachments,
         canPrompt: sourcePersistence === 'durable' && indexPersistence !== 'pending' && indexPersistence !== 'unverified'
           && failedCandidates === 0 && uncoveredSources === 0 && !incompleteWrites,
       }
-      record.handle.agent.session.append('debug/history-replay', {
-        version: 1, replayId: params.replayId, fingerprint, receipt,
-      })
-      await this.drainSettled(record.handle.agent, params.sessionId)
+      const priorReceipt = sourceEvents.findLast(event => event.type === 'debug/history-replay')
+      if (priorReceipt === undefined || JSON.stringify(priorReceipt.data.receipt) !== JSON.stringify(receipt)) {
+        record.handle.agent.session.append('debug/history-replay', {
+          version: 1, replayId: params.replayId, fingerprint: digest, receipt,
+        })
+        await this.drainSettled(record.handle.agent, params.sessionId)
+      }
       const persisted = await this.sessionEvents(SessionId(params.sessionId))
       const saved = persisted.findLast(event => event.type === 'debug/history-replay'
         && event.data.replayId === params.replayId)
-      if (saved?.type !== 'debug/history-replay' || saved.data.fingerprint !== fingerprint
+      if (saved?.type !== 'debug/history-replay' || saved.data.fingerprint !== digest
         || JSON.stringify(saved.data.receipt) !== JSON.stringify(receipt)) {
         throw new Error('debug history replay receipt failed its durable readback')
       }
-      return parseDebugHistoryReplayResult(saved.data.receipt, params)
+      sample?.('replay_receipt_durable')
+      const accepted = parseDebugHistoryReplayResult(saved.data.receipt, params)
+      this.replayPromptGates.set(params.sessionId, accepted.canPrompt)
+      return accepted
     } finally {
       const remaining = (this.activePrompts.get(params.sessionId) ?? 1) - 1
       if (remaining > 0) this.activePrompts.set(params.sessionId, remaining)
@@ -902,10 +1478,16 @@ export class HarnessSdkJsonRpcServer {
     if (this.releasingSessions.has(sessionId)) {
       throw new Error(`session "${sessionId}" is being released`)
     }
+    const monitored = params.monitorContext !== undefined
+    if (this.monitoringPromptStarts.has(sessionId) || (monitored && (this.activePrompts.get(sessionId) ?? 0) > 0)) {
+      throw new Error('SDK monitored prompt cannot overlap another prompt being prepared')
+    }
+    if (monitored) this.monitoringPromptStarts.add(sessionId)
     this.activePrompts.set(sessionId, (this.activePrompts.get(sessionId) ?? 0) + 1)
     try {
       return await this.promptActive(params)
     } finally {
+      if (monitored) this.monitoringPromptStarts.delete(sessionId)
       const remaining = (this.activePrompts.get(sessionId) ?? 1) - 1
       if (remaining > 0) this.activePrompts.set(sessionId, remaining)
       else this.activePrompts.delete(sessionId)
@@ -913,9 +1495,23 @@ export class HarnessSdkJsonRpcServer {
   }
 
   private async promptActive(params: SessionPromptParams): Promise<SessionPromptResult> {
+    const identity = parseSdkMonitorContext(params.monitorContext, params.sessionId)
+    const monitor = identity === undefined ? undefined : this.ctx.get('sessionNativeMonitor') as SdkNativePromptMonitor | undefined
+    if (identity !== undefined && monitor?.trackTurn === undefined) throw new Error('SDK native monitor is not mounted')
     // Snapshot before any await: this prompt owns the generation it arrived in.
     const generation = this.cancelGenerationOf(params.sessionId)
-    const rec = await this.getOrCreateSession(params)
+    await this.assertReplayAllowsPrompt(params.sessionId)
+    const replayRunId = this.replayMonitorRuns.get(params.sessionId)
+    if (replayRunId !== undefined && replayRunId !== identity?.runId) {
+      throw new Error('current query must use the monitorRunId of its Debug replay')
+    }
+    if (replayRunId === undefined && identity?.triggerKind === 'debug-replay') {
+      throw new Error('debug-replay monitoring requires its original monitored replay')
+    }
+    const replayMonitor = replayRunId === undefined ? undefined : this.replayMonitor()
+    const rec = replayMonitor !== undefined && identity !== undefined
+      ? await this.openMonitoredReplayPrompt(params, identity, replayMonitor)
+      : await this.getOrCreateSession(params)
     // An agent-loop-only reload disposes the loop's agents while this record
     // survives; a retained agent accepts followup() silently, so validate the
     // record against the live registry before delivery.
@@ -935,16 +1531,134 @@ export class HarnessSdkJsonRpcServer {
       content,
       source: { kind: 'user' },
     })
-    // Record the endpoint before the prompt starts work, so the first file or
-    // command the agent issues already reaches the run's own task service. The
-    // check and append run without an await, like the cancel check above.
-    if (params.execEndpoint !== undefined) {
-      rec.handle.agent.session.append('exec/endpoint', {
-        endpoint: params.execEndpoint, requestId: message.id,
-      })
+    let registered = false
+    try {
+      if (identity !== undefined && monitor !== undefined) {
+        if (rec.handle.agent.status !== 'idle') throw new Error('SDK native monitor requires an idle Session before delivery')
+        if (replayMonitor === undefined) await monitor.trackTurn(rec.handle.agent.session, identity, String(message.id))
+        else await replayMonitor.bindReplayTurn(rec.handle.agent.session, identity, String(message.id))
+        registered = true
+        this.assertLiveAgent(rec, params.sessionId)
+        if (this.cancelGenerationOf(params.sessionId) !== generation) {
+          throw new Error(`session was cancelled while this prompt was in flight: ${params.sessionId}`)
+        }
+      }
+      if (params.execEndpoint !== undefined) {
+        rec.handle.agent.session.append('exec/endpoint', { endpoint: params.execEndpoint, requestId: message.id })
+      }
+      rec.handle.agent.followup(message)
+    } catch (error: unknown) {
+      if (registered && identity !== undefined && monitor !== undefined) {
+        try {
+          await monitor.finish(identity.runId, this.cancelGenerationOf(params.sessionId) === generation ? 'failed' : 'cancelled')
+        } catch (settlementError: unknown) {
+          this.ctx.logger.warn(`SDK native monitor could not record prompt failure: ${String(settlementError)}`)
+        }
+      }
+      throw error
     }
-    rec.handle.agent.followup(message)
     return { messageId: message.id }
+  }
+
+  private async openMonitoredReplayPrompt(
+    params: SessionPromptParams, identity: SessionMonitorContext, monitor: SdkNativeReplayMonitor,
+  ): Promise<SessionRecord> {
+    const sessionId = params.sessionId
+    if (this.sessions.has(sessionId)) {
+      monitor.assertReplayRunAvailable(sessionId, identity)
+      return this.getOrCreateSession(params)
+    }
+    const persistence = this.ctx.get('sessionPersistence')
+    if (persistence === undefined) throw new Error('monitored replay requires Session persistence')
+    const header = await (async () => {
+      await using reader = await persistence.open(SessionId(sessionId), 'read')
+      return reader.header
+    })()
+    if ((params.cwd !== undefined && params.cwd !== header.cwd)
+      || (params.agentPreset !== undefined && params.agentPreset !== header.agentPreset)) {
+      throw new Error('current prompt must retain its monitored replay Session options')
+    }
+    let recovered: readonly SessionEvent[] | undefined
+    let historyBounds: { after: number; before: number; firstSource: number } | undefined
+    return this.resumeSession(sessionId, header.cwd ?? this.cwd, header.agentPreset, (events) => {
+      const intents = events.filter(event => event.type === 'debug/history-replay-intent')
+      const receipts = events.filter(event => event.type === 'debug/history-replay')
+      const intent = intents[0]
+      const receipt = receipts.at(-1)
+      if (intents.length !== 1 || intent?.data.monitorRunId !== identity.runId
+        || receipt === undefined || receipt.seq <= intent.seq || receipt.data.replayId !== intent.data.replayId
+        || receipts.slice(0, -1).some(previous => previous.seq <= intent.seq
+          || previous.data.replayId !== intent.data.replayId || previous.data.receipt.canPrompt
+          || previous.data.fingerprint !== receipt.data.fingerprint)
+        || !parseDebugHistoryReplayResult(receipt.data.receipt, { sessionId, replayId: intent.data.replayId }).canPrompt
+        || events.some(event => event.seq > receipt.seq && event.type !== 'session/flushed' && event.type !== 'session/end-seed')) {
+        throw new Error('native monitor replay run is not safe to resume before its current prompt')
+      }
+      recovered = events
+      historyBounds = { after: intent.seq, before: receipt.seq,
+        firstSource: events.find(event => event.seq > intent.seq && event.seq < receipt.seq && isReplaySource(event))?.seq ?? receipt.seq,
+      }
+      return true // A completed replay has no live turn to repair.
+    }, async (agentCtx, agent) => {
+      const bounds = historyBounds
+      if (recovered === undefined || bounds === undefined) throw new Error('monitor replay prefix was not checked under the write claim')
+      const cleanup = await monitor.resumeReplay(agent.session, identity, recovered, bounds.firstSource,
+        event => event.seq > bounds.after && event.seq < bounds.before && isReplaySource(event))
+      agentCtx.effect(() => cleanup)
+    })
+  }
+
+  private replayMonitor(): SdkNativeReplayMonitor {
+    const monitor = this.ctx.get('sessionNativeMonitor') as Partial<SdkNativeReplayMonitor> | undefined
+    if (monitor?.beginReplay === undefined || monitor.bindReplayTurn === undefined
+      || monitor.assertReplayRunAvailable === undefined || monitor.resumeReplay === undefined
+      || monitor.trackTurn === undefined || monitor.finish === undefined) {
+      throw new Error('SDK native replay monitor is not mounted')
+    }
+    return monitor as SdkNativeReplayMonitor
+  }
+
+  private async assertReplayAllowsPrompt(sessionId: string): Promise<void> {
+    if (this.replaySessions.has(sessionId)) throw new Error('debug history replay has not completed')
+    if (this.options.debugHistoryReplay !== true) return
+    const known = this.replayPromptGates.get(sessionId)
+    if (known !== false) {
+      const cached = this.replayPromptAttachments.get(sessionId)
+      if (known === true && cached !== undefined) {
+        await this.assertReadableReplayAttachments(cached)
+        return
+      }
+      if (known === undefined && this.ctx.get('sessionPersistence') === undefined) return
+      const events = await this.readReplayEvents(SessionId(sessionId))
+      const intent = events?.findLast(event => event.type === 'debug/history-replay-intent')
+      const receipts = events?.filter(event => event.type === 'debug/history-replay') ?? []
+      const receipt = receipts.at(-1)
+      if (known === undefined && intent === undefined && receipt === undefined) return
+      if (events !== undefined && receipt !== undefined
+        && (intent === undefined ? receipts.length === 1 : receipt.seq > intent.seq && intent.data.replayId === receipt.data.replayId)
+        && receipts.slice(0, -1).every(prior => !prior.data.receipt.canPrompt
+          && prior.data.replayId === receipt.data.replayId && prior.data.fingerprint === receipt.data.fingerprint)) {
+        const accepted = parseDebugHistoryReplayResult(receipt.data.receipt, { replayId: receipt.data.replayId, sessionId })
+        if (accepted.canPrompt && accepted.sourcePersistence === 'durable'
+          && (accepted.indexPersistence === 'durable' || accepted.indexPersistence === 'not-applicable')
+          && accepted.failedCandidates === 0 && accepted.uncoveredSources === 0) {
+          const blocks: ReplayAttachment[] = []
+          for (const event of events.slice(intent === undefined ? 0 : Number(intent.seq) + 1, Number(receipt.seq))) {
+            const content = event.type === 'user/message' && event.data.source.kind === 'user' ? event.data.content
+              : event.type === 'assistant/message' ? event.data.message.content : []
+            for (const block of content) {
+              if (block.type === 'image' || block.type === 'file') blocks.push(block)
+            }
+          }
+          if (intent?.data.monitorRunId !== undefined) this.replayMonitorRuns.set(sessionId, intent.data.monitorRunId)
+          this.replayPromptAttachments.set(sessionId, blocks)
+          this.replayPromptGates.set(sessionId, true)
+          await this.assertReadableReplayAttachments(blocks)
+          return
+        }
+      }
+    }
+    throw new Error('debug history replay has no durable receipt permitting the current query')
   }
 
   private cancelGenerationOf(sessionId: string): number {
@@ -964,10 +1678,11 @@ export class HarnessSdkJsonRpcServer {
     if (this.releasingSessions.has(sessionId)) {
       throw new Error(`session "${sessionId}" release is already in progress`)
     }
-    if ((this.activePrompts.get(sessionId) ?? 0) > 0 && params.force !== true) {
+    const replay = this.replaySessions.get(sessionId)
+    if (((this.activePrompts.get(sessionId) ?? 0) > 0 || replay !== undefined) && params.force !== true) {
       throw new Error(`session "${sessionId}" has a prompt request in progress`)
     }
-    if (!this.sessions.has(sessionId) && !this.sessionCreations.has(sessionId)) {
+    if (replay === undefined && !this.sessions.has(sessionId) && !this.sessionCreations.has(sessionId)) {
       return { sessionId, released: true }
     }
     if (!this.canReleaseSessions()) {
@@ -985,6 +1700,11 @@ export class HarnessSdkJsonRpcServer {
   }
 
   private async releaseSession(sessionId: string, force: boolean): Promise<SessionReleaseResult> {
+    const replay = this.replaySessions.get(sessionId)
+    if (replay !== undefined) {
+      replay.controller.abort(new Error('debug history replay was released'))
+      await Promise.allSettled([replay.task])
+    }
     const pending = this.sessionCreations.get(sessionId)
     if (pending !== undefined) await pending
     const record = this.sessions.get(sessionId)
@@ -1031,10 +1751,14 @@ export class HarnessSdkJsonRpcServer {
    */
   async cancel(params: SessionCancelParams): Promise<SessionCancelResult> {
     if (!this.initialized) throw new Error('SDK server is not initialized')
-    // Advance before any await: a prompt already preparing re-reads this
-    // generation before its synchronous delivery and is refused, while a
-    // prompt sent after this call starts a later generation and still runs.
+    // Advance before replay cancellation waits: a prompt already preparing
+    // re-reads this generation before its synchronous delivery and is refused.
     this.cancelGenerations.set(params.sessionId, this.cancelGenerationOf(params.sessionId) + 1)
+    const replay = this.replaySessions.get(params.sessionId)
+    if (replay !== undefined) {
+      replay.controller.abort(new Error('debug history replay was cancelled'))
+      await this.withSettlementDeadline(Promise.allSettled([replay.task]), params.sessionId)
+    }
     const rec = this.sessions.get(params.sessionId)
     if (rec === undefined) {
       // No live agent means no work to stop. A prompt still awaiting session
@@ -1302,6 +2026,8 @@ export class HarnessSdkJsonRpcServer {
         return this.cancel(cancelParams(params))
       case 'session/release':
         return this.release(sessionReleaseParams(params))
+      case 'session/monitor-status':
+        return this.monitorStatus(params)
       case 'session/dispatches':
         return this.dispatches(dispatchesParams(params))
       case 'session/request-view':
@@ -1311,6 +2037,19 @@ export class HarnessSdkJsonRpcServer {
       default:
         throw new Error(`unknown APUS Reflex Harness SDK runtime method: ${method}`)
     }
+  }
+
+  private monitorStatus(params: Record<string, unknown> | undefined): SessionMonitorStatusResult {
+    if (!this.initialized) throw new Error('SDK server is not initialized')
+    const sessionId = params?.sessionId
+    const runId = params?.runId
+    if (typeof sessionId !== 'string' || !sessionId.trim()) throw new TypeError('monitor status requires sessionId')
+    if (typeof runId !== 'string' || !runId.trim()) throw new TypeError('monitor status requires runId')
+    const monitor = this.ctx.get('sessionNativeMonitor') as SdkNativeMonitorStatus | undefined
+    if (monitor?.statusForSession === undefined) throw new Error('SDK native monitoring status is not mounted')
+    const state = monitor.statusForSession(sessionId, runId)
+    if (state === undefined) throw new Error('monitor run does not belong to this Session or is not open')
+    return { ...state, sessionId, runId }
   }
 
   private async getOrCreateSession(params: SessionOpenParams): Promise<SessionRecord> {
@@ -1382,7 +2121,15 @@ export class HarnessSdkJsonRpcServer {
       throw new Error(`session "${sessionId}" already has history; history import is creation-only`)
     }
     if (persisted === undefined) return this.createSession(sessionId, cwd, agentPreset, history)
-    return this.resumeSession(sessionId, persisted.cwd ?? cwd, agentPreset)
+    const checkMonitoredReplay = (events: readonly SessionEvent[]) => {
+      const intent = events.findLast(event => event.type === 'debug/history-replay-intent')
+      if (intent?.data.monitorRunId !== undefined) {
+        throw new Error('monitored Debug replay cannot resume with Debug replay disabled')
+      }
+      return false
+    }
+    return this.resumeSession(sessionId, persisted.cwd ?? cwd, agentPreset,
+      this.options.debugHistoryReplay === true ? undefined : checkMonitoredReplay)
   }
 
   /**
@@ -1393,14 +2140,11 @@ export class HarnessSdkJsonRpcServer {
   private async persistedSession(sessionId: string): Promise<{ cwd?: string } | undefined> {
     const query = this.ctx.get('sessionQuery')
     if (query === undefined) return undefined
-    try {
-      const observation = await query.observeSession(brandString<SessionId>(sessionId))
-      await observation.close?.()
-      return observation.header
-    } catch {
-      // No persisted log for this identity; the caller creates it.
-      return undefined
-    }
+    using observation = await query.observeSession(brandString<SessionId>(sessionId), { projectionMode: 'none' }).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return undefined
+      throw error
+    })
+    return observation?.header
   }
 
   /**
@@ -1412,6 +2156,8 @@ export class HarnessSdkJsonRpcServer {
    */
   private async resumeSession(
     sessionId: string, cwd: string, agentPreset: string | undefined,
+    ownsOpenTurn?: (events: readonly SessionEvent[]) => boolean,
+    prepare?: AgentSetup,
   ): Promise<SessionRecord> {
     let setup: AgentSetup | undefined
     if (agentPreset !== undefined) {
@@ -1419,8 +2165,16 @@ export class HarnessSdkJsonRpcServer {
       if (presets === undefined) throw new Error('session agentPreset requires an Agent preset registry')
       setup = async (agentCtx: Context) => { await presets.mount(agentCtx, agentPreset) }
     }
+    if (prepare !== undefined) {
+      const presetSetup = setup
+      setup = async (agentCtx, agent) => {
+        await presetSetup?.(agentCtx, agent)
+        return prepare(agentCtx, agent)
+      }
+    }
     const handle = await this.ctx.agents.resume({
       resumeSessionId: brandString<SessionId>(sessionId),
+      ...ownsOpenTurn === undefined ? {} : { ownsOpenTurn },
       ...setup === undefined ? {} : { setup },
       agentOptions: {
         provider: this.provider,
@@ -1515,6 +2269,21 @@ export class HarnessSdkJsonRpcServer {
   private hasAdapterFor(provider: string): boolean {
     return this.ctx.get('llm')?.listProviders().some(entry => entry.id === provider) ?? false
   }
+}
+
+/** Summarize the latest attempt per source without removing earlier failure evidence from the log. */
+function newestReplayWrites<T extends {
+  readonly origin: string
+  readonly writeId: string
+  readonly triggerRef?: { readonly sessionId: SessionId; readonly eventSeq: SessionSeq }
+}>(writes: readonly T[]): readonly T[] {
+  const latest = new Map<string, T>()
+  for (const write of writes) {
+    const ref = write.triggerRef
+    const key = ref === undefined ? JSON.stringify([write.writeId]) : JSON.stringify([write.origin, ref.sessionId, ref.eventSeq])
+    latest.set(key, write)
+  }
+  return [...latest.values()]
 }
 
 /** Rejection reasons of settled results, in order; fulfilled entries contribute nothing. */

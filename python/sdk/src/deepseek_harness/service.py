@@ -34,77 +34,56 @@ from urllib.parse import SplitResult, urlencode, urlsplit
 
 from .api import DeepSeekHarness, DeepSeekHarnessConfig, SESSION_RELEASE_CAPABILITY
 from .client import _HISTORY_DIAGNOSTIC_PERIOD, _write_history_diagnostic
+from .deployment_artifact import read_artifact_identity
+from .models import DeploymentFacts, RuntimeConfiguration
 
 # The create-run route accepts complete two-phase history in one JSON body.
 _HISTORY_RUN_BODY_BYTES = 4 * 1024 * 1024
 _MIB = 1024 * 1024
 _PID_UNKNOWN = object()
+_NATIVE_MONITOR_CAPABILITY = "session-monitor-v1"
 
 
-def _source_build_hash() -> str:
-    """Read the build identity from the checkout, when one is present."""
-    import subprocess
-
-    configured = os.environ.get("DSH_BUILD_HASH", "").strip()
-    if configured:
-        return configured
-    root = Path(__file__).resolve().parents[4]
-    if not (root / ".git").exists():
-        return "unverified"
+def _deployment_features(runtime: Any = None) -> tuple[bool, bool]:
+    """Read feature facts from the live runtime, then an explicit declaration."""
+    reported = getattr(runtime, "runtime_features", None)
+    if isinstance(reported, dict) and set(reported) == {"memory", "decisions"} \
+            and all(type(reported[key]) is bool for key in ("memory", "decisions")):
+        return reported["memory"], reported["decisions"]
+    declared = os.environ.get("DSH_DEPLOYMENT_FEATURES", "").strip()
+    if not declared:
+        return False, False
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True,
-            text=True, timeout=5, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return "unverified"
-    return result.stdout.strip() if result.returncode == 0 else "unverified"
-
-
-def _deployment_features(config: DeepSeekHarnessConfig) -> tuple[bool, bool, bool]:
-    """Read which optional harness paths this deployment actually mounts."""
-    memory = False
-    decisions = False
-    debug_replay = False
-    for patch in config.patches:
-        try:
-            text = Path(patch).read_text(encoding="utf-8")
-        except OSError:
-            continue
-        if "continuum-memory" in text and "enabled: false" not in text:
-            memory = True
-        if "continuum-jev" in text and 'mode: "off"' not in text:
-            decisions = True
-        if "debugHistoryReplay: true" in text:
-            debug_replay = True
-    if not config.patches:
-        # Direct SDK construction has no patch file to inspect. Keep the
-        # established debug route for this legacy shape; the native arm always
-        # has an explicit patch and therefore takes the native-history path.
-        debug_replay = True
-    return memory, decisions, debug_replay
+        features = json.loads(declared)
+    except ValueError:
+        raise ValueError("DSH_DEPLOYMENT_FEATURES must be a JSON object") from None
+    if not isinstance(features, dict) or set(features) != {"memory", "decisions"} \
+            or not all(type(features[key]) is bool for key in ("memory", "decisions")):
+        raise ValueError("DSH_DEPLOYMENT_FEATURES has invalid fields")
+    return features["memory"], features["decisions"]
 
 
 
 
-def _monitor_metadata(config: DeepSeekHarnessConfig) -> dict[str, Any]:
+def _monitor_metadata(config: DeepSeekHarnessConfig, runtime: Any = None) -> dict[str, Any]:
     """Read only deployment facts approved for inclusion in trace records."""
     raw = os.environ.get("DSH_MONITOR_RUN_METADATA", "").strip()
-    memory, decisions, _debug = _deployment_features(config)
+    artifact = read_artifact_identity(
+        config.dsh_bin,
+        os.environ.get("DSH_RUNTIME_MANIFEST", "").strip(),
+        os.environ.get("DSH_ARTIFACT_DIGEST", "").strip(),
+    )
+    memory, decisions = _deployment_features(runtime)
     derived = {
         "instanceId": os.environ.get("DSH_INSTANCE_ID", "").strip() or config.profile,
-        "buildHash": _source_build_hash(),
+        "buildHash": artifact["artifactDigest"],
+        **artifact,
         "featureConfig": {
             "unlimitedMemory": memory,
             "instantDecisions": decisions,
-            "sha256": hashlib.sha256(json.dumps({
-                "unlimitedMemory": memory, "instantDecisions": decisions,
-                "admission": os.environ.get("CONTINUUM_MEMORY_ADMISSION", "user-message"),
-                "executionAdmission": os.environ.get("CONTINUUM_EXECUTION_ADMISSION", "verified"),
-                "historyRetainTokens": os.environ.get("CONTINUUM_HISTORY_RETAIN_TOKENS", "8192"),
-            }, sort_keys=True).encode()).hexdigest(),
+            "sha256": "unverified",
         },
-        "historyMode": "continuum-active" if memory and decisions else "native",
+        "historyMode": "continuum-active" if memory else "native",
         "outputBudget": config.max_tokens or int(os.environ.get("LLM_MAX_TOKENS", "8192")),
     }
     if not raw:
@@ -143,8 +122,77 @@ def _monitor_metadata(config: DeepSeekHarnessConfig) -> dict[str, Any]:
             ))
             or type(budget) is not int or budget < 1):
         raise invalid()
-    return metadata
+    return {**metadata, **artifact}
 
+
+
+def _mounted_deployment_metadata(metadata: dict[str, Any], runtime: Any) -> dict[str, Any]:
+    """Keep the launched runtime's identity, without certifying conflicting files."""
+    reported = getattr(runtime, "deployment_facts", None)
+    if not isinstance(reported, DeploymentFacts):
+        return metadata
+    digest = reported.artifactDigest
+    commit = reported.sourceCommit
+    worktree = reported.worktreeState
+    startup_digest = metadata.get("artifactDigest")
+    if digest == "unverified" or startup_digest not in (None, "unverified", digest):
+        digest, commit, worktree = "unverified", "unverified", "unknown"
+    else:
+        startup_commit = metadata.get("sourceCommit")
+        startup_worktree = metadata.get("worktreeState")
+        if startup_commit not in (None, "unverified", commit):
+            commit, worktree = "unverified", "unknown"
+        elif startup_worktree not in (None, "unknown", worktree):
+            worktree = "unknown"
+    identity = {"sourceCommit": commit, "worktreeState": worktree, "artifactDigest": digest}
+    return {
+        **metadata, **identity,
+        "instanceId": reported.instanceId,
+        "buildHash": digest,
+        "deploymentFacts": {**reported.model_dump(mode="json", exclude_unset=True), **identity},
+    }
+
+
+def _mounted_features_metadata(metadata: dict[str, Any], runtime: Any) -> dict[str, Any]:
+    """Replace feature-derived facts with the live runtime's handshake report.
+
+    A runtime that did not report its composition leaves the admitted facts
+    unchanged: the fallback declaration, or `unverified`, still stands.
+    """
+    reported = getattr(runtime, "runtime_features", None)
+    if not isinstance(reported, dict) or set(reported) != {"memory", "decisions"} \
+            or not all(type(reported[key]) is bool for key in ("memory", "decisions")):
+        return metadata
+    memory, decisions = reported["memory"], reported["decisions"]
+    features = metadata.get("featureConfig")
+    if not isinstance(features, dict):
+        return metadata
+    configuration = getattr(runtime, "runtime_configuration", None)
+    settings = None
+    digest = "unverified"
+    if isinstance(configuration, RuntimeConfiguration):
+        memory_settings, jev_settings = configuration.memory, configuration.jev
+        memory_matches = memory_settings is None or (memory_settings.enabled and memory_settings.mode == "active") == memory
+        jev_matches = jev_settings is None or jev_settings.enabled == decisions
+        if memory_matches and jev_matches:
+            settings = configuration.reported_settings()
+            if memory_settings is not None and jev_settings is not None:
+                digest = hashlib.sha256(json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    feature_config = {
+        **features,
+        "unlimitedMemory": memory,
+        "instantDecisions": decisions,
+        "sha256": digest,
+    }
+    return {
+        **metadata,
+        **({"runtimeConfiguration": settings} if settings is not None else {}),
+        "featureConfig": feature_config,
+        # The replay receipt defines this fact as whether active Continuum
+        # admission applied. A mounted but switched-off decision provider does
+        # not change that; `decisions` reports the provider separately.
+        "historyMode": "continuum-active" if memory else "native",
+    }
 
 
 class _RequestTooLarge(ValueError):
@@ -207,6 +255,9 @@ class _Run:
     session_parents: dict[str, str] = field(default_factory=dict)
     model: str = ""
     monitor_metadata: dict[str, Any] = field(default_factory=dict)
+    # Which side reports this run's events. Chosen once from the runtime's
+    # handshake and persisted, so a retry never makes both sides report.
+    monitor_owner: str = "python"
     benchmark: str = ""
     dataset_version: str = ""
     dataset_sha256: str = ""
@@ -220,6 +271,17 @@ class _Run:
     # that only sees `running` cannot tell a slow model call from a run that
     # stopped progressing, and neither can the service's own health check.
     stage: str = "accepted"
+    # Where the run's replay and current query had reached when a record was
+    # last written: ``accepted``, ``replay-pending``, ``replay-done``,
+    # ``query-pending``, ``query-sent`` or ``finished``. Recovery reads this to
+    # continue the replay, continue the query, or only settle, never restart.
+    lifecycle: str = "accepted"
+    # The replayed history itself, so a restart can resume the same Session and
+    # the same replay identity. It is written as a record, not inline.
+    replay_record: dict[str, Any] | None = None
+    # The replay identity the history was first sent under (C1: one case, one
+    # replay id). It is reused by recovery instead of generating a new one.
+    replay_id: str = ""
     accepted_at: float = field(default_factory=time.monotonic)
     started_at: float | None = None
     last_progress_at: float = field(default_factory=time.monotonic)
@@ -240,9 +302,21 @@ class _Run:
     request_views: dict[tuple[str, int], dict[str, Any] | None] = field(
         default_factory=dict
     )
+    # Dispatch views whose bodies are already on disk, keyed like request_views.
+    # The decision stays in memory; the body is read back only when a report
+    # must carry it again, so mutable run state never embeds view content.
+    view_files: dict[tuple[str, int], Path] = field(default_factory=dict)
+    # Records written for this run: request views, the replayed history, and
+    # the result body. ``state.json`` keeps these references only.
+    records: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Where the result body lives when it was moved out of ``state.json``.
+    result_record: dict[str, Any] | None = None
+    # Reports whose persisted body is a record instead of an inline event.
+    undelivered_records: list[dict[str, Any]] = field(default_factory=list)
     # The harness whose client answers request views for this run. Set when the
     # run starts; the sender thread uses it, never the notification callback.
     view_source: Any = None
+    last_root_dispatch: dict[str, Any] | None = None
     # Reports the evaluator did not accept, oldest first. They keep their
     # sequence numbers: the receiver writes a contiguous run only, so skipping
     # one would hold every event after it.
@@ -262,6 +336,7 @@ class _Run:
     monitor_trace_id: str | None = None
     result_delivery: str = "idle"
     result_report: dict[str, Any] | None = None
+    result_report_record: dict[str, Any] | None = None
     delivery_error: str | None = None
     result: dict[str, Any] | None = None
     error: str | None = None
@@ -301,6 +376,129 @@ class _RuntimeUsage:
 
 class _RequestConflict(ValueError):
     """A caller reused one accepted request identity for different work."""
+
+
+class _RecordStore:
+    """Immutable per-run records, with a small index mapping keys to files.
+
+    Three growing payloads stay out of ``state.json``: a dispatch's request
+    view, a run's result body, and each queued outbound report. A record is one
+    file named from its key; the index is a JSON object stored beside them.
+    A record is written and fsynced before the index names it, so the index
+    never points at a partial or missing body, and every read checks the digest
+    the index recorded. An unreadable record is reported as absent rather than
+    returned as different content.
+    """
+
+    _INDEX = "index.json"
+    _MAX_KEY = 200
+
+    def __init__(self, run_dir: Path) -> None:
+        self._directory = run_dir / "records"
+        self._index_path = self._directory / self._INDEX
+        self._lock = threading.Lock()
+        self._entries: dict[str, dict[str, Any]] | None = None
+
+    @staticmethod
+    def key(kind: str, identity: str) -> str:
+        """A storage key for one record, hashed so any identity is a safe name."""
+        return f"{kind}-{_digest(f'{kind}:{identity}')}"
+
+    def _load(self) -> dict[str, dict[str, Any]]:
+        if self._entries is not None:
+            return self._entries
+        try:
+            raw = json.loads(self._index_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        entries = raw.get("records") if isinstance(raw, dict) else None
+        self._entries = {
+            key: value for key, value in (entries or {}).items()
+            if isinstance(key, str) and isinstance(value, dict)
+        }
+        return self._entries
+
+    def _write_index(self) -> None:
+        assert self._entries is not None
+        self._directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=self._directory, delete=False
+        ) as stream:
+            pending = Path(stream.name)
+            try:
+                json.dump({"version": 1, "records": self._entries}, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            except BaseException:
+                pending.unlink(missing_ok=True)
+                raise
+        try:
+            pending.replace(self._index_path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+    def put(self, key: str, body: Any) -> dict[str, Any]:
+        """Write one immutable body and return the reference ``state.json`` keeps."""
+        encoded = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        digest = hashlib.sha256(encoded).hexdigest()
+        with self._lock:
+            entries = self._load()
+            existing = entries.get(key)
+            if (isinstance(existing, dict) and existing.get("sha256") == digest
+                    and existing.get("bytes") == len(encoded)):
+                return dict(existing)
+            self._directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path = self._directory / f"{key}.json"
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=self._directory, delete=False
+            ) as stream:
+                pending = Path(stream.name)
+                try:
+                    stream.write(encoded)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                except BaseException:
+                    pending.unlink(missing_ok=True)
+                    raise
+            try:
+                pending.replace(path)
+            finally:
+                pending.unlink(missing_ok=True)
+            reference = {
+                "key": key,
+                "file": path.name,
+                "sha256": digest,
+                "bytes": len(encoded),
+            }
+            entries[key] = reference
+            self._write_index()
+            return dict(reference)
+
+    def get(self, reference: dict[str, Any] | None) -> tuple[Any, bool]:
+        """Read one record back, verifying it matches the indexed digest.
+
+        Returns the body and whether the record is usable. A missing body, a
+        digest mismatch, or unparseable JSON is ``(None, False)``: the caller
+        must treat it as an unverifiable gap, never as the recorded content.
+        """
+        if not isinstance(reference, dict):
+            return None, False
+        file = reference.get("file")
+        digest = reference.get("sha256")
+        if not isinstance(file, str) or "/" in file or not isinstance(digest, str):
+            return None, False
+        with self._lock:
+            path = self._directory / file
+        try:
+            encoded = path.read_bytes()
+        except OSError:
+            return None, False
+        if hashlib.sha256(encoded).hexdigest() != digest:
+            return None, False
+        try:
+            return json.loads(encoded), True
+        except ValueError:
+            return None, False
 
 
 # The per-run route fields, and the environment names the harness profile reads
@@ -426,6 +624,23 @@ def _route_from_task(task: dict[str, Any]) -> dict[str, str]:
     return route
 
 
+def _digest(text: str) -> str:
+    """Stable short file-name component for one source session id."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _view_paths(run: _Run) -> list[tuple[tuple[str, int], Path | None]]:
+    """Every decided dispatch with its stored body path, including null decisions.
+
+    ``items()`` is iterated under the run's delivery condition; a sender that
+    adds a decision waits for the iteration instead of resizing it.
+    """
+    return [
+        (key, run.view_files.get(key))
+        for key, _view in sorted(run.request_views.items(), key=lambda item: item[0])
+    ]
+
+
 def _dispatch_reference(body: dict[str, Any]) -> int | None:
     """Return the dispatch seq a report is about, or None for other events.
 
@@ -533,26 +748,51 @@ def _rewrite_pending_outcome(run: _Run, status: str) -> None:
 _TRIGGER_KINDS = frozenset({"manual", "sdk", "schedule", "condition", "evaluation", "debug-replay"})
 
 
-def _trigger_kind_from_task(task: dict[str, Any], history: list[dict[str, str]] | None, use_debug: bool = True) -> str:
+def _trigger_kind_from_task(task: dict[str, Any], history: list[dict[str, str]] | None) -> str:
     raw = task.get("trigger_kind")
     if raw is not None and (not isinstance(raw, str) or raw not in _TRIGGER_KINDS):
         raise ValueError(f"task.trigger_kind must be one of {sorted(_TRIGGER_KINDS)}")
     if task.get("evaluation_id") or task.get("case_id"):
         return "evaluation"
-    return raw or ("debug-replay" if history and use_debug else "sdk")
+    return raw or "sdk"
 
 
 def _trace_identity(run: _Run) -> dict[str, str]:
     """Keep evaluation coordinates on evaluation cases; plain runs use only run identity."""
-    is_case = bool(run.evaluation_id or run.case_id)
+    is_case = bool(run.evaluation_id and run.case_id)
     return {
         "trace_kind": "evaluation_case" if is_case else "run",
         "trigger_kind": run.trigger_kind,
         "run_id": run.run_id,
         "request_id": run.request_id,
-        "evaluation_id": (run.evaluation_id or run.request_id or run.run_id) if is_case else "",
+        "evaluation_id": run.evaluation_id if is_case else "",
         "case_id": run.case_id if is_case else "",
     }
+
+
+def _native_sdk_monitor_context(run: _Run) -> dict[str, Any]:
+    """Use the accepted request identity for both the initial SDK delivery and recovery."""
+    is_evaluation = bool(run.evaluation_id and run.case_id)
+    context: dict[str, Any] = {
+        "version": 1,
+        "runId": run.run_id,
+        "rootSessionId": run.session_id,
+        "triggerKind": "evaluation" if is_evaluation else "debug-replay" if run.history_import else "sdk",
+        "traceUserId": run.trace_user_id,
+        "harness": "APUS",
+    }
+    if is_evaluation:
+        context.update(evaluationId=run.evaluation_id, caseId=run.case_id)
+    optional = {
+        "requestId": run.request_id,
+        "traceUserIdSource": run.trace_user_id_source,
+        "benchmark": run.benchmark,
+        "datasetVersion": run.dataset_version,
+        "datasetSha256": run.dataset_sha256,
+        "runUser": run.run_user,
+    }
+    context.update({key: value for key, value in optional.items() if value})
+    return context
 
 
 def _refuse_when_cancelled(run: _Run) -> Callable[[], None]:
@@ -656,6 +896,12 @@ class HarnessService:
             raise ValueError("history_import_timeout_seconds must be finite and positive")
         self._runs: dict[str, _Run] = {}
         self._requests: dict[str, str] = {}
+        # Request identity and digest survive even when the run itself is
+        # settled: a repeated request must still be answered idempotently, and
+        # the same identity with different content must still conflict.
+        self._request_digests: dict[str, str] = {}
+        # Run ids for settled requests, read from the durable request index.
+        self._settled_request_runs: dict[str, str] = {}
         self._lock = threading.Lock()
         self._session_activity = threading.Condition(self._lock)
         self._accepting_runs = True
@@ -760,12 +1006,116 @@ class HarnessService:
         if thread is not None and thread.is_alive():
             thread.join(timeout)
 
+    def _record_store(self, run_id: str) -> _RecordStore | None:
+        """The immutable record store for one run, when outcomes are durable."""
+        if self._run_store is None:
+            return None
+        return _RecordStore(self._run_store / run_id)
+
+    def _view_file(self, run: _Run, key: tuple[str, int]) -> Path:
+        """Where one dispatch's immutable view body lives for this run."""
+        assert self._run_store is not None
+        return self._run_store / run.run_id / "request-views" / f"{key[1]}-{_digest(key[0])}.json"
+
+    def _store_view(self, run: _Run, key: tuple[str, int], view: dict[str, Any]) -> None:
+        """Publish one view body atomically, then keep only its path in memory.
+
+        A service without a run store cannot persist this run at all; it keeps
+        the decision and body in memory so one event is still delivered once.
+        """
+        if self._run_store is None:
+            run.request_views[key] = view
+            return
+        path = self._view_file(run, key)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as stream:
+            pending = Path(stream.name)
+            try:
+                json.dump(view, stream, ensure_ascii=False, allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            except BaseException:
+                pending.unlink(missing_ok=True)
+                raise
+        try:
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
+        run.view_files[key] = path
+        run.request_views[key] = None
+        store = self._record_store(run.run_id)
+        if store is not None:
+            try:
+                run.records[_RecordStore.key("view", f"{key[0]}:{key[1]}")] = store.put(
+                    _RecordStore.key("view", f"{key[0]}:{key[1]}"), view,
+                )
+            except OSError:
+                # The file beside ``request-views`` is the read path; the
+                # record index is the durable reference kept in ``state.json``.
+                pass
+
+    def _read_view(self, run: _Run, key: tuple[str, int]) -> dict[str, Any] | None:
+        """Read back the body first decided for one dispatch."""
+        path = run.view_files.get(key)
+        if path is None:
+            return None
+        try:
+            view = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            run.view_files.pop(key, None)
+            run.request_views[key] = None
+            return None
+        return view if isinstance(view, dict) else None
+
+    def _remember_view(self, run: _Run, key: tuple[str, int], view: dict[str, Any]) -> None:
+        """Record one view decision, keeping its body outside mutable run state."""
+        run.request_views[key] = view
+        try:
+            self._store_view(run, key, view)
+        except OSError as error:
+            # Without a durable body the state would point at nothing; degrade
+            # the delivery reason instead of publishing a broken reference.
+            run.delivery_error = f"report storage failed: {type(error).__name__}"
+            run.request_views[key] = None
+
     def _persist_run(self, run: _Run) -> None:
         if self._run_store is None:
             return
         with run.delivery_condition:
             directory = self._run_store / run.run_id
             directory.mkdir(mode=0o700, exist_ok=True)
+            store = self._record_store(run.run_id)
+            undelivered_inline: list[dict[str, Any]] = []
+            undelivered_refs: list[dict[str, Any]] = []
+            for index, body in enumerate(run.undelivered):
+                reference = (
+                    store.put(_RecordStore.key("report", f"{run.run_id}:{index}"), body)
+                    if store is not None else None
+                )
+                if reference is None:
+                    undelivered_inline.append(body)
+                else:
+                    undelivered_refs.append({"delivery_seq": body.get("delivery_seq"), **reference})
+            result_inline = run.result
+            result_reference = None
+            if run.result is not None and store is not None:
+                try:
+                    result_reference = store.put(_RecordStore.key("result", run.run_id), run.result)
+                except OSError as error:
+                    run.delivery_error = f"result storage failed: {type(error).__name__}"
+                    result_reference = None
+                else:
+                    result_inline = None
+            run.result_record = result_reference
+            callback_reference = run.result_report_record
+            if run.result_report is not None and store is not None:
+                encoded_report = json.dumps(run.result_report, ensure_ascii=False, allow_nan=False)
+                report_digest = hashlib.sha256(encoded_report.encode("utf-8")).hexdigest()
+                callback_reference = store.put(f"result-report-{report_digest}", run.result_report)
+                run.result_report_record = callback_reference
+            run.undelivered_records = undelivered_refs
             data = {
                 "protocol_version": "2.0",
                 "run_id": run.run_id,
@@ -787,13 +1137,18 @@ class HarnessService:
                 "agent_preset": run.agent_preset,
                 "model": run.model,
                 "monitor_metadata": run.monitor_metadata,
+                "monitor_owner": run.monitor_owner,
+                "last_root_dispatch": run.last_root_dispatch,
                 "benchmark": run.benchmark,
                 "question_type": run.question_type,
                 "exec_endpoint": run.exec_endpoint,
                 "dataset_version": run.dataset_version,
                 "dataset_sha256": run.dataset_sha256,
                 "reported": run.reported,
-                "undelivered": run.undelivered,
+                # Bodies live in records/; these pairs carry their references.
+                # A service without a record store keeps the legacy inline list.
+                "undelivered": undelivered_inline,
+                "undelivered_records": undelivered_refs,
                 "reports_closed": run.reports_closed,
                 "event_delivery": run.event_delivery,
                 "monitor_state": run.monitor_state,
@@ -801,21 +1156,29 @@ class HarnessService:
                 "monitor_stored_through": run.monitor_stored_through,
                 "monitor_trace_id": run.monitor_trace_id,
                 "result_delivery": run.result_delivery,
-                "result_report": run.result_report,
-                "result": run.result,
+                "result_report": run.result_report if callback_reference is None else None,
+                "result_report_record": callback_reference,
+                "result": result_inline,
+                "result_record": result_reference,
                 "error": run.error,
                 "release_state": run.release_state,
                 "release_error": run.release_error,
-                # Each dispatch's decided view, including an explicit null:
-                # a restart must repeat the decision instead of asking again.
+                "stage": run.stage,
+                "lifecycle": run.lifecycle,
+                "replay_id": run.replay_id,
+                "replay_record": run.replay_record,
+                "records": run.records,
+                # Each dispatch's decided view, including an explicit null: a
+                # restart must repeat the decision instead of asking again. The
+                # body lives in request-views/, never in this mutable record.
                 "request_views": [
                     {
                         "source_session_id": session_id,
                         "dispatch_seq": dispatch,
-                        "view": view,
+                        "view_file": None if path is None else path.name,
                     }
-                    for (session_id, dispatch), view in sorted(
-                        run.request_views.items()
+                    for (session_id, dispatch), path in sorted(
+                        _view_paths(run)
                     )
                 ],
                 "cancel_state": run.cancel_state,
@@ -877,10 +1240,19 @@ class HarnessService:
 
     def _recover_reports(self) -> None:
         assert self._run_store is not None
+        resumed: list[_Run] = []
         for path in self._run_store.glob("*/state.json"):
             data = json.loads(path.read_text(encoding="utf-8"))
             if data.get("protocol_version") != "2.0":
                 continue
+            # The request index is recovered even for settled runs: a repeated
+            # request must stay idempotent and conflicting content must still
+            # be refused after its run left memory.
+            request_id = data.get("request_id")
+            if isinstance(request_id, str) and request_id:
+                self._request_digests.setdefault(request_id, data.get("request_digest", ""))
+                if self._is_settled(data):
+                    self._settled_request_runs.setdefault(request_id, path.parent.name)
             # A run that finished, delivered both channels and released its
             # Session has nothing left to recover. Rebuilding it here would read
             # and rewrite its whole state — hundreds of megabytes each once the
@@ -888,6 +1260,43 @@ class HarnessService:
             # such runs keep the service from ever listening.
             if self._is_settled(data):
                 continue
+            store = self._record_store(path.parent.name)
+            undelivered: list[dict[str, Any]] = [
+                body for body in data["undelivered"] if isinstance(body, dict)
+            ]
+            unverified_reports = 0
+            for reference in data.get("undelivered_records") or []:
+                # A record that no longer matches its digest is an unverifiable
+                # gap: it is reported as degraded, never resent as replaced text.
+                body, usable = store.get(reference) if store is not None else (None, False)
+                if usable and isinstance(body, dict):
+                    undelivered.append(body)
+                else:
+                    unverified_reports += 1
+            result, result_usable = (
+                store.get(data.get("result_record")) if store is not None else (None, False)
+            )
+            if not result_usable and isinstance(data.get("result"), dict):
+                # A state written before result bodies moved into records still
+                # carries the body inline; it is read as-is and rewritten as a
+                # record on the next persist, never regenerated.
+                result = data["result"]
+            delivery_error = data.get("delivery_error")
+            if data.get("result_record") is not None and not result_usable:
+                delivery_error = "result record missing or digest mismatch"
+            elif unverified_reports:
+                delivery_error = f"{unverified_reports} queued report record(s) unverified"
+            callback_reference = data.get("result_report_record")
+            callback_body = data.get("result_report")
+            callback_unverified = False
+            if callback_reference is not None:
+                callback_body, verified = (
+                    store.get(callback_reference) if store is not None else (None, False)
+                )
+                callback_unverified = not verified or not isinstance(callback_body, dict)
+                if callback_unverified:
+                    callback_body = None
+                    delivery_error = "result callback record missing or digest mismatch"
             run = _Run(
                 run_id=path.parent.name,
                 task_id=data["task_id"],
@@ -911,27 +1320,37 @@ class HarnessService:
                 agent_preset=data.get("agent_preset", ""),
                 model=data.get("model", ""),
                 monitor_metadata=data.get("monitor_metadata", {}),
+                monitor_owner=data.get("monitor_owner", "python"),
+                last_root_dispatch=data.get("last_root_dispatch"),
                 benchmark=data.get("benchmark", ""),
                 dataset_version=data.get("dataset_version", ""),
                 dataset_sha256=data.get("dataset_sha256", ""),
                 question_type=data.get("question_type", "unknown"),
                 exec_endpoint=data.get("exec_endpoint", ""),
                 reported=data["reported"],
-                undelivered=data["undelivered"],
+                undelivered=undelivered,
                 reports_closed=data["reports_closed"],
                 event_delivery=data["event_delivery"],
                 monitor_state=data.get("monitor_state", "idle"),
                 monitor_accepted_through=data.get("monitor_accepted_through", 0),
                 monitor_stored_through=data.get("monitor_stored_through", 0),
                 monitor_trace_id=data.get("monitor_trace_id"),
-                result_delivery=data["result_delivery"],
-                result_report=data["result_report"],
-                result=data["result"],
+                result_delivery="failed" if callback_unverified else data["result_delivery"],
+                result_report=callback_body,
+                result_report_record=callback_reference,
+                result=result if isinstance(result, dict) else data["result"],
+                result_record=data.get("result_record"),
+                records=data.get("records") or {},
                 error=data["error"],
+                delivery_error=delivery_error,
                 release_state=data.get("release_state", "not_required"),
                 release_error=data.get("release_error"),
                 cancel_state=data["cancel_state"],
                 terminal_status=data.get("terminal_status"),
+                stage=data.get("stage", "accepted"),
+                lifecycle=data.get("lifecycle", "finished" if data["done"] else "accepted"),
+                replay_id=data.get("replay_id", ""),
+                replay_record=data.get("replay_record"),
             )
             for decision in data.get("request_views") or []:
                 # Older states have no record; the outbox body still carries
@@ -940,22 +1359,52 @@ class HarnessService:
                     continue
                 session_id = decision.get("source_session_id")
                 dispatch = decision.get("dispatch_seq")
-                if isinstance(session_id, str) and type(dispatch) is int:
+                if not isinstance(session_id, str) or type(dispatch) is not int:
+                    continue
+                key = (session_id, dispatch)
+                view_file = decision.get("view_file")
+                if isinstance(view_file, str) and view_file and "/" not in view_file:
+                    run.view_files[key] = path.parent / "request-views" / view_file
+                    run.request_views[key] = None
+                else:
+                    # Legacy inline body: adopt it as the immutable file so the
+                    # next state write drops the inline copy.
                     view = decision.get("view")
-                    run.request_views[(session_id, dispatch)] = (
-                        view if isinstance(view, dict) else None
-                    )
-            if isinstance(run.result_report, dict):
+                    if isinstance(view, dict):
+                        self._remember_view(run, key, view)
+                    else:
+                        run.request_views[key] = None
+            if isinstance(run.result_report, dict) and run.result_delivery != "delivered":
                 # A report persisted before callbacks stopped repeating the
                 # event history is still oversized; compact the outbound copy.
                 run.result_report["result"] = self._callback_result(
                     run.result_report.get("result")
                 )
             if not data["done"]:
-                run.error = (
-                    "execution state unknown after service restart; task was not rerun"
-                )
-                run.terminal_status = "failed"
+                # A run that stopped before its turn ended may still be resumed
+                # from its recorded stage. A stage recorded after the query was
+                # sent is never resent: whether it ran is unknown, so the run
+                # keeps its identity and evidence and states that failure.
+                if data.get("lifecycle") in ("replay-pending", "query-pending"):
+                    run.lifecycle = data["lifecycle"]
+                elif data.get("lifecycle") == "query-sent":
+                    run.error = (
+                        "query may have been sent before the service restarted; not resent"
+                    )
+                    run.terminal_status = "failed"
+                elif data.get("lifecycle") == "replay-resumed":
+                    # The replay may already have run; sending it again would
+                    # replay the same case twice under the original identity.
+                    run.error = (
+                        "replay was already resumed before the service restarted; "
+                        "not resent"
+                    )
+                    run.terminal_status = "failed"
+                else:
+                    run.error = (
+                        "execution state unknown after service restart; task was not rerun"
+                    )
+                    run.terminal_status = "failed"
             elif (
                 run.terminal_status is not None
                 and run.cancel_state not in ("cancelling", "cancelled")
@@ -975,6 +1424,11 @@ class HarnessService:
                     run.error = run.error or reason_error
                     _rewrite_pending_outcome(run, settled)
             run.done.set()
+            if run.lifecycle in ("replay-pending", "query-pending") and run.terminal_status is None:
+                # The interrupted run keeps its own outcome pending; its worker
+                # resumes the same Session and replay instead of ending failed.
+                run.done.clear()
+                resumed.append(run)
             run.worker_done.set()
             run.undelivered_sizes = [self._report_bytes(item) for item in run.undelivered]
             run.undelivered_bytes = sum(run.undelivered_sizes)
@@ -982,8 +1436,11 @@ class HarnessService:
             self._runs[run.run_id] = run
             if run.request_id:
                 self._requests[run.request_id] = run.run_id
-            needs_receipt = run.reports_closed and run.monitor_state != "closed" and (
-                run.reported > 0 and run.monitor_accepted_through == run.reported
+                self._request_digests[run.request_id] = run.request_digest
+            needs_receipt = (
+                run.monitor_owner == "python" and run.reports_closed
+                and run.monitor_state != "closed"
+                and run.reported > 0 and run.monitor_accepted_through == run.reported
             )
             if self._event_callback is not None and (run.undelivered or needs_receipt):
                 run.event_sender = threading.Thread(
@@ -1009,6 +1466,10 @@ class HarnessService:
                 self._report_run_end(run, run.terminal_status)
                 self._report_result(run, run.terminal_status)
             self._persist_run(run)
+        for run in resumed:
+            self._resume_run(run, route=None if not run.route else {
+                "model": run.route[1], "base_url": run.route[2], "api_key": run.route[3],
+            } if len(run.route) >= 4 else {})
 
     def _ensure_started(self, route: dict[str, str]) -> Any:
         """Start this route's harness once, even when several runs ask together.
@@ -1268,8 +1729,17 @@ class HarnessService:
             raise ValueError(
                 "task.request_id must be a nonempty string of at most 256 characters"
             )
+        evaluation_id = task.get("evaluation_id", "")
+        case_id = task.get("case_id", "")
+        if (
+            not isinstance(evaluation_id, str)
+            or not isinstance(case_id, str)
+            or bool(evaluation_id) != bool(case_id)
+            or (evaluation_id and (not evaluation_id.strip() or not case_id.strip()))
+        ):
+            raise ValueError("task.evaluation_id and task.case_id must both be nonempty strings or both be absent or empty")
         trace_user_id = task.get("trace_user_id")
-        if trace_user_id is not None and (
+        if "trace_user_id" in task and (
             not isinstance(trace_user_id, str)
             or not trace_user_id.strip()
             or len(trace_user_id) > 256
@@ -1323,13 +1793,13 @@ class HarnessService:
             request_digest=digest,
             cwd=cwd,
             agent_preset=agent_preset,
-            evaluation_id=str(task.get("evaluation_id") or ""),
+            evaluation_id=evaluation_id,
             event_url=event_url,
-            case_id=str(task.get("case_id") or task.get("task_id") or ""),
+            case_id=case_id,
             run_user=str(task.get("run_user") or ""),
             trace_user_id=trace_user_id or "",
             trace_user_id_source=trace_user_id_source,
-            trigger_kind=_trigger_kind_from_task(task, history, _deployment_features(self._config)[2]),
+            trigger_kind=_trigger_kind_from_task(task, history),
             model=self._config_for(route).model,
             monitor_metadata=self._monitor_metadata,
             benchmark=str(task.get("benchmark") or ""),
@@ -1353,6 +1823,14 @@ class HarnessService:
                             "request_id was already accepted with different task content"
                         )
                     return previous
+                if request_id and request_id in self._request_digests:
+                    if self._request_digests[request_id] != digest:
+                        raise _RequestConflict(
+                            "request_id was already accepted with different task content"
+                        )
+                    # The original run is settled and no longer rebuilt; its
+                    # identity still answers this repeated request.
+                    return self._settled_run_id(request_id)
                 if not self._accepting_runs:
                     raise _InputCapacityUnavailable("run intake is closed")
                 if self._pending_run_bytes + request_bytes > self._max_pending_run_bytes:
@@ -1372,8 +1850,7 @@ class HarnessService:
             self._active_session_runs[session_key] = self._active_session_runs.get(session_key, 0) + 1
             if request_id:
                 self._requests[request_id] = run_id
-
-        self._report_run_start(run)
+                self._request_digests[request_id] = digest
 
         def execute() -> None:
             status = "cancelled"
@@ -1385,6 +1862,22 @@ class HarnessService:
                     return
                 self._record_progress(run, "starting")
                 harness = self._ensure_started(route)
+                # The launched runtime must supply its facts before the trace opens.
+                # Recovery sends the stored metadata rather than repeating this handshake.
+                refreshed = _mounted_deployment_metadata(
+                    _mounted_features_metadata(run.monitor_metadata, harness), harness,
+                )
+                if refreshed != run.monitor_metadata:
+                    run.monitor_metadata = refreshed
+                    self._persist_run(run)
+                if run.monitor_owner == "native" or _NATIVE_MONITOR_CAPABILITY in getattr(harness, "capabilities", []):
+                    self._check_native_event_target(run)
+                if run.monitor_owner == "python" and _NATIVE_MONITOR_CAPABILITY in getattr(harness, "capabilities", []):
+                    # The native monitor now owns this run's events; the Python
+                    # side keeps only business state and result delivery.
+                    run.monitor_owner = "native"
+                    self._persist_run(run)
+                self._report_run_start(run)
                 if run.cancel_requested:
                     return
                 run.view_source = harness
@@ -1398,13 +1891,40 @@ class HarnessService:
                     deliver["agent_preset"] = run.agent_preset
                 if run.exec_endpoint:
                     deliver["exec_endpoint"] = run.exec_endpoint
+                if run.monitor_owner == "native":
+                    deliver["monitor_context"] = _native_sdk_monitor_context(run)
                 if history is not None:
                     deliver["history_messages"] = history
-                    deliver["replay_id"] = run.request_id or run.run_id
+                    run.replay_id = run.request_id or run.run_id
+                    deliver["replay_id"] = run.replay_id
+                    store = self._record_store(run.run_id)
+                    if store is not None:
+                        try:
+                            key = _RecordStore.key("replay", run.run_id)
+                            run.replay_record = store.put(key, history)
+                        except OSError as error:
+                            run.delivery_error = (
+                                f"replay record storage failed: {type(error).__name__}"
+                            )
                 if self._event_callback is not None and run.event_url:
                     deliver["on_notification"] = (
                         lambda notification: self._report_event(run, notification)
                     )
+                # The replay is about to run; a restart that finds this stage
+                # must resume the replay rather than start or skip it.
+                if history is not None:
+                    run.lifecycle = "replay-pending"
+                    self._save_delivery(run)
+                    # The SDK calls this at the query delivery point, after the
+                    # replay receipt was validated and before the query frame
+                    # is written. Recording the stage here is what separates a
+                    # resumable query from one that may already have run.
+                    deliver["after_history_replay"] = (
+                        lambda: self._record_query_delivery(run)
+                    )
+                else:
+                    run.lifecycle = "query-sent"
+                    self._save_delivery(run)
                 self._record_progress(run, "executing")
                 result = harness.run(instruction, **deliver)
                 completed = {
@@ -1476,6 +1996,136 @@ class HarnessService:
             run.worker_done.set()
             self._finish_run(run, "failed", error=f"run worker could not start: {type(error).__name__}")
         return run_id
+
+    def _settled_run_id(self, request_id: str) -> str:
+        """The run id a repeated settled request answers with."""
+        return self._settled_request_runs[request_id]
+
+    def _check_native_event_target(self, run: _Run) -> None:
+        if self._default_event_url and run.event_url.rstrip("/") != self._default_event_url.rstrip("/"):
+            raise ValueError("run event target does not match the native monitor receiver")
+
+    def _record_query_delivery(self, run: _Run) -> None:
+        """Persist that the replay is done and the current query is next.
+
+        Runs at the SDK's query delivery point, after the receipt permitted the
+        query and before its frame is written. A restart that finds this stage
+        resumes the query without replaying history again.
+        """
+        run.lifecycle = "query-pending"
+        self._save_delivery(run)
+
+    def _resume_run(self, run: _Run, route: dict[str, str]) -> None:
+        """Continue an interrupted run in its own Session and replay identity.
+
+        A recorded replay stage resumes the replay; the runtime deduplicates it
+        by ``replay_id``. A stage recorded after the query was sent is never
+        resent: whether it ran is unknown, so the run keeps its identity and
+        evidence and is published as failed with that exact reason.
+        """
+        if run.lifecycle == "query-sent":
+            with self._lock:
+                run.error = (
+                    "query may have been sent before the service restarted; not resent"
+                )
+                run.terminal_status = "failed"
+                run.done.set()
+                self._save_delivery(run)
+            self._report_run_end(run, "failed")
+            self._report_result(run, "failed")
+            return
+        # ``query-pending`` means the replay already completed its receipt;
+        # sending history again would duplicate it. Only the current query is
+        # continued, under the same Session and replay identity.
+        query_only = run.lifecycle == "query-pending"
+        history: list[dict[str, Any]] | None = None
+        if not query_only:
+            store = self._record_store(run.run_id)
+            history, usable = (
+                store.get(run.replay_record) if store is not None else (None, False)
+            )
+            if not usable or not isinstance(history, list):
+                with self._lock:
+                    run.error = "replay record missing or digest mismatch; replay not resumed"
+                    run.terminal_status = "failed"
+                    run.done.set()
+                    self._save_delivery(run)
+                self._report_run_end(run, "failed")
+                self._report_result(run, "failed")
+                return
+        session_key = run.route, run.session_id
+        with self._session_activity:
+            self._active_session_runs[session_key] = (
+                self._active_session_runs.get(session_key, 0) + 1
+            )
+        # Record the one-shot decision before the call: a crash between this
+        # write and the send must still refuse a second attempt.
+        run.lifecycle = "query-sent" if query_only else "replay-resumed"
+        self._persist_run(run)
+        status = "failed"
+        completed = None
+        error_message: str | None = None
+        harness = None
+        result = None
+        try:
+            run.view_source = None
+            harness = self._ensure_started(route)
+            run.view_source = harness
+            deliver = {
+                "session_id": run.session_id,
+                "before_deliver": _refuse_when_cancelled(run),
+            }
+            if run.cwd:
+                deliver["cwd"] = run.cwd
+            if run.agent_preset:
+                deliver["agent_preset"] = run.agent_preset
+            if run.exec_endpoint:
+                deliver["exec_endpoint"] = run.exec_endpoint
+            if run.monitor_owner == "native":
+                self._check_native_event_target(run)
+                deliver["monitor_context"] = _native_sdk_monitor_context(run)
+            if self._event_callback is not None and run.event_url:
+                deliver["on_notification"] = (
+                    lambda notification: self._report_event(run, notification)
+                )
+            if history is not None:
+                deliver["history_messages"] = history
+                deliver["replay_id"] = run.replay_id or run.request_id or run.run_id
+                deliver["after_history_replay"] = lambda: self._record_query_delivery(run)
+            result = harness.run(run.instruction, **deliver)
+            completed = {
+                "final_response": result.final_response,
+                "finish_reason": result.finish_reason,
+                "session_id": result.session_id,
+                "events": result.events,
+                "notifications": [
+                    {"method": n.method, "payload": n.payload}
+                    for n in result.notifications
+                ],
+            }
+            status, error_message = _status_for_finish(
+                result.finish_reason, result.events, self._max_tokens_as_success,
+            )
+        except _RunCancelled:
+            status = "cancelled"
+        except Exception as error:  # noqa: BLE001 - a resumed run reports its own failure
+            message = f"{type(error).__name__}: {error}"
+            if "canPrompt" in str(error) or "not ready" in str(error):
+                message = (
+                    "query may have been sent before the service restarted; not resent"
+                )
+            error_message = message
+        finally:
+            run.worker_done.set()
+            with self._session_activity:
+                remaining = self._active_session_runs.get(session_key, 1) - 1
+                if remaining > 0:
+                    self._active_session_runs[session_key] = remaining
+                else:
+                    self._active_session_runs.pop(session_key, None)
+                self._session_activity.notify_all()
+            self._finish_run(run, status, completed, error_message)
+            run.worker_done.set()
 
     def _release_session_after_run(self, run: _Run, harness: Any, *, force: bool = False) -> None:
         """Release a session once, including after an unconfirmed cancellation."""
@@ -1631,12 +2281,13 @@ class HarnessService:
 
     def _report_run_start(self, run: _Run) -> None:
         """Open the run's trace before any worker or native Session event starts."""
-        if self._event_callback is None or not run.event_url:
+        if self._event_callback is None or not run.event_url or run.monitor_owner != "python":
             return
         accepted_at = datetime.now(UTC)
+        identity = _trace_identity(run)
         body = {
             "protocol_version": "2.0",
-            **_trace_identity(run),
+            **identity,
             "source_session_id": f"{run.session_id}:service",
             "root_session_id": run.session_id,
             "seq": 0,
@@ -1659,7 +2310,7 @@ class HarnessService:
                 "data": {
                     "acceptedAt": accepted_at.isoformat(),
                     "triggerKind": run.trigger_kind,
-                    "traceKind": "evaluation_case" if run.evaluation_id or run.case_id else "run",
+                    "traceKind": identity["trace_kind"],
                     "historyReplay": run.history_import,
                     **run.monitor_metadata,
                 },
@@ -1669,7 +2320,7 @@ class HarnessService:
 
     def _report_event(self, run: _Run, notification: Any) -> None:
         """Queue the unchanged source event; network I/O belongs to its sender."""
-        if self._event_callback is None or not run.event_url:
+        if self._event_callback is None or not run.event_url or run.monitor_owner != "python":
             return
         payload = (
             notification.payload
@@ -1778,6 +2429,16 @@ class HarnessService:
                 if run.outbox_diagnostics is None:
                     run.outbox_diagnostics = _OutboxDiagnostics(deque([None] * len(run.undelivered)))
                 run.outbox_diagnostics.enqueued_at.append(time.monotonic())
+            event = body.get("event")
+            if (isinstance(event, dict) and event.get("type") == "llm/dispatch"
+                    and body.get("source_session_id") == run.session_id
+                    and body.get("source_phase") is None):
+                data = event.get("data")
+                run.last_root_dispatch = {
+                    "sessionId": run.session_id,
+                    "dispatchSeq": event.get("seq"),
+                    **({key: data.get(key) for key in ("prefixEnd", "turn", "step")} if isinstance(data, dict) else {}),
+                }
             run.reported += 1
             body["delivery_seq"] = run.reported
             run.undelivered.append(body)
@@ -1831,6 +2492,8 @@ class HarnessService:
                     run.monitor_state = "delivering"
                 for report in batch:
                     self._attach_request_view(run, report)
+                    if report.get("final") is True:
+                        self._attach_model_dispatch(run, report)
                 sent, durable = self._send_batch(
                     self._event_callback,
                     run.event_url,
@@ -1965,16 +2628,25 @@ class HarnessService:
                     # A report recovered from the outbox already carries the view
                     # its first attempt had; repeat it rather than fetch again.
                     run.request_views[key] = persisted
+                    self._remember_view(run, key, persisted)
                     return
+            elif view is None:
+                view = self._read_view(run, key)
         rpc_error: str | None = None
         if not recorded:
             source = run.view_source
             try:
-                view = (
-                    source.request_view(key[0], dispatch)
-                    if source is not None
-                    else None
-                )
+                if source is None:
+                    route = {}
+                    if len(run.route) >= 4:
+                        route = {
+                            "model": run.route[1],
+                            "base_url": run.route[2],
+                            "api_key": run.route[3],
+                        }
+                    source = self._ensure_started(route)
+                    run.view_source = source
+                view = source.request_view(key[0], dispatch)
             except Exception as error:  # noqa: BLE001 - the source event survives without a view
                 rpc_error = (
                     f"request_view unavailable for dispatch {dispatch} of "
@@ -1985,6 +2657,10 @@ class HarnessService:
             if not recorded:
                 if key in run.request_views:
                     view = run.request_views[key]
+                    if view is None:
+                        view = self._read_view(run, key)
+                elif isinstance(view, dict):
+                    self._remember_view(run, key, view)
                 else:
                     run.request_views[key] = view
                 if rpc_error is not None:
@@ -1995,6 +2671,40 @@ class HarnessService:
                 run.delivery_error = (
                     f"request_view unavailable for dispatch {dispatch} of {key[0]}"
                 )
+            self._save_delivery(run)
+
+    def _attach_model_dispatch(self, run: _Run, body: dict[str, Any]) -> None:
+        """Freeze a final report's latest root model facts after view decisions."""
+        event = body.get("event")
+        if not isinstance(event, dict) or event.get("type") != "run/end":
+            return
+        data = event.get("data")
+        if not isinstance(data, dict):
+            return
+        with run.delivery_condition:
+            if "modelDispatch" in data:
+                return
+            dispatch = run.last_root_dispatch
+            model: dict[str, Any] = {"status": "unverified"}
+            if (isinstance(dispatch, dict) and dispatch.get("sessionId") == run.session_id
+                    and all(type(dispatch.get(key)) is int for key in ("dispatchSeq", "prefixEnd", "turn", "step"))):
+                key = (run.session_id, dispatch["dispatchSeq"])
+                view = run.request_views.get(key)
+                if view is None:
+                    view = self._read_view(run, key)
+                if isinstance(view, dict) and all(view.get(key) == value for key, value in dispatch.items()):
+                    header = view.get("header")
+                    config = header.get("config") if isinstance(header, dict) else None
+                    if isinstance(config, dict):
+                        provider, name, budget = (config.get(key) for key in ("provider", "model", "maxTokens"))
+                        if (isinstance(provider, str) and provider.strip()
+                                and isinstance(name, str) and name.strip()):
+                            model = {
+                                "status": "verified", "sessionId": run.session_id,
+                                "dispatchSeq": dispatch["dispatchSeq"], "provider": provider, "model": name,
+                                "outputBudget": budget if type(budget) is int and budget > 0 else None,
+                            }
+            data["modelDispatch"] = model
             self._save_delivery(run)
 
     def _send_report(
@@ -2020,7 +2730,7 @@ class HarnessService:
     def _report_run_end(self, run: _Run, status: str) -> None:
         """Queue one final service report after the run's original source events."""
         callback = self._event_callback
-        if callback is None or not run.event_url:
+        if callback is None or not run.event_url or run.monitor_owner != "python":
             return
         with run.delivery_condition:
             if run.reports_closed:
@@ -2090,7 +2800,7 @@ class HarnessService:
             "error": run.error,
         }
         with run.delivery_condition:
-            if run.result_report is not None:
+            if run.result_report is not None or run.result_report_record is not None:
                 return
             run.result_report = payload
             run.result_delivery = "pending"
@@ -2236,12 +2946,70 @@ class HarnessService:
                     "backpressure": run.outbox_backpressure,
                     "error": run.delivery_error,
                 }
+        if run.monitor_owner == "native":
+            # A native owner writes the events itself. Its cursors are the only
+            # evidence that the trace is stored or closed; Python's own outbox
+            # counters say nothing about that run. A runtime that cannot answer
+            # is reported as unverified instead of last-known numbers.
+            state["delivery_state"] = {
+                **state.get("delivery_state", {}),
+                "events": "native",
+                "result": run.result_delivery,
+                "monitor": self._native_monitor_state(run),
+            }
         # `running` alone cannot distinguish a slow model call from a run that
         # stopped moving; the progress record is what answers that question.
         progress = self.run_progress(run_id)
         if progress is not None:
             state["progress"] = progress
         return state
+
+    def _native_monitor_state(self, run: _Run) -> dict[str, Any]:
+        """Read a native owner's delivery cursors through the SDK.
+
+        The runtime answers for the exact Session and run; the values are its
+        own accepted/stored/closed positions. Any failure means the state is
+        unknown now, so the answer carries ``unverified`` and the error type
+        rather than the counters a previous call returned.
+        """
+        source = run.view_source
+        monitor_status = getattr(source, "monitor_status", None)
+        if not callable(monitor_status):
+            return {
+                "state": "unverified",
+                "accepted_through": None,
+                "stored_through": None,
+                "trace_id": None,
+                "source": "native",
+                "error": "monitor status unavailable",
+            }
+        try:
+            status = monitor_status(run.session_id, run.run_id)
+        except Exception as error:  # noqa: BLE001 - the answer is stated as unknown
+            return {
+                "state": "unverified",
+                "accepted_through": None,
+                "stored_through": None,
+                "trace_id": None,
+                "source": "native",
+                "error": type(error).__name__,
+            }
+        if not isinstance(status, dict):
+            return {
+                "state": "unverified",
+                "accepted_through": None,
+                "stored_through": None,
+                "trace_id": None,
+                "source": "native",
+                "error": "monitor status was not an object",
+            }
+        return {
+            "state": status.get("phase") if isinstance(status.get("phase"), str) else "unverified",
+            "accepted_through": status.get("acceptedThrough"),
+            "stored_through": status.get("storedThrough"),
+            "trace_id": status.get("traceId"),
+            "source": "native",
+        }
 
     def cancel(self, run_id: str) -> bool:
         """Cancel one run's session and wait until the harness confirms it stopped.
@@ -2307,7 +3075,7 @@ class HarnessService:
 
 
 def _load_deployment_file() -> None:
-    """Apply an optional deployment env file without replacing process values."""
+    """Apply explicit deployment values before consumers read the environment."""
     candidates = [
         os.environ.get("DSH_DEPLOYMENT_ENV_FILE", "").strip(),
         "/workspace/deploy/monitor.env",
@@ -2327,8 +3095,9 @@ def _load_deployment_file() -> None:
         if not key or not key.replace("_", "").isalnum():
             continue
         value = value.strip().strip("\"")
-        if os.environ.get(key) is None:
-            os.environ[key] = value
+        # The deployment file is the explicit operator-provided source; it may
+        # replace a stale environment value left by an older image.
+        os.environ[key] = value
 
 
 def config_from_environment() -> DeepSeekHarnessConfig:
@@ -2663,6 +3432,7 @@ def http_sink(kind: str = "event") -> _HttpSink:
 
 def serve(host: str, port: int) -> None:
     """Run the harness service until the process is stopped."""
+    _load_deployment_file()
     if not os.environ.get("DSH_SERVICE_TOKEN", "").strip():
         raise RuntimeError("dsh service requires DSH_SERVICE_TOKEN in the environment")
     service = HarnessService(

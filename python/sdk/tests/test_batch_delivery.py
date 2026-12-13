@@ -55,7 +55,7 @@ class _RecordingHarness:
         self.gate.set()
 
 
-def test_events_are_delivered_in_batches_with_stable_order() -> None:
+def test_events_are_delivered_in_batches_with_stable_order(tmp_path) -> None:
     harness = _RecordingHarness()
     batches: list[list[dict[str, Any]]] = []
 
@@ -66,13 +66,14 @@ def test_events_are_delivered_in_batches_with_stable_order() -> None:
             batches.append(payload)
 
     service = HarnessService(
-        DeepSeekHarnessConfig(),
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
         harness_factory=lambda _config: harness,
         event_callback=_Sink(),
     )
     try:
         run_id = service.start_run({
             "instruction": "do it",
+            "evaluation_id": "evaluation-batch",
             "case_id": "case-batch",
             "event_url": "http://autoeval.invalid/v1/events",
             "run_user": "eval-user-batch",

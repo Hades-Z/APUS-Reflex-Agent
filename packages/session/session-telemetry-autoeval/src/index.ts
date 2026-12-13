@@ -1,0 +1,949 @@
+/** Route registered Session ledger records into a durable AutoEval queue. */
+import type { Context } from '@deepseek-ai/cordis'
+import { createHash } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import { isDeepStrictEqual } from 'node:util'
+import { SessionId, SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { buildRequestView } from '@deepseek-ai/dsh-session-query'
+import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'
+import {
+  SessionRunContextRegistry, SessionTelemetryBackend, SessionTelemetryCoordinator,
+  type SessionRunContext, type SessionTelemetryRecord,
+} from '@deepseek-ai/dsh-session-telemetry'
+import type { KvFacet, KvUnit } from '@deepseek-ai/dsh-storage'
+import { DurableMonitorOutbox, type MonitorEnvelope, type MonitorOutboxLimits, type MonitorSourceEnvelope } from './outbox.ts'
+import { persistRunIntent, readRunIntent } from './intent.ts'
+
+export { AutoEvalHttpSink, type AutoEvalHttpOptions } from './http.ts'
+
+/** Identity that the producer already owns before delivering its current turn. */
+export interface NativeRunIdentity extends SessionRunContext {
+  readonly traceUserId: string
+  readonly requestId?: string
+  readonly traceUserIdSource?: 'explicit' | 'account-hour' | 'hour-only'
+  readonly benchmark?: string
+  readonly datasetVersion?: string
+  readonly datasetSha256?: string
+  readonly runUser?: string
+  readonly harness?: string
+  readonly evaluationId?: string
+  readonly caseId?: string
+}
+
+/** Runtime dependencies of the registered Session sender. */
+export interface AutoEvalMonitorOptions {
+  readonly kv: KvFacet
+  readonly deliveryIndex?: KvUnit
+  readonly limits: MonitorOutboxLimits
+  readonly pendingHandoffs: number
+  readonly summaryRequestBytes?: number
+  readonly automaticDelivery?: {
+    readonly maxAttempts: number
+    readonly retryDelayMs: number
+    readonly attemptTimeoutMs: number
+    readonly lookup?: (query: NativeReceiptQuery, signal: AbortSignal) => Promise<unknown>
+  }
+  readonly send: (entries: readonly MonitorEnvelope[], signal: AbortSignal) => Promise<unknown>
+}
+
+/** Query parameters accepted by the AutoEval receipt endpoint. */
+export type NativeReceiptQuery = { readonly through: number } & (
+  | { readonly run_id: string }
+  | { readonly evaluation_id: string; readonly case_id: string }
+)
+
+type TerminalStatus = 'succeeded' | 'failed' | 'cancelled'
+
+function turnStatus(kind: SessionEvent<'turn/end'>['data']['reason']['kind']): TerminalStatus {
+  return kind === 'completed' ? 'succeeded' : kind === 'aborted' ? 'cancelled' : 'failed'
+}
+
+interface TerminalDelivery {
+  readonly status: TerminalStatus
+  readonly time: number
+}
+
+type SummaryRequestHandoff = (
+  compactionId: string, append: () => SessionEvent<'compaction/summary'>,
+) => SessionEvent<'compaction/summary'>
+
+interface SummaryDispatch {
+  readonly provider: string
+  readonly model: string
+  readonly messages: readonly unknown[]
+  readonly tools?: readonly unknown[]
+  readonly system?: string
+  readonly maxTokens?: number
+}
+
+interface ActiveRun {
+  readonly identity: NativeRunIdentity
+  readonly root: string
+  readonly replay?: true
+  readonly firstSeq: number
+  readonly childStarts: Map<string, number>
+  readonly outbox: DurableMonitorOutbox
+  readonly unit: KvUnit
+  readonly withdraw: () => void
+  writes: Promise<void>
+  pending: number
+  error: Error | undefined
+  messageBound?: true
+  unwatch?: () => void
+  pump?: Promise<void>
+  autoPaused?: true
+  ended: boolean
+}
+
+/** A Session backend that accepts only records from registered native runs. */
+export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
+  static inject = ['sessions']
+  readonly sharing = 'full'
+  private readonly registry: SessionRunContextRegistry
+  private readonly coordinator: SessionTelemetryCoordinator
+  private readonly runs = new Map<string, ActiveRun>()
+  private readonly summaryHandoffs = new Map<string, {
+    runId: string
+    compactionId: string
+    request: Record<string, unknown>
+  }>()
+  private readonly recoveredStatuses = new Map<string, {
+    root: string
+    status: ReturnType<DurableMonitorOutbox['status']>
+  }>()
+  private readonly owners = new Set<Session>()
+  private readonly reservedIds = new Set<string>()
+  private closed = false
+  private readonly stopping = new AbortController()
+  private recoveryTask: Promise<void> | undefined
+
+  constructor(private readonly host: Context, private readonly options: AutoEvalMonitorOptions) {
+    super(host)
+    const ctx = host
+    const automatic = options.automaticDelivery
+    if (automatic !== undefined && (
+      !Number.isSafeInteger(automatic.maxAttempts) || automatic.maxAttempts < 1
+      || !Number.isSafeInteger(automatic.retryDelayMs) || automatic.retryDelayMs < 0 || automatic.retryDelayMs > 0x7fffffff
+      || !Number.isSafeInteger(automatic.attemptTimeoutMs) || automatic.attemptTimeoutMs < 1 || automatic.attemptTimeoutMs > 0x7fffffff
+    )) throw new TypeError('invalid automatic monitor delivery limits')
+    if (!Number.isSafeInteger(options.pendingHandoffs) || options.pendingHandoffs < 1) {
+      throw new TypeError('monitor pending handoffs must be positive')
+    }
+    const summaryRequestBytes = options.summaryRequestBytes
+    if (summaryRequestBytes !== undefined && (!Number.isSafeInteger(summaryRequestBytes) || summaryRequestBytes < 1)) {
+      throw new TypeError('summary request capture limit must be a positive integer')
+    }
+    const registered = ctx.get('sessionRunContext') as SessionRunContextRegistry | undefined
+    this.registry = registered ?? new SessionRunContextRegistry()
+    if (registered === undefined) ctx.provide('sessionRunContext', this.registry)
+    ctx.provide('sessionNativeMonitor', this)
+    this.coordinator = new SessionTelemetryCoordinator(ctx, this, { includeHistory: true })
+  }
+
+  /**
+   * Persist the start marker, then bind one root Session to the producer's run.
+   * @param session - root Session before delivery.
+   * @param identity - real run and user grouping supplied by its producer.
+   */
+  async begin(session: Session, identity: NativeRunIdentity): Promise<void> {
+    await this.openRun(session, identity)
+  }
+
+  private async openRun(session: Session, identity: NativeRunIdentity, replay?: true, messageId?: string): Promise<void> {
+    this.assertOpen()
+    if (this.owners.has(session) || this.reservedIds.has(identity.runId) || this.registry.of(session) !== undefined) {
+      throw new Error('native monitor run already assigned')
+    }
+    if (!identity.runId.trim() || !identity.traceUserId.trim()
+      || Array.from(identity.traceUserId).length > 256 || /[\u0000-\u001f\u007f]/.test(identity.traceUserId)
+      || (identity.evaluationId === undefined) !== (identity.caseId === undefined)
+      || identity.evaluationId?.trim() === '' || identity.caseId?.trim() === '') throw new TypeError('invalid native monitor identity')
+    this.owners.add(session)
+    this.reservedIds.add(identity.runId)
+    let unit: KvUnit | undefined
+    let outbox: DurableMonitorOutbox | undefined
+    let registration: ActiveRun | undefined
+    try {
+      const intentSeq = await persistRunIntent(this.host, session, identity)
+      unit = await this.openUnit(identity.runId)
+      outbox = await DurableMonitorOutbox.open(unit, identity.runId, this.options.limits)
+      const root = String(session.id)
+      await outbox.enqueue(this.lifecycle(identity, root, 0, false, 'run/start', {
+        triggerKind: identity.triggerKind, deployment: this.runtimeDeploymentFacts(session),
+      }))
+      this.assertOpen()
+      const firstSeq = Number(intentSeq) + 1
+      const preludeCount = Number(session.seq) - firstSeq
+      if (preludeCount > this.options.pendingHandoffs) {
+        throw new Error('native monitor registration prefix exceeds the handoff limit')
+      }
+      const registered = { ...identity }
+      const withdraw = this.registry.assign(session, registered)
+      const run: ActiveRun = {
+        identity: registered, root, ...(replay ? { replay } : {}), firstSeq, childStarts: new Map(), outbox,
+        unit, withdraw: () => { withdraw(); this.owners.delete(session) }, writes: Promise.resolve(), pending: preludeCount,
+        error: undefined, ended: false,
+      }
+      registration = run
+      this.runs.set(identity.runId, run)
+      if (preludeCount > 0) {
+        this.coordinator.skipQueuedPrefix(session, SessionSeq(firstSeq + preludeCount - 1))
+        const prelude = this.enqueueRegistrationPrefix(session, run, preludeCount).catch((error: unknown) => {
+          run.error ??= error instanceof Error ? error : new Error(String(error))
+        }).finally(() => { run.pending -= preludeCount })
+        run.writes = prelude
+        await prelude
+      }
+      if (run.error !== undefined) throw run.error
+      if (messageId !== undefined) {
+        await this.options.deliveryIndex?.putRecord('runs', this.deliveryKey(identity.runId), {
+          runId: identity.runId, root, binding: { messageId, firstSeq },
+        })
+      }
+      this.requestDrain(identity.runId)
+    } catch (error: unknown) {
+      if (registration !== undefined) {
+        registration.withdraw()
+        this.runs.delete(identity.runId)
+        await registration.writes
+      }
+      try {
+        await outbox?.markDegraded()
+      } finally {
+        this.owners.delete(session)
+        this.reservedIds.delete(identity.runId)
+        await unit?.close()
+      }
+      throw error
+    }
+  }
+
+  private async enqueueRegistrationPrefix(session: Session, run: ActiveRun, count: number): Promise<void> {
+    const persistence = this.host.get('sessionPersistence')
+    if (persistence === undefined || !await this.host.sessions.flush(session)) {
+      throw new Error('native monitor registration prefix could not be made durable')
+    }
+    await using reader = await persistence.open(session.id, 'read')
+    const { events } = await reader.read(SessionSeq(run.firstSeq), count)
+    if (events.length !== count) throw new Error('native monitor registration prefix has a gap')
+    for (const [index, event] of events.entries()) {
+      const record = this.coordinator.projectEvent(session, event)
+      if (event.seq !== run.firstSeq + index || record.channel !== 'ledger'
+        || record.attributes['monitor.run_id'] !== run.identity.runId || record.attributes['session.id'] !== run.root
+        || record.attributes['event.seq'] !== event.seq || record.attributes['event.type'] !== event.type) {
+        throw new Error('native monitor registration prefix cannot be verified')
+      }
+      await run.outbox.enqueue(await this.ledgerReport(run.identity, run.root, run.root,
+        event.seq, run.firstSeq, event.type, record))
+    }
+  }
+
+  /**
+   * Open monitoring before replay writes its sources, without binding a terminal turn.
+   * @param session - live root Session retained by the replay writer.
+   * @param identity - original monitoring identity.
+   */
+  async beginReplay(session: Session, identity: NativeRunIdentity): Promise<void> {
+    if (!this.runs.has(identity.runId)) await this.openRun(session, identity, true)
+    this.unboundRun(session, identity, true)
+  }
+
+  /**
+   * Refuse a current query when its original live replay capture cannot be reused.
+   * @param root - root Session named by the current query.
+   * @param identity - unchanged monitoring identity supplied by the caller.
+   */
+  assertReplayRunAvailable(root: string, identity: NativeRunIdentity): void {
+    this.replayRun(root, identity)
+  }
+
+  /**
+   * Reattach to a complete replay queue while Agent setup holds the root write claim.
+   * @param session - unpublished root Session under exclusive write ownership.
+   * @param identity - caller's original monitoring identity.
+   * @param events - contiguous persisted prefix observed under that claim.
+   * @param firstSource - first historical event requiring queue coverage.
+   * @param isHistorySource - identifies original replay events within the verified prefix.
+   * @returns cleanup owned by the recovered Agent scope.
+   */
+  async resumeReplay(
+    session: Session, identity: NativeRunIdentity, events: readonly SessionEvent[], firstSource: number,
+    isHistorySource: (event: SessionEvent) => boolean,
+  ): Promise<() => void> {
+    this.assertOpen()
+    if (this.reservedIds.has(identity.runId) || this.owners.has(session) || this.registry.of(session) !== undefined) {
+      throw new Error('native monitor replay run already assigned')
+    }
+    this.reservedIds.add(identity.runId)
+    let unit: KvUnit | undefined
+    let withdraw: (() => void) | undefined
+    try {
+      const intent = await readRunIntent(this.host, session.id, identity.runId)
+      this.assertIdentity(intent, identity)
+      const opened = await this.openUnit(identity.runId)
+      unit = opened
+      const outbox = await DurableMonitorOutbox.open(opened, identity.runId, this.options.limits)
+      const root = String(session.id)
+      const through = events.at(-1)?.seq
+      const registrationEvent = events.find(event => event.type === 'monitor/run-intent' && event.data.runId === identity.runId)
+      if (through === undefined || registrationEvent === undefined || registrationEvent.seq >= firstSource) {
+        throw new Error('native monitor cannot establish the original Session prefix')
+      }
+      const { firstSeq, throughSeq } = outbox.replayRecoveryCursor(root, through, firstSource, Number(registrationEvent.seq) + 1)
+      this.assertOpen()
+      const registration = { ...identity }
+      const detach = this.registry.assign(session, registration)
+      withdraw = detach
+      for (let seq = throughSeq + 1; seq <= through; seq += 1) {
+        this.assertOpen()
+        const event = events[seq]
+        if (event === undefined || Number(event.seq) !== seq) throw new Error('native monitor replay source has a gap')
+        const historical = isHistorySource(event)
+        const record = this.coordinator.projectEvent(session, event, historical)
+        if (record.channel !== 'ledger' || record.attributes['monitor.run_id'] !== identity.runId
+          || record.attributes['session.id'] !== root || record.attributes['event.seq'] !== seq
+          || record.attributes['monitor.root_session_id'] !== root || record.attributes['event.type'] !== event.type
+          || record.attributes['monitor.trigger_kind'] !== identity.triggerKind
+          || record.attributes['monitor.source_phase'] !== (historical ? 'history_replay' : undefined)) {
+          throw new Error('native monitor replay source cannot be recovered after redaction')
+        }
+        await outbox.enqueue(await this.ledgerReport(registration, root, root, seq, firstSeq, event.type, record))
+      }
+      outbox.replayContinuation(root, through, firstSource)
+      this.assertOpen()
+      this.coordinator.skipQueuedPrefix(session, through)
+      this.owners.add(session)
+      const run: ActiveRun = {
+        identity: registration, root, replay: true, firstSeq, childStarts: new Map(), outbox, unit: opened,
+        withdraw: () => { detach(); this.owners.delete(session) }, writes: Promise.resolve(), pending: 0, error: undefined, ended: false,
+      }
+      this.runs.set(identity.runId, run)
+      return () => {
+        if (this.runs.get(identity.runId) !== run || run.ended) return
+        run.withdraw()
+        run.unwatch?.()
+        // Keep the delivery handle until backend shutdown; the run may still have pending events.
+      }
+    } catch (error: unknown) {
+      withdraw?.()
+      this.reservedIds.delete(identity.runId)
+      await unit?.close()
+      throw error
+    }
+  }
+
+  private assertIdentity(previous: NativeRunIdentity, identity: NativeRunIdentity): void {
+    if (previous.triggerKind !== identity.triggerKind || previous.traceUserId !== identity.traceUserId
+      || previous.evaluationId !== identity.evaluationId || previous.caseId !== identity.caseId
+      || previous.requestId !== identity.requestId || previous.traceUserIdSource !== identity.traceUserIdSource
+      || previous.benchmark !== identity.benchmark || previous.datasetVersion !== identity.datasetVersion
+      || previous.datasetSha256 !== identity.datasetSha256 || previous.runUser !== identity.runUser
+      || previous.harness !== identity.harness) {
+      throw new Error('native monitor identity does not match the replay run')
+    }
+  }
+
+  private replayRun(root: string, identity: NativeRunIdentity): ActiveRun {
+    this.assertOpen()
+    const run = this.runs.get(identity.runId)
+    if (run?.replay !== true || run.root !== root || run.ended || run.messageBound === true || run.error !== undefined) {
+      throw new Error('native monitor replay run is not available for binding')
+    }
+    this.assertIdentity(run.identity, identity)
+    return run
+  }
+
+  private unboundRun(session: Session, identity: NativeRunIdentity, replay?: true): ActiveRun {
+    const run = replay ? this.replayRun(String(session.id), identity) : this.runs.get(identity.runId)
+    if (run === undefined || run.ended || run.messageBound === true || this.registry.of(session) !== run.identity) {
+      throw new Error('native monitor run is not available for binding')
+    }
+    return run
+  }
+
+  /**
+   * Bind a producer message to its actual terminal turn, rather than inbox acceptance.
+   * @param session - root Session before the producer delivers the message.
+   * @param identity - producer-owned monitoring identity.
+   * @param messageId - the message that will be delivered to this Session.
+   */
+  async trackTurn(session: Session, identity: NativeRunIdentity, messageId: string): Promise<void> {
+    await this.openRun(session, identity, undefined, messageId)
+    this.bindTurn(session, identity, messageId)
+  }
+
+  /**
+   * Attach the current question to an already-open replay run.
+   * @param session - the same live root Session that replayed history.
+   * @param identity - the unchanged monitoring identity.
+   * @param messageId - identity of the current question, not a historical message.
+   */
+  async bindReplayTurn(session: Session, identity: NativeRunIdentity, messageId: string): Promise<void> {
+    const run = this.unboundRun(session, identity, true)
+    await run.writes
+    await run.outbox.claimReplayPrompt()
+    this.bindTurn(session, identity, messageId, true)
+  }
+
+  private bindTurn(session: Session, identity: NativeRunIdentity, messageId: string, replay?: true): void {
+    const run = this.unboundRun(session, identity, replay)
+    run.messageBound = true
+    let current: number | undefined
+    let owned: number | undefined
+    run.unwatch = this.host.on('session/event', (source, event) => {
+      if (source !== session || run.ended) return
+      if (event.type === 'turn/start') current = event.data.turn
+      if (event.type === 'turn/pre-step' && event.data.claimedMessageIds.some(id => String(id) === messageId)) owned = event.data.turn
+      if (event.type === 'user/message' && String(event.data.id) === messageId) owned = current
+      if (event.type !== 'turn/end' || event.data.turn !== owned) return
+      const status = turnStatus(event.data.reason.kind)
+      const stop = run.unwatch
+      delete run.unwatch
+      stop?.()
+      void Promise.resolve().then(() => this.finish(identity.runId, status)).catch((error: unknown) => {
+        this.host.logger.warn(`native monitor could not record the terminal turn: ${String(error)}`)
+      })
+    })
+  }
+
+  /**
+   * Reopen the persisted send queue without claiming a live Session or replaying work.
+   * @param root - root Session containing the original run intent.
+   * @param runId - exact original run identity.
+   * @param completedOnly - leave active replays available to their original admission path.
+   */
+  async recoverDelivery(root: SessionId, runId: string, completedOnly = false): Promise<void> {
+    this.assertOpen()
+    if (this.reservedIds.has(runId)) throw new Error('native monitor run already assigned')
+    this.reservedIds.add(runId)
+    let unit: KvUnit | undefined
+    try {
+      const identity = await readRunIntent(this.host, root, runId)
+      unit = await this.openUnit(runId)
+      const outbox = await DurableMonitorOutbox.open(unit, runId, this.options.limits)
+      const state = outbox.status()
+      if (state.pending === 0 && state.acceptedThrough === 0) throw new Error('native monitor intent has no durable send queue')
+      if (!outbox.hasFinalEvent()) {
+        const terminal = await this.recoverTerminalDelivery(root, identity, outbox)
+        if (terminal !== undefined) {
+          await outbox.enqueue(this.lifecycle(identity, root, 1, true, 'run/end', { status: terminal.status }, terminal.time))
+        } else if (completedOnly) {
+          await unit.close()
+          this.reservedIds.delete(runId)
+          return
+        }
+      }
+      this.assertOpen()
+      this.runs.set(runId, { identity, root, firstSeq: 0, childStarts: new Map(), outbox, unit,
+        withdraw: () => {}, writes: Promise.resolve(), pending: 0, error: undefined, ended: true,
+      })
+      this.requestDrain(runId)
+    } catch (error: unknown) {
+      this.reservedIds.delete(runId)
+      await unit?.close()
+      throw error
+    }
+  }
+
+  private async recoverTerminalDelivery(
+    root: SessionId, identity: NativeRunIdentity, outbox: DurableMonitorOutbox,
+  ): Promise<TerminalDelivery | undefined> {
+    const runId = identity.runId
+    const entry = await this.options.deliveryIndex?.getRecord('runs', this.deliveryKey(runId))
+    if (typeof entry !== 'object' || entry === null || (!('terminal' in entry) && !('binding' in entry))) return undefined
+    if (!('root' in entry) || entry.root !== root || !('runId' in entry) || entry.runId !== runId) {
+      throw new Error('native monitor terminal delivery checkpoint is invalid')
+    }
+    if (!('terminal' in entry)) {
+      const binding = 'binding' in entry ? entry.binding : undefined
+      if (typeof binding !== 'object' || binding === null || !('messageId' in binding) || typeof binding.messageId !== 'string'
+        || !binding.messageId || !('firstSeq' in binding) || typeof binding.firstSeq !== 'number'
+        || !Number.isSafeInteger(binding.firstSeq) || binding.firstSeq < 1) {
+        throw new Error('native monitor source binding checkpoint is invalid')
+      }
+      const cursor = outbox.sourceRange(root)
+      if (cursor !== undefined && cursor.firstSeq !== binding.firstSeq) return undefined
+      return this.recoverBoundTurn(root, identity, binding.messageId, binding.firstSeq,
+        cursor?.throughSeq ?? binding.firstSeq - 1, outbox)
+    }
+    const terminal = entry.terminal
+    if (typeof terminal !== 'object' || terminal === null
+      || !('status' in terminal) || (terminal.status !== 'succeeded' && terminal.status !== 'failed' && terminal.status !== 'cancelled')
+      || !('time' in terminal) || typeof terminal.time !== 'number' || !Number.isSafeInteger(terminal.time) || terminal.time < 0) {
+      throw new Error('native monitor terminal delivery checkpoint is invalid')
+    }
+    return { status: terminal.status, time: terminal.time }
+  }
+
+  private async recoverBoundTurn(
+    root: SessionId, identity: NativeRunIdentity, messageId: string, firstSeq: number, queuedThrough: number, outbox: DurableMonitorOutbox,
+  ): Promise<TerminalDelivery | undefined> {
+    const persistence = this.host.get('sessionPersistence')
+    if (persistence === undefined) return undefined
+    await using reader = await persistence.open(root, 'read')
+    const intent = (await reader.read(SessionSeq(firstSeq - 1), 1)).events[0]
+    if (reader.header.id !== root || firstSeq <= reader.inheritedEventCount
+      || intent?.type !== 'monitor/run-intent' || intent.seq !== firstSeq - 1
+      || intent.data.runId !== identity.runId || intent.data.rootSessionId !== root) return undefined
+    const turn = await this.findBoundTurnEnd(reader, messageId, firstSeq, queuedThrough)
+    if (turn === undefined) return undefined
+    const { end, hasChildActivity } = turn
+    if (end.seq > queuedThrough) {
+      if (hasChildActivity || !outbox.hasRootOnlySources(root)) return undefined
+      try {
+        await this.enqueueRecoveredRootSuffix(reader, identity, firstSeq, queuedThrough + 1, end.seq, outbox)
+      } catch (error: unknown) {
+        await outbox.markDegraded()
+        throw error
+      }
+    }
+    return { status: turnStatus(end.data.reason.kind), time: end.time }
+  }
+
+  private async findBoundTurnEnd(
+    reader: SessionHandle, messageId: string, firstSeq: number, queuedThrough: number,
+  ): Promise<{ end: SessionEvent<'turn/end'>; hasChildActivity: boolean } | undefined> {
+    let current: number | undefined
+    let owned: number | undefined
+    let hasChildActivity = false
+    for (let offset = firstSeq; !this.closed;) {
+      const { events } = await reader.read(SessionSeq(offset), 256)
+      if (events.length === 0) return undefined
+      for (const event of events) {
+        if (event.seq !== offset || event.type === 'monitor/run-intent') return undefined
+        offset += 1
+        if (event.type.startsWith('subagent/')) hasChildActivity = true
+        if (event.type === 'turn/start') current = event.data.turn
+        if (event.type === 'turn/pre-step' && event.data.turn === current
+          && event.data.claimedMessageIds.some(id => String(id) === messageId)) owned = current
+        if (event.type === 'user/message' && String(event.data.id) === messageId) owned = current
+        if (event.type !== 'turn/end') continue
+        if (event.data.turn === owned && event.data.turn === current) {
+          if (event.seq < queuedThrough || event.data.reason.kind === 'interrupted' || event.data.reason.kind === 'forked') return undefined
+          return { end: event, hasChildActivity }
+        }
+        if (event.seq > queuedThrough) return undefined
+        current = undefined
+      }
+    }
+    return undefined
+  }
+
+  private async enqueueRecoveredRootSuffix(
+    reader: SessionHandle, identity: NativeRunIdentity, firstSeq: number, nextSeq: number, endSeq: SessionSeq, outbox: DurableMonitorOutbox,
+  ): Promise<void> {
+    const root = String(reader.header.id)
+    for (let offset = nextSeq; offset <= endSeq;) {
+      this.assertOpen()
+      const { events } = await reader.read(SessionSeq(offset), Math.min(256, endSeq - offset + 1))
+      if (events.length === 0) throw new Error('native monitor recovery source has a gap')
+      for (const event of events) {
+        this.assertOpen()
+        if (event.seq !== offset || event.seq > endSeq || event.type === 'monitor/run-intent') {
+          throw new Error('native monitor recovery source changed during enqueue')
+        }
+        const record = this.coordinator.projectRecoveredRootEvent(reader, event, identity)
+        if (record.channel !== 'ledger' || record.attributes['monitor.run_id'] !== identity.runId
+          || record.attributes['session.id'] !== root || record.attributes['monitor.root_session_id'] !== root
+          || record.attributes['monitor.trigger_kind'] !== identity.triggerKind || record.attributes['event.seq'] !== event.seq
+          || record.attributes['event.type'] !== event.type || record.attributes['monitor.source_phase'] !== undefined) {
+          throw new Error('native monitor recovery source cannot be verified after redaction')
+        }
+        await outbox.enqueue(await this.ledgerReport(identity, root, root, event.seq, firstSeq, event.type, record))
+        offset += 1
+      }
+    }
+  }
+
+  /**
+   * Forward a historical source append with its transient capture phase.
+   * @param session - owner of the original historical event.
+   * @param append - one synchronous native append.
+   * @returns its result.
+   */
+  withReplaySource<T>(session: Session, append: () => T): T {
+    return this.registry.withReplaySource(session, append)
+  }
+
+  /**
+   * Snapshot a bounded adapter request for one successful summary commit.
+   * @param session - the Session registered to the monitored run.
+   * @param input - fields at the actual adapter dispatch boundary.
+   * @returns a synchronous handoff, or undefined when the request cannot be captured.
+   */
+  captureSummaryRequest(session: Session, input: SummaryDispatch): SummaryRequestHandoff | undefined {
+    const budget = this.options.summaryRequestBytes
+    const registered = this.registry.of(session)
+    const run = registered === undefined ? undefined : this.runs.get(registered.runId)
+    if (budget === undefined || run === undefined || run.ended || this.closed) return undefined
+    // Count before encoding each value; the final check includes JSON escaping and punctuation.
+    const maximum = Math.min(budget, this.options.limits.maxBytes)
+    let remaining = maximum
+    let encoded: string
+    try {
+      // Only model-facing fields are eligible, not adapter options such as signals or credentials.
+      encoded = JSON.stringify({ provider: input.provider, model: input.model, messages: input.messages,
+        ...(input.tools === undefined ? {} : { tools: input.tools }),
+        ...(input.system === undefined ? {} : { system: input.system }),
+        ...(input.maxTokens === undefined ? {} : { maxTokens: input.maxTokens }) }, (key, value: unknown) => {
+        remaining -= 1 + Buffer.byteLength(key) + (typeof value === 'string' ? Buffer.byteLength(value) : 0)
+        if (remaining < 0) throw new RangeError('summary request capture limit reached')
+        return value
+      })
+    } catch {
+      return undefined
+    }
+    if (Buffer.byteLength(encoded) > maximum) return undefined
+    const request = JSON.parse(encoded) as Record<string, unknown>
+    const source = String(session.id)
+    return (compactionId, append) => {
+      if (this.closed || run.ended || this.registry.of(session) !== registered || this.summaryHandoffs.has(source)) return append()
+      this.summaryHandoffs.set(source, { runId: run.identity.runId, compactionId, request })
+      try { return append() } finally { this.summaryHandoffs.delete(source) }
+    }
+  }
+
+  private summaryRequestFor(record: SessionTelemetryRecord, runId: string, source: string, seq: number) {
+    const pending = this.summaryHandoffs.get(source)
+    const body = record.body
+    if (pending?.runId !== runId || typeof body !== 'object' || body === null
+      || !('compactionId' in body) || body.compactionId !== pending.compactionId
+      || !('llmStreamCall' in body) || body.llmStreamCall !== true) return undefined
+    const view = { ...pending.request, version: 1, sessionId: source, compactionId: pending.compactionId, settlementSeq: seq }
+    try {
+      const proposal: SessionTelemetryRecord = {
+        ...record,
+        attributes: { ...record.attributes, 'monitor.evidence_kind': 'compaction-request' },
+        body: structuredClone(view),
+      }
+      const approved = this.host.waterfall('session-telemetry/record', proposal, () => proposal)
+      return approved.channel === 'ledger' && approved.attributes['session.id'] === source
+        && approved.attributes['monitor.run_id'] === runId && approved.attributes['event.seq'] === seq
+        && isDeepStrictEqual(approved.body, view) ? view : undefined
+    } catch {
+      // A failed or transformed observation cannot certify the exact request.
+      return undefined
+    }
+  }
+
+  emit(record: SessionTelemetryRecord): void {
+    const runId = record.attributes['monitor.run_id']
+    const run = typeof runId === 'string' ? this.runs.get(runId) : undefined
+    if (this.closed || record.channel !== 'ledger' || run === undefined || run.ended || run.error !== undefined) return
+    const source = record.attributes['session.id']
+    const seq = record.attributes['event.seq']
+    const type = record.attributes['event.type']
+    const parent = record.attributes['session.parent_id']
+    if (typeof source !== 'string' || typeof seq !== 'number' || typeof type !== 'string'
+      || record.attributes['monitor.trigger_kind'] !== run.identity.triggerKind
+      || record.attributes['monitor.root_session_id'] !== run.root
+      || (source !== run.root && typeof parent !== 'string')) return
+    const firstSeq = source === run.root ? run.firstSeq : run.childStarts.get(source) ?? seq
+    if (seq < firstSeq) return
+    if (source !== run.root) run.childStarts.set(source, firstSeq)
+    if (run.pending >= this.options.pendingHandoffs) {
+      run.error = new Error('native monitor handoff capacity exhausted')
+      return
+    }
+    const summary = type === 'compaction/summary' ? this.summaryRequestFor(record, run.identity.runId, source, seq) : undefined
+    run.pending += 1
+    run.writes = run.writes.then(async () => {
+      const event = await this.ledgerReport(run.identity, run.root, source, seq, firstSeq, type, record)
+      await run.outbox.enqueue(summary === undefined ? event : { ...event, summary_request_view: summary })
+      this.requestDrain(run.identity.runId)
+    }).catch((error: unknown) => { run.error ??= error instanceof Error ? error : new Error(String(error)) })
+      .finally(() => { run.pending -= 1 })
+  }
+
+  /**
+   * Persist the independent business outcome after all registered ledger events.
+   * @param runId - run assigned before delivery.
+   * @param status - the producer's terminal business status.
+   */
+  async finish(runId: string, status: TerminalStatus): Promise<void> {
+    const run = this.runs.get(runId)
+    if (run === undefined || run.ended) throw new Error('native monitor run is not open')
+    run.ended = true
+    run.unwatch?.()
+    run.withdraw()
+    await run.writes
+    if (run.error !== undefined) throw run.error
+    const terminal = { status, time: Date.now() }
+    await this.options.deliveryIndex?.putRecord('runs', this.deliveryKey(runId), { runId, root: run.root, terminal })
+    await run.outbox.enqueue(this.lifecycle(run.identity, run.root, 1, true, 'run/end', { status }, terminal.time))
+    this.requestDrain(runId)
+  }
+
+  /**
+   * Attempt one durable batch after asynchronous capture has settled.
+   * @param runId - exact registered run.
+   * @param signal - cancellation owned by the sender.
+   * @returns whether the sink durably accepted the batch.
+   */
+  async deliverNext(runId: string, signal: AbortSignal): Promise<boolean> {
+    const run = this.runs.get(runId)
+    if (run === undefined || this.closed) throw new Error('native monitor run is unavailable')
+    await run.writes
+    return run.outbox.deliverNext(this.options.send, signal)
+  }
+
+  /**
+   * Read the persisted delivery state without running or resending anything.
+   * @param runId - the producer's registered run.
+   * @returns the known delivery state, or undefined when this backend does not own the run.
+   */
+  status(runId: string): ReturnType<DurableMonitorOutbox['status']> | undefined {
+    return this.runs.get(runId)?.outbox.status() ?? this.recoveredStatuses.get(runId)?.status
+  }
+
+  /**
+   * Read a run only when its root matches the caller's Session.
+   * @param sessionId - required root Session identity.
+   * @param runId - exact registered run identity.
+   * @returns known delivery state, or undefined for an unrelated run.
+   */
+  statusForSession(sessionId: string, runId: string): ReturnType<DurableMonitorOutbox['status']> | undefined {
+    const run = this.runs.get(runId)
+    if (run !== undefined) return run.root === sessionId ? run.outbox.status() : undefined
+    const recovered = this.recoveredStatuses.get(runId)
+    return recovered?.root === sessionId ? recovered.status : undefined
+  }
+
+  /**
+   * Query storage or closure for the latest accepted prefix.
+   * @param runId - exact run to query.
+   * @param lookup - approved receiver for one immutable query.
+   * @param signal - cancellation passed to the query.
+   * @returns whether the receiver supplied a usable confirmation.
+   */
+  async confirmReceipt(
+    runId: string, lookup: (query: NativeReceiptQuery, signal: AbortSignal) => Promise<unknown>, signal: AbortSignal,
+  ): Promise<boolean> {
+    const run = this.runs.get(runId)
+    if (run === undefined || this.closed) throw new Error('native monitor run is unavailable')
+    const { acceptedThrough, phase } = run.outbox.status()
+    if (acceptedThrough === 0 || phase === 'closed') return false
+    const { evaluationId, caseId } = run.identity
+    const query: NativeReceiptQuery = evaluationId !== undefined && caseId !== undefined
+      ? { evaluation_id: evaluationId, case_id: caseId, through: acceptedThrough }
+      : { run_id: runId, through: acceptedThrough }
+    signal.throwIfAborted()
+    const response = await lookup(query, signal)
+    const confirmed = await run.outbox.confirmReceipt({ runId, through: acceptedThrough }, response)
+    if (confirmed && run.outbox.status().phase === 'closed') {
+      await this.options.deliveryIndex?.deleteRecord('runs', this.deliveryKey(runId))
+    }
+    return confirmed
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.closed) return
+    this.closed = true
+    this.stopping.abort()
+    await this.recoveryTask
+    for (const run of this.runs.values()) {
+      run.unwatch?.()
+      run.withdraw()
+      await run.writes
+      await run.pump
+      await run.unit.close()
+    }
+    this.runs.clear()
+  }
+
+  /** Start one bounded recovery pass over completed runs whose delivery is still outstanding. */
+  restorePendingDelivery(): void {
+    const index = this.options.deliveryIndex
+    if (index === undefined || this.recoveryTask !== undefined || this.closed) return
+    this.recoveryTask = this.restoreIndexedDelivery(index).catch((error: unknown) => {
+      if (!this.closed) this.host.logger.warn('could not read the native monitor recovery index',
+        error instanceof Error ? error.name : 'Error')
+    })
+  }
+
+  private async restoreIndexedDelivery(index: KvUnit): Promise<void> {
+    for (const key of await index.listRecordKeys('runs')) {
+      if (this.closed) return
+      try {
+        const entry = await index.getRecord('runs', key)
+        if (typeof entry !== 'object' || entry === null || !('root' in entry) || typeof entry.root !== 'string'
+          || !('runId' in entry) || typeof entry.runId !== 'string' || this.deliveryKey(entry.runId) !== key) {
+          throw new Error('native monitor recovery entry does not match its key')
+        }
+        if (this.reservedIds.has(entry.runId)) continue
+        await this.recoverDelivery(SessionId(entry.root), entry.runId, true)
+        const run = this.runs.get(entry.runId)
+        await run?.pump
+        if (run !== undefined && run.pump === undefined && this.runs.get(entry.runId) === run) {
+          const status = run.outbox.status()
+          if (status.phase === 'closed') await index.deleteRecord('runs', key)
+          this.recoveredStatuses.set(entry.runId, { root: entry.root, status })
+          if (this.recoveredStatuses.size > this.options.pendingHandoffs) {
+            const oldest = this.recoveredStatuses.keys().next().value
+            if (oldest !== undefined) this.recoveredStatuses.delete(oldest)
+          }
+          await run.unit.close()
+          this.runs.delete(entry.runId)
+          this.reservedIds.delete(entry.runId)
+        }
+      } catch (error: unknown) {
+        if (this.closed) return
+        this.host.logger.warn('could not resume a native monitor delivery', error instanceof Error ? error.name : 'Error')
+      }
+    }
+  }
+
+  private requestDrain(runId: string): void {
+    const run = this.runs.get(runId)
+    const options = this.options.automaticDelivery
+    if (this.closed || options === undefined || run === undefined || run.pump !== undefined || run.autoPaused) return
+    run.pump = this.drainAutomatically(run, options).catch((error: unknown) => {
+      if (!this.stopping.signal.aborted) {
+        run.autoPaused = true
+        this.host.logger.warn(`native monitor automatic delivery paused: ${String(error)}`)
+      }
+    }).finally(() => {
+      delete run.pump
+      if (run.outbox.status().pending > 0) this.requestDrain(runId)
+    })
+  }
+
+  private async drainAutomatically(run: ActiveRun, options: NonNullable<AutoEvalMonitorOptions['automaticDelivery']>): Promise<void> {
+    const stop = this.stopping.signal
+    let failures = 0
+    while (!stop.aborted && run.outbox.status().pending > 0) {
+      const signal = AbortSignal.any([stop, AbortSignal.timeout(options.attemptTimeoutMs)])
+      if (await run.outbox.deliverNext((batch, active) => this.untilAborted(() => this.options.send(batch, active), active), signal)) {
+        failures = 0
+        continue
+      }
+      if (++failures >= options.maxAttempts) {
+        run.autoPaused = true
+        return
+      }
+      await delay(options.retryDelayMs, undefined, { signal: stop })
+    }
+    const through = run.outbox.finalAcceptedPosition()
+    const lookup = options.lookup
+    if (through === undefined || lookup === undefined || run.outbox.status().phase === 'closed') return
+    for (let attempt = 0; attempt < options.maxAttempts && !stop.aborted; attempt += 1) {
+      const signal = AbortSignal.any([stop, AbortSignal.timeout(options.attemptTimeoutMs)])
+      try {
+        await this.confirmReceipt(run.identity.runId, (query, active) => this.untilAborted(() => lookup(query, active), active), signal)
+        if (run.outbox.status().phase === 'closed') return
+      } catch (error: unknown) {
+        // A failed query is not new evidence about delivery.
+        void error
+      }
+      if (attempt + 1 < options.maxAttempts) await delay(options.retryDelayMs, undefined, { signal: stop })
+    }
+    if (!stop.aborted) await run.outbox.markClosureDegraded(through)
+  }
+
+  private async untilAborted(work: () => Promise<unknown>, signal: AbortSignal): Promise<unknown> {
+    signal.throwIfAborted()
+    let cancel: () => void = () => {}
+    try {
+      return await Promise.race([
+        new Promise<never>((_resolve, reject) => {
+          cancel = () => { reject(signal.reason instanceof Error ? signal.reason : new Error('native monitor send cancelled')) }
+          signal.addEventListener('abort', cancel, { once: true })
+        }),
+        work(),
+      ])
+    } finally {
+      signal.removeEventListener('abort', cancel)
+    }
+  }
+
+  private deliveryKey(runId: string): string {
+    return createHash('sha256').update(runId).digest('hex')
+  }
+
+  private openUnit(runId: string): Promise<KvUnit> {
+    const name = `monitor_${this.deliveryKey(runId)}`
+    return this.options.kv.open({ name, version: 1, tables: ['events'], hasGlobal: true, layout: 'per-record' })
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new Error('native monitor is closed')
+  }
+
+  private async ledgerReport(
+    identity: NativeRunIdentity, root: string, source: string, seq: number, firstSeq: number, type: string, record: SessionTelemetryRecord,
+  ): Promise<MonitorSourceEnvelope> {
+    const parent = record.attributes['session.parent_id']
+    const envelope = { ...this.envelope(identity, root), source_session_id: source, first_seq: firstSeq,
+      ...(typeof parent === 'string' ? { parent_session_id: parent } : {}),
+      ...(record.attributes['monitor.source_phase'] === 'history_replay' ? { source_phase: 'history_replay' } : {}),
+      seq, final: false, event: { ...record.ledgerEnvelope, type, seq, time: record.time, data: record.body },
+    }
+    if (type !== 'llm/dispatch-settled') return envelope
+    const body = record.body
+    const unverified = { ...envelope, request_view_status: 'unverified' }
+    if (typeof body !== 'object' || body === null || !('sessionId' in body) || body.sessionId !== source
+      || !('dispatchSeq' in body) || typeof body.dispatchSeq !== 'number' || !Number.isSafeInteger(body.dispatchSeq)
+      || body.dispatchSeq < 0 || !('settlementSeq' in body) || typeof body.settlementSeq !== 'number') return unverified
+    try {
+      const view = await buildRequestView(this.ctx, { sessionId: SessionId(source), dispatchSeq: SessionSeq(body.dispatchSeq) })
+      if (view.settlementSeq !== body.settlementSeq) return unverified
+      return { ...envelope, request_view: view }
+    } catch (error: unknown) {
+      this.ctx.logger.warn(`native monitor could not verify the request view at seq ${String(seq)}`,
+        error instanceof Error ? error.name : 'Error')
+      return unverified
+    }
+  }
+
+  private runtimeDeploymentFacts(session: Session) {
+    const boot = this.host.get('runtimeFacts') as {
+      readonly instanceId: string
+      artifactIdentity(): { sourceCommit: string; artifactDigest: string; worktreeState: 'clean' | 'dirty' | 'unknown' }
+    } | undefined
+    const memory = this.host.get('continuumMemory') as {
+      state(): { enabled: boolean; mode: string }
+      runtimeConfiguration?(): object
+    } | undefined
+    const agents = this.host.get('agents') as {
+      get(id: SessionId): { session: Session; options: { provider: string; model: string; maxTokens?: number } } | undefined
+    } | undefined
+    const owner = agents?.get(session.id)
+    const route = owner?.session === session ? owner.options : undefined
+    const state = memory?.state()
+    const memoryConfiguration = memory?.runtimeConfiguration?.()
+    return {
+      ...(boot === undefined ? {} : { instanceId: boot.instanceId }),
+      ...(boot?.artifactIdentity() ?? { sourceCommit: 'unverified', artifactDigest: 'unverified', worktreeState: 'unknown' }),
+      ...(memoryConfiguration === undefined ? {} : { runtimeConfiguration: { version: 1, memory: memoryConfiguration } }),
+      ...(route === undefined ? {} : { initializedRoute: {
+        provider: route.provider, model: route.model,
+        ...(route.maxTokens === undefined ? {} : { outputBudget: route.maxTokens }),
+      } }),
+      historyMode: state?.enabled === true && state.mode === 'active' ? 'continuum-active' : 'native',
+    }
+  }
+
+  private envelope(identity: NativeRunIdentity, root: string) {
+    return {
+      protocol_version: '2.0', run_id: identity.runId, root_session_id: root,
+      trace_user_id: identity.traceUserId, trigger_kind: identity.triggerKind,
+      ...(identity.requestId === undefined ? {} : { request_id: identity.requestId }),
+      ...(identity.traceUserIdSource === undefined ? {} : { trace_user_id_source: identity.traceUserIdSource }),
+      ...(identity.benchmark === undefined ? {} : { benchmark: identity.benchmark }),
+      ...(identity.datasetVersion === undefined ? {} : { dataset_version: identity.datasetVersion }),
+      ...(identity.datasetSha256 === undefined ? {} : { dataset_sha256: identity.datasetSha256 }),
+      ...(identity.runUser === undefined ? {} : { run_user: identity.runUser }),
+      ...(identity.harness === undefined ? {} : { harness: identity.harness }),
+      trace_kind: identity.evaluationId === undefined ? 'run' : 'evaluation_case',
+      ...(identity.evaluationId === undefined ? {} : { evaluation_id: identity.evaluationId, case_id: identity.caseId }),
+    }
+  }
+
+  private lifecycle(
+    identity: NativeRunIdentity, root: string, seq: number, final: boolean, type: string, data: object, time = Date.now(),
+  ): MonitorSourceEnvelope {
+    return { ...this.envelope(identity, root), source_session_id: `${root}:service`, first_seq: 0, seq, final,
+      event: { type, seq, time, data },
+    }
+  }
+}

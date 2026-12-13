@@ -23,6 +23,7 @@ import {
   type InitializeResult,
   type SessionCancelParams,
   type SessionDispatchesResult,
+  type SessionMonitorStatusResult,
   type SessionPromptParams,
   type SessionRequestViewResult,
   type SdkPromptContentBlock,
@@ -339,6 +340,34 @@ export class HarnessClient {
   }
 
   /**
+   * Read native monitoring delivery state without delivering another prompt.
+   * @param sessionId - original root Session identity.
+   * @param runId - original monitor run identity.
+   * @returns the state of that exact run.
+   */
+  async monitorStatus(sessionId: string, runId: string): Promise<SessionMonitorStatusResult> {
+    assertSessionId(sessionId)
+    if (!runId.trim()) throw new TypeError('monitor status requires a non-empty runId')
+    const result = await this.request('session/monitor-status', { sessionId, runId })
+    if (!isRecord(result) || result.sessionId !== sessionId || result.runId !== runId) {
+      throw new SdkProtocolError('monitor status belongs to another run or Session')
+    }
+    const { phase, acceptedThrough, pending, storedThrough, traceId } = result
+    if ((phase !== 'queued' && phase !== 'delivering' && phase !== 'accepted' && phase !== 'stored'
+      && phase !== 'closed' && phase !== 'degraded' && phase !== 'failed')
+      || !isSafeInteger(acceptedThrough) || acceptedThrough < 0 || !isSafeInteger(pending) || pending < 0
+      || (storedThrough !== undefined && (!isSafeInteger(storedThrough) || storedThrough < 0 || storedThrough > acceptedThrough))
+      || (traceId !== undefined && (typeof traceId !== 'string' || !traceId.trim()))
+      || ((phase === 'stored' || phase === 'closed') && (storedThrough === undefined || storedThrough === 0 || traceId === undefined))
+      || (phase === 'closed' && (pending !== 0 || storedThrough !== acceptedThrough))) {
+      throw new SdkProtocolError('monitor status is malformed')
+    }
+    return { sessionId, runId, phase, acceptedThrough, pending,
+      ...(storedThrough === undefined ? {} : { storedThrough }), ...(traceId === undefined ? {} : { traceId }),
+    }
+  }
+
+  /**
    * Rebuild one recorded dispatch's model input. The runtime owns the
    * reconstruction; this client transports its answer verbatim.
    * @param sessionId - the session that dispatched the request.
@@ -382,7 +411,7 @@ export class HarnessClient {
    */
   async prompt(
     sessionId: string, contentBlocks: SdkPromptContentBlock[],
-    options?: Pick<SessionPromptParams, 'cwd' | 'agentPreset'>,
+    options?: Pick<SessionPromptParams, 'cwd' | 'agentPreset' | 'monitorContext'>,
   ): Promise<string> {
     const params: SessionPromptParams = { sessionId, contentBlocks, ...options }
     const result = await this.request('session/prompt', { ...params })

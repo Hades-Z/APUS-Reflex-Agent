@@ -24,7 +24,7 @@ async function main(): Promise<void> {
       apiKeyEnv: 'CONTINUUM_JEV_API_KEY',
     })
     const startedAt = performance.now()
-    const result = await selectContinuumMemory(context.jev, { mode: 'active', timeoutMs: 30_000, maxRequestBytes: 32_768, sessionDataClasses: ['workspace'],
+    const result = await selectContinuumMemory(context.jev, { mode: 'active', selection: 'threshold', timeoutMs: 30_000, maxRequestBytes: 32_768, sessionDataClasses: ['workspace'],
       privacyPolicy: { mode: 'controlled', approvedRemoteIds: ['system-one'], approvedRemoteDataClasses: ['workspace'] } }, {
       query: 'Choose the migration schedule memory.',
       candidates: [

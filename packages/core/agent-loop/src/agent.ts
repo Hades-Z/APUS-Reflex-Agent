@@ -263,10 +263,11 @@ export class ReactLoopAgent implements Agent {
     }
     const driver = Promise.withResolvers<void>()
     this.activityDone = driver.promise
+    const recordedTurn = this.loopCtx.sessionProjections.stateOf(this.session, 'turnBoundary')?.lastTurn ?? 0
     this.setPhase({
       kind: 'running',
       abort: new AbortController(),
-      turn: this.phase.lastTurn,
+      turn: Math.max(this.phase.lastTurn, recordedTurn),
       step: 0,
       wakeRequested: false,
     })

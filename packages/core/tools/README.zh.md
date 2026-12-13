@@ -124,6 +124,8 @@ ctx.tools.register(defineTool({
 
 工具管道观测是与权威 `tool/result` 并列的仅记录 Session 事件：`tool/pre-execute-decision` 记录 pre-execute 的聚合决定，`tool/pipeline-error` 记录抛出值的精确阶段与拥有者类别，`tool/result-rewrite` 记录每次模型可见内容／值的替换（阶段与被替换字段；不带摘要——被替换文本内嵌时钟时间与 locator 文件名，无法跨运行重放），`approval/unavailable` 记录因未组合 ApprovalService 而降级的 `ask`。waterfall 不暴露监听器身份，因此决定与改写记录携带 `attributed: false`，不猜测 id 或顺序。无 agent 的调用没有会话，因此不会追加这些观测。
 
+启用 `recordBodyEvidence` 后，工具体可引用所属会话的原生记录，说明读取了哪个版本、提交了哪项写入。注册表按实际尝试记录引用；工具写入后再抛错，也不会抹掉已记录的写入。没有引用不代表没有读写。
+
 ### PTC mode
 
 在 `ptc` 或 `both` 下，注册表公开保留的 `run_code` 传输以及按所加载运行时语言生成的确定性 SDK。每个 SDK 绑定捕获冻结的 ToolSchema，经由调度器传入该次执行上下文。已开始的调用在策略之前记录配对 id、名称、规范化参数、本次运行的 `maxParallelSubCalls`、从 1 开始的提交序，以及当时已在运行的兄弟调用数；其结算事件保留渲染结果、可选结构化错误、结算时的兄弟并发数与实测耗时。描述与参数 schema 仅临时存活，不进入 Session 事件或 SDK 输出。调用通过复用原生并发约定的每次运行独有池调度。在纯 `ptc` 下，模型直呼其他任何可见工具都会在策略之前解析为 `UNKNOWN_TOOL`——通告面与可调用面保持一致。中间绑定值只存在于执行局部；只有外层 `run_code` 结果有硬大小上限。[执行器塌缩 note](../../../.agents/notes/implemented/bug-fix/2026-08-07-ptc-executor-collapse.zh.md) 拥有该收束约定。

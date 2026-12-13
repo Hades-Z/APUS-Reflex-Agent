@@ -44,13 +44,33 @@
     provider: deepseek-official
     model: deepseek-flash
     reasoningEffort: low
+- id: session-telemetry-otel
+  disabled: !!js 'Boolean(process.env.DSH_MONITOR_EVENT_URL?.trim())'
+
 - insert:
+    - id: session-telemetry-autoeval
+      name: ../../packages/session/session-telemetry-autoeval/lib/mount.js
+      disabled: !!js '!process.env.DSH_MONITOR_EVENT_URL?.trim()'
+      config:
+        endpoint: !!js 'process.env.DSH_MONITOR_EVENT_URL?.trim()'
+        approvedEndpoints: !!js '(process.env.DSH_EVENT_CALLBACK_URLS || "").split(",").map(url => url.trim().replace(/\/+$/, "")).filter(Boolean)'
+        outboxRoot: !!js 'process.env.DSH_NATIVE_MONITOR_OUTBOX_ROOT || (process.env.DSH_HOME || "/var/lib/dsh") + "/native-monitor-outbox"'
+        pendingHandoffs: 256
+        maxQueueBytes: 67108864
+        maxQueueItems: 8192
+        batchItems: 32
+        maxAttempts: 3
+        retryDelayMs: 500
+        attemptTimeoutMs: 10000
+        maxResponseBytes: 65536
+
     - id: ui-system3
       name: ../../packages/experimental/client-ui-system3/lib/index.js
     - id: continuum-jev
       name: ../../packages/experimental/continuum-jev/lib/index.js
       config:
         mode: !!js 'process.env.CONTINUUM_MEMORY_MODE || "active"'
+        selection: rank
         privacyPolicy:
           mode: controlled
           approvedRemoteIds: [system-one]
@@ -64,12 +84,14 @@
         mode: !!js 'process.env.CONTINUUM_MEMORY_MODE || "active"'
         admission: !!js 'process.env.CONTINUUM_MEMORY_ADMISSION || "user-message"'
         executionAdmission: verified
-        candidatePool: all
+        candidatePool: lexical
         scopes: !!js 'JSON.parse(process.env.CONTINUUM_MEMORY_SCOPES || "[\"workspace\"]")'
         maxCandidates: 8
         maxPool: 200
         maxExcerptBytes: 2048
         maxTotalBytes: 8192
+        # This deployment declares both Reflex and Continuum: a missing selector must fail loudly, not fall back to lexical recall.
+        requireSelector: true
     - id: system3
       name: ../../packages/experimental/system3/lib/index.js
       # The Web profile defaults an omitted classification to workspace; explicit null still disables this row.

@@ -1,4 +1,5 @@
 import { Context } from '@deepseek-ai/cordis'
+import { thresholdEvidence } from './threshold-evidence.ts'
 import { agentEvents } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it, onTestFinished } from 'vitest'
@@ -46,7 +47,7 @@ describe('Continuum same-step context consumer', () => {
     else installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['workspace'] }), bounds,
       kind === 'selector' || kind === 'ordered-selector' ? () => ({ select: async () => ({ mode: 'active',
         selectedIds: kind === 'selector' ? ['other'] : ['other', 'other', 'unknown', 'migration', 'other'],
-        baselineIds: ['migration', 'other'], outcome: 'jev' }) }) : undefined)
+        baselineIds: ['migration', 'other'], outcome: 'jev', evaluation: thresholdEvidence(['other', 'migration']) }) }) : undefined)
     const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Migration' }] })
     const result = await agentEvents(ctx, {} as Agent).waterfall('agent/pre-step', {
       messages: [user], turn: 1, step: 1, signal: new AbortController().signal,
@@ -349,6 +350,7 @@ describe('Continuum same-step context consumer', () => {
           baselineIds: [input.candidates[0]!.id],
           outcome: 'jev',
           confidence: 0.99,
+          evaluation: thresholdEvidence([input.candidates[0]!.id]),
         }),
       }),
     )
@@ -375,7 +377,7 @@ describe('Continuum same-step context consumer', () => {
         select: async (_agent, input) => {
           offered = input.candidates.map(candidate => ({ id: candidate.id, tags: candidate.tags }))
           const ids = input.candidates.map(candidate => candidate.id)
-          return { mode: 'active', selectedIds: ids, baselineIds: ids, outcome: 'jev' }
+          return { mode: 'active', selectedIds: ids, baselineIds: ids, outcome: 'jev', evaluation: thresholdEvidence(ids) }
         },
       }), () => undefined, (_agent, id) => id === 'm4' ? ['people'] : [])
     const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Unrelated words only' }] })

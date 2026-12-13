@@ -10,7 +10,7 @@ import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import LocalAttachmentStore from '@deepseek-ai/dsh-attachment-local'
 import ContinuumMemory, { type ContinuumMemoryAdmitter } from '@deepseek-ai/dsh-continuum'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -38,10 +38,11 @@ function textBlocks(value: unknown): string[] {
 
 describe('two-phase history through a real Loader composition', () => {
   it.each([
-    { name: 'native history', memoryEnabled: false, indexConfirmed: true },
-    { name: 'indexed Continuum', memoryEnabled: true, indexConfirmed: true },
-    { name: 'unconfirmed Continuum index', memoryEnabled: true, indexConfirmed: false },
-  ])('uses the APUS memory configuration for $name', async ({ memoryEnabled, indexConfirmed }) => {
+    { name: 'native history', memoryEnabled: false, indexConfirmed: true, indexPending: false },
+    { name: 'indexed Continuum', memoryEnabled: true, indexConfirmed: true, indexPending: false },
+    { name: 'unconfirmed Continuum index', memoryEnabled: true, indexConfirmed: false, indexPending: false },
+    { name: 'pending Continuum index', memoryEnabled: true, indexConfirmed: false, indexPending: true },
+  ])('uses the APUS memory configuration for $name', async ({ memoryEnabled, indexConfirmed, indexPending }) => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-sdk-history-continuum-'))
     let context: Context | undefined
     let server: HarnessSdkJsonRpcServer | undefined
@@ -71,6 +72,9 @@ describe('two-phase history through a real Loader composition', () => {
           historyRetainTokens: 1,
         } },
       ]))
+      const judge = vi.fn<NonNullable<ContinuumMemoryAdmitter['judgeExecution']>>(
+        async (_agent, input) => input.candidates.map(candidate => ({ id: candidate.id, tags: ['history'] })),
+      )
       context = await boot('sdk-history-test', configPath, [], (rootContext) => {
         Object.assign(rootContext.loader.builtins, {
           projection: SessionProjectionRegistry,
@@ -89,18 +93,20 @@ describe('two-phase history through a real Loader composition', () => {
         rootContext.provide('jev', {})
         rootContext.provide('continuumMemoryAdmitter', {
           admit: async () => ({ admitted: [] }),
-          judgeExecution: async (_agent, input) => input.candidates.map(candidate => ({ id: candidate.id, tags: ['history'] })),
+          judgeExecution: judge,
         } satisfies ContinuumMemoryAdmitter)
         rootContext.provide('sessionQuery', {
           observeSession: async (id: SessionId) => {
             const persistence = rootContext.get('sessionPersistence')
             if (persistence === undefined) throw new Error('session persistence is unavailable')
-            const handle = await persistence.open(id, 'read')
-            try {
-              return { header: handle.header }
-            } finally {
-              await handle.close()
-            }
+            const handle = await persistence.open(id, 'read').catch((error: unknown) => {
+              if (error instanceof Error && error.name === 'SessionPersistenceNotFoundError') {
+                throw Object.assign(new Error('session not found', { cause: error }), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' })
+              }
+              throw error
+            })
+            await using reader = handle
+            return { header: reader.header, [Symbol.dispose]: () => {} }
           },
         })
       })
@@ -116,14 +122,31 @@ describe('two-phase history through a real Loader composition', () => {
       const initialized = await server.initialize({ cwd: root, provider: 'recording', model: 'recording' })
       expect(initialized.capabilities?.includes('native-history/open-v1') ?? false).toBe(!memoryEnabled)
       const sessionId = SessionId(`history-${memoryEnabled}`)
-      if (!indexConfirmed) {
+      let restoreIndex: (() => void) | undefined
+      if (indexPending) {
+        const append = Session.prototype.append
+        const interrupt = vi.spyOn(Session.prototype, 'append').mockImplementation(function (this: Session, ...args) {
+          if (this.id === sessionId && args[0] === 'continuum/memory-index-rebuilt'
+            && 'scope' in args[1] && args[1].scope === 'bounded') throw new Error('test interruption before index confirmation')
+          return append.apply(this, args)
+        })
+        restoreIndex = () => interrupt.mockRestore()
+      } else if (!indexConfirmed) {
         const memory = context.continuumMemory
         const originalController = memory.controller.bind(memory)
-        vi.spyOn(memory, 'controller').mockImplementation((agent) => {
+        const restores = new Map<ReturnType<typeof originalController>, () => void>()
+        const controllerSpy = vi.spyOn(memory, 'controller').mockImplementation((agent) => {
           const controller = originalController(agent)
-          vi.spyOn(controller, 'observe').mockReturnValue([])
+          if (!restores.has(controller)) {
+            const observe = vi.spyOn(controller, 'observe').mockReturnValue([])
+            restores.set(controller, () => observe.mockRestore())
+          }
           return controller
         })
+        restoreIndex = () => {
+          controllerSpy.mockRestore()
+          for (const restore of restores.values()) restore()
+        }
       }
       if (memoryEnabled) {
         const replayParams = {
@@ -143,13 +166,20 @@ describe('two-phase history through a real Loader composition', () => {
           failedCandidates: 0,
           uncoveredSources: 0,
           sourcePersistence: 'durable',
-          indexPersistence: indexConfirmed ? 'durable' : 'unverified',
+          indexPersistence: indexConfirmed ? 'durable' : indexPending ? 'pending' : 'unverified',
           historyMode: 'continuum-active',
           canPrompt: indexConfirmed,
         })
         const replayedAgent = context.agents.get(sessionId)
+        if (!indexConfirmed) await expect(server.handleRequest('session/prompt', {
+          sessionId: String(sessionId), contentBlocks: [{ type: 'text', text: query }],
+        })).rejects.toThrow(/no durable receipt/)
+        restoreIndex?.()
+        const judgedBefore = judge.mock.calls.length
         const retry = await server.handleRequest('debug/session/replay-history', replayParams)
-        expect(retry).toEqual(replay)
+        expect(judge).toHaveBeenCalledTimes(judgedBefore)
+        if (indexConfirmed) expect(retry).toEqual(replay)
+        else expect(retry).toMatchObject({ canPrompt: true, indexPersistence: 'durable', admittedRecords: 3 })
         expect(context.agents.get(sessionId)).toBe(replayedAgent)
         const conflictingSessionId = `${String(sessionId)}-conflict`
         await expect(server.handleRequest('debug/session/replay-history', {
@@ -170,8 +200,16 @@ describe('two-phase history through a real Loader composition', () => {
         expect(adapter.requests).toHaveLength(0)
         expect(events.some(event => event.type === 'user/message'
           && textBlocks(event.data.content).includes(query))).toBe(false)
-        expect(events.filter(event => event.type === 'continuum/memory-write-result'
-          && event.data.origin === 'user-message')).toHaveLength(2)
+        expect(events.filter(event => event.type === 'continuum/memory-record' && event.data.operation === 'create')).toHaveLength(3)
+        expect(events.filter(event => event.type === 'continuum/memory-index-queued')).toHaveLength(3)
+        expect(events.filter(event => event.type === 'debug/history-replay').map(event => event.data.receipt.canPrompt))
+          .toEqual([false, true])
+        expect(events.filter(event => event.type === 'debug/history-replay-progress')).toHaveLength(2)
+        expect(events.filter(event => event.type === 'assistant/message')).toHaveLength(1)
+        expect(events.filter(event => event.type === 'user/message' && event.data.source.kind === 'user')).toHaveLength(2)
+        await server.prompt({ sessionId: String(sessionId), contentBlocks: [{ type: 'text', text: query }] })
+        await agent.whenIdle()
+        expect(adapter.requests).toHaveLength(1)
         return
       }
       await server.prompt({
@@ -205,7 +243,15 @@ describe('two-phase history through a real Loader composition', () => {
         return payload.event.type.startsWith('continuum/')
       })
       if (memoryEnabled) {
-        expect(firstMemoryIndex).toBeGreaterThan(Math.max(...historyIndexes))
+        const firstHistoricalUser = notifications.findIndex((notification) => {
+          if (notification.method !== 'session.event') return false
+          const payload = notification.params as SessionEventNotification
+          return payload.sourcePhase === 'history_replay' && payload.event.type === 'user/message'
+        })
+        expect(firstMemoryIndex).toBeGreaterThan(firstHistoricalUser)
+        expect(firstMemoryIndex).toBeLessThan(Math.max(...historyIndexes))
+        expect(notifications.some(notification => notification.method === 'session.event'
+          && (notification.params as SessionEventNotification).event.type === 'debug/history-replay')).toBe(true)
       }
       const requestMessages = adapter.requests[0]!.messages
       const request = JSON.stringify(requestMessages)
@@ -354,7 +400,7 @@ describe('two-phase history through a real Loader composition', () => {
         { id: 'loop', name: 'cordis:loop', config: { agents: [] } },
         { id: 'attachments', name: 'cordis:attachments', config: { dshHome: join(root, 'home') } },
       ]))
-      context = await boot('sdk-history-attachment-test', configPath, [], (rootContext) => {
+      const mount = () => boot('sdk-history-attachment-test', configPath, [], (rootContext) => {
         Object.assign(rootContext.loader.builtins, {
           projection: SessionProjectionRegistry,
           llm: LlmRuntime,
@@ -366,8 +412,17 @@ describe('two-phase history through a real Loader composition', () => {
           loop: AgentLoop,
           attachments: LocalAttachmentStore,
         })
+        rootContext.provide('sessionQuery', {
+          observeSession: async (id: SessionId) => {
+            const persistence = rootContext.get('sessionPersistence')
+            if (persistence === undefined) throw new Error('session persistence is unavailable')
+            await using handle = await persistence.open(id, 'read')
+            return { header: handle.header, [Symbol.dispose]: () => {} }
+          },
+        })
       })
-      const adapter = new MockAdapter([])
+      context = await mount()
+      const adapter = new MockAdapter([textResponse('ok')])
       context.llm.registerAdapter(['recording'], adapter)
       server = new HarnessSdkJsonRpcServer(context, {
         request: async () => { throw new Error('unexpected host JSON-RPC request') },
@@ -382,7 +437,7 @@ describe('two-phase history through a real Loader composition', () => {
         ),
         mediaType: 'image/png',
       })
-      const replay = await server.handleRequest('debug/session/replay-history', {
+      const replayParams = {
         replayId: 'replay-file', sessionId: 'history-file',
         historyMessages: [{
           role: 'user', content: [
@@ -392,8 +447,12 @@ describe('two-phase history through a real Loader composition', () => {
         }, {
           role: 'assistant', content: [{ type: 'image', attachment: image }],
         }],
+      }
+      const replay = await server.handleRequest('debug/session/replay-history', replayParams)
+      expect(replay).toMatchObject({
+        canPrompt: true, sourcePersistence: 'durable', historyMode: 'native',
+        attachments: { total: 2, missing: 0, unverified: 0 },
       })
-      expect(replay).toMatchObject({ canPrompt: true, sourcePersistence: 'durable', historyMode: 'native' })
       const agent = context.agents.get(SessionId('history-file'))
       if (agent === undefined) throw new Error('the file-history Agent is missing')
       const source = agent.session.snapshotEvents().find(event => event.type === 'user/message')
@@ -414,9 +473,38 @@ describe('two-phase history through a real Loader composition', () => {
             },
           }],
         }],
-      })).rejects.toThrow()
+      })).rejects.toMatchObject({ data: { canPrompt: false, attachments: { total: 1, missing: 1, unverified: 0 } } })
       expect(context.agents.get(SessionId('history-missing-file'))).toBeUndefined()
+      await expect(server.handleRequest('debug/session/replay-history', {
+        replayId: 'replay-unverified-file', sessionId: 'history-unverified-file',
+        historyMessages: [{ role: 'user', content: [{ type: 'file', attachment: { ...file, bytes: file.bytes + 1 } }] }],
+      })).rejects.toMatchObject({ data: { canPrompt: false, attachments: { total: 1, missing: 0, unverified: 1 } } })
+      expect(context.agents.get(SessionId('history-unverified-file'))).toBeUndefined()
       expect(adapter.requests).toEqual([])
+
+      const filePath = context.attachments.fileHostPath(file)
+      if (filePath === undefined) throw new Error('the fixture did not store the file on disk')
+      const prompt = { sessionId: 'history-file', contentBlocks: [{ type: 'text' as const, text: query }] }
+      await rm(filePath)
+      await expect(server.prompt(prompt)).rejects.toThrow(/replay attachment.*not readable/)
+      expect(await server.handleRequest('debug/session/replay-history', replayParams)).toEqual(replay)
+      await server.shutdown()
+      await context.fiber.dispose()
+      context = await mount()
+      context.llm.registerAdapter(['recording'], adapter)
+      server = new HarnessSdkJsonRpcServer(context, {
+        request: async () => { throw new Error('unexpected host JSON-RPC request') },
+        notify: () => {},
+      }, { debugHistoryReplay: true })
+      await server.initialize({ cwd: root, provider: 'recording', model: 'recording' })
+      await expect(server.prompt(prompt)).rejects.toThrow(/replay attachment.*not readable/)
+      expect(adapter.requests).toEqual([])
+      expect(await context.attachments.saveFile({ data: Uint8Array.of(0, 1, 2, 255), name: file.name })).toEqual(file)
+      await expect(server.prompt(prompt)).resolves.toHaveProperty('messageId')
+      const restored = context.agents.get(SessionId('history-file'))
+      if (restored === undefined) throw new Error('the restored Agent is missing')
+      await restored.whenIdle()
+      expect(adapter.requests).toHaveLength(1)
     } finally {
       await server?.shutdown()
       await context?.fiber.dispose()

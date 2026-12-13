@@ -22,6 +22,16 @@ export const SDK_REQUEST_VIEW_CAPABILITY = 'request-view/dispatch-v1' as const
 
 /** Wire-stable capability token for releasing a durable, idle SDK session. */
 export const SDK_SESSION_RELEASE_CAPABILITY = 'session-release/v1' as const
+/**
+ * The debug replay compacts replayed history between historical turns when
+ * native pressure policy requires it, and withholds the current prompt when it
+ * cannot. Clients that replay long native history must see this capability;
+ * its absence means a replay writes sources but never enforces pressure.
+ */
+export const SDK_NATIVE_REPLAY_PRESSURE_CAPABILITY = 'native-replay-pressure-v1' as const
+
+/** The runtime owns durable AutoEval delivery for its native runs; Python must not report them too. */
+export const SDK_SESSION_MONITOR_CAPABILITY = 'session-monitor-v1' as const
 
 /** Parameters for the process-wide SDK handshake. */
 export interface InitializeParams {
@@ -37,6 +47,51 @@ export interface InitializeParams {
   maxTokens?: number
 }
 
+/** Versioned configuration read from the services mounted at SDK initialization. */
+export interface RuntimeConfigurationFacts {
+  /** Report format version. */
+  readonly version: 1
+  /** Effective state and resolved settings from the memory plugin, when reported. */
+  readonly memory?: {
+    readonly enabled: boolean
+    readonly mode: 'off' | 'shadow' | 'active'
+    readonly admission: 'explicit' | 'user-message' | 'compaction'
+    readonly executionAdmission: 'off' | 'verified'
+    readonly historyRetainTokens: number | null
+  }
+  /** Selection settings from the Jev plugin and the live provider switch, when reported. */
+  readonly jev?: {
+    readonly enabled: boolean
+    readonly mode: 'off' | 'shadow' | 'active'
+    readonly selection: 'rank' | 'threshold'
+    readonly minRelevance: number
+  }
+}
+
+/** Startup evidence and resolved settings for a deployed SDK runtime. */
+export interface DeploymentFacts {
+  /** Report format version. */
+  readonly version: 1
+  /** Deployment instance identifier supplied by the host or generated for its process. */
+  readonly instanceId: string
+  /** Source commit recorded by the builder, or `unverified`. */
+  readonly sourceCommit: string
+  /** Worktree state recorded at build time, independent of file verification. */
+  readonly worktreeState: 'clean' | 'dirty' | 'unknown'
+  /** SHA-256 matched against delivered files at startup, or `unverified`. */
+  readonly artifactDigest: string
+  /** Active memory admission determines the configured history path. */
+  readonly historyMode: 'native' | 'continuum-active'
+  /** Settings reported by the feature plugins at initialization. */
+  readonly runtimeConfiguration?: RuntimeConfigurationFacts
+  /** Accepted SDK route and cap; a model dispatch may resolve a different route. */
+  readonly initializedRoute: {
+    readonly provider: string
+    readonly model: string
+    readonly outputBudget?: number
+  }
+}
+
 /** Wire-stable server identity returned by initialization. */
 export interface InitializeResult {
   /** Wire-stable server identity (`deepseek-harness-sdk-runtime`) and version. */
@@ -47,6 +102,21 @@ export interface InitializeResult {
    * treat absence as unsupported. See {@link SDK_REQUEST_VIEW_CAPABILITY}.
    */
   capabilities?: string[]
+  /**
+   * Optional features this composed runtime actually mounted, read from the
+   * mounted services at handshake time. Absent on older runtimes, where a
+   * caller must treat the feature state as unknown rather than enabled.
+   */
+  runtimeFeatures?: {
+    /** Continuum memory is enabled and in `active` mode. */
+    readonly memory: boolean
+    /** A Reflex decision provider is enabled for relevance and admission. */
+    readonly decisions: boolean
+  }
+  /** Resolved settings reported by mounted feature plugins. */
+  runtimeConfiguration?: RuntimeConfigurationFacts
+  /** Startup evidence, omitted by runtimes that do not expose it. */
+  deploymentFacts?: DeploymentFacts
 }
 
 /** One recorded model dispatch of a session, as listed without reading its request. */
@@ -75,6 +145,21 @@ export interface SessionDispatchesResult {
   sessionId: string
   /** Recorded dispatches in commit order. */
   dispatches: SdkDispatchRecord[]
+}
+
+/** Request the known monitoring state of one registered Session run. */
+export interface SessionMonitorStatusParams {
+  readonly sessionId: string
+  readonly runId: string
+}
+
+/** Delivery state read without registering or executing a run. */
+export interface SessionMonitorStatusResult extends SessionMonitorStatusParams {
+  readonly phase: 'queued' | 'delivering' | 'accepted' | 'stored' | 'closed' | 'degraded' | 'failed'
+  readonly acceptedThrough: number
+  readonly pending: number
+  readonly storedThrough?: number
+  readonly traceId?: string
 }
 
 /** Parameters for `session/request-view`: rebuild one dispatch's model input. */
@@ -137,8 +222,10 @@ export interface SessionHistoryMessage {
   content: string | SessionHistoryContentBlock[]
 }
 
-/** Parameters for one explicitly enabled, creation-only debug history replay. */
+/** Parameters for an explicitly enabled debug history replay or its idempotent continuation. */
 export interface DebugHistoryReplayParams {
+  /** Opt into a native monitor run that also owns the separate current question. */
+  monitorContext?: SessionMonitorContext
   /** Idempotency identity persisted with this replay and its receipt. */
   replayId: string
   /** Independent Session that receives the recorded history. */
@@ -151,11 +238,18 @@ export interface DebugHistoryReplayParams {
   agentPreset?: string
 }
 
+/** Attachment references checked before a replay starts writing sources. */
+export interface DebugReplayAttachmentCounts {
+  readonly total: number
+  readonly missing: number
+  readonly unverified: number
+}
+
 /** Observed outcome of one debug history replay. */
 export interface DebugHistoryReplayResult {
   replayId: string
   sessionId: string
-  /** Number of source messages accepted into the native Session seed. */
+  /** Number of historical source messages accepted into the native Session. */
   replayedMessages: number
   /** Number of closed historical turns reconstructed from those messages. */
   replayedTurns: number
@@ -172,6 +266,8 @@ export interface DebugHistoryReplayResult {
   indexPersistence: 'durable' | 'pending' | 'unverified' | 'not-applicable'
   /** Native-only or active Continuum admission applied to this replay. */
   historyMode: 'native' | 'continuum-active'
+  /** Verified source references; absent from older receipts. */
+  attachments?: DebugReplayAttachmentCounts
   /** True only when the receipt permits the separate current query to proceed. */
   canPrompt: boolean
 }
@@ -190,8 +286,8 @@ export function parseDebugHistoryReplayResult(
   const indexPersistence = record.indexPersistence
   const historyMode = record.historyMode
   const malformed = (): TypeError => new TypeError('debug history replay receipt is malformed or belongs to another replay')
-  const readCount = (key: string): number => {
-    const count = record[key]
+  const readCount = (key: string, entry = record): number => {
+    const count = entry[key]
     if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) throw malformed()
     return count
   }
@@ -201,6 +297,17 @@ export function parseDebugHistoryReplayResult(
     || (indexPersistence !== 'durable' && indexPersistence !== 'pending'
       && indexPersistence !== 'unverified' && indexPersistence !== 'not-applicable')
     || (historyMode !== 'native' && historyMode !== 'continuum-active')) throw malformed()
+  let attachments: DebugReplayAttachmentCounts | undefined
+  if ('attachments' in record) {
+    const section = record.attachments
+    if (section === null || typeof section !== 'object' || Array.isArray(section)) throw malformed()
+    const counts = section as Record<string, unknown>
+    const total = readCount('total', counts)
+    const missing = readCount('missing', counts)
+    const unverified = readCount('unverified', counts)
+    if (missing > total || unverified > total - missing || (canPrompt && (missing > 0 || unverified > 0))) throw malformed()
+    attachments = { total, missing, unverified }
+  }
   return {
     replayId: expected.replayId,
     sessionId: expected.sessionId,
@@ -214,12 +321,33 @@ export function parseDebugHistoryReplayResult(
     sourcePersistence,
     indexPersistence,
     historyMode,
+    ...(attachments === undefined ? {} : { attachments }),
     canPrompt,
   }
 }
 
+/** Explicit monitoring identity for a current SDK prompt. */
+export interface SessionMonitorContext {
+  readonly version: 1
+  readonly runId: string
+  readonly rootSessionId: string
+  readonly triggerKind: 'manual' | 'sdk' | 'schedule' | 'condition' | 'evaluation' | 'debug-replay'
+  readonly traceUserId: string
+  readonly requestId?: string
+  readonly traceUserIdSource?: 'explicit' | 'account-hour' | 'hour-only'
+  readonly benchmark?: string
+  readonly datasetVersion?: string
+  readonly datasetSha256?: string
+  readonly runUser?: string
+  readonly harness?: string
+  readonly evaluationId?: string
+  readonly caseId?: string
+}
+
 /** One user turn on one SDK session. */
 export interface SessionPromptParams {
+  /** Explicit opt-in; absence leaves existing monitoring ownership unchanged. */
+  monitorContext?: SessionMonitorContext
   /** The SDK-side session id; an unknown id lazily creates the agent+session pair. */
   sessionId: string
   /** The prompt content blocks, sent verbatim as the user message. */
@@ -374,6 +502,7 @@ export interface HarnessSdkRequestMap {
   /** Release a quiescent session after its complete event log is durable. */
   'session/release': { params: SessionReleaseParams; result: SessionReleaseResult }
   /** List one session's recorded model dispatches. */
+  'session/monitor-status': { params: SessionMonitorStatusParams; result: SessionMonitorStatusResult }
   'session/dispatches': { params: SessionDispatchesParams; result: SessionDispatchesResult }
   /** Rebuild one recorded dispatch's model input from its exact log prefix. */
   'session/request-view': { params: SessionRequestViewParams; result: SessionRequestViewResult }

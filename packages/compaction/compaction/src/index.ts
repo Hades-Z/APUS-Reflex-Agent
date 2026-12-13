@@ -10,11 +10,12 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
-import type { CompactionResult, CompactionTrigger } from './types.ts'
+import type { CompactionPressureAssessment, CompactionResult, CompactionTrigger } from './types.ts'
 import type { CompactionCheckpointSource } from './checkpoint.ts'
 
 export type {
   CompactionAutoCaller,
+  CompactionPressureAssessment,
   CompactionResult,
   CompactionRetryDecision,
   CompactionStartTrigger,
@@ -133,6 +134,21 @@ export abstract class CompactionEngine extends Service {
   constructor(ctx: Context) {
     super(ctx, 'compaction')
   }
+
+  /**
+   * Read the current route's pressure and summary-range eligibility without settling or replacing history.
+   * @param agent - agent holding the native history and routed request envelope.
+   * @param signal - optional cancellation for provider metadata resolution.
+   * @returns current pressure and eligibility before any preparation listeners run.
+   */
+  abstract assessPressure?(agent: CompactionAgentContext, signal?: AbortSignal): Promise<CompactionPressureAssessment>
+
+  /**
+   * Identify the effective configured pressure policy for durable replay retries.
+   * @param target - initialized provider and model whose policy is selected.
+   * @returns a stable description that changes when the effective policy changes.
+   */
+  abstract replayPressurePolicyIdentity?(target: { provider: string; model: string }): string
 
   /**
    * Consider automatic compaction for one explicit trigger. Pressure policy

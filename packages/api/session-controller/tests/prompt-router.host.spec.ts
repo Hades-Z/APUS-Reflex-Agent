@@ -156,6 +156,42 @@ it('reports the baseline as the next route after an automatic turn ends', async 
   expect(h.ctx.sessionProjections.snapshot(h.agent.session).values.modelSelection).toEqual({ mode: 'auto', lastUsed: selected, next: baseline, automatic: false })
 })
 
+it('registers one manual monitor run before the web prompt and lets its real turn settle it', async () => {
+  const h = await harness()
+  h.ctx.provide('attachments', { admitPromptContent: async (content: UserMessage['content']) => content } as never)
+  h.ctx.provide('fileUploads', { bindPrompt: () => ({ commit() {}, [Symbol.dispose]() {} }) } as never)
+  const registered: { runId: string; triggerKind: string }[] = []
+  h.ctx.provide('sessionNativeMonitor', {
+    async trackTurn(_session: unknown, identity: { runId: string; triggerKind: string }, messageId: string) {
+      registered.push({ runId: identity.runId, triggerKind: identity.triggerKind })
+      expect(identity.runId).toBe(messageId)
+    },
+  })
+  const command = new SessionCommandController(h.ctx, h.agents, '/workspace', h.routing)
+  h.routing.register({ route: async () => selected })
+  await command.prompt({ sessionId: h.agent.id, requestId: h.request.requestId,
+    content: [{ type: 'text', text: 'web input' }], mode: 'queue' })
+  await h.agent.whenIdle()
+  expect(registered).toHaveLength(1)
+  expect(registered[0]).toMatchObject({ triggerKind: 'manual' })
+  expect(h.adapter.requests[0]?.model).toBe('specialist')
+})
+
+it('does not enqueue a web prompt when monitor registration fails', async () => {
+  const h = await harness()
+  h.ctx.provide('attachments', { admitPromptContent: async (content: UserMessage['content']) => content } as never)
+  h.ctx.provide('fileUploads', { bindPrompt: () => ({ commit() {}, [Symbol.dispose]() {} }) } as never)
+  h.ctx.provide('sessionNativeMonitor', {
+    async trackTurn() { throw new Error('monitor registration refused') },
+  })
+  const command = new SessionCommandController(h.ctx, h.agents, '/workspace', h.routing)
+  await expect(command.prompt({ sessionId: h.agent.id, requestId: h.request.requestId,
+    content: [{ type: 'text', text: 'web input' }], mode: 'queue' })).rejects.toThrow(/prompt rejected/)
+  await h.agent.whenIdle()
+  expect(h.adapter.requests).toHaveLength(0)
+  expect(h.agent.session.snapshotEvents().some(event => event.type === 'user/message')).toBe(false)
+})
+
 it('routes through the actual prompt command and serializes later manual selection', async () => {
   const h = await harness()
   h.ctx.provide('attachments', { admitPromptContent: async (content: UserMessage['content']) => content } as never)

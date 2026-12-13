@@ -6,6 +6,6 @@
 
 涉及 [恢复入口](../../../packages/session/session-telemetry-autoeval/src/index.ts#L451)、[队列](../../../packages/session/session-telemetry-autoeval/src/outbox.ts)、[共用脱敏投影](../../../packages/session/session-telemetry/src/coordinator.ts#L300)、Loader 与恢复测试及双语 README。未新增持久 Session 事件或改变其格式。
 
-改前：[Loader 反例](H8b-source-suffix-red.log) 2 失败、6 通过、退出 1；缺首条源事件及仅缺后缀均未恢复原运行。改后：[最终回归](H8b-source-suffix-final.log) 33 文件、267 项通过、退出 0。回环接收器检查了既有确认位置不重复、实际脱敏正文、精确截止原轮末、连续的投递序号和原轮末时间；拒绝反例覆盖跨运行、脱敏后身份不符和已知子会话。双语配对与差异检查通过。
+改前：Loader 反例（本地日志：`H8b-source-suffix-red.log`） 2 失败、6 通过、退出 1；缺首条源事件及仅缺后缀均未恢复原运行。改后：最终回归（本地日志：`H8b-source-suffix-final.log`） 33 文件、267 项通过、退出 0。回环接收器检查了既有确认位置不重复、实际脱敏正文、精确截止原轮末、连续的投递序号和原轮末时间；拒绝反例覆盖跨运行、脱敏后身份不符和已知子会话。双语配对与差异检查通过。
 
 验收范围止于已持久的普通任务根 Session；不覆盖未持久事件、缺失的子会话事件或不能核实归属的日志。未执行本机构建、远端重启、真实部署或真实发送。此证据补充 [H8b 原轮末恢复](H8b-bound-turn.md) 和 [P11](H11.md)，不升级为可部署候选。

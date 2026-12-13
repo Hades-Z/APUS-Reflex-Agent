@@ -9,6 +9,7 @@ import z from '@deepseek-ai/schemastery'
 import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
 import type {
   CompactionAutoCaller,
+  CompactionPressureAssessment,
   CompactionResult,
   CompactionTrigger,
 } from '@deepseek-ai/dsh-compaction'
@@ -263,6 +264,51 @@ export class BasicCompactionEngine extends CompactionEngine {
     return summarizeWithLlm(this.ctx, config, input, agent, signal)
   }
 
+  override replayPressurePolicyIdentity(target: Pick<LlmCallConfig, 'provider' | 'model'>): string {
+    return JSON.stringify({ backend: 'basic-v1', policy: resolveTargetPolicy(this.config, target), recallFooter: this.config.recallFooter })
+  }
+
+  override async assessPressure(agent: Agent, signal?: AbortSignal): Promise<CompactionPressureAssessment> {
+    signal?.throwIfAborted()
+    const target = routedTarget(agent.session)
+    const spec = target === undefined ? undefined : await this.resolvePressureSpec(agent, target, signal)
+    const measurement = this.ctx.tokenMeter.measure(agent.session)
+    const { totalTokens } = measurement
+    if (spec === undefined) {
+      return { routeKnown: false, totalTokens, required: false, compactable: false, reason: 'route-unknown' }
+    }
+    const { thresholdTokens, retainTokens } = spec
+    const required = totalTokens >= thresholdTokens
+    const base = { routeKnown: true, totalTokens, thresholdTokens, retainTokens, required }
+    if (!required) return { ...base, compactable: false, reason: 'below-threshold' }
+    if (this.ctx.get('requestHistory')?.allowsSummaryCompaction(agent.session) === false) {
+      return { ...base, compactable: false, reason: 'summary-disabled' }
+    }
+    const compactable = selectCompactableRange(agent.session, measurement, retainTokens) !== null
+    return compactable ? { ...base, compactable } : { ...base, compactable, reason: 'no-safe-range' }
+  }
+
+  private async resolvePressureSpec(
+    agent: Agent,
+    target: Pick<LlmCallConfig, 'provider' | 'model'>,
+    signal?: AbortSignal,
+  ) {
+    const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
+    const targetKey = `${target.provider}/${target.model}`
+    if (info.context === undefined) {
+      throw new TargetPressureConfigError(
+        targetKey,
+        `compaction-basic: no context capacity for ${targetKey}; `
+        + 'configure contextWindow on that adapter model',
+      )
+    }
+    return resolveCompactSpec(
+      resolveTargetPolicy(this.config, target),
+      info.context.contextWindow,
+      reservedCompletionTokens(agent, info.defaultMaxTokens),
+    )
+  }
+
   /**
    * Compact for replayed step-boundary pressure or one provider-confirmed context
    * overflow. Both triggers price the latest durable routed request envelope;
@@ -284,7 +330,6 @@ export class BasicCompactionEngine extends CompactionEngine {
     if (history?.allowsSummaryCompaction(agent.session) === false) return null
     const target = routedTarget(agent.session)
     if (target === undefined) return null
-    const policy = resolveTargetPolicy(this.config, target)
     const meter = this.ctx.tokenMeter
     let measurement = meter.measure(agent.session)
     switch (trigger) {
@@ -318,21 +363,8 @@ export class BasicCompactionEngine extends CompactionEngine {
       })
     }
 
-    const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
+    const spec = await this.resolvePressureSpec(agent, target, signal)
     assertNoActiveCompaction(agent.session, 'automatic pressure compaction')
-    const targetKey = `${target.provider}/${target.model}`
-    if (info.context === undefined) {
-      throw new TargetPressureConfigError(
-        targetKey,
-        `compaction-basic: no context capacity for ${targetKey}; `
-        + 'configure contextWindow on that adapter model',
-      )
-    }
-    const spec = resolveCompactSpec(
-      policy,
-      info.context.contextWindow,
-      reservedCompletionTokens(agent, info.defaultMaxTokens),
-    )
     if (measurement.totalTokens < spec.thresholdTokens) return null
 
     // Once pressure qualifies, land the model-free pass and any listener's

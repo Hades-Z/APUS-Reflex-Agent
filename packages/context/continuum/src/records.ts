@@ -1,6 +1,7 @@
 /** Source-backed record transitions; no persistence or authorization is performed here. */
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import { brandString, type Branded } from '@deepseek-ai/dsh-brand'
+import type { FileBlock } from '@deepseek-ai/dsh-llm'
 
 /** Stable identifier for one derived memory record. */
 export type MemoryId = Branded<'MemoryId'>
@@ -24,6 +25,21 @@ export interface MemorySourceRef {
 /** Lifecycle of one memory record. */
 export type MemoryStatus = 'active' | 'superseded' | 'deactivated'
 
+/** Evidence the caller supplies for text actually derived from a stored attachment. */
+export interface MemoryAttachmentDerivation {
+  readonly source: MemorySourceRef
+  readonly attachmentId: FileBlock['attachment']['attachmentId']
+  readonly mediaType: string
+  readonly bytes: number
+  readonly sha256: string
+  readonly text: string
+  readonly producer: { readonly tool: string; readonly version: string; readonly model?: string }
+  /** Generation time in Unix milliseconds. */
+  readonly generatedAt: number
+  /** Readback evidence at generation time, not a statement about current availability. */
+  readonly verification: { readonly status: 'verified' | 'missing' | 'unverified'; readonly checkedAt: number }
+}
+
 /** Immutable fact or task record derived from one or more durable sources. */
 export interface MemoryRecord {
   readonly id: MemoryId
@@ -32,6 +48,8 @@ export interface MemoryRecord {
   readonly scope: string
   readonly content: string
   readonly sourceRefs: readonly [MemorySourceRef, ...MemorySourceRef[]]
+  /** Omitted unless the caller supplies attachment-derived text and its evidence. */
+  readonly attachmentDerivations?: readonly MemoryAttachmentDerivation[]
   readonly status: MemoryStatus
   readonly supersedes?: MemoryId
 }
@@ -158,5 +176,32 @@ function freezeRecord(record: MemoryRecord): MemoryRecord {
   const sourceRefs: [MemorySourceRef, ...MemorySourceRef[]] = [
     Object.freeze({ ...first }), ...remaining.map(ref => Object.freeze({ ...ref })),
   ]
-  return Object.freeze({ ...record, sourceRefs: Object.freeze(sourceRefs) })
+  const { attachmentDerivations, ...fields } = record
+  const derivations = attachmentDerivations?.map((evidence) => {
+    if (!sourceRefs.some(ref => ref.sessionId === evidence.source.sessionId && ref.eventSeq === evidence.source.eventSeq)) {
+      throw new TypeError('attachment derivation must name one of the memory record sources')
+    }
+    if (evidence.text.trim().length === 0 || evidence.producer.tool.trim().length === 0
+      || evidence.producer.version.trim().length === 0 || evidence.mediaType.trim().length === 0
+      || !/^[0-9a-f]{64}$/.test(evidence.sha256)
+      || (evidence.attachmentId.startsWith('sha256:') && evidence.attachmentId !== `sha256:${evidence.sha256}`)
+      || !nonNegativeInteger(evidence.bytes) || !nonNegativeInteger(evidence.generatedAt)
+      || !nonNegativeInteger(evidence.verification.checkedAt)) {
+      throw new TypeError('memory attachment derivation must include text, its producer, and original attachment evidence')
+    }
+    return Object.freeze({
+      ...evidence,
+      source: Object.freeze({ ...evidence.source }),
+      producer: Object.freeze({ ...evidence.producer }),
+      verification: Object.freeze({ ...evidence.verification }),
+    })
+  })
+  return Object.freeze({
+    ...fields, sourceRefs: Object.freeze(sourceRefs),
+    ...(derivations === undefined || derivations.length === 0 ? {} : { attachmentDerivations: Object.freeze(derivations) }),
+  })
+}
+
+function nonNegativeInteger(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0
 }

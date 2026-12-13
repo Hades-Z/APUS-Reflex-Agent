@@ -483,6 +483,8 @@
       "@deepseek-ai/dsh-session-snapshot": ["./packages/test-support/session-snapshot/src"],
       "@deepseek-ai/dsh-session-stats": ["./packages/session/session-stats/src"],
       "@deepseek-ai/dsh-session-telemetry": ["./packages/session/session-telemetry/src"],
+      "@deepseek-ai/dsh-session-telemetry-autoeval": ["./packages/session/session-telemetry-autoeval/src"],
+      "@deepseek-ai/dsh-session-telemetry-autoeval/mount": ["./packages/session/session-telemetry-autoeval/src/mount.ts"],
       "@deepseek-ai/dsh-session-telemetry-otel": ["./packages/session/session-telemetry-otel/src"],
       "@deepseek-ai/dsh-session-title": ["./packages/session/session-title/src"],
       "@deepseek-ai/dsh-session-title/invariant": ["./packages/session/session-title/src/invariant.ts"],

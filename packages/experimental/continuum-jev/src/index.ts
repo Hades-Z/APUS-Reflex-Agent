@@ -67,7 +67,7 @@ export interface MemorySelectionRequest {
 
 /** Resolved settings for a bounded relevance batch; privacy admission precedes network dispatch. */
 export interface ContinuumJevConfig {
-  /** Off skips scoring, shadow records advice, and active applies the relevance order. */
+  /** Off skips scoring, shadow records advice, and active applies the scores its selection keeps. */
   readonly mode: ContinuumJevMode
   /** Provider dispatch deadline in milliseconds; Session durability uses its own I/O barrier. */
   readonly timeoutMs: number
@@ -77,7 +77,7 @@ export interface ContinuumJevConfig {
   readonly privacyPolicy: System3PrivacyPolicy
   /** Deployment classification of the query and every candidate; null or empty denies dispatch. */
   readonly sessionDataClasses: readonly System3DataClass[] | null
-  /** How Reflex relevance applies to the candidates. Omitted means `rank`. */
+  /** Active uses `rank` or `threshold`; off and shadow default to `rank`. */
   readonly selection?: ContinuumJevSelection
   /** Lowest relevance probability `threshold` selection keeps, from 0 to 1. Omitted means 0.7. */
   readonly minRelevance?: number
@@ -129,14 +129,6 @@ export const DEFAULT_MEMORY_TAGS: readonly ContinuumMemoryTag[] = Object.freeze(
   { id: 'work', label: '工作与任务', description: 'work or projects: tasks, requirements, constraints, conventions, or decisions' },
   { id: 'preferences', label: '偏好与习惯', description: 'preferences, likes, dislikes, habits, or standing instructions to the assistant' },
 ].map(tag => Object.freeze(tag)))
-
-/** Configuration error when the Reflex-only active switch has no Jev provider. */
-export class ContinuumJevUnavailableError extends Error {
-  constructor() {
-    super('active Continuum memory requires a mounted Reflex/Jev provider')
-    this.name = 'ContinuumJevUnavailableError'
-  }
-}
 
 /** Exact bounded sidecar evaluation; absent on historical single-choice receipts. */
 export interface ContinuumMemoryEvaluation {
@@ -416,7 +408,25 @@ class ContinuumJevPlugin extends Service {
         },
       },
     )
+    const executionReceipts = new WeakMap<readonly SessionEvent[], Map<string, SessionEvent<'continuum/memory-admission'>[]>>()
+    const savedExecutionReceipts = (events: readonly SessionEvent[], writeId: string) => {
+      let byWrite = executionReceipts.get(events)
+      if (byWrite === undefined) {
+        byWrite = new Map()
+        for (const event of events) {
+          if (event.type !== 'continuum/memory-admission' || event.data.origin !== 'execution' || event.data.writeId === undefined) continue
+          const prior = byWrite.get(event.data.writeId)
+          if (prior === undefined) byWrite.set(event.data.writeId, [event])
+          else prior.push(event)
+        }
+        executionReceipts.set(events, byWrite)
+      }
+      return byWrite.get(writeId) ?? []
+    }
     const selector: ContinuumMemorySelector = {
+      runtimeConfiguration: () => ({
+        mode: config.mode, selection: config.selection ?? 'rank', minRelevance: config.minRelevance ?? 0.7,
+      }),
       select: async (agent, input, signal): Promise<ContinuumMemorySelection> => {
         const durable = checkpoint(agent, signal)
         const result = await selectContinuumMemory(ctx.get('jev'), config, {
@@ -463,23 +473,38 @@ class ContinuumJevPlugin extends Service {
         // kept — a fallback would otherwise admit every executed plaintext.
         judgeExecution: async (agent, input, signal): Promise<readonly ContinuumAdmittedMemory[]> => {
           const durable = checkpoint(agent, signal)
+          const saved = input.recoveryEvents === undefined || input.writeId === undefined
+            ? [] : savedExecutionReceipts(input.recoveryEvents, input.writeId)
           const admitted: ContinuumAdmittedMemory[] = []
           const size = admissionBatchSize(config)
           let batchIndex = 0
           for (let start = 0; start < input.candidates.length; start += size) {
             const batch = input.candidates.slice(start, start + size)
-            // Execution batches carry the same position as compaction ones, so a mixed log needs no entry-specific guess.
             const batchFacts = { batchIndex, batchSize: batch.length, batchTotal: input.candidates.length }
+            const prior = saved.filter(({ data }) => data.batchIndex === batchIndex
+              && data.batchSize === batch.length && data.batchTotal === input.candidates.length
+              && data.candidateIds.length === batch.length && data.candidateIds.every((id, index) => id === batch[index]?.id))
             batchIndex += 1
-            const result = await admitContinuumMemory(ctx.get('jev'), config, {
+            signal.throwIfAborted()
+            if (!input.isCurrent()) throw new Error('execution memory replay lost its admission owner')
+            const settled = prior.findLast(({ data }) => data.phase === 'settled' && data.reason === 'judged' && data.outcome === 'jev')
+            const prepared = prior.findLast(({ data }) => data.phase === 'prepared')
+            const result = settled?.data ?? await admitContinuumMemory(ctx.get('jev'), config, {
               isCurrent: () => active && input.isCurrent(),
               candidates: batch.map(candidate => ({ id: MemoryId(candidate.id), content: candidate.content })),
               subject: 'executed output',
               ...(input.writeId === undefined ? {} : { writeId: input.writeId }),
-            }, signal, prepared => durable(agent.session.append('continuum/memory-admission', { ...prepared, ...batchFacts })))
+            }, signal, async (proposal) => {
+              if (prepared === undefined) return durable(agent.session.append('continuum/memory-admission', { ...proposal, ...batchFacts }))
+              if (JSON.stringify(prepared.data.request) !== JSON.stringify(proposal.request)) return undefined
+              return durable(prepared)
+            })
             signal.throwIfAborted()
-            agent.session.append('continuum/memory-admission', { ...result, ...batchFacts })
-            if (result.reason !== 'judged') continue
+            if (settled === undefined) agent.session.append('continuum/memory-admission', { ...result, ...batchFacts })
+            if (result.reason !== 'judged') {
+              if (input.recoveryEvents !== undefined) throw new Error(`execution memory judgement is not settled: ${result.failure ?? result.reason}`)
+              continue
+            }
             admitted.push(...result.admittedIds.map((id, index) => ({
               id: String(id), tags: result.admittedTags[index] as readonly string[],
             })))
@@ -532,19 +557,21 @@ const REFLEX_DISABLED = 'reflex-disabled'
  * @param isCurrent - lifecycle check before and after dispatch.
  * @param signal - cancellation propagated to Jev.
  * @param prepare - durable checkpoint; an undefined return prevents dispatch.
+ * @param strictSelection - report resolution failures and require valid relevance probabilities for active recall.
  * @returns every question's probability, or the fallback reason.
  */
 async function askBatch(
   jev: ContinuumJev, config: ContinuumJevConfig, unresolved: JevRequest, keys: readonly string[], isCurrent: (() => boolean) | undefined,
   signal: AbortSignal | undefined, prepare: ((request: JevRequest) => Promise<SessionSeq | undefined>) | undefined,
+  strictSelection = false,
 ): Promise<BatchOutcome> {
   let request: JevSpec
   try {
     request = jev.resolve(unresolved)
   } catch (error) {
-    // Reflex turned off in settings is not a failure: callers keep their native path. Other configuration errors stay loud.
+    signal?.throwIfAborted()
     if (error instanceof JevDisabledError) return { kind: 'fallback', reason: 'provider-unavailable', failure: REFLEX_DISABLED, request: null }
-    if (error instanceof JevConfigurationError || error instanceof JevProtocolError) throw error
+    if (!strictSelection && (error instanceof JevConfigurationError || error instanceof JevProtocolError)) throw error
     return { kind: 'fallback', reason: 'provider-error', failure: 'resolve-error', request: null }
   }
   // A provider that does not declare where it runs is treated as network.
@@ -579,16 +606,18 @@ async function askBatch(
   const probabilities: number[] = []
   for (const key of keys) {
     const answer = outcome.response.answers[key]
-    if (answer?.type !== 'noul') return { kind: 'fallback', reason: 'provider-error', failure: 'invalid-response', request, ...prepared }
+    if (answer?.type !== 'noul' || (strictSelection && (!Number.isFinite(answer.noul) || answer.noul < 0 || answer.noul > 1))) {
+      return { kind: 'fallback', reason: 'provider-error', failure: 'invalid-response', request, ...prepared }
+    }
     probabilities.push(answer.noul)
   }
   return { kind: 'answered', request, response: outcome.response, probabilities, ...prepared }
 }
 
 /**
- * Rank, or with `threshold` selection filter, one bounded candidate batch without inventing memory IDs.
- * At most sixteen candidates receive independent relevance questions; `rank` keeps the rest in their original
- * positions and `threshold` excludes every unscored candidate.
+ * Score one bounded candidate batch. Active recall uses the scored candidates the configured selection keeps and
+ * selects nothing if the judgement cannot settle. Shadow records advice and off makes no request; neither uses the
+ * advice as its selection. At most sixteen candidates receive independent relevance questions.
  * @param jev - provider-neutral Jev service, or undefined when Reflex is not mounted.
  * @param config - resolved mode, selection, request budget, deadline and outbound privacy policy.
  * @param input - query and already authorized, budgeted candidates in baseline order.
@@ -606,6 +635,7 @@ export async function selectContinuumMemory(
 ): Promise<MemorySelectionResult> {
   assertConfig(config)
   signal?.throwIfAborted()
+  const active = config.mode === 'active'
   const threshold = config.selection === 'threshold'
   const policy: ContinuumMemoryDecisionPolicy = {
     selection: config.selection ?? 'rank', minRelevance: config.minRelevance ?? 0.7,
@@ -622,8 +652,7 @@ export async function selectContinuumMemory(
   const fallback = (
     reason: ContinuumMemoryEvaluation['reason'], failure?: string, request: JevRequest | null = null, preparedSeq?: SessionSeq,
   ): MemorySelectionResult => ({
-    // With Reflex turned off in settings, threshold selection recalls nothing, as without Continuum.
-    mode: config.mode, selectedIds: threshold && failure === REFLEX_DISABLED ? [] : matched, baselineIds: baseline,
+    mode: config.mode, selectedIds: active || (threshold && failure === REFLEX_DISABLED) ? [] : matched, baselineIds: baseline,
     outcome: reason === 'off' ? 'off' : reason === 'empty' || reason === 'provider-unavailable' ? 'baseline' : 'unknown',
     ...(failure === undefined ? {} : { failure }),
     evaluation: { version: 1, strategy: 'batch-relevance', phase: reason === 'prepared' ? 'prepared' : 'settled',
@@ -632,10 +661,7 @@ export async function selectContinuumMemory(
   })
   if (config.mode === 'off') return fallback('off')
   if (baseline.length === 0) return fallback('empty')
-  if (jev === undefined) {
-    if (config.mode === 'active') throw new ContinuumJevUnavailableError()
-    return fallback('provider-unavailable')
-  }
+  if (jev === undefined) return fallback('provider-unavailable', active ? 'provider-unavailable' : undefined)
   const query = quotedQuery(input.query, config.maxQueryChars ?? 500)
   let pool = input.candidates
   if (threshold && input.candidates.length > (config.routeAbove ?? MAX_JEV_QUESTIONS)) {
@@ -652,7 +678,7 @@ export async function selectContinuumMemory(
       routing = { request, tags: [] }
       return beforeDispatch(fallback('prepared', 'pending'))
     }
-    const routed = await askBatch(jev, config, routeRequest, keys, input.isCurrent, signal, prepareRoute)
+    const routed = await askBatch(jev, config, routeRequest, keys, input.isCurrent, signal, prepareRoute, active)
     if (routed.kind === 'fallback') {
       routing = { request: routed.request, tags: [] }
       return fallback(routed.reason, routed.failure, null, routed.preparedSeq)
@@ -683,7 +709,7 @@ export async function selectContinuumMemory(
   const keys = candidates.map((_candidate, index) => `m${String(index)}`)
   const batch = await askBatch(jev, config, unresolved, keys, input.isCurrent, signal, beforeDispatch === undefined
     ? undefined
-    : request => beforeDispatch(fallback('prepared', 'pending', request)))
+    : request => beforeDispatch(fallback('prepared', 'pending', request)), active)
   if (batch.kind === 'fallback') return fallback(batch.reason, batch.failure, batch.request, batch.preparedSeq)
   const bindings: ContinuumMemoryQuestionBinding[] = candidates.map((candidate, index) => ({
     key: `m${String(index)}`, candidateId: candidate.id, stage: 'relevance',

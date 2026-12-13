@@ -8,6 +8,6 @@
 
 测试：APUS 根目录，Node 22.20.0，`./node_modules/.bin/vitest run scripts/runtime-build-manifest.spec.ts packages/boot/app-boot/tests/runtime-facts.spec.ts packages/sdk/server/tests/runtime-features.spec.ts`，3 文件，10 项通过、0 失败、0 跳过，退出 0。改前两个实际 CLI 用例因未实现 `--workspace-current` 及 `--adopt` 失败，随后复现配置不在摘要内；各自改后同组通过。候选复制反例以不一致的目标字节验证不会替换旧清单。
 
-证据：[入口 RED](H8b-manifest-red.log)、[配置 RED](H8b-deploy-files-red.log)、[最终回归](H8b-manifest-final.log)。没有运行本机构建、Docker 构建或真实容器复制；未将测试夹具输出称为部署制品。远端同版构建、启动和验证需另有许可。
+证据：入口 RED（本地日志：`H8b-manifest-red.log`）、配置 RED（本地日志：`H8b-deploy-files-red.log`）、最终回归（本地日志：`H8b-manifest-final.log`）。没有运行本机构建、Docker 构建或真实容器复制；未将测试夹具输出称为部署制品。远端同版构建、启动和验证需另有许可。
 
 已知缺口：P8b 的原生后端装配、重启补发、共用请求视图及实际运行事实尚待接线；该记录不替代 H8b 全阶段验收或 P10 部署候选。

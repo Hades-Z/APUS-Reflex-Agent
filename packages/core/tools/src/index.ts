@@ -11,8 +11,10 @@ import type { ScopeKey, ScopeLayer, Scoped } from '@deepseek-ai/dsh-scope'
 import type { ToolCallId, ContentBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
-import type { Session, SessionSeq, UserMessage } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionSeq, UserMessage } from '@deepseek-ai/dsh-session'
+import type { ToolBodyExecutionData } from './types.ts'
 import { assertNever, deepFreeze, snapshotJsonValue, type JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { PromptSection, ToolProviderResult } from '@deepseek-ai/dsh-system-prompt'
 import type { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
@@ -445,6 +447,14 @@ export interface ToolDispatchExecution extends Omit<ToolExecution, 'signal'> {
  * `tool/result`.
  */
 export interface ToolRunContext extends ToolExecution {
+  /** Report a native record supporting the version this tool body read.
+   * @param event - exact event from the owning Session, not a copy.
+   */
+  recordSessionRead?(event: SessionEvent): void
+  /** Report a committed write in the owning Session from inside this tool body.
+   * @param event - exact event returned by the owning Session's append.
+   */
+  recordSessionWrite?(event: SessionEvent): void
   /**
    * Defer one context — typically a nested-dispatch context ferried by a
    * composite tool, or a fresh plugin-sourced instruction — until this tool's
@@ -924,8 +934,18 @@ export class ToolRuntime extends Service {
 
   /** Definition-declared owner attribution, keyed by the execution it admitted. */
   private readonly origins = new WeakMap<ToolExecution, ToolOrigin>()
+  /** Plugin name standing in for a registration that declared no owner. */
+  private readonly fallbackOwners = new WeakMap<ToolDefinition, string>()
   /** Committed proposal links supplied only by the native and PTC schedulers. */
   private readonly proposals = new WeakMap<ToolRunContext, ToolProposalLink>()
+  private readonly bodyAccess = new AsyncLocalStorage<{
+    exec: ToolRunContext
+    session: Session
+    proposalSeq: SessionSeq
+    reads: Set<SessionSeq>
+    writes: Set<SessionSeq>
+    open: boolean
+  }>()
   private readonly evidenceReceivers = new WeakMap<ToolDefinition, string>()
   private readonly recordBodyEvidence: boolean
   /** Context deferred by a running tool body, keyed by its scheduler-owned execution. */
@@ -1229,6 +1249,10 @@ export class ToolRuntime extends Service {
     if (name === RUN_CODE_NAME) {
       throw new Error(`tool name "${RUN_CODE_NAME}" is reserved for the PTC mode presentation transport and cannot be registered or shadowed`)
     }
+    // A tool that names no owner is attributed to the plugin that registered
+    // it. Recorded out of band: the definition object itself stays the caller's,
+    // because some registrants replace its schema fields in place.
+    if (definition.pluginOwner === undefined) this.fallbackOwners.set(definition, this.ctx.fiber.name)
     return this.layers.effect(
       this.ctx,
       layer => layer.tools.insert(name, definition),
@@ -1568,6 +1592,13 @@ export class ToolRuntime extends Service {
     const origin = visible === undefined ? undefined : declaredOrigin(visible)
     const collapsed = visible !== undefined && this.collapses(name, agent, parent !== undefined)
     const concludingExecutions = this.concludingExecutions
+    const bodyAccess = this.bodyAccess
+    function recordAccess(context: ToolRunContext, event: SessionEvent, kind: 'reads' | 'writes'): void {
+      const current = bodyAccess.getStore()
+      if (!current?.open || current.exec !== context) return
+      if (kind === 'writes' && event.seq <= current.proposalSeq) return
+      if (current.session.eventAt(event.seq) === event) current[kind].add(event.seq)
+    }
     const base = {
       token,
       callId,
@@ -1577,6 +1608,12 @@ export class ToolRuntime extends Service {
       ...agent !== undefined ? { agent } : {},
       ...parent !== undefined ? { parent } : {},
       ...exec.schema !== undefined ? { schema: exec.schema } : {},
+      recordSessionRead(this: ToolRunContext, event: SessionEvent): void {
+        recordAccess(this, event, 'reads')
+      },
+      recordSessionWrite(this: ToolRunContext, event: SessionEvent): void {
+        recordAccess(this, event, 'writes')
+      },
       deferContext(context: UserMessage): void {
         deferredContexts.push(context)
       },
@@ -1760,30 +1797,56 @@ export class ToolRuntime extends Service {
       },
     }
     const unavailable = { status: 'unavailable', reason: 'not-recorded-by-policy' } as const
-    const observe = (data: import('./types.ts').ToolBodyExecutionData): void => {
+    const observe = (data: ToolBodyExecutionData): void => {
       try {
-        session.append('tool/body-execution', data, { ignorable: true })
+        // The conditional rest parameter does not narrow from a variable's
+        // union, so the ignorable-only overload is stated once here: this event
+        // is never surface-eligible.
+        const body = { ...data }
+        // `append`'s conditional rest parameter does not narrow from a data
+        // variable, so this log-only call states its overload explicitly.
+        ;(session as unknown as {
+          append(type: 'tool/body-execution', data: typeof body, opts: { ignorable: true }): unknown
+        }).append('tool/body-execution', body, { ignorable: true })
       } catch {
         this.ctx.logger.warn('tools: failed to append tool body execution evidence')
       }
     }
+    // The arguments were snapshotted and frozen at admission, so this is the
+    // exact value the body receives. The symbol names the definition owner and
+    // tool rather than a source file: a plugin can register one tool name in
+    // several builds, while owner+name stays stable across them.
+    const argumentsEvidence = { status: 'recorded', value: structuredClone(exec.arguments) } as const
     const enter = () => observe({ ...identity, phase: 'entered', receiverId,
-      symbolStatus: 'unavailable', arguments: unavailable })
+      symbolRef: `${tool.pluginOwner ?? this.fallbackOwners.get(tool) ?? 'unattributed'}#${tool.name}`,
+      arguments: argumentsEvidence })
+    const access = {
+      exec, session, proposalSeq: proposal.seq,
+      reads: new Set<SessionSeq>(), writes: new Set<SessionSeq>(), open: true,
+    }
+    const finish = (
+      phase: 'returned' | 'threw', outcome: NonNullable<ToolBodyExecutionData['outcome']>,
+    ): void => {
+      access.open = false
+      observe({ ...identity, phase, outcome,
+        ...access.reads.size === 0 ? {} : { sessionReadSeqs: [...access.reads] },
+        ...access.writes.size === 0 ? {} : { sessionWriteSeqs: [...access.writes] } })
+    }
     let pending: Promise<unknown>
     try {
-      pending = tool.execute(exec.arguments, exec)
+      pending = this.bodyAccess.run(access, () => tool.execute(exec.arguments, exec))
     } catch (error: unknown) {
       enter()
-      observe({ ...identity, phase: 'threw', outcome: unavailable })
+      finish('threw', unavailable)
       throw error
     }
     enter()
     try {
       const value = await pending
-      observe({ ...identity, phase: 'returned', outcome: unavailable })
+      finish('returned', outcomeEvidence(value))
       return value
     } catch (error: unknown) {
-      observe({ ...identity, phase: 'threw', outcome: unavailable })
+      finish('threw', errorEvidence(error))
       throw error
     }
   }
@@ -2332,6 +2395,34 @@ export class ToolRuntime extends Service {
 
 /** Mint a same-process correlation token whose identity is its value. */
 /** Copy only the origin fields a resolved definition actually declares. */
+/**
+ * The body's canonical value, when it survives a lossless JSON snapshot.
+ * @param value - the value the tool body returned.
+ * @returns the recorded value, or the reason it cannot be recorded.
+ */
+function outcomeEvidence(value: unknown): NonNullable<ToolBodyExecutionData['outcome']> {
+  const snapshot = snapshotJsonValue(value)
+  return snapshot === undefined
+    ? { status: 'unavailable', reason: 'not-lossless-json' }
+    : { status: 'recorded', value: snapshot }
+}
+
+/**
+ * A thrown body error, reduced to the parts a reader needs.
+ * @param error - the value the tool body threw.
+ * @returns the recorded failure, or the reason it cannot be recorded.
+ */
+function errorEvidence(error: unknown): NonNullable<ToolBodyExecutionData['outcome']> {
+  const snapshot = snapshotJsonValue<unknown>(
+    error instanceof Error
+      ? { name: error.name, message: error.message }
+      : { name: 'ThrownValue', message: String(error) },
+  )
+  return snapshot === undefined
+    ? { status: 'unavailable', reason: 'not-lossless-json' }
+    : { status: 'recorded', value: snapshot }
+}
+
 function declaredOrigin(definition: ToolDefinition): ToolOrigin | undefined {
   if (definition.pluginOwner === undefined && definition.executionBackend === undefined) return undefined
   return {

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
-import type { RequestHistory, Session } from '@deepseek-ai/dsh-session'
+import type { RequestHistory, Session, SessionEvent } from '@deepseek-ai/dsh-session'
 // Type-only import: registers the `goal` Session projection state this reader consults.
 import type {} from '@deepseek-ai/dsh-goal/types'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -14,7 +14,8 @@ import {
 } from './retrieval.ts'
 import {
   MAX_RECORDED_RECORDS, memoryRecordPosition, type MemoryExecutionCandidate, type MemoryFilterFacts, type MemoryFilterMessageFact,
-  type MemoryQueryFacts, type MemoryQueryMessageFact, type MemoryRecordRefFact, type MemoryRecallDecisionReason,
+  type MemoryQueryFacts, type MemoryQueryMessageFact, type MemoryRecordRefFact,
+  type MemoryRecallDecisionEventData, type MemoryRecallDecisionReason,
   type MemoryRecallQuerySource, type MemoryRetrievalFacts, type MemoryRetrievalLimits, type MemorySelectionFacts,
   type MemorySelectionRecord,
 } from './persistence.ts'
@@ -58,6 +59,12 @@ export interface ContinuumMemoryContextConfig extends MemoryRetrievalConfig {
    * composition keeps its current log.
    */
   readonly trace?: boolean | undefined
+  /**
+   * Require a mounted selector whose settled threshold judgment backs every injected candidate. Set on a deployment
+   * that declares both Reflex and Continuum: without a selector the first pre-step fails instead of falling back to
+   * lexical recall. Omitted means false, which keeps the single-function lexical path.
+   */
+  readonly requireSelector?: boolean | undefined
 }
 
 /** Candidate passed to the optional mounted Reflex selector. */
@@ -89,10 +96,29 @@ export interface ContinuumMemorySelection {
   readonly outcome: 'off' | 'baseline' | 'jev' | 'unknown'
   readonly confidence?: number
   readonly failure?: string
+  /** Settled relevance evidence; older receipts may lack it. */
+  readonly evaluation?: {
+    readonly strategy: string
+    readonly phase: string
+    readonly policy?: { readonly selection: string; readonly minRelevance: number }
+    readonly unscoredIds: readonly string[]
+    readonly questionBindings?: readonly {
+      readonly key: string
+      readonly stage: string
+      readonly candidateId: string
+    }[]
+    readonly response?: { readonly answers: Readonly<Record<string, { readonly type: string; readonly noul?: number }>> }
+  }
 }
 
 /** Optional Jev-backed selector installed by the profile's Reflex plugin. */
 export interface ContinuumMemorySelector {
+  /** @returns The configured Jev selection settings, if provided by this selector. */
+  runtimeConfiguration?(): {
+    readonly mode: 'off' | 'shadow' | 'active'
+    readonly selection: 'rank' | 'threshold'
+    readonly minRelevance: number
+  }
   select(
     agent: Agent,
     input: {
@@ -161,6 +187,8 @@ export interface ContinuumMemoryAdmitter {
       readonly isCurrent: () => boolean
       /** The write trigger this judgement belongs to; recorded on its receipts when the admitter writes them. */
       readonly writeId?: string
+      /** Durable history from which the admitter can recover its own prepared and settled batches. */
+      readonly recoveryEvents?: readonly SessionEvent[]
     },
     signal: AbortSignal,
   ): Promise<readonly ContinuumAdmittedMemory[]>
@@ -303,6 +331,10 @@ export function installContinuumMemoryControllerContext(
       const ticket = controller.beginRead(principalOf(agent))
       if (ticket === undefined) { note.decide('unavailable'); return decision }
       const selector = selectorOf()
+      if (selector === undefined && config.requireSelector === true) {
+        // A deployment that declares both Reflex and Continuum must not silently become lexical-only.
+        throw new ContinuumSelectorRequiredError()
+      }
       const requestedLimits = selector === undefined ? budget : {
         ...budget, maxCandidates: config.maxPool ?? config.maxCandidates, maxTotalBytes: Number.MAX_SAFE_INTEGER,
       }
@@ -366,6 +398,7 @@ export function installContinuumMemoryControllerContext(
         })
         return { ...decision, messages: [...decision.messages, message] }
       }
+      const selectorSettings = selector.runtimeConfiguration?.()
       const selectionStartedAt = Date.now()
       const selection = await selector.select(agent, {
         query: query.text,
@@ -391,7 +424,15 @@ export function installContinuumMemoryControllerContext(
       if (!isActive()) { note.decide('consumer-inactive', { report }); return decision }
       if (!controller.isCurrent(ticket)) { note.decide('stale', { report }); return decision }
       const byId = new Map(fresh.map(candidate => [String(candidate.id), candidate]))
-      const uniqueIds = [...new Set(selection.selectedIds)]
+      const proposedIds = [...new Set(selection.selectedIds)]
+      const configuredMode = selectorSettings?.mode ?? (config.requireSelector === true ? controller.state().mode : selection.mode)
+      // The mounted selector's own policy decides which settled evidence qualifies: `threshold` keeps scores at or
+      // above `minRelevance`, `rank` keeps every candidate it actually scored. A proposal without that evidence is
+      // never applied in active mode, so an unscored or unjudged candidate cannot stand in for a real selection.
+      const qualifiedIds = configuredMode === 'active' || selection.mode === 'active'
+        ? settledSelections(selection) : undefined
+      const uniqueIds = qualifiedIds === undefined ? proposedIds : proposedIds.filter(id => qualifiedIds.has(id))
+      const missingEvidence = proposedIds.filter(id => byId.has(id) && qualifiedIds !== undefined && !qualifiedIds.has(id))
       const candidates = uniqueIds.flatMap((id) => {
         const candidate = byId.get(id)
         return candidate === undefined ? [] : [candidate]
@@ -409,7 +450,7 @@ export function installContinuumMemoryControllerContext(
         },
       })
       const factsOfSelection = selectionFactsWithSelector(
-        fresh, selection, uniqueIds, budgeted, selectionStartedAt,
+        fresh, selection, uniqueIds, missingEvidence, budgeted, selectionStartedAt,
       )
       if (budgeted.workingSet.candidates.length === 0) {
         note.decide('selection-empty', {
@@ -423,7 +464,8 @@ export function installContinuumMemoryControllerContext(
       })
       return { ...decision, messages: [...decision.messages, message] }
     } catch (error: unknown) {
-      note.decide(signal.aborted ? 'cancelled' : 'error')
+      if (signal.aborted) note.decide('cancelled')
+      else note.decide('error', error instanceof ContinuumSelectorRequiredError ? { failureCode: 'selector-required' } : {})
       throw error
     }
   })
@@ -601,6 +643,7 @@ interface TracedInjection {
 
 /** What one judgement knows about its recall when it settles. */
 interface RecallOutcome {
+  readonly failureCode?: MemoryRecallDecisionEventData['failureCode']
   readonly report?: MemoryRetrievalReport
   readonly injectedRecords?: number
   readonly alreadyPresentRecords?: number
@@ -636,6 +679,7 @@ function recallNote(
         turn, step, recallId,
         outcome: reason === 'injected' ? 'injected' : reason === 'error' || reason === 'cancelled' ? 'failed' : 'skipped',
         reason,
+        ...(outcome.failureCode === undefined ? {} : { failureCode: outcome.failureCode }),
         ...(query === undefined
           ? {}
           : {
@@ -693,11 +737,46 @@ function selectionFactsOf(
 }
 
 /**
+ * Candidate ids backed by settled relevance evidence from the mounted selector.
+ *
+ * The receipt's own `policy.selection` decides the rule. `threshold` keeps a scored candidate at or above
+ * `minRelevance`; `rank` keeps every candidate that received a usable score. In both modes a candidate listed in
+ * `unscoredIds`, lacking its own settled answer, or carrying a score outside [0,1] is not evidence of a selection, so
+ * an empty set means nothing was proven rather than "everything qualified".
+ * @param selection - selector result the pre-step applied.
+ * @returns ids with qualifying per-candidate evidence.
+ */
+function settledSelections(selection: ContinuumMemorySelection): ReadonlySet<string> {
+  const ids = new Set<string>()
+  const evidence = selection.evaluation
+  const policy = evidence?.policy
+  if (selection.mode !== 'active' || selection.outcome !== 'jev' || evidence?.strategy !== 'batch-relevance'
+    || evidence.phase !== 'settled' || (policy?.selection !== 'threshold' && policy?.selection !== 'rank')
+    || !Array.isArray(evidence.unscoredIds)) return ids
+  const threshold = policy.selection === 'threshold'
+  if (threshold && (!Number.isFinite(policy.minRelevance) || policy.minRelevance < 0 || policy.minRelevance > 1)) {
+    return ids
+  }
+  const unscored = new Set(evidence.unscoredIds)
+  for (const binding of evidence.questionBindings ?? []) {
+    if (binding.stage !== 'relevance' || unscored.has(binding.candidateId)) continue
+    const answer = evidence.response?.answers[binding.key]
+    // A probability outside [0,1] is not a usable relevance score; it proves nothing about this candidate.
+    if (answer?.type === 'noul' && answer.noul !== undefined && Number.isFinite(answer.noul)
+      && answer.noul >= 0 && answer.noul <= 1 && (!threshold || answer.noul >= policy.minRelevance)) {
+      ids.add(binding.candidateId)
+    }
+  }
+  return ids
+}
+
+/**
  * Selection facts for one selector round: the settled receipt, which returned ids became candidates, which repeated or
  * named no eligible record, and which candidates the byte budget then excluded.
  * @param eligible - candidates offered to the selector, in input order.
  * @param selection - the settled selector result this consumer applied.
- * @param uniqueIds - the selector's ids after order-preserving deduplication.
+ * @param uniqueIds - the ids the consumer may apply after checking the selector's evidence and removing duplicates.
+ * @param missingEvidence - eligible ids returned without a qualifying threshold judgment.
  * @param budgeted - the byte-budgeted working set actually rendered.
  * @param startedAt - epoch milliseconds when the selector call began.
  * @returns complete selection facts for this round.
@@ -706,6 +785,7 @@ function selectionFactsWithSelector(
   eligible: readonly MemoryCandidate[],
   selection: ContinuumMemorySelection,
   uniqueIds: readonly string[],
+  missingEvidence: readonly string[],
   budgeted: MemoryBudgetOutcome,
   startedAt: number,
 ): MemorySelectionFacts {
@@ -749,11 +829,13 @@ function selectionFactsWithSelector(
       excerptStart: candidate.excerptStart, excerptEnd: candidate.excerptEnd,
     })),
     excluded,
-    ...(selection.outcome === 'unknown' ? {} : { appliedSource: selection.outcome }),
+    ...(selection.outcome === 'unknown' || (selection.mode === 'active' && applied.length === 0)
+      ? {} : { appliedSource: selection.outcome }),
     topKApplied: false,
     actualSelectedCount: budgeted.workingSet.candidates.length,
     renderedBytes: budgeted.workingSet.bytes,
-    coverage: { complete: true, missingEvidence: [] },
+    coverage: { complete: missingEvidence.length === 0,
+      missingEvidence: missingEvidence.map(id => `qualifying threshold judgment for record ${id}`) },
     startedAt, endedAt: Date.now(),
   }
 }
@@ -914,9 +996,17 @@ function freshnessFacts(
   }
 }
 
-/** Numeric retrieval budgets only; the observation switch must not reach budget validation. */
-function retrievalBudget(config: ContinuumMemoryContextConfig): Omit<ContinuumMemoryContextConfig, 'trace'> {
-  const { trace: _trace, ...budget } = config
+/** Raised at the first pre-step of a deployment that requires a selector but has none mounted. */
+export class ContinuumSelectorRequiredError extends Error {
+  constructor() {
+    super('Continuum recall requires a mounted selector: requireSelector is set but no continuumMemorySelector is mounted')
+    this.name = 'ContinuumSelectorRequiredError'
+  }
+}
+
+/** Numeric retrieval budgets only; observation switches must not reach budget validation. */
+function retrievalBudget(config: ContinuumMemoryContextConfig): Omit<ContinuumMemoryContextConfig, 'trace' | 'requireSelector'> {
+  const { trace: _trace, requireSelector: _requireSelector, ...budget } = config
   return budget
 }
 

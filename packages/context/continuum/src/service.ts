@@ -2,7 +2,7 @@ import { Context, Service, type Volatile } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 import type {} from '@deepseek-ai/dsh-compaction'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { SessionSeq, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import z from '@deepseek-ai/schemastery'
 import {
@@ -88,11 +88,20 @@ interface OpenStep {
   readonly signal: AbortSignal
 }
 
+/** Identifies the historical source range owned by one SDK replay. */
+export interface ReplayAdmissionScope {
+  readonly replayId: string
+  /** The replay intent's sequence; history starts strictly after it. */
+  readonly afterSeq: SessionSeq
+}
+
 interface ReplayJudgement {
   readonly writeId: string
   readonly sourceScan: ReturnType<typeof executionSourceScan>
   judge?: () => Promise<readonly ContinuumAdmittedMemory[]>
   candidatesPublished?: boolean
+  readonly recoveryEvents?: readonly SessionEvent[]
+  readonly recoveryWrites?: ReturnType<typeof replayWriteEvidence>
 }
 
 interface ReplayStep extends ReplayJudgement {
@@ -110,6 +119,8 @@ export const ContinuumConfigFields = {
   /** Execution-fact admission; `off` writes no judgement and no record. */
   executionAdmission: z.union([z.const('off'), z.const('verified')]).default('off'),
   candidatePool: z.union([z.const('lexical'), z.const('all')]).default('lexical'),
+  /** Refuse recall without the selector required by this deployment. */
+  requireSelector: z.boolean().default(false),
   maxCandidates: z.number().step(1).min(1).default(8),
   maxExcerptBytes: z.number().step(1).min(1).default(2048),
   maxTotalBytes: z.number().step(1).min(1).default(8192),
@@ -139,11 +150,12 @@ export interface ContinuumMemoryService {
    */
   controller(agent: Agent): ContinuumMemoryController
   /**
-   * Admit a newly created Session's recorded history before its current query.
-   * @param agent - Agent whose constructor seed contains the recorded turns.
+   * Settle missing memory admission for recorded history before its current query.
+   * @param agent - Agent whose Session contains the recorded turns.
+   * @param scope - owner and lower sequence boundary of a resumable replay, if present.
    * @returns a promise that settles after replay admissions have settled.
    */
-  admitReplayedHistory(agent: Agent): Promise<void>
+  admitReplayedHistory(agent: Agent, scope?: ReplayAdmissionScope): Promise<void>
   /**
    * Admit and persist one source-backed record in the Agent's Session.
    * @param agent - Agent whose Session receives the record event.
@@ -224,7 +236,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       const retrievalConfig = {
         maxCandidates: config.maxCandidates, maxExcerptBytes: config.maxExcerptBytes, maxTotalBytes: config.maxTotalBytes,
         candidatePool: config.candidatePool, maxPool: config.maxPool, admission: config.admission ?? 'explicit',
-        trace: config.trace,
+        trace: config.trace, requireSelector: config.requireSelector,
       }
       installContinuumMemoryControllerContext(ctx, agent => this.reflexReady() ? this.projectionFor(agent, {
         enabled: readSetting(config.enabled), mode: readSetting(config.mode), reflexMounted: ctx.get('jev') !== undefined,
@@ -276,25 +288,38 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     return resolveContinuumMemorySwitch(this.switchConfig())
   }
 
+  /** @returns The effective switch and the admission and history settings used by this plugin. */
+  runtimeConfiguration() {
+    const { enabled, mode } = this.state()
+    return {
+      enabled, mode,
+      admission: this.config.admission ?? 'explicit',
+      executionAdmission: this.config.executionAdmission ?? 'off',
+      historyRetainTokens: this.config.historyRetainTokens ?? null,
+    }
+  }
+
   controller(agent: Agent): ContinuumMemoryController {
     return this.projectionFor(agent, this.switchConfig()).controller
   }
 
-  async admitReplayedHistory(agent: Agent): Promise<void> {
+  async admitReplayedHistory(agent: Agent, scope?: ReplayAdmissionScope): Promise<void> {
     const previous = this.admissions.get(agent)
     const abort = previous?.abort ?? new AbortController()
-    const settled = Promise.resolve(previous?.settled).then(() => this.replayHistory(agent, abort.signal))
+    const settled = Promise.resolve(previous?.settled).then(() => this.replayHistory(agent, abort.signal, scope))
     this.admissions.set(agent, { settled, abort })
     await settled
   }
 
-  private async replayHistory(agent: Agent, signal: AbortSignal): Promise<void> {
+  private async replayHistory(agent: Agent, signal: AbortSignal, scope?: ReplayAdmissionScope): Promise<void> {
     const session = agent.session
     // Constructor seeds do not publish session/event. Replay their source facts
     // through the same admission methods used by live events, before the current
     // query is delivered; memory events appended during replay are not sources.
     // oxlint-disable-next-line typescript/no-deprecated -- Replay reads the newly created Agent's durable seed.
-    const sources = session.snapshotEvents()
+    const log = session.snapshotEvents()
+    const sources = scope === undefined ? log : log.filter(event => event.seq > scope.afterSeq)
+    const writes = replayWriteEvidence(session.id, sources)
     const started = process.env.DSH_HISTORY_DIAGNOSTICS === '1' ? performance.now() : undefined
     const sample = started === undefined ? undefined : (phase: string, processed: number, total: number): void => {
       const { heapUsed, heapTotal, external, rss } = process.memoryUsage()
@@ -304,17 +329,21 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     }
     sample?.('user_messages_start', 0, sources.length)
     let users = 0
-    for (const event of sources) {
-      if (event.type !== 'user/message') continue
+    for (const event of writes.userSources) {
+      const prior = writes.userMessages.get(event.seq)
       try {
-        this.admitUserMessage(session, event)
+        if (prior !== undefined && replayWriteComplete(prior, writes.results)) {
+          this.resumeSettledIndexes(agent, prior, writes)
+          continue
+        }
+        this.admitUserMessage(session, event, prior?.writeId ?? replayWriteId(scope, event.seq), writes)
       } catch (error: unknown) {
         this.ctx.logger.warn(`continuum replay admission failed: ${String(error)}`)
       }
       if (sample !== undefined && ++users % 256 === 0) sample('user_messages_progress', users, sources.length)
     }
     sample?.('user_messages_end', users, sources.length)
-    await this.replayExecutionFacts(agent, sources, signal, sample)
+    await this.replayExecutionFacts(agent, sources, signal, sample, writes, scope)
   }
 
   private async replayExecutionFacts(
@@ -322,6 +351,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     sources: readonly SessionEvent[],
     signal: AbortSignal,
     sample: ((phase: string, processed: number, total: number) => void) | undefined,
+    writes: ReturnType<typeof replayWriteEvidence>,
+    replayScope?: ReplayAdmissionScope,
   ): Promise<void> {
     if ((this.config.executionAdmission ?? 'off') !== 'verified' || !this.state().enabled) return
     sample?.('execution_scan_start', 0, sources.length)
@@ -345,6 +376,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         const eligible = steps.filter(step => !signal.aborted && !step.opened.signal.aborted && step.candidates.length > 0)
         // Each candidate fact must precede its own prepared and settled receipts.
         for (const step of eligible) {
+          if (step.candidatesPublished) continue
           const session = agent.session
           const triggerRef: MemoryWriteTriggerRef = {
             sessionId: session.id, eventSeq: SessionSeq(step.stepEndSeq), eventType: 'step/end',
@@ -361,6 +393,11 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         if (sample !== undefined) dispatchAt = performance.now()
         await Promise.all(eligible.map(async (step) => {
           if (signal.aborted || step.opened.signal.aborted) return
+          const resumed = this.indexOnlyJudgement(agent, step)
+          if (resumed !== undefined) {
+            step.judge = () => Promise.resolve(resumed)
+            return
+          }
           judgementsStarted += 1
           try {
             const judged = await judgeExecution(agent, {
@@ -368,6 +405,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
               isCurrent: () => !signal.aborted && !step.opened.signal.aborted
                 && !this.disposedAgents.has(agent) && this.state().enabled,
               writeId: step.writeId,
+              ...(step.recoveryEvents === undefined ? {} : { recoveryEvents: step.recoveryEvents }),
             }, signal)
             step.judge = () => Promise.resolve(judged)
           } catch (error: unknown) {
@@ -409,9 +447,19 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       }
       if (event.type !== 'step/end' || opened === undefined) continue
       const stepEndSeq = Number(event.seq)
+      const prior = writes.execution.get(event.seq)
+      if (prior !== undefined && replayWriteComplete(prior, writes.results)) {
+        this.resumeSettledIndexes(agent, prior, writes)
+        opened = undefined
+        continue
+      }
       const sourceScan = executionSourceScan(sources.slice(sourceStart, sourceIndex + 1), opened.seq, stepEndSeq)
       if (steps.length === 0 && sample !== undefined) firstStepReadyAt = performance.now()
-      steps.push({ opened, stepEndSeq, writeId: randomUUID(), sourceScan, candidates: sourceScan.candidates })
+      steps.push({
+        opened, stepEndSeq, writeId: prior?.writeId ?? replayWriteId(replayScope, event.seq) ?? randomUUID(),
+        sourceScan, candidates: sourceScan.candidates,
+        ...(prior?.status === 'candidates_ready' ? { candidatesPublished: true, recoveryEvents: sources, recoveryWrites: writes } : {}),
+      })
       opened = undefined
       if (++scannedSteps % 256 === 0) sample?.('execution_scan_progress', scannedSteps, sources.length)
       if (steps.length === limit) await settleWindow()
@@ -883,7 +931,18 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       }
       const id = createMemoryId(`${String(session.id)}:execution:${String(stepEndSeq)}:${candidate.id}`)
       if (projection.store.get(id) !== undefined) {
-        candidateResults.push({ candidateId: candidate.id, status: 'already_exists', reason: 'existing-record' })
+        const recovered = replay?.recoveryWrites === undefined ? undefined : this.restoreRecordIndex(
+          agent, id, writeId, 'execution', sourceRefOf(session.id, SessionSeq(candidate.seq)), memory.tags, replay.recoveryWrites,
+        )
+        if (recovered === undefined) {
+          candidateResults.push({ candidateId: candidate.id, status: 'already_exists', reason: 'existing-record' })
+          continue
+        }
+        recordEventRefs.push(recovered.record)
+        indexEventRefs.push(...recovered.indexes)
+        attemptResults.push({ ...recovered.attempt, candidateId: candidate.id })
+        candidateResults.push({ candidateId: candidate.id, status: 'record_accepted', record: recordRefOf(recovered.value),
+          attemptId: recovered.attempt.attemptId })
         continue
       }
       const attemptId = randomUUID()
@@ -981,8 +1040,96 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     }
   }
 
+  /** Reuse the persisted decision when only its derived indexes failed. */
+  private indexOnlyJudgement(agent: Agent, step: ReplayStep): ContinuumAdmittedMemory[] | undefined {
+    const writes = step.recoveryWrites
+    const result = writes?.results.get(step.writeId)
+    if (writes === undefined || result === undefined || result.partialFailures.length === 0
+      || result.missingEvidence.length > 0 || result.candidateResults.length !== step.candidates.length
+      || result.attemptResults.some(attempt => attempt.appendStatus !== 'accepted'
+        || (attempt.failure !== undefined && attempt.failure.stage !== 'index'))) return undefined
+    const byId = new Map(result.candidateResults.map(entry => [entry.candidateId, entry]))
+    const kept: ContinuumAdmittedMemory[] = []
+    for (const candidate of step.candidates) {
+      const entry = byId.get(candidate.id)
+      if (entry?.status === 'rejected') continue
+      if (entry?.status !== 'record_accepted' || entry.record === undefined) return undefined
+      const id = createMemoryId(entry.record.recordId)
+      const stored = writes.records.get(id)
+      if (stored === undefined || stored.data.writeId !== step.writeId || stored.data.origin !== 'execution'
+        || !stored.data.record.sourceRefs.some(ref => ref.sessionId === agent.session.id && ref.eventSeq === candidate.seq)
+      ) return undefined
+      const indexed = writes.l1.get(id)
+      if (indexed === undefined || indexed.data.writeId !== step.writeId) return undefined
+      kept.push({ id: candidate.id, tags: indexed.data.entry.tags })
+    }
+    return kept
+  }
+
+  /** Rebuild missing lexical entries without repeating a settled admission. */
+  private resumeSettledIndexes(
+    agent: Agent, candidate: MemoryWriteCandidatesEventData, writes: ReturnType<typeof replayWriteEvidence>,
+  ): void {
+    const result = writes.results.get(candidate.writeId)
+    for (const entry of result?.candidateResults ?? []) {
+      if (entry.status !== 'record_accepted' || entry.record === undefined) continue
+      const id = createMemoryId(entry.record.recordId)
+      const stored = writes.records.get(id)
+      if (stored === undefined || stored.data.writeId !== candidate.writeId || stored.data.origin !== candidate.origin
+        || stored.data.attemptId === undefined || stored.data.record.revision !== entry.record.revision
+        || writes.applied.has(recordIndexKey(id, entry.record.revision))) continue
+      const record = this.projectionFor(agent, this.switchConfig()).store.get(id)
+      if (record === undefined || record.revision !== entry.record.revision) continue
+      this.controller(agent).observe(record, agent.session, {
+        writeId: candidate.writeId, origin: candidate.origin, attemptId: stored.data.attemptId,
+      }, writes.queued.has(recordIndexKey(id, record.revision)))
+    }
+  }
+
+  /** Restore only the missing index facts of an accepted record. */
+  private restoreRecordIndex(
+    agent: Agent, id: MemoryId, writeId: string, origin: 'execution' | 'user-message',
+    source: MemorySourceRef, tags: readonly string[], evidence: ReturnType<typeof replayWriteEvidence>,
+  ) {
+    const stored = evidence.records.get(id)
+    if (stored === undefined || stored.data.writeId !== writeId || stored.data.origin !== origin
+      || stored.data.attemptId === undefined || !stored.data.record.sourceRefs.some(ref =>
+      ref.sessionId === source.sessionId && ref.eventSeq === source.eventSeq)) return undefined
+    const session = agent.session
+    const value = stored.data.record
+    if (this.projectionFor(agent, this.switchConfig()).store.get(id)?.revision !== value.revision) return undefined
+    const attemptId = stored.data.attemptId
+    const attribution = { writeId, origin, attemptId }
+    const key = recordIndexKey(id, value.revision)
+    const queued = evidence.queued.get(key)
+    const applied = evidence.applied.get(key)
+    const indexes: { sessionId: SessionId; seq: SessionSeq; kind: 'l1' | 'lexical' }[] = []
+    if (queued !== undefined) indexes.push(indexRef(session.id, queued))
+    if (applied !== undefined) indexes.push(indexRef(session.id, applied))
+    if (queued === undefined || applied === undefined) {
+      const recovered = this.controller(agent).observe(value, session, attribution, queued !== undefined)
+      indexes.push(...recovered.filter(event => event.type !== 'continuum/memory-index-rebuilt' || event.data.scope === 'bounded')
+        .map(event => indexRef(session.id, event)))
+    }
+    const currentL1 = evidence.l1.get(id)
+    const l1 = currentL1 !== undefined && currentL1.data.writeId === writeId ? currentL1 : appendMemoryIndexEvent(
+      session, { id, scope: value.scope, tags: [...tags], source },
+      origin === 'user-message' ? { source: 'user-message', tagSource: 'unjudged' } : undefined, attribution,
+    )
+    this.projectionFor(agent, this.switchConfig()).tags.set(id, [...l1.data.entry.tags])
+    indexes.push({ sessionId: session.id, seq: l1.seq, kind: 'l1' })
+    const record = { sessionId: session.id, seq: stored.seq }
+    const attempt: MemoryAttemptResultFact = {
+      attemptId, origin, proposedRecordId: id, storeStatus: 'created', appendStatus: 'accepted',
+      indexStatus: 'observed', l1Status: 'added', recordEventRef: record,
+    }
+    return { record, value, indexes, attempt }
+  }
+
   /** Admit one committed human message when the protected automatic mode is enabled. */
-  private admitUserMessage(session: Session, event: SessionEvent): void {
+  private admitUserMessage(
+    session: Session, event: SessionEvent, replayWrite?: string, recovery?: ReturnType<typeof replayWriteEvidence>,
+  ): void {
     if ((this.config.admission ?? 'explicit') !== 'user-message' || !this.state().enabled || event.type !== 'user/message') return
     // Recall output and runtime context ride the user role but no person wrote
     // them; admission only describes human input, so they get no candidate and
@@ -990,7 +1137,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     if (event.data.source.kind !== 'user') return
     const content = memorySourceText(event)
     const scope = this.config.scopes[0]
-    const writeId = randomUUID()
+    const writeId = replayWrite ?? randomUUID()
     const triggerRef: MemoryWriteTriggerRef = { sessionId: session.id, eventSeq: event.seq, eventType: event.type }
     const sourceRefs: [MemorySourceRef, ...MemorySourceRef[]] = [sourceRefOf(session.id, event.seq)]
     if (content.length === 0 || scope === undefined) {
@@ -1027,6 +1174,17 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       targetRecordId: String(id),
     }]
     if (store.get(id) !== undefined) {
+      const recovered = recovery === undefined ? undefined : this.restoreRecordIndex(
+        agent, id, writeId, 'user-message', sourceRefs[0], [], recovery,
+      )
+      if (recovered !== undefined) {
+        appendMemoryWriteResultEvent(session, writeResultOf(
+          writeId, 'user-message', triggerRef, offered, [{
+            candidateId: id, status: 'record_accepted', record: recordRefOf(recovered.value), attemptId: recovered.attempt.attemptId,
+          }], [{ ...recovered.attempt, candidateId: id }], [recovered.record], recovered.indexes, [],
+        ), warn(this.ctx))
+        return
+      }
       appendMemoryWriteCandidatesEvent(session, {
         version: 1, writeId, origin: 'user-message', status: 'skipped', reason: 'existing-record', triggerRef,
         window: { kind: 'user-message', messageSeq: event.seq }, candidates: [],
@@ -1073,6 +1231,57 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       writeStagesNotCompleted([{ ...attempt.attempt, candidateId: String(id), l1Status }]),
     ), warn(this.ctx))
   }
+}
+
+function recordIndexKey(id: MemoryId, revision: number): string {
+  return JSON.stringify([id, revision])
+}
+
+function replayWriteEvidence(sessionId: SessionId, events: readonly SessionEvent[]) {
+  const userMessages = new Map<SessionSeq, MemoryWriteCandidatesEventData>()
+  const execution = new Map<SessionSeq, MemoryWriteCandidatesEventData>()
+  const results = new Map<string, MemoryWriteResultEventData>()
+  const userSources: SessionEvent<'user/message'>[] = []
+  const records = new Map<MemoryId, SessionEvent<'continuum/memory-record'>>()
+  const queued = new Map<string, SessionEvent<'continuum/memory-index-queued'>>()
+  const applied = new Map<string, SessionEvent<'continuum/memory-index-rebuilt'>>()
+  const l1 = new Map<MemoryId, SessionEvent<'continuum/memory-index'>>()
+  for (const event of events) {
+    if (event.type === 'continuum/memory-record' && event.data.operation === 'create') records.set(event.data.record.id, event)
+    if (event.type === 'continuum/memory-index') l1.set(event.data.entry.id, event)
+    if (event.type === 'continuum/memory-index-queued' && event.data.revision !== undefined) {
+      queued.set(recordIndexKey(event.data.recordId, event.data.revision), event)
+    }
+    if (event.type === 'continuum/memory-index-rebuilt' && event.data.scope === 'bounded') {
+      for (const record of event.data.appliedRecords ?? []) applied.set(recordIndexKey(record.recordId, record.revision), event)
+    }
+    if (event.type === 'user/message') userSources.push(event)
+    if (event.type === 'continuum/memory-write-result') {
+      if (event.data.triggerRef?.sessionId === sessionId) results.set(event.data.writeId, event.data)
+      continue
+    }
+    if (event.type !== 'continuum/memory-write-candidates' || event.data.triggerRef?.sessionId !== sessionId) continue
+    if (event.data.origin === 'user-message') userMessages.set(event.data.triggerRef.eventSeq, event.data)
+    if (event.data.origin === 'execution') execution.set(event.data.triggerRef.eventSeq, event.data)
+  }
+  return { userMessages, userSources, execution, results, records, queued, applied, l1 }
+}
+
+function replayWriteComplete(candidate: MemoryWriteCandidatesEventData, results: ReadonlyMap<string, MemoryWriteResultEventData>): boolean {
+  const result = results.get(candidate.writeId)
+  if (!candidate.coverage.sourceWindowComplete || !candidate.coverage.candidateListComplete
+    || candidate.coverage.missingEvidence.length > 0) return false
+  if (candidate.origin === 'user-message' && candidate.status === 'skipped'
+    && (candidate.reason === 'empty-text' || candidate.reason === 'no-scope')) return true
+  if (result === undefined || result.partialFailures.length > 0 || result.missingEvidence.length > 0) return false
+  const settled = new Set(result.candidateResults.filter(entry => entry.status === 'record_accepted'
+    || entry.status === 'already_exists' || entry.status === 'rejected').map(entry => entry.candidateId))
+  return result.candidateResults.length === settled.size && candidate.candidates.every(entry => settled.has(entry.candidateId))
+}
+
+function replayWriteId(scope: ReplayAdmissionScope | undefined, source: SessionSeq): string | undefined {
+  if (scope === undefined) return undefined
+  return createHash('sha256').update(JSON.stringify([scope.replayId, Number(source)])).digest('hex')
 }
 
 /** One create attempt's completed boundary, with the index events it appended. */

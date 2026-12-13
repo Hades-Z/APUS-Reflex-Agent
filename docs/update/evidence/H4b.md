@@ -14,7 +14,7 @@
 
 测试总入口：`./node_modules/.bin/vitest run packages/sdk/server packages/context/continuum` 返回 1；当时 531 通过、2 失败、1 跳过。随后新增无意图反例并复跑得到 532 通过、2 失败、1 跳过；命令的 `--exclude '**/live-compaction-admission.spec.ts'` 没有排除项目下的该文件。两个失败均来自要求真实 Reflex 的测试，当前没有向测试注入真实配置；未联系端点。限定文件的 `git diff --check` 退出 0。
 
-证据：[回执 RED](H4b-resume-red.log)、[只补索引 RED](H4b-index-only-red.log)、[最终定向测试](H4b-focused.log)、[整套结果](H4b-suite.log)、[新增无意图反例后的整套结果](H4b-isolated-suite.log)。
+证据：回执 RED（本地日志：`H4b-resume-red.log`）、只补索引 RED（本地日志：`H4b-index-only-red.log`）、最终定向测试（本地日志：`H4b-focused.log`）、整套结果（本地日志：`H4b-suite.log`）、新增无意图反例后的整套结果（本地日志：`H4b-isolated-suite.log`）。
 
 已知缺口：要求接真实端点的 2 项未通过，跳过的 1 项不计作通过。尚未测试跨进程的正式监控回执续作或真实 Jev 中断；未运行本地产品构建。正式文档、事件注册和候选仍按 P10 合拢。
 

@@ -14,6 +14,23 @@ import type { CompactionId } from './brand.ts'
 
 export type { CompactionId }
 
+/** Read-only pressure and safety assessment of the current native message surface. */
+export interface CompactionPressureAssessment {
+  /** The Session records a complete provider and model pair. */
+  routeKnown: boolean
+  /** Measured input tokens, including the recorded request envelope. */
+  totalTokens: number
+  /** Resolved pressure threshold and retained-tail budget; absent without a route. */
+  thresholdTokens?: number
+  retainTokens?: number
+  /** Pressure has reached the threshold, regardless of range availability. */
+  required: boolean
+  /** The current surface has a safe summary range and permits its replacement. */
+  compactable: boolean
+  /** Why this assessment does not authorize a summary. */
+  reason?: 'route-unknown' | 'below-threshold' | 'no-safe-range' | 'summary-disabled'
+}
+
 /** Why automatic policy is asking a backend to consider compaction. */
 export type CompactionTrigger = 'pressure' | 'context-overflow'
 

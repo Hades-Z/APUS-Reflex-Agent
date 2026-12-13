@@ -94,9 +94,9 @@ async function fixture(edition: 'full' | 'lite', existing: boolean | string = fa
   let bundlePatch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
     .replace('./lib/index.js', 'cordis:selector').replace('./lib/product-memory.js', 'cordis:memory')
   if (evaluation) {
-    bundlePatch = bundlePatch.replace('        candidatePool: all\n', '        candidatePool: lexical\n')
+    bundlePatch = bundlePatch.replace('        candidatePool: lexical\n', '        candidatePool: all\n')
       .replace('        maxPool: 200\n', '        maxPool: 24\n')
-    if (!bundlePatch.includes('candidatePool: lexical') || !bundlePatch.includes('maxPool: 24')) {
+    if (!bundlePatch.includes('candidatePool: all') || !bundlePatch.includes('maxPool: 24')) {
       throw new Error('evaluation fixture must distinguish bundle defaults from overlay values')
     }
   }
@@ -148,7 +148,7 @@ it.each(['full', 'lite'] as const)('loads active Continuum defaults in the %s pr
     mode: 'active',
     admission: 'user-message',
     executionAdmission: 'verified',
-    candidatePool: 'all',
+    candidatePool: 'lexical',
     scopes: ['workspace'],
     maxCandidates: 8,
     maxPool: 200,
@@ -157,6 +157,7 @@ it.each(['full', 'lite'] as const)('loads active Continuum defaults in the %s pr
   })
   expect(effectiveConfig(entries.find(entry => entry.options.id === 'continuum-jev'))).toMatchObject({
     mode: 'active',
+    selection: 'rank',
     privacyPolicy: {
       mode: 'controlled',
       approvedRemoteIds: ['system-one'],
@@ -181,7 +182,7 @@ it('loads active Continuum defaults and the system-one Provider in the Web runti
     mode: 'active',
     admission: 'user-message',
     executionAdmission: 'verified',
-    candidatePool: 'all',
+    candidatePool: 'lexical',
     scopes: ['workspace'],
     maxCandidates: 8,
     maxPool: 200,
@@ -190,6 +191,7 @@ it('loads active Continuum defaults and the system-one Provider in the Web runti
   })
   expect(effectiveConfig(entries.find(entry => entry.options.id === 'continuum-jev'))).toMatchObject({
     mode: 'active',
+    selection: 'rank',
     privacyPolicy: {
       mode: 'controlled',
       approvedRemoteIds: ['system-one'],
@@ -236,12 +238,13 @@ it('loads evaluation Continuum defaults through the product Loader', async () =>
     mode: 'active',
     admission: 'user-message',
     executionAdmission: 'verified',
-    candidatePool: 'all',
+    candidatePool: 'lexical',
     maxPool: 200,
     scopes: ['workspace'],
   })
   expect(effectiveConfig(entries.find(entry => entry.options.id === 'continuum-jev'))).toMatchObject({
     mode: 'active',
+    selection: 'rank',
     privacyPolicy: {
       mode: 'cloud-approved',
       cloudApproval: true,
@@ -254,6 +257,43 @@ it('loads evaluation Continuum defaults through the product Loader', async () =>
   expect(ctx.continuumMemory.state()).toEqual({ enabled: true, mode: 'active', reason: 'ready' })
   expect(ctx.get('continuumMemorySelector')).toBeDefined()
   expect(ctx.get('continuumMemoryAdmitter')).toBeDefined()
+})
+
+it('recalls a lexical hit through the product rank defaults without requesting tag routing', async () => {
+  // This profile patch replaces the memory entry's config wholesale, so it restates `admission` and the recent-history
+  // budget while the selector keeps its bundle defaults. Every other config field falls back to the provider defaults,
+  // which are `candidatePool: lexical` and `selection: rank`.
+  const h = await fixture('full', 'user-message')
+  writeFileSync(join(h.home, 'profiles', 'test', 'cordis.patch.yml'), '- id: continuum-memory\n  config:\n    enabled: true\n    mode: active\n    admission: user-message\n    executionAdmission: verified\n    scopes: [workspace]\n    historyRetainTokens: 1\n')
+  const { ctx, adapter } = await h.open()
+  const entries = [...ctx.loader.entries()]
+  const memory = effectiveConfig(entries.find(entry => entry.options.id === 'continuum-memory')) as { historyRetainTokens?: number }
+  const selector = effectiveConfig(entries.find(entry => entry.options.id === 'continuum-jev')) as { selection: string; routeAbove: number }
+  expect(memory.historyRetainTokens).toBe(1)
+  expect(selector.selection).toBe('rank')
+  await ctx.settings.mutate('jev', [{ op: 'set', path: ['endpoint'], value: 'http://127.0.0.1:1' }, { op: 'set', path: ['model'], value: 'product-fixture' }])
+  const decide = vi.spyOn(ctx.jev, 'decide').mockImplementation(async request => ({
+    kind: 'ok',
+    spec: ctx.jev.resolve(request),
+    response: {
+      model: 'product-fixture',
+      answers: Object.fromEntries(Object.keys(request.questions).map(key => [key, { type: 'noul', noul: key.startsWith('r') ? 0 : 0.9 }])),
+    },
+  }))
+  const agent = await ctx.agentLoop.create(SessionId('product-rank-recall'), { provider: 'recording', model: 'recording' })
+  agent.followup(user('The deployment code is MERIDIAN-731.'))
+  await agent.whenIdle()
+  agent.followup(user('What is the deployment code?'))
+  await agent.whenIdle()
+  const recalls = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-recall-decision')
+  expect(recalls.at(-1)?.data).toMatchObject({ outcome: 'injected' })
+  const recall = adapter.requests.flatMap(request => request.messages).findLast(message => message.source?.kind === 'continuum-memory')
+  expect(recall?.content.some(block => block.type === 'text' && block.text.includes('MERIDIAN-731'))).toBe(true)
+  const decisions = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-decision')
+  const settled = decisions.flatMap(event => event.data.evaluation?.routing === undefined ? [] : [event.data.evaluation.routing.request])
+  // Sixteen or fewer lexical hits never trigger tag routing, which is what keeps this path lexical + rank.
+  expect(settled).toEqual([])
+  expect(decide).toHaveBeenCalled()
 })
 
 const toolNames = (adapter: MockAdapter): string[] => adapter.requests.at(-1)?.tools?.map(tool => tool.name) ?? []
@@ -348,7 +388,7 @@ it('denies remote relevance under an explicit local-only policy', async () => {
   expect(decide).not.toHaveBeenCalled()
   expect(agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-decision').map(event => event.data)).toContainEqual(expect.objectContaining({ failure: 'privacy-denied' }))
   expect(adapter.requests.at(-1)?.messages.some(message => message.source?.kind === 'continuum-memory'
-    && message.content.some(block => block.type === 'text' && block.text.includes('ORBIT-731')))).toBe(true)
+    && message.content.some(block => block.type === 'text' && block.text.includes('ORBIT-731')))).toBe(false)
 })
 
 it('keeps Core defaults unchanged and accepts explicit product restrictions', () => {
@@ -357,7 +397,7 @@ it('keeps Core defaults unchanged and accepts explicit product restrictions', ()
   expect(ContinuumConfig({}).mode.get()).toBe('off')
   const defaults = ProductContinuumMemory.Config({ enabled: true })
   expect(defaults.mode.get()).toBe('active')
-  expect(defaults).toMatchObject({ scopes: ['workspace'], admission: 'compaction', candidatePool: 'all', maxPool: 200 })
+  expect(defaults).toMatchObject({ scopes: ['workspace'], admission: 'compaction', candidatePool: 'lexical', maxPool: 200 })
   const restricted = ProductContinuumMemory.Config({ mode: 'off', admission: 'explicit', scopes: [] })
   expect(restricted.mode.get()).toBe('off')
   expect(restricted).toMatchObject({ scopes: [], admission: 'explicit' })

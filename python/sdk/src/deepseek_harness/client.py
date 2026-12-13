@@ -12,17 +12,19 @@ import uuid
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Literal, TypeAlias, TypeVar
+from typing import Annotated, Callable, Literal, TypeAlias, TypeVar
 
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from .errors import JsonRpcError, SdkProtocolError, TransportClosedError
 from .models import (
+    DeploymentFacts,
     IncomingRequest,
     InitializeResponse,
     JsonObject,
     JsonValue,
     Notification,
+    RuntimeConfiguration,
 )
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -168,6 +170,11 @@ class HarnessClient:
         self._stderr_thread: threading.Thread | None = None
         # Capability tokens the runtime advertised during ``initialize``.
         self._capabilities: list[str] = []
+        # Features the runtime reported from its live composition; ``None``
+        # means the handshake did not say, which is not the same as disabled.
+        self._runtime_features: dict[str, bool] | None = None
+        self._runtime_configuration: RuntimeConfiguration | None = None
+        self._deployment_facts: DeploymentFacts | None = None
 
     def _notification_queue(self) -> _NotificationQueue:
         return _MeasuredNotificationQueue() if self._history_diagnostics else queue.Queue()
@@ -176,6 +183,23 @@ class HarnessClient:
     def capabilities(self) -> list[str]:
         """Return the capability tokens the runtime advertised during ``initialize``."""
         return list(self._capabilities)
+
+    @property
+    def runtime_features(self) -> dict[str, bool] | None:
+        """Features the runtime reported as mounted, or ``None`` when it did not say."""
+        if self._runtime_features is None:
+            return None
+        return dict(self._runtime_features)
+
+    @property
+    def runtime_configuration(self) -> RuntimeConfiguration | None:
+        """Return the parsed configuration for the current runtime handshake."""
+        return self._runtime_configuration
+
+    @property
+    def deployment_facts(self) -> DeploymentFacts | None:
+        """Return the startup facts reported by the current runtime."""
+        return self._deployment_facts
 
     @property
     def is_alive(self) -> bool:
@@ -218,6 +242,9 @@ class HarnessClient:
             self._transport_failure = None
             self._stderr_lines.clear()
             self._capabilities.clear()
+            self._runtime_features = None
+            self._runtime_configuration = None
+            self._deployment_facts = None
             self._notifications = self._notification_queue()
             self._requests = queue.Queue()
             with self._lock:
@@ -314,6 +341,13 @@ class HarnessClient:
                 timeout_seconds=self.config.initialize_timeout_seconds,
             )
             self._capabilities = list(response.capabilities or [])
+            reported = response.runtimeFeatures
+            self._runtime_features = (
+                None if reported is None
+                else {"memory": reported.memory, "decisions": reported.decisions}
+            )
+            self._runtime_configuration = response.runtimeConfiguration
+            self._deployment_facts = response.deploymentFacts
             # Absence means "no optional surfaces"; expose the normalized empty
             # list rather than leaving callers to distinguish None from [].
             return response.model_copy(
@@ -341,6 +375,7 @@ class HarnessClient:
         history_messages: list[JsonObject],
         *,
         replay_id: str,
+        monitor_context: JsonObject | None = None,
         cwd: str | None = None,
         agent_preset: str | None = None,
         on_notification: Callable[[Notification], None] | None = None,
@@ -365,13 +400,15 @@ class HarnessClient:
             payload["cwd"] = cwd
         if agent_preset is not None:
             payload["agentPreset"] = agent_preset
+        if monitor_context is not None:
+            payload["monitorContext"] = monitor_context
         response = self._history_request(
             "debug/session/replay-history", session_id, payload, _DebugHistoryReplayResponse,
             on_notification=on_notification, notification_subscription=notification_subscription,
         )
         if response.replayId != replay_id or response.sessionId != session_id:
             raise SdkProtocolError("debug history replay confirmed a different replay or session")
-        return response.model_dump()
+        return response.model_dump(exclude_unset=True)
 
     def open_native_history(
         self,
@@ -447,6 +484,7 @@ class HarnessClient:
         notification_subscription: NotificationSubscription | None = None,
         before_deliver: Callable[[], None] | None = None,
         exec_endpoint: str | None = None,
+        monitor_context: JsonObject | None = None,
     ) -> str:
         """Return the queued current-input message id without confirming a flush.
 
@@ -463,6 +501,8 @@ class HarnessClient:
             payload["agentPreset"] = agent_preset
         if exec_endpoint is not None:
             payload["execEndpoint"] = exec_endpoint
+        if monitor_context is not None:
+            payload["monitorContext"] = monitor_context
         with self._session_prompts_settled:
             self._session_prompts_in_flight[session_id] = (
                 self._session_prompts_in_flight.get(session_id, 0) + 1
@@ -489,6 +529,24 @@ class HarnessClient:
                     self._session_prompts_in_flight.pop(session_id, None)
                     self._session_prompts_settled.notify_all()
         return response.messageId
+
+    def session_monitor_status(self, session_id: str, run_id: str) -> JsonObject:
+        """Read the original run's delivery state without resuming its Session."""
+        if not session_id.strip() or not run_id.strip():
+            raise ValueError("monitor status requires session_id and run_id")
+        result = self.request(
+            "session/monitor-status", {"sessionId": session_id, "runId": run_id},
+            response_model=_SessionMonitorStatusResponse,
+        )
+        if result.sessionId != session_id or result.runId != run_id:
+            raise SdkProtocolError("monitor status belongs to another run or Session")
+        if result.storedThrough is not None and result.storedThrough > result.acceptedThrough:
+            raise SdkProtocolError("monitor stored cursor exceeds accepted cursor")
+        if result.phase in {"stored", "closed"} and (not result.storedThrough or not result.traceId or not result.traceId.strip()):
+            raise SdkProtocolError("monitor storage or closure has no verified position and trace")
+        if result.phase == "closed" and (result.pending or result.storedThrough != result.acceptedThrough):
+            raise SdkProtocolError("monitor closure does not cover the final accepted position")
+        return result.model_dump(exclude_unset=True)
 
     def session_dispatches(self, session_id: str) -> JsonObject:
         """List one session's recorded model dispatches.
@@ -1146,6 +1204,25 @@ class NotificationSubscription:
             sample()
 
 
+_ReplayCount = Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
+
+
+class _SessionMonitorStatusResponse(BaseModel):
+    sessionId: str
+    runId: str
+    phase: Literal["queued", "delivering", "accepted", "stored", "closed", "degraded", "failed"]
+    acceptedThrough: _ReplayCount
+    pending: _ReplayCount
+    storedThrough: _ReplayCount | None = None
+    traceId: str | None = None
+
+
+class _ReplayAttachmentCounts(BaseModel):
+    total: _ReplayCount
+    missing: _ReplayCount
+    unverified: _ReplayCount
+
+
 class _DebugHistoryReplayResponse(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -1162,6 +1239,20 @@ class _DebugHistoryReplayResponse(BaseModel):
     indexPersistence: Literal["durable", "pending", "unverified", "not-applicable"]
     historyMode: Literal["native", "continuum-active"]
     canPrompt: StrictBool
+    attachments: _ReplayAttachmentCounts | None = None
+
+    @model_validator(mode="after")
+    def attachment_counts_allow_reported_outcome(self) -> _DebugHistoryReplayResponse:
+        """Do not accept a prompt permission that contradicts its attachment evidence."""
+        counts = self.attachments
+        if counts is None:
+            if "attachments" in self.model_fields_set:
+                raise ValueError("replay attachment counts must be an object when provided")
+            return self
+        failed = counts.missing + counts.unverified
+        if failed > counts.total or (self.canPrompt and failed):
+            raise ValueError("replay attachment counts contradict the reported outcome")
+        return self
 
 
 class _NativeHistoryResponse(BaseModel):

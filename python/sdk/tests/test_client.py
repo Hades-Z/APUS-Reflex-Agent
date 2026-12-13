@@ -656,6 +656,75 @@ for line in sys.stdin:
     assert notification.payload["sessionId"] == "main"
 
 
+@pytest.mark.parametrize("version,budget", [(1, 1234), (2, 1234), (1, "1234")])
+def test_high_level_sdk_exposes_known_runtime_configuration(tmp_path: Path, version: int, budget: int | str) -> None:
+    script = tmp_path / "configuration_runtime.py"
+    configuration = {"version": version, "memory": {
+        "enabled": True, "mode": "active", "admission": "user-message",
+        "executionAdmission": "verified", "historyRetainTokens": budget,
+    }}
+    deployment = {
+        "version": version, "instanceId": "node-fixture", "sourceCommit": "b" * 40,
+        "worktreeState": "dirty", "artifactDigest": "a" * 64, "historyMode": "continuum-active",
+        "initializedRoute": {"provider": "configured", "model": "fixture", "outputBudget": 512},
+    }
+    response = {
+        "runtimeFeatures": {"memory": True, "decisions": False},
+        "runtimeConfiguration": configuration, "deploymentFacts": deployment,
+    }
+    script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        f"    result = {response!r} if msg.get('method') == 'initialize' else {{}}\n"
+        "    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': result}), flush=True)\n"
+        "    if msg.get('method') == 'shutdown': break\n",
+        encoding="utf-8",
+    )
+    harness = DeepSeekHarness(dsh_home=str(tmp_path), _launch_args=(sys.executable, str(script)))
+    try:
+        harness.start()
+        assert harness.runtime_features == response["runtimeFeatures"]
+        actual = harness.runtime_configuration
+        if version == 1 and isinstance(budget, int):
+            assert actual is not None
+            assert actual.model_dump(exclude_none=True) == configuration
+        else:
+            assert actual is None
+        facts = harness.deployment_facts
+        if version == 1:
+            assert facts is not None
+            assert facts.model_dump(exclude_none=True) == deployment
+        else:
+            assert facts is None
+    finally:
+        harness.close()
+
+
+def test_python_client_forwards_monitoring_identity_and_queries_original_run(tmp_path: Path) -> None:
+    script = tmp_path / "monitor_runtime.py"
+    script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    method, p = msg['method'], msg.get('params') or {}\n"
+        "    out = {}\n"
+        "    if method == 'session/prompt': out = {'messageId': p['monitorContext']['runId']}\n"
+        "    if method == 'session/monitor-status':\n"
+        "        out = {'sessionId': p['sessionId'], 'runId':p['runId'], 'phase':'accepted', 'acceptedThrough':1, 'pending':0}\n"
+        "    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':out}),flush=True)\n"
+        "    if method == 'shutdown': break\n",
+        encoding="utf-8",
+    )
+    with HarnessClient(_launch_args=(sys.executable, str(script))) as client:
+        client.initialize(provider="fixture", model="fixture", cwd=str(tmp_path))
+        context = {"version": 1, "rootSessionId": "s", "runId": "run-1", "triggerKind": "sdk", "traceUserId": "qa"}
+        assert client.session_prompt("s", [{"type": "text", "text": "current"}], monitor_context=context) == "run-1"
+        assert client.session_monitor_status("s", "run-1") == {
+            "sessionId": "s", "runId": "run-1", "phase": "accepted", "acceptedThrough": 1, "pending": 0,
+        }
+
+
 def test_low_level_prompt_rejects_the_history_argument_without_starting() -> None:
     client = HarnessClient()
     with pytest.raises(TypeError, match="history_messages"):
@@ -665,8 +734,13 @@ def test_low_level_prompt_rejects_the_history_argument_without_starting() -> Non
         )
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_session_run_replays_history_before_the_current_query(tmp_path: Path, native: bool):
+@pytest.mark.parametrize("native, monitored, active, receipt_mismatch", [
+    (False, False, False, False), (True, False, False, False), (False, True, False, False),
+    (False, True, True, False), (False, True, True, True),
+], ids=["pressure", "native-import", "pressure-monitored", "continuum-active-monitored", "active-receipt-mismatch"])
+def test_session_run_replays_history_before_the_current_query(
+    tmp_path: Path, native: bool, monitored: bool, active: bool, receipt_mismatch: bool,
+):
     calls = tmp_path / "calls.jsonl"
     script = tmp_path / "fake_two_phase_runtime.py"
     script.write_text(
@@ -682,7 +756,10 @@ with open(os.environ["CALLS"], "a") as stream:
         stream.write(json.dumps({"method": method, "params": msg.get("params")}) + "\\n")
         stream.flush()
         if method == "initialize":
-            result = {"serverInfo": {"name": "fake-dsh"}, "capabilities": ["native-history/open-v1"] if os.environ["NATIVE"] == "1" else []}
+            capabilities = ["native-history/open-v1"] if os.environ["NATIVE"] == "1" else os.environ["CAPS"].split(",") if os.environ["CAPS"] else []
+            result = {"serverInfo": {"name": "fake-dsh"}, "capabilities": capabilities}
+            if os.environ["ACTIVE"] == "1":
+                result["runtimeFeatures"] = {"memory": True, "decisions": True}
         elif method in ("debug/session/replay-history", "session/open-native-history"):
             print(json.dumps({"jsonrpc": "2.0", "method": "session.event", "params": {
                 "sessionId": msg["params"]["sessionId"], "sourcePhase": "history_replay",
@@ -693,7 +770,7 @@ with open(os.environ["CALLS"], "a") as stream:
                 "replayedMessages": 1, "replayedTurns": 1, "admittedRecords": 1,
                 "deduplicatedRecords": 0, "rejectedCandidates": 0, "failedCandidates": 0,
                 "uncoveredSources": 0, "sourcePersistence": "durable", "indexPersistence": "durable",
-                "historyMode": "continuum-active", "canPrompt": True,
+                "historyMode": os.environ["RECEIPT_MODE"], "canPrompt": True,
             }
             if method == "session/open-native-history":
                 result = {"sessionId": msg["params"]["sessionId"]}
@@ -729,15 +806,32 @@ with open(os.environ["CALLS"], "a") as stream:
             }},
         ],
     }]
+    monitor_context = ({
+        "version": 1, "rootSessionId": "main", "triggerKind": "debug-replay", "runId": "monitor-1", "traceUserId": "qa",
+    } if monitored else None)
     with DeepSeekHarness(
-        _launch_args=(sys.executable, str(script)), env={"CALLS": str(calls), "NATIVE": str(int(native))},
+        _launch_args=(sys.executable, str(script)), env={
+            "CALLS": str(calls), "NATIVE": str(int(native)), "ACTIVE": str(int(active)),
+            "CAPS": "native-replay-pressure-v1" if not native and not active else "",
+            "RECEIPT_MODE": "continuum-active" if active and not receipt_mismatch else "native",
+        },
     ) as harness:
-        result = harness.run(
-            "How old is my brother?", session_id="main",
-            history_messages=history, replay_id="request-1",
-        )
+        if receipt_mismatch:
+            with pytest.raises(SdkProtocolError, match="continuum-active"):
+                harness.run(
+                    "How old is my brother?", session_id="main",
+                    history_messages=history, replay_id="request-1", monitor_context=monitor_context,
+                )
+        else:
+            result = harness.run(
+                "How old is my brother?", session_id="main",
+                history_messages=history, replay_id="request-1", monitor_context=monitor_context,
+            )
 
     recorded = [json.loads(line) for line in calls.read_text().splitlines()]
+    if receipt_mismatch:
+        assert [call["method"] for call in recorded] == ["initialize", "debug/session/replay-history", "shutdown"]
+        return
     assert [call["method"] for call in recorded] == [
         "initialize", "session/open-native-history" if native else "debug/session/replay-history",
         "session/prompt", "shutdown",
@@ -748,9 +842,51 @@ with open(os.environ["CALLS"], "a") as stream:
     else:
         assert recorded[1]["params"]["replayId"] == "request-1"
     assert "historyMessages" not in recorded[2]["params"]
+    assert recorded[1]["params"].get("monitorContext") == monitor_context
+    assert recorded[2]["params"].get("monitorContext") == monitor_context
     assert result.final_response == "current response"
     assert [event["type"] for event in result.events] == [
         "user/message", "agent/inbox/spliced", "assistant/message", "turn/end",
+    ]
+
+
+def test_session_run_refuses_replay_when_the_runtime_cannot_compact_history(tmp_path: Path):
+    calls = tmp_path / "calls.jsonl"
+    script = tmp_path / "fake_debug_only_runtime.py"
+    script.write_text(
+        """
+import json
+import os
+import sys
+
+with open(os.environ["CALLS"], "a") as stream:
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method = msg.get("method")
+        stream.write(json.dumps({"method": method}) + "\\n")
+        stream.flush()
+        if method == "initialize":
+            result = {"serverInfo": {"name": "fake-dsh"}, "capabilities": []}
+        elif method == "shutdown":
+            result = {}
+        else:
+            raise AssertionError(method)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+        if method == "shutdown":
+            break
+""".strip()
+    )
+    with DeepSeekHarness(
+        _launch_args=(sys.executable, str(script)), env={"CALLS": str(calls)},
+    ) as harness:
+        with pytest.raises(SdkProtocolError, match="native-replay-pressure-v1"):
+            harness.run(
+                "How old is my brother?", session_id="main",
+                history_messages=[{"role": "user", "content": "My brother is 28."}], replay_id="request-1",
+            )
+
+    assert [json.loads(line)["method"] for line in calls.read_text().splitlines()] == [
+        "initialize", "shutdown",
     ]
 
 
@@ -770,7 +906,7 @@ with open(os.environ["CALLS"], "a") as stream:
         stream.write(json.dumps({"method": method}) + "\\n")
         stream.flush()
         if method == "initialize":
-            result = {"serverInfo": {"name": "fake-dsh"}}
+            result = {"serverInfo": {"name": "fake-dsh"}, "capabilities": ["native-replay-pressure-v1"]}
         elif method == "debug/session/replay-history":
             print(json.dumps({"jsonrpc": "2.0", "method": "session.event", "params": {
                 "sessionId": msg["params"]["sessionId"], "sourcePhase": "history_replay",
@@ -1486,6 +1622,38 @@ def _wait_until(predicate, description: str, timeout: float = 5.0) -> None:
     raise AssertionError(f"timed out waiting for {description}")
 
 
+@pytest.mark.parametrize("counts", [
+    {"total": 2, "missing": 0, "unverified": 0},
+    {"total": 2, "missing": 1, "unverified": 0},
+])
+def test_debug_replay_attachment_counts_are_read_and_checked(tmp_path: Path, counts) -> None:
+    script = tmp_path / "attachment_receipt_runtime.py"
+    response = {
+        "replayId": "receipt", "sessionId": "session", "replayedMessages": 1,
+        "replayedTurns": 1, "admittedRecords": 0, "deduplicatedRecords": 0,
+        "rejectedCandidates": 0, "failedCandidates": 0, "uncoveredSources": 0,
+        "sourcePersistence": "durable", "indexPersistence": "not-applicable",
+        "historyMode": "native", "canPrompt": True, "attachments": counts,
+    }
+    script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        f"    result = {response!r} if msg.get('method') == 'debug/session/replay-history' else {{}}\n"
+        "    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': result}), flush=True)\n"
+        "    if msg.get('method') == 'shutdown': break\n",
+        encoding="utf-8",
+    )
+    with HarnessClient(_launch_args=(sys.executable, str(script))) as runtime:
+        runtime.initialize(provider="fixture", cwd=str(tmp_path), model="fixture")
+        history = [{"role": "user", "content": "recorded source"}]
+        if counts["missing"]:
+            with pytest.raises(ValueError, match="contradict the reported outcome"):
+                runtime.debug_session_replay_history("session", history, replay_id="receipt")
+        else:
+            assert runtime.debug_session_replay_history("session", history, replay_id="receipt")["attachments"] == counts
+
+
 def test_history_prompt_uses_a_separate_bounded_request_budget(tmp_path: Path) -> None:
     script = tmp_path / "slow_history_runtime.py"
     script.write_text("""
@@ -1533,6 +1701,7 @@ for line in sys.stdin:
             "history", [{"role": "user", "content": "long history"}], replay_id="history-request",
         )
         assert replay["canPrompt"] is True
+        assert "attachments" not in replay
         with pytest.raises(TimeoutError, match="session/prompt timed out"):
             client.session_prompt("ordinary", [{"type": "text", "text": "current"}])
     finally:
@@ -2037,3 +2206,85 @@ for line in sys.stdin:
         None,
         "benchmark-task",
     ]
+
+
+def test_the_query_delivery_seam_runs_once_between_receipt_and_prompt(tmp_path: Path) -> None:
+    """The seam marks "replay accepted, query not yet written".
+
+    It must not run before the receipt permits the query, and it must not be
+    skipped: a restart uses its persisted stage to continue the query instead
+    of replaying history again.
+    """
+    calls = tmp_path / "calls.jsonl"
+    script = tmp_path / "fake_seam_runtime.py"
+    script.write_text(
+        """
+import json
+import os
+import sys
+
+with open(os.environ["CALLS"], "a") as stream:
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method = msg.get("method")
+        stream.write(json.dumps({"method": method, "params": msg.get("params")}) + "\\n")
+        stream.flush()
+        if method == "initialize":
+            result = {"serverInfo": {"name": "fake-dsh"}, "capabilities": ["native-replay-pressure-v1"]}
+        elif method == "debug/session/replay-history":
+            result = {
+                "replayId": msg["params"].get("replayId"), "sessionId": msg["params"]["sessionId"],
+                "replayedMessages": 1, "replayedTurns": 1, "admittedRecords": 1,
+                "deduplicatedRecords": 0, "rejectedCandidates": 0, "failedCandidates": 0,
+                "uncoveredSources": 0, "sourcePersistence": "durable", "indexPersistence": "durable",
+                "historyMode": "continuum-active", "canPrompt": os.environ["CAN_PROMPT"] == "1",
+            }
+        elif method == "session/prompt":
+            message_id = "message-current"
+            for event in [
+                {"type": "agent/inbox/spliced", "seq": 1, "data": {"inserted": [{"id": message_id}]}},
+                {"type": "turn/end", "seq": 2, "data": {"reason": {"kind": "completed"}}},
+            ]:
+                print(json.dumps({"jsonrpc": "2.0", "method": "session.event", "params": {
+                    "sessionId": msg["params"]["sessionId"], "event": event,
+                }}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "method": "session.status", "params": {
+                "sessionId": msg["params"]["sessionId"], "status": "idle",
+            }}), flush=True)
+            result = {"messageId": message_id}
+        elif method == "shutdown":
+            result = {}
+        else:
+            raise AssertionError(method)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+        if method == "shutdown":
+            break
+""".strip()
+    )
+    observed: list[str] = []
+    history = [{"role": "user", "content": "past turn"}]
+    with DeepSeekHarness(
+        _launch_args=(sys.executable, str(script)),
+        env={"CALLS": str(calls), "CAN_PROMPT": "1"},
+    ) as harness:
+        harness.run(
+            "current question", session_id="main",
+            history_messages=history, replay_id="request-1",
+            after_history_replay=lambda: observed.append("seam"),
+        )
+    assert observed == ["seam"]
+    methods = [json.loads(line)["method"] for line in calls.read_text().splitlines()]
+    assert methods == [
+        "initialize", "debug/session/replay-history", "session/prompt", "shutdown",
+    ]
+    with DeepSeekHarness(
+        _launch_args=(sys.executable, str(script)),
+        env={"CALLS": str(tmp_path / "calls2.jsonl"), "CAN_PROMPT": "0"},
+    ) as harness:
+        with pytest.raises(SdkProtocolError, match="canPrompt"):
+            harness.run(
+                "current question", session_id="main",
+                history_messages=history, replay_id="request-2",
+                after_history_replay=lambda: observed.append("unexpected"),
+            )
+    assert observed == ["seam"]

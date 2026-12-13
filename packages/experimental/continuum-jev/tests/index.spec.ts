@@ -1,22 +1,23 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { MemoryId } from '@deepseek-ai/dsh-continuum'
+import { ContinuumMemoryController, MemoryId, MemoryRecordStore, installContinuumMemoryControllerContext } from '@deepseek-ai/dsh-continuum'
 import SessionStore, { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import ContinuumJevPlugin, {
-  ContinuumJevUnavailableError, selectContinuumMemory, recordContinuumMemoryDecision, latestContinuumMemoryDecision,
+  selectContinuumMemory, recordContinuumMemoryDecision, latestContinuumMemoryDecision,
   type ContinuumJev, type ContinuumJevConfig,
 } from '../src/index.ts'
 import { JevConfigurationError, JevDisabledError, JevProtocolError, type JevRequest } from '@deepseek-ai/dsh-experimental-apus-dsh-jev-plugin'
 import { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 
 const first = { id: MemoryId('a'), label: 'A', excerpt: 'alpha', score: 0.8, tags: [] } as const
 const second = { id: MemoryId('b'), label: 'B', excerpt: 'beta', score: 0.4, tags: [] } as const
 const input = { isCurrent: () => true, query: 'which memory?', candidates: [first, second] } as const
 const config = {
-  mode: 'active', timeoutMs: 2000, maxRequestBytes: 32_768, sessionDataClasses: ['workspace'],
+  mode: 'shadow', timeoutMs: 2000, maxRequestBytes: 32_768, sessionDataClasses: ['workspace'],
   privacyPolicy: { mode: 'controlled', approvedRemoteIds: ['fake'], approvedRemoteDataClasses: ['workspace'] },
 } satisfies ContinuumJevConfig
+const activeConfig = { ...config, mode: 'active', selection: 'threshold' } satisfies ContinuumJevConfig
 const contexts: Context[] = []
 afterEach(async () => { await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose())) })
 
@@ -44,12 +45,12 @@ describe('Continuum coverage-preserving relevance', () => {
     expect(provider.calls).toEqual([])
   })
 
-  it('scores both candidates in one request and retains even zero-relevance candidates', async () => {
+  it('scores both candidates in one shadow request without dropping zero-relevance candidates', async () => {
     const provider = fake([0, 1])
     const result = await selectContinuumMemory(provider, config, input)
-    expect(result.selectedIds).toEqual(['b', 'a'])
+    expect(result.selectedIds).toEqual(['a', 'b'])
     expect(result.baselineIds).toEqual(['a', 'b'])
-    expect(result.evaluation).toMatchObject({ phase: 'settled', reason: 'ranked', unscoredIds: [] })
+    expect(result.evaluation).toMatchObject({ phase: 'settled', reason: 'ranked', rankedIds: ['b', 'a'], unscoredIds: [] })
     expect(provider.calls).toHaveLength(1)
     expect(provider.calls[0]).toMatchObject({ providerId: 'fake', model: 'fake-model', effort: 'high' })
     expect(Object.values(provider.calls[0]!.questions).map(question => question.type)).toEqual(['noul', 'noul'])
@@ -66,22 +67,22 @@ describe('Continuum coverage-preserving relevance', () => {
     const provider = fake(Array.from({ length: count }, (_, index) => index / Math.max(1, count)))
     const candidates = Array.from({ length: count }, (_, index) => ({ ...first, id: MemoryId(`m-${index}`) }))
     const result = await selectContinuumMemory(provider, config, { ...input, candidates })
-    expect(result.selectedIds).toHaveLength(count)
-    expect(new Set(result.selectedIds)).toEqual(new Set(candidates.map(candidate => candidate.id)))
+    expect(result.selectedIds).toEqual(candidates.map(candidate => candidate.id))
+    expect(new Set(result.evaluation.rankedIds)).toEqual(new Set(candidates.map(candidate => candidate.id)))
     expect(provider.calls).toHaveLength(count === 0 ? 0 : 1)
     if (count > 0) expect(Object.keys(provider.calls[0]!.questions)).toHaveLength(Math.min(count, 16))
     expect(result.evaluation.unscoredIds).toEqual(candidates.slice(16).map(candidate => candidate.id))
-    if (count === 17) expect(result.selectedIds[16]).toBe('m-16')
+    if (count === 17) expect(result.evaluation.rankedIds[16]).toBe('m-16')
   })
 
-  it('keeps baseline positions when relevance scores tie', async () => {
-    expect((await selectContinuumMemory(fake([0.5, 0.5]), config, input)).selectedIds).toEqual(['a', 'b'])
+  it('keeps baseline positions in the advice when relevance scores tie', async () => {
+    expect((await selectContinuumMemory(fake([0.5, 0.5]), config, input)).evaluation.rankedIds).toEqual(['a', 'b'])
   })
 
   it('does not backfill unscored lexical matches in threshold mode', async () => {
     const provider = fake([0.9, ...Array.from({ length: 15 }, () => 0.1)])
     const candidates = Array.from({ length: 17 }, (_, index) => ({ ...first, id: MemoryId(`m-${index}`) }))
-    const result = await selectContinuumMemory(provider, { ...config, selection: 'threshold', routeAbove: 17 }, { ...input, candidates })
+    const result = await selectContinuumMemory(provider, { ...activeConfig, routeAbove: 17 }, { ...input, candidates })
     expect(result.selectedIds).toEqual(['m-0'])
     expect(result.evaluation.unscoredIds).toEqual(['m-16'])
     expect(provider.calls).toHaveLength(1)
@@ -103,8 +104,8 @@ describe('Continuum coverage-preserving relevance', () => {
     const provider = fake([0, 1])
     const local: ContinuumJev = { ...provider,
       providerInfo: id => ({ id: id ?? 'fake', model: 'fake-model', endpoint: 'http://127.0.0.1:1', executionDomain: 'local' }) }
-    const result = await selectContinuumMemory(local, { ...config, privacyPolicy: { mode: 'local-only' } }, input)
-    expect(result).toMatchObject({ selectedIds: ['b', 'a'], evaluation: { reason: 'ranked' } })
+    const result = await selectContinuumMemory(local, { ...activeConfig, privacyPolicy: { mode: 'local-only' } }, input)
+    expect(result).toMatchObject({ selectedIds: ['b'], evaluation: { reason: 'ranked' } })
     expect(provider.calls).toHaveLength(1)
     const network: ContinuumJev = { ...provider,
       providerInfo: id => ({ id: id ?? 'fake', model: 'fake-model', endpoint: 'http://gateway', executionDomain: 'network' }) }
@@ -124,7 +125,7 @@ describe('Continuum coverage-preserving relevance', () => {
       abort.abort(new Error('stop now'))
       return new Promise(() => {})
     } }
-    await expect(selectContinuumMemory(provider, config, input, abort.signal)).rejects.toThrow('stop now')
+    await expect(selectContinuumMemory(provider, activeConfig, input, abort.signal)).rejects.toThrow('stop now')
   })
 
   it('does not dispatch a prepared request invalidated at its durable checkpoint', async () => {
@@ -168,14 +169,15 @@ describe('Continuum coverage-preserving relevance', () => {
     }
   })
 
-  it('keeps the baseline order in every mode while Reflex is turned off in settings', async () => {
+  it('selects nothing in active mode when Reflex is turned off in settings', async () => {
     const provider = fake()
     const off = new JevDisabledError('Reflex is turned off in settings')
-    const active = { ...config, mode: 'active' as const }
-    expect(await selectContinuumMemory({ ...provider, resolve: () => { throw off } }, active, input))
-      .toMatchObject({ outcome: 'baseline', selectedIds: ['a', 'b'], evaluation: { reason: 'provider-unavailable' } })
-    expect(await selectContinuumMemory({ ...provider, decide: () => Promise.reject(off) }, active, input))
-      .toMatchObject({ outcome: 'baseline', selectedIds: ['a', 'b'], evaluation: { reason: 'provider-unavailable' } })
+    for (const disabled of [{ ...provider, resolve: () => { throw off } }, { ...provider, decide: () => Promise.reject(off) }]) {
+      expect(await selectContinuumMemory(disabled, activeConfig, input))
+        .toMatchObject({ outcome: 'baseline', selectedIds: [], evaluation: { reason: 'provider-unavailable' } })
+      expect(await selectContinuumMemory(disabled, config, input))
+        .toMatchObject({ outcome: 'baseline', selectedIds: ['a', 'b'], evaluation: { reason: 'provider-unavailable' } })
+    }
   })
 
   it('returns the full baseline after the batch deadline', async () => {
@@ -225,9 +227,11 @@ describe('Continuum coverage-preserving relevance', () => {
     expect(provider.calls).toEqual([])
   })
 
-  it('fails loudly without active Jev and falls back when shadow has no provider', async () => {
-    await expect(selectContinuumMemory(undefined, config, input)).rejects.toBeInstanceOf(ContinuumJevUnavailableError)
-    expect(await selectContinuumMemory(undefined, { ...config, mode: 'shadow' }, input)).toMatchObject({ outcome: 'baseline', selectedIds: ['a', 'b'] })
+  it('returns an empty active selection and preserves shadow fallback when Jev is not mounted', async () => {
+    expect(await selectContinuumMemory(undefined, activeConfig, input)).toMatchObject({
+      outcome: 'baseline', failure: 'provider-unavailable', selectedIds: [], evaluation: { reason: 'provider-unavailable' },
+    })
+    expect(await selectContinuumMemory(undefined, config, input)).toMatchObject({ outcome: 'baseline', selectedIds: ['a', 'b'] })
   })
 
   it.each([{ minConfidence: 0.8 }, { maxSelections: 1 }])('rejects legacy single-choice config %j', async (legacy) => {
@@ -284,6 +288,90 @@ describe('Continuum coverage-preserving relevance', () => {
     expect(provider.calls).toEqual([])
     const phases = session.snapshotEvents().flatMap(event => event.type === 'continuum/memory-decision' ? [event.data.evaluation?.phase] : [])
     expect(phases).toEqual(['prepared', 'settled'])
+  })
+})
+
+describe('Active Continuum selection modes', () => {
+  it.each([{}, { selection: 'rank' }, { selection: 'threshold' }] as const)('accepts an active call with selection %j', async (selection) => {
+    const provider = fake([0.2, 0.9])
+    const result = await selectContinuumMemory(provider, { ...config, mode: 'active', ...selection }, input)
+    expect(result).toMatchObject({ mode: 'active', outcome: 'jev' })
+    expect(provider.calls).toHaveLength(1)
+  })
+
+  it('keeps every scored candidate in rank mode regardless of score', async () => {
+    const result = await selectContinuumMemory(fake([0.2, 0.9]), { ...config, mode: 'active' }, input)
+    expect(result.selectedIds).toEqual(['b', 'a'])
+    expect(result.evaluation.policy).toMatchObject({ selection: 'rank' })
+  })
+
+  it.each<[string, string, (provider: ContinuumJev) => ContinuumJev]>([
+    ['provider-error', 'provider-error', provider => ({ ...provider, decide: async () => { throw new Error('provider failed') } })],
+    ['rate-limited', 'provider-error', provider => ({ ...provider, decide: async request => ({
+      kind: 'unknown', spec: provider.resolve(request), failure: { code: 'rate-limited', message: 'busy' },
+    }) })],
+    ['timeout', 'provider-error', provider => ({ ...provider, decide: () => new Promise(() => {}) })],
+    ['invalid-response', 'provider-error', provider => ({ ...provider, decide: async request => ({
+      kind: 'ok', spec: provider.resolve(request), response: { model: 'fake', answers: {} },
+    }) })],
+    ['resolve-error', 'provider-error', provider => ({ ...provider, resolve: () => { throw new Error('provider could not resolve') } })],
+  ])('selects nothing when an active relevance batch settles with %s', async (failure, reason, provider) => {
+    const active = { ...activeConfig, ...(failure === 'timeout' ? { timeoutMs: 5 } : {}) }
+    const result = await selectContinuumMemory(provider(fake()), active, input)
+    expect(result).toMatchObject({ outcome: 'unknown', failure, baselineIds: ['a', 'b'], evaluation: { phase: 'settled', reason } })
+    expect(result.selectedIds).toEqual([])
+  })
+
+  it.each([
+    ['privacy-denied', { privacyPolicy: { mode: 'local-only' } }],
+    ['request-budget', { maxRequestBytes: 1 }],
+  ] as const)('selects nothing when %s prevents the active relevance call', async (reason, overrides) => {
+    const provider = fake()
+    const result = await selectContinuumMemory(provider, { ...activeConfig, ...overrides }, input)
+    expect(provider.calls).toEqual([])
+    expect(result).toMatchObject({ outcome: 'unknown', failure: reason, evaluation: { phase: 'settled', reason, request: null } })
+    expect(result.selectedIds).toEqual([])
+  })
+
+  it('selects nothing when a durable checkpoint invalidates the active relevance request', async () => {
+    const provider = fake()
+    let current = true
+    const result = await selectContinuumMemory(provider, activeConfig, { ...input, isCurrent: () => current }, undefined, async () => {
+      current = false
+      return SessionSeq(3)
+    })
+    expect(provider.calls).toEqual([])
+    expect(result).toMatchObject({ outcome: 'unknown', failure: 'invalidated', evaluation: { reason: 'invalidated', preparedSeq: 3 } })
+    expect(result.selectedIds).toEqual([])
+  })
+
+  it('keeps a historical single-choice receipt readable but does not let it inject context', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('legacy-recall-receipt'))
+    const receipt = session.append('continuum/memory-decision', {
+      version: 1, mode: 'active', selectedIds: [first.id], baselineIds: [first.id], outcome: 'jev', confidence: 0.95,
+    })
+    const store = new MemoryRecordStore()
+    store.create({ id: first.id, kind: 'fact', scope: 'workspace', content: 'Migration is scheduled Friday.',
+      sourceRefs: [{ sessionId: SessionId('legacy-recall-source'), eventSeq: SessionSeq(0) }] })
+    const controller = new ContinuumMemoryController(store, { enabled: true, mode: 'active', reflexMounted: true })
+    const consumed: (typeof receipt.data)[] = []
+    installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['workspace'] }),
+      { maxCandidates: 2, maxExcerptBytes: 100, maxTotalBytes: 512 },
+      () => ({ select: async () => {
+        const decision = latestContinuumMemoryDecision(session.snapshotEvents())!
+        consumed.push(decision)
+        return decision
+      } }))
+    const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'When is migration scheduled?' }] })
+    const result = await agentEvents(ctx, { session } as Agent).waterfall('agent/pre-step', {
+      messages: [user], turn: 1, step: 1, signal: new AbortController().signal,
+    }, async () => ({ kind: 'enter' as const, messages: [user] }))
+    expect(consumed).toEqual([receipt.data])
+    expect(session.snapshotEvents().filter(event => event.type === 'continuum/memory-decision')).toEqual([receipt])
+    expect(result).toMatchObject({ kind: 'enter', messages: [user] })
   })
 })
 

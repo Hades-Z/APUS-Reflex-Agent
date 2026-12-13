@@ -51,6 +51,14 @@ async function setup() {
   return ctx
 }
 
+describe('bash tool attribution', () => {
+  it('names its own package so execution evidence is not "unattributed"', async () => {
+    const ctx = await setup()
+    const tool = ctx.tools.get('bash')
+    expect(tool?.pluginOwner).toBe('@deepseek-ai/dsh-tool-bash')
+  })
+})
+
 /** Full harness: the generic job runtime + its controller, then the bash tool. */
 async function setupWithJobs() {
   const ctx = new Context()

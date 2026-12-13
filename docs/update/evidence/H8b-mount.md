@@ -8,6 +8,6 @@
 
 测试：APUS 根目录，Node 22.20.0。`./node_modules/.bin/vitest run packages/session/session-telemetry-autoeval packages/sdk/server` 28 文件、171 项通过、退出 0；随后补互斥与初始化路线，再跑 Loader 和监控重放两文件 6 项通过、退出 0。`PYTHONPATH=python/sdk/src python3 -m pytest python/sdk/tests/test_service.py python/sdk/tests/test_client.py -o addopts='' -q` 222 项通过、退出 0。三份补丁缺入口、缺互斥、实际运行事实缺失和目标误路由均有改前失败证据。
 
-证据：[补丁 RED](H8b-patches-red.log)、[互斥 RED](H8b-owner-red.log)、[启动事实 RED](H8b-runtime-facts-red.log)、[错目标 RED](H8b-route-red.log)、[补丁与启动事实最终复验](H8b-model-facts-final.log)、[Python 最终复验](H8b-route-final.log)。局部测试发现同名启动事实服务已由真实 Loader 注册，改为使用原服务验证；修正 Python 默认接收端字段名后全组通过。
+证据：补丁 RED（本地日志：`H8b-patches-red.log`）、互斥 RED（本地日志：`H8b-owner-red.log`）、启动事实 RED（本地日志：`H8b-runtime-facts-red.log`）、错目标 RED（本地日志：`H8b-route-red.log`）、补丁与启动事实最终复验（本地日志：`H8b-model-facts-final.log`）、Python 最终复验（本地日志：`H8b-route-final.log`）。局部测试发现同名启动事实服务已由真实 Loader 注册，改为使用原服务验证；修正 Python 默认接收端字段名后全组通过。
 
 已知缺口：三份正式补丁解析成功，实际 Loader 测试用隔离配置和回环接收器；未用同版远端制品装配完整正式树。预登记事件缓冲和进程重启后不重跑 Agent 的补发仍需单独闭环；P10 候选、P12 真实证据不在本记录内。没有执行远端联网、部署或重启。

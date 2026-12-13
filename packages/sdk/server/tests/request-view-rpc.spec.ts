@@ -15,7 +15,8 @@ import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import * as SessionQuery from '@deepseek-ai/dsh-session-query'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { currentSessionMessageProjections } from '@deepseek-ai/dsh-session-format-catalog/message-projections'
 import { SDK_REQUEST_VIEW_CAPABILITY } from '@deepseek-ai/dsh-sdk-protocol'
@@ -85,7 +86,7 @@ describe('SDK server request views', () => {
     try {
       const off = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
       const initialize = await off.initialize({ cwd: process.cwd(), provider: 'mock', model: 'mock' })
-      expect(initialize.capabilities).toBeUndefined()
+      expect(initialize.capabilities).toEqual(['native-history/open-v1'])
       await expect(off.handleRequest('session/dispatches', { sessionId: 'x' }))
         .rejects.toThrow(/does not support read-only request views/)
       await off.shutdown()
@@ -130,6 +131,18 @@ describe('SDK server request views', () => {
       expect(JSON.stringify(view.messages)).toContain('hello request view')
       // The rebuilt view matches what the provider adapter actually received.
       expect(view.messages).toEqual(adapter.requests[0]?.messages)
+      const shared = await SessionQuery.buildRequestView(ctx, {
+        sessionId: SessionId('view-session'), dispatchSeq: SessionSeq(dispatch.dispatchSeq),
+        projections: currentSessionMessageProjections,
+      })
+      expect(shared).toEqual(view)
+      expect(shared.settlementSeq).toBeDefined()
+      const falseDispatch = agent.session.append('llm/dispatch', {
+        sessionId: SessionId('other-session'), prefixEnd: shared.prefixEnd, turn: shared.turn, step: shared.step,
+      })
+      await expect(SessionQuery.buildRequestView(ctx, {
+        sessionId: agent.session.id, dispatchSeq: falseDispatch.seq, projections: currentSessionMessageProjections,
+      })).rejects.toMatchObject({ code: 'PREFIX_UNAVAILABLE' })
     } finally {
       await ctx.fiber.dispose()
     }

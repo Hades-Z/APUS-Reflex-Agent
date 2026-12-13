@@ -6,7 +6,7 @@
 
 import type { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm/types'
-import type { SessionSeq } from '@deepseek-ai/dsh-session'
+import type { SessionSeq } from '@deepseek-ai/dsh-session/types'
 
 /** Payload recorded when one nested PTC mode Tool dispatch starts. */
 export interface PtcDispatchStartEventData {
@@ -133,9 +133,18 @@ export interface ToolBodyExecutionData {
   readonly parentCallId?: ToolCallId
   readonly phase: 'entered' | 'returned' | 'threw'
   readonly receiverId?: string
+  readonly symbolRef?: string
   readonly symbolStatus?: 'unavailable'
-  readonly arguments?: { readonly status: 'unavailable'; readonly reason: string }
-  readonly outcome?: { readonly status: 'unavailable'; readonly reason: string }
+  readonly arguments?:
+    | { readonly status: 'recorded'; readonly value: unknown }
+    | { readonly status: 'unavailable'; readonly reason: string }
+  /** Native Session records supporting versions read by this body before settlement. */
+  readonly sessionReadSeqs?: readonly SessionSeq[]
+  /** Native Session writes reported by this body before it settled. */
+  readonly sessionWriteSeqs?: readonly SessionSeq[]
+  readonly outcome?:
+    | { readonly status: 'recorded'; readonly value: unknown }
+    | { readonly status: 'unavailable'; readonly reason: string }
 }
 
 declare module '@deepseek-ai/dsh-session/types' {
@@ -150,9 +159,12 @@ declare module '@deepseek-ai/dsh-session/types' {
      * @param parentCallId - immediate PTC parent call, when applicable.
      * @param phase - tool body lifecycle phase.
      * @param receiverId - runtime definition identity, on entry.
+     * @param symbolRef - definition owner and tool name, on entry.
      * @param symbolStatus - whether a source symbol is unavailable.
      * @param arguments - reason arguments are unavailable, on entry.
-     * @param outcome - reason the returned or thrown value is unavailable.
+     * @param sessionReadSeqs - native Session sequences supporting reads reported before settlement.
+     * @param sessionWriteSeqs - committed Session record sequences reported before settlement.
+     * @param outcome - the returned or thrown value, or why it is unavailable.
      */
     'tool/body-execution': ToolBodyExecutionData
     /**

@@ -8,6 +8,6 @@
 
 测试：`PATH=/opt/node22/bin:$PATH ./node_modules/.bin/vitest run packages/session/session-telemetry-autoeval packages/sdk/server`，28 文件、171 项通过、0 失败、0 跳过，退出 0。先分别复现挂载重启不恢复待发事件、意图后早到的 Session 事件丢失；改后隔离回环只收到原投递序号，重启实例没有新建 Session。又构造 10 个早到事件超过 8 个 handoff 限额，确认拒绝登记且无发送。
 
-证据：[启动恢复 RED](H8b-boot-recovery-red.log)、[早到事件 RED](H8b-early-red.log)、[最终回归](H8b-recovery-final.log)。P7 的隔离长历史数据见 [H7 预算](H7-budget.md)：在测得的路径上验证逐批/一次投影节点等价，但未逼近 64 MiB、未跑真实长压缩，不把这些结果当生产容量保证。
+证据：启动恢复 RED（本地日志：`H8b-boot-recovery-red.log`）、早到事件 RED（本地日志：`H8b-early-red.log`）、最终回归（本地日志：`H8b-recovery-final.log`）。P7 的隔离长历史数据见 [H7 预算](H7-budget.md)：在测得的路径上验证逐批/一次投影节点等价，但未逼近 64 MiB、未跑真实长压缩，不把这些结果当生产容量保证。
 
 未完成：进程在终态落盘前丢失的普通非 replay 工作不自动重跑，也未证明能从所有中断位置补全；未做完整远端制品、真实网络或真实 Langfuse 验收。摘要请求没有原生派发身份时仍为不可核实。P10 的来源事件登记、正式文档目录和候选还需核对。

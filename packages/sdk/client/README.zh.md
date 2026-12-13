@@ -63,6 +63,8 @@ console.log(result.finalResponse)
 
 当运行时声明 `request-view/dispatch-v1` 时，`capabilities`（`HarnessClient` 与 `DeepSeekHarness` 上都有，由 `initialize` 填充）包含该令牌，两个只读调用会原样转发运行时的答案：`dispatches(sessionId)` 列出一个会话已记录的模型派发，`requestView(sessionId, dispatchSeq)` 返回一次派发重建后的消息、header、工具与工具历史。重建由运行时通过其原生 Session 能力完成；本客户端只校验响应信封，绝不自行构建消息投影。被拒绝的视图以 `JsonRpcResponseError` 到达，其 `data.code` 给出分类（`SESSION_NOT_FOUND`、`DISPATCH_NOT_FOUND`、`PREFIX_UNAVAILABLE`、`UNSUPPORTED_PROJECTION`）；该视图是 loop 级请求，不是提供方映射后的线上请求体。运行时没有该能力时，两个方法都以运行时的未知方法错误失败。
 
+传入 `monitorContext` 可显式登记当前提问。`monitorStatus(sessionId, runId)` 读取指定运行的发送状态，不添加任务，也不改变监控责任方。
+
 -----
 
 <a id="understand-the-implementation"></a>

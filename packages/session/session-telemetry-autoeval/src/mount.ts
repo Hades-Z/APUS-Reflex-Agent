@@ -1,0 +1,66 @@
+/** Opt-in Loader entry for native AutoEval monitoring. */
+import type { Context } from '@deepseek-ai/cordis'
+import { isAbsolute } from 'node:path'
+import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
+import z from '@deepseek-ai/schemastery'
+import AutoEvalMonitorBackend, { AutoEvalHttpSink } from './index.ts'
+
+/** Name used in Loader diagnostics. */
+export const name = 'session-telemetry-autoeval'
+/** Native capture requires a live Session store with persistence. */
+export const inject = ['sessions', 'sessionPersistence']
+
+/** Explicit endpoint approval, private queue directory and limits. */
+export interface Config {
+  readonly endpoint: string
+  readonly approvedEndpoints: string[]
+  readonly outboxRoot: string
+  readonly pendingHandoffs: number
+  /** Opt-in maximum UTF-8 bytes of one exact summary request snapshot. */
+  readonly summaryRequestBytes?: number
+  readonly maxQueueBytes: number
+  readonly maxQueueItems?: number
+  readonly batchItems: number
+  readonly maxAttempts: number
+  readonly retryDelayMs: number
+  readonly attemptTimeoutMs: number
+  readonly maxResponseBytes: number
+}
+
+/** Limits are set by the deployment that opts into native monitoring. */
+export const Config: z<Config> = z.object({
+  endpoint: z.string().required(), approvedEndpoints: z.array(z.string()).min(1).required(), outboxRoot: z.string().required(),
+  pendingHandoffs: z.number().step(1).min(1).required(), maxQueueBytes: z.number().step(1).min(1).required(),
+  maxQueueItems: z.number().step(1).min(1).default(8192),
+  summaryRequestBytes: z.number().step(1).min(1),
+  batchItems: z.number().step(1).min(1).required(), maxAttempts: z.number().step(1).min(1).required(),
+  retryDelayMs: z.number().step(1).min(0).required(), attemptTimeoutMs: z.number().step(1).min(1).required(),
+  maxResponseBytes: z.number().step(1).min(1).required(),
+})
+
+/**
+ * Mount an approved transport and its private queue, without changing the runtime's defaults.
+ * @param ctx - the owning Loader entry.
+ * @param config - explicitly supplied monitoring configuration.
+ */
+export async function apply(ctx: Context, config: Config): Promise<void> {
+  if (!isAbsolute(config.outboxRoot)) throw new TypeError('native monitor outboxRoot must be absolute')
+  const sink = new AutoEvalHttpSink({
+    endpoint: config.endpoint, approvedEndpoints: config.approvedEndpoints,
+    token: process.env.AUTOEVAL_CALLBACK_TOKEN ?? '', timeoutMs: config.attemptTimeoutMs, maxResponseBytes: config.maxResponseBytes,
+  })
+  const storage = new JsonStorageBackend(config.outboxRoot)
+  ctx.effect(() => () => storage.close())
+  const deliveryIndex = await storage.kv.open({ name: 'monitor_delivery_index', version: 1, tables: ['runs'], hasGlobal: false, layout: 'per-record' })
+  await ctx.plugin(AutoEvalMonitorBackend, {
+    kv: storage.kv, deliveryIndex, send: sink.send, pendingHandoffs: config.pendingHandoffs,
+    ...(config.summaryRequestBytes === undefined ? {} : { summaryRequestBytes: config.summaryRequestBytes }),
+    limits: { maxBytes: config.maxQueueBytes, maxItems: config.maxQueueItems ?? 8192, batchItems: config.batchItems },
+    automaticDelivery: {
+      maxAttempts: config.maxAttempts, retryDelayMs: config.retryDelayMs, attemptTimeoutMs: config.attemptTimeoutMs,
+      lookup: sink.lookup,
+    },
+  })
+  const monitor = ctx.get('sessionNativeMonitor')
+  if (monitor instanceof AutoEvalMonitorBackend) monitor.restorePendingDelivery()
+}

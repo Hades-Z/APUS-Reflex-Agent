@@ -12,7 +12,7 @@
 
 测试：在 APUS 根目录用 `/opt/node22/bin` 下 Node 22.20.0，执行 `./node_modules/.bin/vitest run packages/sdk/server/tests/history-native-recovery-compaction.spec.ts packages/sdk/server/tests/history-native-pressure.spec.ts packages/sdk/server/tests/history-replay-recovery.spec.ts`。改前既有测试 10 通过，退出 0；新加「压缩和 turn/end 已落盘、progress 未写」用例后只运行恢复文件，1 失败、6 通过，退出 1，失败值为没有压缩结果字段；改后三文件共 16 个，16 通过、0 失败、0 跳过，退出 0。命名文档配对和限定路径 `git diff --check` 均退出 0。
 
-证据：[基线](H4a-baseline.log)、[目标失败](H4a-closed-red.log)、[最终测试](H4a-final-vitest.log)、[持久类型检查](H4a-persistence-check.log)。测试覆盖：end 后轮未闭、轮已闭但无进度、无压缩的已闭轮、仅 start、仅摘要未结束、区间错误、轮次错误。错误区间和错误轮次由既有持久读取校验拒绝，未触发摘要或当前问题；不完整但可读的 bracket 由新恢复分支拒绝。中间两轮发现构造的错误区间有一次恰好未改变单节点区间、一次提前触发令牌投影校验；改用持久来源列表与实际区间不符的反例。
+证据：基线（本地日志：`H4a-baseline.log`）、目标失败（本地日志：`H4a-closed-red.log`）、最终测试（本地日志：`H4a-final-vitest.log`）、持久类型检查（本地日志：`H4a-persistence-check.log`）。测试覆盖：end 后轮未闭、轮已闭但无进度、无压缩的已闭轮、仅 start、仅摘要未结束、区间错误、轮次错误。错误区间和错误轮次由既有持久读取校验拒绝，未触发摘要或当前问题；不完整但可读的 bracket 由新恢复分支拒绝。中间两轮发现构造的错误区间有一次恰好未改变单节点区间、一次提前触发令牌投影校验；改用持久来源列表与实际区间不符的反例。
 
 已知缺口：只读 `verify-persistence-changes --json` 退出 1。除本期 `pressureEvidence` 外，检查还发现原先未生成的六个 replay 压力字段和 `exec/endpoint`、`job/registered`；生成器会一起更新共享目录，留到 P10 统一生成和核对，不把本轮 README 配对通过写成持久目录通过。未运行本地编译、未部署、未进行真实进程中断或真实模型调用。
 

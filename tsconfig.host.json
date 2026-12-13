@@ -317,6 +317,7 @@
     { "path": "./packages/session/session-title-all-prompts-llm" },
     { "path": "./packages/session/session-turn-outline" },
     { "path": "./packages/session/session-telemetry" },
+    { "path": "./packages/session/session-telemetry-autoeval" },
     { "path": "./packages/identity/anonymous-user-id" },
     { "path": "./packages/session/session-telemetry-otel" },
     { "path": "./packages/core/system-prompt" },

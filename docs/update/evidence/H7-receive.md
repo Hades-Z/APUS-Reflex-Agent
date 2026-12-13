@@ -8,7 +8,7 @@
 
 测试：在 `/home/Project/AutoEval` 以 `.venv/bin/python -m pytest tests/benchmarks/test_event_sink.py tests/benchmarks/test_evaluation_results.py -q` 执行，135 项通过、退出 0。新常驻正文反例在改前 1 失败、72 未选中、退出 1；改中发现一条旧测试用内部正文数组验证不重复扫描，改为验证数组已移除、独立计数和时间仍递增。重启回归核对来源顺序、节点名和原始收件箱逐字一致。
 
-证据：[改前失败](H7-state-red.log)、[最终接收及评分回归](H7-recovery-final.log)。
+证据：改前失败（本地日志：`H7-state-red.log`）、最终接收及评分回归（本地日志：`H7-recovery-final.log`）。
 
 已知缺口：接收进程仍需要将当前请求批次暂存；活动乱序报文、每来源的完整请求视图和投影索引尚待有界化。坏尾修复与批次 journal 仍有整段装载路径，长历史 RSS 和有界数值未测。本切片不能说明 L15 全通过。
 

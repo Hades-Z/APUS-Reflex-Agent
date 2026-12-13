@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { AttachmentError, AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
@@ -166,6 +167,66 @@ function surfaceText(session: Session): string {
 }
 
 describe('history recall over compaction checkpoints', () => {
+  it('checks current attachment bytes only for history_read', async () => {
+    const mounted = await mount()
+    const id = AttachmentId(`sha256:${'b'.repeat(64)}`)
+    const file = { attachmentId: id, name: 'evidence.bin', bytes: 3 }
+    const readFile = vi.fn(async function* () { yield new Uint8Array([1, 2, 3]) })
+    const release = mounted.ctx.provide('attachments', { readFileStream: readFile } as never)
+    mounted.session.append('turn/start', { turn: 1 })
+    const event = mounted.session.append('user/message', createUserMessage({
+      source: { kind: 'user' }, content: [{ type: 'text', text: 'literal anchor' }, { type: 'file', attachment: file }],
+    }), { surfaceOp: 'append' })
+    expect(text(await mounted.call('history_search', { query: 'literal anchor' }))).toContain('literal anchor')
+    expect(readFile).not.toHaveBeenCalled()
+    expect(text(await mounted.call('history_read', { event: event.seq }))).toContain(`event #${event.seq}, block 2 (file): readable`)
+    expect(readFile).toHaveBeenCalledOnce()
+    readFile.mockImplementationOnce(async function* () {
+      await Promise.resolve()
+      throw new AttachmentError('absent', 'ATTACHMENT_NOT_FOUND')
+    })
+    expect(text(await mounted.call('history_read', { event: event.seq }))).toContain(`event #${event.seq}, block 2 (file): missing`)
+    readFile.mockImplementationOnce(async function* () {
+      await Promise.resolve()
+      throw new AttachmentError('bytes changed', 'ATTACHMENT_CORRUPT')
+    })
+    expect(text(await mounted.call('history_read', { event: event.seq }))).toContain(`event #${event.seq}, block 2 (file): unverified`)
+    readFile.mockImplementationOnce(async function* () {
+      await Promise.resolve()
+      throw new AttachmentError('provider cannot verify files', 'ATTACHMENT_FILES_UNSUPPORTED')
+    })
+    expect(text(await mounted.call('history_read', { event: event.seq }))).toContain(`event #${event.seq}, block 2 (file): unsupported`)
+    release()
+    expect(text(await mounted.call('history_read', { event: event.seq }))).toContain(`event #${event.seq}, block 2 (file): unsupported`)
+  })
+
+  it('reads only the image reference on the requested page and leaves the text unchanged', async () => {
+    const mounted = await mount({ pageChars: 1000 })
+    const attachment = { attachmentId: AttachmentId(`sha256:${'c'.repeat(64)}`), mediaType: 'image/png' as const,
+      bytes: 3, width: 1, height: 1 }
+    const readImage = vi.fn(async () => ({ ref: attachment, data: new Uint8Array([1, 2, 3]) }))
+    mounted.ctx.provide('attachments', { readImage } as never)
+    mounted.session.append('turn/start', { turn: 1 })
+    const originalText = 'x'.repeat(1500)
+    const event = mounted.session.append('user/message', createUserMessage({
+      source: { kind: 'user' }, content: [{ type: 'text', text: originalText }, { type: 'image', attachment }],
+    }), { surfaceOp: 'append' })
+    const first = text(await mounted.call('history_read', { event: event.seq }))
+    expect(first).not.toContain('Attachment readback')
+    expect(readImage).not.toHaveBeenCalled()
+    expect(first).toContain(`event ${event.seq} offset 1000`)
+    const second = text(await mounted.call('history_read', { event: event.seq, offset: 1200 }))
+    expect(second).toContain('[image]')
+    expect(second).toContain(`event #${event.seq}, block 2 (image): readable`)
+    expect(readImage).toHaveBeenCalledOnce()
+    mounted.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    mounted.session.append('turn/start', { turn: 2 })
+    const checkpoint = await compactHead(mounted, 1)
+    const fromCheckpoint = text(await mounted.call('history_read', { checkpoint, offset: 1200 }))
+    expect(fromCheckpoint).toContain(`event #${event.seq}, block 2 (image): readable`)
+    expect(readImage).toHaveBeenCalledTimes(2)
+  })
+
   it('registers the recall guidance and both tools', async () => {
     const mounted = await mount()
     const names = mounted.ctx.tools.schemas().map(tool => tool.name)

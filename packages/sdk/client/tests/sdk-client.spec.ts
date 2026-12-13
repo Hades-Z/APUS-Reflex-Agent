@@ -713,6 +713,21 @@ describe('HarnessClient', () => {
 })
 
 describe('wire payload validation', () => {
+  it('forwards monitoring context and verifies the queried run identity', async () => {
+    const client = new HarnessClient()
+    const context = { version: 1, rootSessionId: 's', runId: 'r', triggerKind: 'sdk', traceUserId: 'qa' } as const
+    const request = vi.spyOn(client, 'request')
+      .mockResolvedValueOnce({ messageId: 'm1' })
+      .mockResolvedValueOnce({ sessionId: 's', runId: 'r', phase: 'stored', acceptedThrough: 2, pending: 0,
+        storedThrough: 2, traceId: 't' })
+      .mockResolvedValueOnce({ sessionId: 'other', runId: 'r' })
+    await expect(client.prompt('s', normalizeInput('current'), { monitorContext: context })).resolves.toBe('m1')
+    expect(request.mock.calls[0]).toEqual(['session/prompt', { sessionId: 's', contentBlocks: normalizeInput('current'), monitorContext: context }])
+    await expect(client.monitorStatus('s', 'r')).resolves.toMatchObject({ phase: 'stored', traceId: 't' })
+    expect(request.mock.calls[1]).toEqual(['session/monitor-status', { sessionId: 's', runId: 'r' }])
+    await expect(client.monitorStatus('s', 'r')).rejects.toThrow(/another run or Session/)
+  })
+
   it('rejects a non-object session.event envelope as a protocol error', async () => {
     const harness = harnessWith({ FAKE_MALFORMED_EVENT: '1' })
     await expect(harness.run('bad-event')).rejects.toThrow(SdkProtocolError)

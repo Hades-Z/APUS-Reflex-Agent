@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { MemoryId } from '@deepseek-ai/dsh-continuum'
@@ -20,7 +20,7 @@ import ContinuumJevPlugin, {
 } from '../src/index.ts'
 
 const config = {
-  mode: 'active', timeoutMs: 2000, maxRequestBytes: 32_768, sessionDataClasses: ['workspace'],
+  mode: 'active', selection: 'threshold', timeoutMs: 2000, maxRequestBytes: 32_768, sessionDataClasses: ['workspace'],
   privacyPolicy: { mode: 'controlled', approvedRemoteIds: ['fake'], approvedRemoteDataClasses: ['workspace'] },
 } satisfies ContinuumJevConfig
 const contexts: Context[] = []
@@ -140,7 +140,7 @@ describe('Continuum compaction admission judgement', () => {
       })
       const input = { query: 'q', candidates: [candidate('a', 1), candidate('b', 0)] }
       expect(await selectContinuumMemory(jev, { ...config, selection: 'threshold' }, input)).toMatchObject({ failure: 'reflex-disabled', selectedIds: [] })
-      expect(await selectContinuumMemory(jev, config, input)).toMatchObject({ failure: 'reflex-disabled', selectedIds: ['a', 'b'] })
+      expect(await selectContinuumMemory(jev, { ...config, mode: 'shadow', selection: 'rank' }, input)).toMatchObject({ failure: 'reflex-disabled', selectedIds: ['a', 'b'] })
     }
   })
 
@@ -246,12 +246,12 @@ describe('Continuum threshold selection', () => {
     expect(emoji.calls[0]?.state).toMatchObject({ query: 'a…[input continues]' })
   })
 
-  it('keeps only lexical matches without a Reflex answer, and in shadow or off mode', async () => {
+  it('keeps lexical matches only in shadow or off mode when there is no valid judgement', async () => {
     const input = { query: 'q', candidates: [candidate('a', 0), candidate('b', 2)] }
     expect((await selectContinuumMemory(fake([1, 0]), { ...threshold, mode: 'shadow' }, input)).selectedIds).toEqual(['b'])
     expect((await selectContinuumMemory(fake(), { ...threshold, mode: 'off' }, input)).selectedIds).toEqual(['b'])
     const failing: ContinuumJev = { ...fake(), decide: () => Promise.reject(new Error('down')) }
-    expect((await selectContinuumMemory(failing, threshold, input)).selectedIds).toEqual(['b'])
+    expect((await selectContinuumMemory(failing, threshold, input)).selectedIds).toEqual([])
   })
 
   it('routes more candidates than routeAbove by tag, then judges only the routed and untagged ones', async () => {
@@ -292,7 +292,7 @@ describe('Continuum threshold selection', () => {
     expect(result.evaluation).toMatchObject({ preparedSeq: 2, routing: { tags: ['people'] } })
   })
 
-  it('recalls nothing when routing picks no tag, and falls back to shared terms when routing fails', async () => {
+  it('recalls nothing when routing picks no tag, or when routing fails', async () => {
     const many = Array.from({ length: 17 }, (_, index) => candidate(`c${index}`, index === 3 ? 1 : 0, `fact ${index}`, ['people']))
     const unrouted = fake(Array.from({ length: 8 }, () => 0))
     const none = await selectContinuumMemory(unrouted, threshold, { query: '今天天气怎么样？', candidates: many })
@@ -301,13 +301,13 @@ describe('Continuum threshold selection', () => {
     expect((await selectContinuumMemory(unrouted, { ...threshold, mode: 'shadow' }, { query: 'q', candidates: many })).selectedIds).toEqual(['c3'])
     const failing: ContinuumJev = { ...fake(), decide: () => Promise.reject(new Error('down')) }
     expect(await selectContinuumMemory(failing, threshold, { query: 'q', candidates: many }))
-      .toMatchObject({ selectedIds: ['c3'], failure: 'provider-error', evaluation: { routing: { tags: [] } } })
+      .toMatchObject({ selectedIds: [], failure: 'provider-error', evaluation: { routing: { tags: [] } } })
   })
 
-  it('keeps unscored candidates beyond the batch only when they share a query term', async () => {
+  it('excludes unscored candidates beyond the batch even when they share a query term', async () => {
     const candidates = [...Array.from({ length: 16 }, (_, index) => candidate(`s${index}`, 0)), candidate('lexical', 1), candidate('other', 0)]
     const result = await selectContinuumMemory(fake(Array.from({ length: 16 }, () => 0)), { ...threshold, routeAbove: 100 }, { query: 'q', candidates })
-    expect(result.selectedIds).toEqual(['lexical'])
+    expect(result.selectedIds).toEqual([])
     expect(result.evaluation.unscoredIds).toEqual(['lexical', 'other'])
   })
 
@@ -420,6 +420,39 @@ describe('Continuum Reflex admitter service', () => {
     expect(admission.admitted).toEqual([{ id: 'x:1', tags: [] }])
     const receipts = agent.session.snapshotEvents().flatMap(event => event.type === 'continuum/memory-admission' ? [event] : [])
     expect(receipts[1]?.data).toMatchObject({ reason: 'provider-error', preparedSeq: receipts[0]?.seq })
+  })
+
+  it.each([false, true])('resumes execution judgement from durable evidence (prepared only: %s)', async (preparedOnly) => {
+    const provider = fake([0.9, ...Array.from({ length: 7 }, () => 0)])
+    const interrupted = new AbortController()
+    const stop = new Error('interrupted after durable prepare')
+    const decide = vi.fn(provider.decide)
+    if (preparedOnly) decide.mockImplementationOnce(async () => {
+      interrupted.abort(stop)
+      throw stop
+    })
+    const { ctx } = await mount('active', { jev: { ...provider, decide }, persistence: true })
+    const agent = await ctx.agentLoop.create(SessionId('admitter-execution-recovery'), { provider: 'recording', model: 'recording' })
+    const admitter = ctx.get('continuumMemoryAdmitter')!
+    const input = {
+      candidates: [{ id: 'source-1', seq: 7, content: 'Recorded output' }],
+      isCurrent: () => true,
+      writeId: 'execution-write-1',
+    }
+    const attempt = admitter.judgeExecution!(agent, input, interrupted.signal)
+    if (preparedOnly) await expect(attempt).rejects.toBe(stop)
+    else await expect(attempt).resolves.toEqual([{ id: 'source-1', tags: ['people'] }])
+    expect(await ctx.sessions.flush(agent.session)).toBe(true)
+    await using handle = await ctx.sessionPersistence.open(agent.session.id, 'read')
+    const { events } = await handle.read()
+    const prior = events.filter(event => event.type === 'continuum/memory-admission')
+    expect(prior.map(event => event.data.phase)).toEqual(preparedOnly ? ['prepared'] : ['prepared', 'settled'])
+    await expect(admitter.judgeExecution!(agent, { ...input, recoveryEvents: events }, new AbortController().signal))
+      .resolves.toEqual([{ id: 'source-1', tags: ['people'] }])
+    expect(decide).toHaveBeenCalledTimes(preparedOnly ? 2 : 1)
+    const final = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-admission')
+    expect(final.map(event => event.data.phase)).toEqual(['prepared', 'settled'])
+    expect(final[1]?.data.preparedSeq).toBe(prior[0]?.seq)
   })
 
   it('withdraws the admitter when its plugin is disposed', async () => {

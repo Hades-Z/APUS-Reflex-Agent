@@ -1,0 +1,31 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/session/session-telemetry-autoeval/README.md
+/:
+  en: 26ed586003c199d3
+  zh: e383976839a4cc9f
+/deepseek-ai-dsh-session-telemetry-autoeval:
+  en: 1b1ee82c8dd4099e
+  zh: 66a5a1e60c21945b
+/deepseek-ai-dsh-session-telemetry-autoeval/summary:
+  en: 0317fa27fae857b1
+  zh: 7c3ef100178b27ee
+/deepseek-ai-dsh-session-telemetry-autoeval/table-of-contents:
+  en: 3460b3e585e0c020
+  zh: bb83d3d282b286d8
+/deepseek-ai-dsh-session-telemetry-autoeval/use-this-package:
+  en: fd817ff39ee82118
+  zh: 817ad3ff34808c78
+/deepseek-ai-dsh-session-telemetry-autoeval/understand-the-implementation:
+  en: 6b70ae9a0a4a47da
+  zh: 9759ab9908d23857
+/deepseek-ai-dsh-session-telemetry-autoeval/model-experience:
+  en: 7526a430a838ce0c
+  zh: 0de7ba8238932bd6
+/deepseek-ai-dsh-session-telemetry-autoeval/known-limitations-and-deferred-work:
+  en: 179414f4901b99b9
+  zh: 08b2c2b62a67224d
+/deepseek-ai-dsh-session-telemetry-autoeval/known-limitations-and-deferred-work/dev-note:
+  en: b836f01bd0bceb4a
+  zh: ef9a4e8307838398

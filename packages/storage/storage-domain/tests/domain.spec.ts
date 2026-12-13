@@ -132,6 +132,8 @@ describe('DomainFacility.open', () => {
       kv: {
         open: async () => ({
           loadAll: async () => ({ tables: {}, global: null }),
+          getRecord: async () => undefined,
+          getGlobal: async () => null,
           putRecord: async () => {},
           deleteRecord: async () => {},
           setGlobal: async () => {},

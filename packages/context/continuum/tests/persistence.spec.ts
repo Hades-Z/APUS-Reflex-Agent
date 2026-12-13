@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import SessionStore, { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
@@ -319,6 +321,76 @@ describe('Continuum record events', () => {
       }
     } finally {
       await writer.fiber.dispose()
+    }
+  })
+
+  it('restores real attachment derivation evidence and plain records from JSONL', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-continuum-derived-jsonl-'))
+    roots.push(root)
+    const id = SessionId('continuum-attachment-evidence')
+    const context = new Context()
+    try {
+      await context.plugin(SessionStore)
+      await context.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+      const session = context.sessions.create(id)
+      const filePath = join(root, 'statement.json')
+      await writeFile(filePath, JSON.stringify({ item: 'settled' }))
+      const fileBytes = await readFile(filePath)
+      const sha256 = createHash('sha256').update(fileBytes).digest('hex')
+      const fields: unknown = JSON.parse(fileBytes.toString('utf8'))
+      if (typeof fields !== 'object' || fields === null || !('item' in fields) || typeof fields.item !== 'string') {
+        throw new Error('attachment does not contain an item status')
+      }
+      const derivedText = `item ${fields.item}`
+      expect(derivedText).toBe('item settled')
+      const attachmentId = brandString<import('../src/records.ts').MemoryAttachmentDerivation['attachmentId']>(`sha256:${sha256}`)
+      const store = new MemoryRecordStore()
+      {
+        await using write = await context.sessionPersistence.create(session.header)
+        session.append('turn/start', { turn: 1 })
+        const event = session.append('user/message', createUserMessage({
+          source: { kind: 'user' }, content: [{ type: 'file', attachment: { attachmentId, name: 'statement.json', bytes: fileBytes.length } }],
+        }), { surfaceOp: 'append' })
+        const source = { sessionId: id, eventSeq: event.seq }
+        const created = store.create({
+          id: MemoryId('derived-fact'), scope: 'workspace', kind: 'fact', content: 'Source says item settled.', sourceRefs: [source],
+          attachmentDerivations: [{
+            source, attachmentId, sha256, mediaType: 'application/json', bytes: fileBytes.length, text: derivedText,
+            producer: { tool: 'test-json-extractor', version: '1' }, generatedAt: 10, verification: { status: 'verified', checkedAt: 9 },
+          }],
+        })
+        appendMemoryRecordEvent(session, 'create', created)
+        const priorEvidence = created.attachmentDerivations
+        if (priorEvidence === undefined) throw new Error('created record omitted its attachment evidence')
+        const updated = store.supersede(created.id, 1, {
+          id: MemoryId('corrected-fact'), scope: 'workspace', kind: 'fact', content: 'item settled', sourceRefs: [source],
+          attachmentDerivations: priorEvidence,
+        })
+        appendMemoryRecordEvent(session, 'supersede', updated, created)
+        appendMemoryRecordEvent(session, 'create', store.create({
+          id: MemoryId('legacy-text'), scope: 'workspace', kind: 'fact', content: 'Other fact.', sourceRefs: [source],
+        }))
+        await context.sessions.flush(session)
+        void write
+      }
+      await using read = await context.sessionPersistence.open(id, 'read')
+      const { events } = await read.read()
+      const restored = foldMemoryRecordEvents(events, new MemoryRecordStore())
+      expect(restored.snapshot()).toEqual(store.snapshot())
+      expect(restored.get(MemoryId('derived-fact'))?.status).toBe('superseded')
+      expect(restored.get(MemoryId('corrected-fact'))?.attachmentDerivations?.[0]?.text).toBe('item settled')
+      expect(restored.get(MemoryId('legacy-text'))).not.toHaveProperty('attachmentDerivations')
+      const original = events.find(event => event.type === 'continuum/memory-record' && event.data.record.id === MemoryId('derived-fact'))
+      if (original?.type !== 'continuum/memory-record' || original.data.record.attachmentDerivations === undefined) {
+        throw new Error('the derivation did not reach the original JSONL event')
+      }
+      const conflicting = { ...original, data: { ...original.data, record: {
+        ...original.data.record,
+        attachmentDerivations: original.data.record.attachmentDerivations.map(evidence => ({ ...evidence, text: 'different text' })),
+      } } }
+      expect(() => foldMemoryRecordEvents([original, conflicting], new MemoryRecordStore())).toThrow(/attachmentDerivations/)
+    } finally {
+      await context.fiber.dispose()
     }
   })
 

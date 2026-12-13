@@ -8,6 +8,6 @@
 
 测试：AutoEval 根目录，`.venv/bin/python -m pytest tests/benchmarks/test_event_sink.py tests/benchmarks/test_hub_server.py tests/benchmarks/test_evaluation_results.py tests/persistence -q`，980 项通过、2 跳过、0 失败，退出 0。改前分别复现坏尾整文件读取、日志缓存、两条乱序事件正文等待、已消费视图重复读回；相关定向命令均退出 1，最终一并转绿。
 
-证据：[坏尾 RED](H7-tail-red.log)、[日志缓存 RED](H7-journal-red.log)、[乱序 RED](H7-held-red.log)、[重复读取 RED](H7-view-reload-red.log)、[最终回归](H7-bounded-final.log)。两个跳过项需要 Postgres DSN。跨批配对测试保留原收件箱字节和节点请求原文，不把释放正文等同于删除原始记录。
+证据：坏尾 RED（本地日志：`H7-tail-red.log`）、日志缓存 RED（本地日志：`H7-journal-red.log`）、乱序 RED（本地日志：`H7-held-red.log`）、重复读取 RED（本地日志：`H7-view-reload-red.log`）、最终回归（本地日志：`H7-bounded-final.log`）。两个跳过项需要 Postgres DSN。跨批配对测试保留原收件箱字节和节点请求原文，不把释放正文等同于删除原始记录。
 
 已知缺口：`source_events_by_seq` 仍保留供跨批来源引用用的事件正文；按 case 读批次日志仍需暂存本 case 的待修复报文。实际摘要请求配对和大历史 RSS 仍未证。本切片未扩大 64 MiB 待结算上限，不能据此将整个 P7 或 L15 标为通过。

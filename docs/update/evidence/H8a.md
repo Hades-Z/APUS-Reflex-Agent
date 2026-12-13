@@ -12,7 +12,7 @@
 - `PATH=/opt/node22/bin:$PATH ./node_modules/.bin/vitest run packages/sdk/server packages/session/session-telemetry-autoeval`：28 文件，168 项通过、0 失败、0 跳过，退出 0。新增加无历史评测、有历史评测、非法触发及缺字段对照。修改前历史评测报文丢字段，1 失败、1 通过、退出 1。
 - `PYTHONPATH=python/sdk/src python3 -m pytest python/sdk/tests/test_service.py python/sdk/tests/test_client.py -o addopts='' -q`：221 项通过、0 失败、0 跳过，退出 0。新加的有、无历史两条评测路径改前都在触发类型断言失败；第一次测试夹具误用 `instruction`，改用正式的 `current_user_query` 后才取得有效 RED。第一轮整体回归发现一个旧断言未列新增字段，更新精确预期后通过。
 
-证据：[SDK RED](H8a-context-red.log)、[Python RED](H8a-python-identity-red.log)、[SDK 最终](H8a-sdk-final.log)、[Python 最终](H8a-python-final.log)。
+证据：SDK RED（本地日志：`H8a-context-red.log`）、Python RED（本地日志：`H8a-python-identity-red.log`）、SDK 最终（本地日志：`H8a-sdk-final.log`）、Python 最终（本地日志：`H8a-python-final.log`）。
 
 已知缺口：正式执行前仍须从真实运行事实提供方核定制品、模型和预算，P8b 承接；P8c 负责非 SDK 生产者。新增可选的持久意图字段需 P10 登记并重建目录。未对真实 Hub、Langfuse 或远端制品做验收，没有切换正式发送端。
 

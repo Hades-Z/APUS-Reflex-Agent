@@ -192,18 +192,47 @@ describe('HarnessSdkJsonRpcServer', () => {
       resume,
       get: (id: SessionId) => resumed.get(String(id)),
     })
+    const disposeObservation = vi.fn()
     ctx.provide('sessionQuery', {
-      observeSession: async (id: SessionId) => ({ header: { id, cwd: '/app/task' } }),
+      observeSession: async (id: SessionId) => ({ header: { id, cwd: '/app/task' }, [Symbol.dispose]: disposeObservation }),
     })
     const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
     Object.assign(server, { initialized: true })
     const contentBlocks = [{ type: 'text' as const, text: 'continue the task' }]
     try {
       await server.prompt({ sessionId: 'task', contentBlocks })
+      expect(disposeObservation).toHaveBeenCalledBefore(resume)
+      expect(disposeObservation).toHaveBeenCalledOnce()
       expect(create).not.toHaveBeenCalled()
       expect(resume).toHaveBeenCalledOnce()
       expect(resume.mock.calls[0]?.[0].resumeSessionId).toBe('task')
       expect(followups.get('task')).toBe(1)
+    } finally {
+      await server.shutdown()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each(['read', 'dispose'] as const)('does not create a Session when the header %s fails', async (stage) => {
+    const ctx = new Context()
+    const create = vi.fn(async () => { throw new Error('unexpected creation') })
+    const resume = vi.fn(async () => { throw new Error('unexpected resume') })
+    const failure = Object.assign(new Error('storage unavailable'), {
+      code: stage === 'read' ? 'SESSION_QUERY_PERSISTENCE_FAILED' : 'SESSION_QUERY_SESSION_NOT_FOUND',
+    })
+    ctx.provide('agents', { create, resume, get: () => undefined })
+    ctx.provide('sessionQuery', {
+      observeSession: async (id: SessionId) => {
+        if (stage === 'read') throw failure
+        return { header: { id, cwd: '/app/task' }, [Symbol.dispose]: () => { throw failure } }
+      },
+    })
+    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
+    Object.assign(server, { initialized: true })
+    try {
+      await expect(server.prompt({ sessionId: 'task', contentBlocks: [{ type: 'text', text: 'continue' }] })).rejects.toBe(failure)
+      expect(create).not.toHaveBeenCalled()
+      expect(resume).not.toHaveBeenCalled()
     } finally {
       await server.shutdown()
       await ctx.fiber.dispose()
@@ -218,6 +247,7 @@ describe('HarnessSdkJsonRpcServer', () => {
     let pendingInput = false
     // The durable log exists only after the first create wrote it.
     let logged = false
+    const cancel = vi.fn(() => { agentStatus = 'idle' })
     const makeAgent = (sessionId: SessionId) => {
       const session = Session.create(sessionId)
       liveSessions.set(String(sessionId), session)
@@ -228,6 +258,7 @@ describe('HarnessSdkJsonRpcServer', () => {
           get nextTurn() { return pendingInput ? [{}] : [] },
           nextStep: [],
         },
+        cancel,
         whenIdle: async () => {},
         followup: () => {},
       })
@@ -277,8 +308,8 @@ describe('HarnessSdkJsonRpcServer', () => {
     })
     ctx.provide('sessionQuery', {
       observeSession: async (id: SessionId) => {
-        if (!logged) throw new Error(`session "${String(id)}" not found`)
-        return { header: { id, cwd: '/app/task' }, close: async () => {} }
+        if (!logged) throw Object.assign(new Error(`session "${String(id)}" not found`), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' })
+        return { header: { id, cwd: '/app/task' }, [Symbol.dispose]: () => {} }
       },
     })
     const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
@@ -311,6 +342,7 @@ describe('HarnessSdkJsonRpcServer', () => {
       agentStatus = 'running'
       const forced = await server.handleRequest('session/release', { sessionId: 'task', force: true })
       expect(forced).toEqual({ sessionId: 'task', released: true })
+      expect(cancel).toHaveBeenCalledExactlyOnceWith({ kind: 'user' })
       expect(disposed).toEqual(['task', 'task'])
       expect(agents.has('task')).toBe(false)
     } finally {
@@ -349,7 +381,7 @@ describe('HarnessSdkJsonRpcServer', () => {
     ctx.provide('agents', { create: vi.fn(), resume, get: (id: SessionId) => resumed.get(String(id)) })
     ctx.provide('agentPresets', { mount })
     ctx.provide('sessionQuery', {
-      observeSession: async (id: SessionId) => ({ header: { id, cwd: '/app/task' }, close: async () => {} }),
+      observeSession: async (id: SessionId) => ({ header: { id, cwd: '/app/task' }, [Symbol.dispose]: () => {} }),
     })
     const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
     Object.assign(server, { initialized: true })
@@ -374,7 +406,7 @@ describe('HarnessSdkJsonRpcServer', () => {
     const ctx = new Context()
     ctx.provide('agents', { create, resume, get: () => undefined })
     ctx.provide('sessionQuery', {
-      observeSession: async (id: SessionId) => ({ header: { id, cwd: '/app/task' }, close: async () => {} }),
+      observeSession: async (id: SessionId) => ({ header: { id, cwd: '/app/task' }, [Symbol.dispose]: () => {} }),
     })
     const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
     Object.assign(server, { initialized: true })

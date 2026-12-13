@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
-import { MemoryId, MemoryRecordError, MemoryRecordStore, type NewMemoryRecord } from '../src/index.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { MemoryId, MemoryRecordError, MemoryRecordStore, type MemoryAttachmentDerivation, type NewMemoryRecord } from '../src/index.ts'
 
 const source = { sessionId: SessionId('session-1'), eventSeq: SessionSeq(4) }
 
@@ -16,6 +17,36 @@ describe('MemoryRecordStore', () => {
     expect(Object.isFrozen(created)).toBe(true)
     expect(Object.isFrozen(created.sourceRefs)).toBe(true)
     expect(store.get(created.id)).toEqual(created)
+  })
+
+  it('freezes caller-supplied attachment evidence and retains it on the retired record', () => {
+    const store = new MemoryRecordStore()
+    const evidence: MemoryAttachmentDerivation = {
+      source: { ...source }, attachmentId: brandString<MemoryAttachmentDerivation['attachmentId']>(`sha256:${'1'.repeat(64)}`),
+      mediaType: 'image/png', bytes: 12, sha256: '1'.repeat(64), text: 'Extracted invoice total: 731.25.',
+      producer: { tool: 'extractor', version: '1' }, generatedAt: 10,
+      verification: { status: 'verified', checkedAt: 9 },
+    }
+    for (const invalid of [
+      { ...evidence, source: { ...source, eventSeq: SessionSeq(99) } },
+      { ...evidence, sha256: '3'.repeat(64) },
+      { ...evidence, text: ' ' },
+    ]) {
+      expect(() => store.create({ ...record('invalid'), attachmentDerivations: [invalid] })).toThrow(TypeError)
+      expect(store.get(MemoryId('invalid'))).toBeUndefined()
+    }
+    const original = store.create({ ...record('image'), attachmentDerivations: [evidence] })
+    expect(original.attachmentDerivations).toEqual([evidence])
+    expect(Object.isFrozen(original.attachmentDerivations)).toBe(true)
+    const saved = original.attachmentDerivations?.[0]
+    expect(Object.isFrozen(saved?.source)).toBe(true)
+    expect(Object.isFrozen(saved?.producer)).toBe(true)
+    expect(Object.isFrozen(saved?.verification)).toBe(true)
+    expect(Reflect.set(evidence.producer, 'version', 'changed')).toBe(true)
+    expect(saved?.producer.version).toBe('1')
+    const corrected = store.supersede(original.id, 1, record('text-only'))
+    expect(corrected).not.toHaveProperty('attachmentDerivations')
+    expect(store.get(original.id)?.attachmentDerivations?.[0]?.text).toBe('Extracted invoice total: 731.25.')
   })
 
   it('supersedes only the revision the caller observed', () => {

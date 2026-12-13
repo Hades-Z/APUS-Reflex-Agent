@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import type { SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session'
-import type { DebugHistoryReplayParams, DebugHistoryReplayResult, SessionDispatchesResult, SessionRequestViewResult } from '@deepseek-ai/dsh-sdk-protocol'
+import type { DebugHistoryReplayParams, DebugHistoryReplayResult, SessionDispatchesResult, SessionMonitorContext, SessionMonitorStatusResult, SessionRequestViewResult } from '@deepseek-ai/dsh-sdk-protocol'
 import { createProcessHarnessClient, HarnessClient, isRecord, SdkProtocolError } from './client.ts'
 import type { RuntimeProcessOptions } from './launch.ts'
 import type { ContentBlock, DeepSeekHarnessOptions, HarnessNotification, RunResult, SdkPromptContentBlock } from './types.ts'
@@ -125,6 +125,17 @@ export class DeepSeekHarness implements AsyncDisposable {
   }
 
   /**
+   * Read delivery state for one monitored run.
+   * @param sessionId - original root Session identity.
+   * @param runId - original monitor run identity.
+   * @returns the runtime's monitoring state.
+   */
+  async monitorStatus(sessionId: string, runId: string): Promise<SessionMonitorStatusResult> {
+    await this.start()
+    return this.clientInstance.monitorStatus(sessionId, runId)
+  }
+
+  /**
    * Rebuild one recorded dispatch's model input. The runtime owns the
    * reconstruction and this client transports it verbatim.
    * @param sessionId - the session that dispatched the request.
@@ -209,6 +220,8 @@ export interface RunOptions {
   cwd?: string
   /** Declared composition fixed when the session is first created. */
   agentPreset?: string
+  /** Explicit native monitoring context for this prompt. */
+  monitorContext?: SessionMonitorContext
   /** Observer invoked with every notification for this session tree, in wire order. */
   onNotification?: (notification: HarnessNotification) => void
 }
@@ -233,7 +246,7 @@ export class HarnessSession {
    * @returns the owned activity interval; rejects on transport loss, timeout,
    * or a protocol error.
    */
-  async run(input: string | SdkPromptContentBlock[], options?: Pick<RunOptions, 'onNotification' | 'cwd' | 'agentPreset'>): Promise<RunResult> {
+  async run(input: string | SdkPromptContentBlock[], options?: Omit<RunOptions, 'sessionId'>): Promise<RunResult> {
     await this.harness.start()
     const client = this.harness.client
     const contentBlocks = normalizeInput(input)
@@ -281,6 +294,7 @@ export class HarnessSession {
       const messageId = await client.prompt(this.id, contentBlocks, {
         ...options?.cwd === undefined ? {} : { cwd: options.cwd },
         ...options?.agentPreset === undefined ? {} : { agentPreset: options.agentPreset },
+        ...options?.monitorContext === undefined ? {} : { monitorContext: options.monitorContext },
       })
       let received = false
       while (true) {

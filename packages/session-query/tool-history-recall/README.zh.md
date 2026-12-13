@@ -11,6 +11,8 @@ kind: "package-reference"
 
 使用 `dsh-tool-history-recall` 让模型找回被压缩替换或因请求视图未采用的对话。`history_read` 逐页读取一个检查点的原始区间，或一个已授权来源事件的可渲染消息；`history_search` 默认扫描当前 Session 的可渲染消息，指定 `checkpoint` 时只查该检查点的原文。两者只读现有日志，不新建事实源。附件原字节仍归附件存储，文本摘要或 OCR 不替代附件。
 
+`history_read` 通过当前存储检查本页出现的附件引用，并按来源事件和内容块标明结果：字节通过校验（`readable`）、找不到对象（`missing`）、没有提供方能校验（`unsupported`）或校验未通过（`unverified`）。它不返回附件字节，也不派生文本。状态说明会占用部分页面字符预算，续页偏移仍指向原始转录。`history_search` 不打开附件。
+
 ## 目录
 
 - [使用本包](#use-this-package)

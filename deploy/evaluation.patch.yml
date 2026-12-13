@@ -32,8 +32,30 @@
     maxTokensAsSuccess: !!js 'process.env.DSH_MAX_TOKENS_AS_SUCCESS === undefined ? true : JSON.parse(process.env.DSH_MAX_TOKENS_AS_SUCCESS)'
     recordLlmDispatch: true
     debugHistoryReplay: true
+    # 评测历史整份提交，V2 small 单题可达 80 MB 以上。这是输入受理上限，
+    # 不是压缩阈值；两臂必须同值，否则输入不同就不能逐题对照。
+    debugHistoryMaxBytes: !!js 'Number(process.env.DSH_DEBUG_HISTORY_MAX_BYTES || 201326592)'
+
+- id: session-telemetry-otel
+  disabled: !!js 'Boolean(process.env.DSH_MONITOR_EVENT_URL?.trim())'
 
 - insert:
+    - id: session-telemetry-autoeval
+      name: /workspace/packages/session/session-telemetry-autoeval/lib/mount.js
+      disabled: !!js '!process.env.DSH_MONITOR_EVENT_URL?.trim()'
+      config:
+        endpoint: !!js 'process.env.DSH_MONITOR_EVENT_URL?.trim()'
+        approvedEndpoints: !!js '(process.env.DSH_EVENT_CALLBACK_URLS || "").split(",").map(url => url.trim().replace(/\/+$/, "")).filter(Boolean)'
+        outboxRoot: !!js 'process.env.DSH_NATIVE_MONITOR_OUTBOX_ROOT || (process.env.DSH_HOME || "/var/lib/dsh") + "/native-monitor-outbox"'
+        pendingHandoffs: 256
+        maxQueueBytes: 67108864
+        maxQueueItems: 8192
+        batchItems: 32
+        maxAttempts: 3
+        retryDelayMs: 500
+        attemptTimeoutMs: 10000
+        maxResponseBytes: 65536
+
     - id: agent-preset-registry
       name: /workspace/packages/preset/agent-preset-registry/lib/index.js
       config:
@@ -119,7 +141,7 @@
         # `user-message` is the mode memory benchmarks assume: every committed
         # user message becomes a record the retrieval side can return.
         admission: !!js 'process.env.CONTINUUM_MEMORY_ADMISSION || "user-message"'
-        candidatePool: all
+        candidatePool: lexical
         maxPool: 200
         # The schema default is an empty list, and admission returns early
         # without a scope — nothing is stored even with `user-message` set.
@@ -133,6 +155,8 @@
         # Retrieval tracing defaults to false in Core. Evaluation records these facts so its results retain the query,
         # lexical candidate and filter decisions; this recording switch does not change retrieval or model budgets.
         trace: true
+        # This deployment declares both Reflex and Continuum: a missing selector must fail loudly, not fall back to lexical recall.
+        requireSelector: true
 
     - id: continuum-jev
       name: /workspace/packages/experimental/continuum-jev/lib/index.js
@@ -141,6 +165,7 @@
         # lexical baseline and never asks Jev. `active` lets its judgement decide
         # which records the model sees.
         mode: !!js 'process.env.CONTINUUM_JEV_MODE || "active"'
+        selection: rank
         timeoutMs: 180000
         # 请求最多含 16 个候选摘录（每条最多 2048 字节）和重复查询，32 KiB 无法覆盖完整 JSON。
         maxRequestBytes: 131072

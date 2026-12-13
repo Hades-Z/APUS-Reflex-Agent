@@ -63,6 +63,8 @@ The client exports typed errors for every failure mode: `JsonRpcResponseError` (
 
 When the runtime advertises `request-view/dispatch-v1`, `capabilities` (on both `HarnessClient` and `DeepSeekHarness`, populated by `initialize`) contains that token, and two read-only calls transport the runtime's answers: `dispatches(sessionId)` lists a session's recorded model dispatches, and `requestView(sessionId, dispatchSeq)` returns one dispatch's rebuilt messages, header, tools, and tool history. The runtime owns the reconstruction through its native Session primitives; this client validates the answer envelope and never builds a message projection of its own. A refused view arrives as `JsonRpcResponseError` whose `data.code` classifies it (`SESSION_NOT_FOUND`, `DISPATCH_NOT_FOUND`, `PREFIX_UNAVAILABLE`, `UNSUPPORTED_PROJECTION`); the view is the loop-level request, not a provider's mapped wire body. Against a runtime without the capability, both methods fail with the runtime's unknown-method error.
 
+Pass `monitorContext` to explicitly register the current prompt for native monitoring. `monitorStatus(sessionId, runId)` reads the delivery state of that exact run without adding work. Invoking the query does not change monitoring ownership.
+
 -----
 
 <a id="understand-the-implementation"></a>

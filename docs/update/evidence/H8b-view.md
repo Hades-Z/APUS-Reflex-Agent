@@ -8,6 +8,6 @@
 
 验证：APUS 根目录、Node 22.20.0，`./node_modules/.bin/vitest run packages/sdk/server packages/session-query/session-query packages/session/session-telemetry-autoeval`，34 文件、336 项通过、0 失败、0 跳过，退出 0。改前依次复现公共读取不存在、两种历史监控缺视图、外部会话派发被接受；各相关入口改后同版通过。
 
-证据：[公共入口 RED](H8b-shared-view-red.log)、[监控 RED](H8b-monitor-view-red.log)、[归属 RED](H8b-view-ownership-red.log)、[最终回归](H8b-shared-view-final.log)。测试用同一真实原生 Session 与隔离适配器比对读取值和模型输入。
+证据：公共入口 RED（本地日志：`H8b-shared-view-red.log`）、监控 RED（本地日志：`H8b-monitor-view-red.log`）、归属 RED（本地日志：`H8b-view-ownership-red.log`）、最终回归（本地日志：`H8b-shared-view-final.log`）。测试用同一真实原生 Session 与隔离适配器比对读取值和模型输入。
 
 已知缺口：压缩摘要的发送端尚不记录可核对的实际摘要派发，普通模型调用视图不能冒充摘要视图。P8b 正式挂载、运行事实、预登记缓冲和重启后缀仍未验收。不跑本机构建，不向真实服务发送数据。

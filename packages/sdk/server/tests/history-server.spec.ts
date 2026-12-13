@@ -41,11 +41,18 @@ function setup(
       })
       return record
     },
-    whenSettled: vi.fn(async () => {}),
+    whenSettled: vi.fn(async (_agent: Agent) => {}),
     admitReplayedHistory: vi.fn(async (_agent: Agent) => { sequence.push('admit') }),
   }
+  const ctx = new Context()
   const create = vi.fn(async (options: CreateAgentOptions) => {
     const session = Session.create(options.sessionId, options.seed)
+    const append = session.append
+    vi.spyOn(session, 'append').mockImplementation((...args) => {
+      const event = append.apply(session, args)
+      ctx.emit('session/event', session, event)
+      return event
+    })
     const agent = Object.assign({} as Agent, {
       id: options.sessionId,
       session,
@@ -55,7 +62,6 @@ function setup(
     agents.set(String(options.sessionId), agent)
     return { agent, dispose: async () => {} }
   })
-  const ctx = new Context()
   ctx.provide('agents', { create, get: (id: SessionId) => agents.get(String(id)) })
   ctx.provide('sessions', {
     get: (id: SessionId) => agents.get(String(id))?.session,
@@ -64,7 +70,7 @@ function setup(
   ctx.provide('sessionPersistence', {
     open: async (id: SessionId) => {
       const agent = agents.get(String(id))
-      if (agent === undefined) throw new Error('unknown test session')
+      if (agent === undefined) throw Object.assign(new Error('unknown test session'), { name: 'SessionPersistenceNotFoundError' })
       return {
         header: agent.session.header,
         read: async () => ({ events: agent.session.snapshotEvents() }),
@@ -173,7 +179,7 @@ describe('SDK history admission', () => {
   it('queues concurrent replays above the configured active limit', async () => {
     const pending = Promise.withResolvers<undefined>()
     const { create, memory, server } = setup(true, true, { debugHistoryMaxConcurrent: 1 })
-    memory.admitReplayedHistory.mockImplementationOnce(() => pending.promise)
+    memory.whenSettled.mockImplementationOnce(() => pending.promise)
     const first = server.replayHistory({
       replayId: 'concurrent-a', sessionId: 'concurrent-a', historyMessages: history,
     })
@@ -183,7 +189,7 @@ describe('SDK history admission', () => {
     try {
       await new Promise(resolve => setImmediate(resolve))
       expect(create).toHaveBeenCalledOnce()
-      expect(memory.admitReplayedHistory).toHaveBeenCalledOnce()
+      expect(memory.whenSettled).toHaveBeenCalledOnce()
       pending.resolve(undefined)
       await Promise.all([first, second])
       expect(create).toHaveBeenCalledTimes(2)
@@ -193,12 +199,12 @@ describe('SDK history admission', () => {
     }
   })
 
-  it('uses a native Session seed when Continuum is absent', async () => {
+  it('appends native Session sources when Continuum is absent', async () => {
     const state = setup(false)
     const { create, agents, server } = state
     await replayAndPrompt(server, 'control')
     const options = create.mock.calls[0]?.[0]
-    expect(options?.seed?.length).toBeGreaterThan(0)
+    expect(options?.seed).toBeUndefined()
     const text = agents.get('control')!.session.deriveMessages().flatMap(message => message.content)
       .map(block => block.type === 'text' ? block.text : '').join('\n')
     expect(text).toContain('My brother is 28.')
@@ -207,14 +213,17 @@ describe('SDK history admission', () => {
 
   it('keeps native history visible and delegates replay admission without direct writes', async () => {
     const { memory, written, agents, server } = setup(true)
-    await replayAndPrompt(server, 'replayed')
+    const replay = await server.replayHistory({ replayId: 'replay-active', sessionId: 'replayed', historyMessages: history })
+    expect(replay.canPrompt).toBe(false)
+    await expect(server.prompt({ sessionId: 'replayed', contentBlocks: prompt })).rejects.toThrow(/durable receipt/)
 
     const text = agents.get('replayed')!.session.deriveMessages().flatMap(message => message.content)
       .map(block => block.type === 'text' ? block.text : '').join('\n')
     expect(text).toContain('My brother is 28.')
     expect(text).toContain('I will remember that.')
     expect(text).not.toContain('历史已导入 Continuum')
-    expect(memory.admitReplayedHistory).toHaveBeenCalledOnce()
+    expect(memory.admitReplayedHistory).not.toHaveBeenCalled()
+    expect(memory.whenSettled).toHaveBeenCalled()
     expect(written).toEqual([])
   })
 
@@ -231,7 +240,7 @@ describe('SDK history admission', () => {
 
   it('counts only the source a partial execution window left unexamined', async () => {
     const { memory, server } = setup(true)
-    memory.admitReplayedHistory.mockImplementation(async (agent) => {
+    memory.whenSettled.mockImplementationOnce(async (agent: Agent) => {
       const session = agent.session
       const events = session.snapshotEvents()
       const start = events.find(event => event.type === 'step/start')
@@ -241,7 +250,7 @@ describe('SDK history admission', () => {
       const second = assistants[1]
       if (start?.type !== 'step/start' || end?.type !== 'step/end'
         || first?.type !== 'assistant/message' || second?.type !== 'assistant/message') {
-        throw new Error('the public replay seed must contain one step with two assistant sources')
+        throw new Error('the public replay log must contain one step with two assistant sources')
       }
       const firstText = first.data.message.content
         .flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
@@ -274,10 +283,33 @@ describe('SDK history admission', () => {
     expect(replay).toMatchObject({ replayedMessages: 2, uncoveredSources: 1, canPrompt: false })
   })
 
-  it('publishes every constructor seed before replay admission', async () => {
+  it('does not permit a current prompt when a historical write has candidates but no settlement', async () => {
+    const { memory, server } = setup(true)
+    memory.whenSettled.mockImplementationOnce(async (agent: Agent) => {
+      const session = agent.session
+      const start = session.snapshotEvents().find(event => event.type === 'step/start')!
+      const end = session.snapshotEvents().find(event => event.type === 'step/end')!
+      session.append('continuum/memory-write-candidates', {
+        version: 1, writeId: 'pending-history', origin: 'execution', status: 'candidates_ready',
+        triggerRef: { sessionId: session.id, eventSeq: end.seq, eventType: 'step/end' },
+        window: { kind: 'execution', stepStartSeq: start.seq, stepEndSeq: end.seq },
+        candidates: [], exclusions: [],
+        coverage: { sourceWindowComplete: true, candidateListComplete: true, missingEvidence: [] },
+      })
+    })
+    const replay = await server.replayHistory({
+      replayId: 'pending-history', sessionId: 'pending-history',
+      historyMessages: [{ role: 'assistant', content: 'This source has no durable write result.' }],
+    })
+    expect(replay).toMatchObject({ sourcePersistence: 'durable', uncoveredSources: 0, canPrompt: false })
+    await expect(server.prompt({ sessionId: 'pending-history', contentBlocks: prompt }))
+      .rejects.toThrow(/no durable receipt/)
+  })
+
+  it('publishes the native replay sources in order and marks them as historical', async () => {
     const { memory, notifications, sequence, server } = setup(true)
 
-    await replayAndPrompt(server, 'seed-events')
+    await server.replayHistory({ replayId: 'source-events', sessionId: 'source-events', historyMessages: history })
 
     const seeds = notifications.flatMap((notification) => {
       if (notification.method !== 'session.event') return []
@@ -289,35 +321,33 @@ describe('SDK history admission', () => {
       'turn/start', 'step/start', 'system/message', 'user/message',
       'assistant/message', 'step/end', 'turn/end',
     ])
-    expect(sequence.slice(0, 7)).toEqual(seeds.map(payload => `event:${payload.event.seq}`))
-    expect(sequence[7]).toBe('admit')
-    expect(memory.admitReplayedHistory).toHaveBeenCalledOnce()
+    const positions = seeds.map(payload => sequence.indexOf(`event:${payload.event.seq}`))
+    expect(positions).toEqual(positions.toSorted((a, b) => a - b))
+    expect(positions.every(position => position >= 0)).toBe(true)
+    expect(memory.admitReplayedHistory).not.toHaveBeenCalled()
   })
 
   it('only emits aggregate replay diagnostics when enabled', async () => {
     const write = vi.spyOn(process.stderr, 'write').mockReturnValue(true)
     try {
       vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '')
-      const { server } = setup(true)
+      const { server } = setup(false)
       await replayAndPrompt(server, 'diagnostic-off')
       expect(write.mock.calls.filter(([line]) => String(line).startsWith('DSH_HISTORY_DIAG_NODE '))).toEqual([])
 
       vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '1')
-      const enabled = setup(true)
+      const enabled = setup(false)
       await replayAndPrompt(enabled.server, 'diagnostic-on')
       const lines = write.mock.calls.map(([line]) => String(line))
         .filter(line => line.startsWith('DSH_HISTORY_DIAG_NODE '))
       const records = lines.map(line => JSON.parse(line.slice('DSH_HISTORY_DIAG_NODE '.length)))
       expect(records.map(record => record.phase)).toEqual([
-        'seed_start', 'seed_end', 'agent_create_end', 'publish_end', 'admission_start', 'admission_end',
+        'replay_start', 'replay_sources_durable', 'replay_receipt_durable',
       ])
-      expect(records.map(record => record.historyMessages)).toEqual([2, 2, 2, 2, 2, 2])
-      expect(records.map(record => record.seedEvents)).toEqual([0, 7, 7, 7, 7, 7])
-      expect(records.map(record => record.publishedEvents)).toEqual([0, 0, 0, 7, 7, 7])
+      expect(records.map(record => record.historyMessages)).toEqual([2, 2, 2])
       for (const record of records) {
         expect(record).toEqual({
           phase: expect.any(String), elapsedMs: expect.any(Number), historyMessages: 2,
-          seedEvents: expect.any(Number), publishedEvents: expect.any(Number),
           heapUsed: expect.any(Number), heapTotal: expect.any(Number), external: expect.any(Number), rss: expect.any(Number),
         })
         expect(record.heapUsed).toBeGreaterThan(0)

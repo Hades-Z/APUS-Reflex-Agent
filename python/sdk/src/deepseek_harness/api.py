@@ -9,10 +9,11 @@ from typing import Callable
 
 from .client import HarnessClient, HarnessConfig
 from .errors import SdkProtocolError, TransportClosedError
-from .models import JsonObject, Notification
+from .models import DeploymentFacts, JsonObject, Notification, RuntimeConfiguration
 
 SESSION_RELEASE_CAPABILITY = "session-release/v1"
 _NATIVE_HISTORY_CAPABILITY = "native-history/open-v1"
+_NATIVE_REPLAY_PRESSURE_CAPABILITY = "native-replay-pressure-v1"
 
 
 @dataclass(slots=True)
@@ -147,6 +148,21 @@ class DeepSeekHarness:
         """Capabilities advertised by the current runtime handshake."""
         return self._client.capabilities
 
+    @property
+    def runtime_features(self) -> dict[str, bool] | None:
+        """Return the feature switches reported by the current runtime."""
+        return self._client.runtime_features
+
+    @property
+    def runtime_configuration(self) -> RuntimeConfiguration | None:
+        """Return the resolved feature configuration reported by the runtime."""
+        return self._client.runtime_configuration
+
+    @property
+    def deployment_facts(self) -> DeploymentFacts | None:
+        """Return the startup facts reported by the launched runtime."""
+        return self._client.deployment_facts
+
     def release_session(self, session_id: str, *, force: bool = False) -> None:
         """Release runtime state while retaining this client's event cursor.
 
@@ -234,6 +250,11 @@ class DeepSeekHarness:
         self.start()
         return self._client.session_dispatches(session_id)
 
+    def monitor_status(self, session_id: str, run_id: str) -> JsonObject:
+        """Read monitoring delivery state for the exact Session and run."""
+        self.start()
+        return self._client.session_monitor_status(session_id, run_id)
+
     def request_view(self, session_id: str, dispatch_seq: int) -> JsonObject:
         """Fetch one recorded dispatch's rebuilt model input.
 
@@ -270,6 +291,8 @@ class DeepSeekHarness:
         exec_endpoint: str | None = None,
         history_messages: list[JsonObject] | None = None,
         replay_id: str | None = None,
+        monitor_context: JsonObject | None = None,
+        after_history_replay: Callable[[], None] | None = None,
     ) -> RunResult:
         """Run one current user turn, optionally seeding a new session from history.
 
@@ -282,6 +305,8 @@ class DeepSeekHarness:
         return self.start_session(session_id, cwd=cwd, agent_preset=agent_preset).run(
             input, on_notification=on_notification, before_deliver=before_deliver,
             exec_endpoint=exec_endpoint, history_messages=history_messages, replay_id=replay_id,
+            after_history_replay=after_history_replay,
+            **({"monitor_context": monitor_context} if monitor_context is not None else {}),
         )
 
 
@@ -321,6 +346,8 @@ class Session:
         exec_endpoint: str | None = None,
         history_messages: list[JsonObject] | None = None,
         replay_id: str | None = None,
+        monitor_context: JsonObject | None = None,
+        after_history_replay: Callable[[], None] | None = None,
     ) -> RunResult:
         """Run one current user turn, optionally seeding this session from history.
 
@@ -390,12 +417,20 @@ class Session:
         with self.harness.client.subscribe_session_notifications(
             self.id
         ) as subscription:
-            if history_messages and _NATIVE_HISTORY_CAPABILITY in self.harness.capabilities:
+            if history_messages and monitor_context is None and _NATIVE_HISTORY_CAPABILITY in self.harness.capabilities:
                 self.harness.client.open_native_history(
                     self.id, history_messages, cwd=self.cwd, agent_preset=self.agent_preset,
                     on_notification=collect,
                 )
             elif history_messages:
+                has_native_pressure = _NATIVE_REPLAY_PRESSURE_CAPABILITY in self.harness.capabilities
+                active_memory = (self.harness.runtime_features or {}).get("memory") is True
+                if not has_native_pressure and not active_memory:
+                    raise SdkProtocolError(
+                        "debug history replay to this runtime writes sources but cannot compact "
+                        "replayed history; the runtime lacks "
+                        f"{_NATIVE_REPLAY_PRESSURE_CAPABILITY!r}"
+                    )
                 replay = self.harness.client.debug_session_replay_history(
                     self.id,
                     history_messages,
@@ -403,12 +438,20 @@ class Session:
                     cwd=self.cwd,
                     agent_preset=self.agent_preset,
                     on_notification=collect,
+                    **({"monitor_context": monitor_context} if monitor_context is not None else {}),
                 )
+                if not has_native_pressure and replay["historyMode"] != "continuum-active":
+                    raise SdkProtocolError(
+                        "debug history replay did not confirm continuum-active history; "
+                        "the current query was not sent"
+                    )
                 if replay["canPrompt"] is not True:
                     raise SdkProtocolError(
                         f"debug history replay {replay['replayId']!r} returned canPrompt=false; "
                         "the current query was not sent"
                     )
+            if history_messages and after_history_replay is not None:
+                after_history_replay()
             message_id = self.harness.client.session_prompt(
                 self.id,
                 content_blocks,
@@ -417,6 +460,7 @@ class Session:
                 notification_subscription=subscription,
                 before_deliver=before_deliver,
                 exec_endpoint=exec_endpoint,
+                **({"monitor_context": monitor_context} if monitor_context is not None else {}),
             )
 
             received = False

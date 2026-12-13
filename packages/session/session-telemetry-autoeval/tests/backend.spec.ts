@@ -1,0 +1,169 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'
+import SessionStore, { Session, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
+import { expect, it, vi } from 'vitest'
+import AutoEvalMonitorBackend from '../src/index.ts'
+import { persistRunIntent } from '../src/intent.ts'
+import type { MonitorEnvelope } from '../src/outbox.ts'
+
+it('uses native Session capture only for the assigned root run and retries a stable batch', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-native-monitor-backend-'))
+  const ctx = new Context()
+  const storage = new JsonStorageBackend(root)
+  const sent: (readonly MonitorEnvelope[])[] = []
+  const writers: SessionHandle[] = []
+  try {
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(AutoEvalMonitorBackend, {
+      kv: storage.kv, limits: { maxBytes: 8192, batchItems: 2 }, pendingHandoffs: 8,
+      send: async (batch) => {
+        sent.push(batch)
+        return { status: 'accepted', durable: sent.length !== 1, count: batch.length }
+      },
+    })
+    const backend = ctx.sessionTelemetry
+    if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('the native monitor did not mount')
+    const session = ctx.sessions.create(SessionId('root-session'))
+    const unregistered = ctx.sessions.create(SessionId('not-a-run'))
+    await expect(backend.begin(unregistered, { runId: 'unpersisted', triggerKind: 'manual', traceUserId: 'qa-group' }))
+      .rejects.toThrow(/persistence/)
+    await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
+    writers.push(await ctx.sessionPersistence.create(session.header))
+    const createStored = async (name: string) => {
+      const live = ctx.sessions.create(SessionId(name))
+      writers.push(await ctx.sessionPersistence.create(live.header))
+      return live
+    }
+    unregistered.append('turn/start', { turn: 1 })
+    await backend.begin(session, { runId: 'run-001', triggerKind: 'manual', traceUserId: 'qa-group' })
+    {
+      await using read = await ctx.sessionPersistence.open(session.id, 'read')
+      const { events } = await read.read()
+      expect(events.filter(event => event.type === 'monitor/run-intent')).toEqual([
+        expect.objectContaining({ ignorable: true, data: {
+          version: 1, rootSessionId: session.id, runId: 'run-001', triggerKind: 'manual', traceUserId: 'qa-group',
+        } }),
+      ])
+    }
+    await expect(persistRunIntent(ctx, session, { runId: 'run-001', triggerKind: 'manual', traceUserId: 'qa-group' }))
+      .rejects.toThrow(/already durably registered/)
+    const first = session.append('turn/start', { turn: 1 })
+    const last = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await backend.finish('run-001', 'succeeded')
+    const signal = new AbortController().signal
+    expect(await backend.deliverNext('run-001', signal)).toBe(false)
+    expect(await backend.deliverNext('run-001', signal)).toBe(true)
+    expect(sent[1]).toEqual(sent[0])
+    expect(await backend.deliverNext('run-001', signal)).toBe(true)
+    expect(await backend.deliverNext('run-001', signal)).toBe(false)
+    const delivered = sent.slice(1).flat()
+    expect(delivered.map(body => [body.delivery_seq, body.source_session_id, body.seq, body.event])).toEqual([
+      [1, 'root-session:service', 0, expect.objectContaining({ type: 'run/start' })],
+      [2, 'root-session', first.seq, first],
+      [3, 'root-session', last.seq, last],
+      [4, 'root-session:service', 1, expect.objectContaining({ type: 'run/end', data: { status: 'succeeded' } })],
+    ])
+    expect(delivered.every(body => body.trace_kind === 'run' && body.trace_user_id === 'qa-group')).toBe(true)
+    expect(delivered.every(body => !('case_id' in body) && !('evaluation_id' in body))).toBe(true)
+    expect(await backend.confirmReceipt('run-001', async (query) => {
+      expect(query).toEqual({ run_id: 'run-001', through: 4 })
+      return { state: 'closed', through: 4, trace_id: 'ordinary-trace' }
+    }, signal)).toBe(true)
+    expect(backend.statusForSession('root-session', 'run-001')).toMatchObject({ phase: 'closed', storedThrough: 4, traceId: 'ordinary-trace' })
+    expect(backend.statusForSession('not-a-run', 'run-001')).toBeUndefined()
+    expect(sent).toHaveLength(3)
+
+    const evaluation = await createStored('evaluation-session')
+    await backend.begin(evaluation, {
+      runId: 'run-002', triggerKind: 'evaluation', traceUserId: 'qa-group', evaluationId: 'eval-1', caseId: 'case-1',
+    })
+    await backend.finish('run-002', 'succeeded')
+    expect(await backend.deliverNext('run-002', signal)).toBe(true)
+    expect(await backend.confirmReceipt('run-002', async (query) => {
+      expect(query).toEqual({ evaluation_id: 'eval-1', case_id: 'case-1', through: 2 })
+      return { state: 'stored', through: 2, trace_id: 'evaluation-trace' }
+    }, signal)).toBe(true)
+    expect(backend.status('run-002')).toMatchObject({ phase: 'stored', traceId: 'evaluation-trace' })
+
+    const tagged = await createStored('tagged-session')
+    ctx.on('session-telemetry/record', (_record, next) => {
+      const record = next()
+      return record.attributes['session.id'] === 'tagged-session' && record.attributes['event.type'] === 'user/message'
+        ? { ...record, body: { projection: 'approved text' } } : record
+    })
+    await backend.begin(tagged, { runId: 'run-003', triggerKind: 'manual', traceUserId: 'qa-group' })
+    const optional = backend.withReplaySource(tagged, () => tagged.append('turn/start', { turn: 1 }, { ignorable: true }))
+    const original = tagged.append('user/message', createUserMessage({ source: { kind: 'user' },
+      content: [{ type: 'text', text: 'not sent' }],
+    }), { surfaceOp: 'append' })
+    const replacement = tagged.append('user/message', createUserMessage({ source: { kind: 'user' },
+      content: [{ type: 'text', text: 'also not sent' }],
+    }), { surfaceOp: { op: 'replace', startSeq: original.seq, endSeq: original.seq }, sourceEventSeqs: [original.seq] })
+    await backend.finish('run-003', 'succeeded')
+    for (let batch = 0; batch < 3; batch += 1) expect(await backend.deliverNext('run-003', signal)).toBe(true)
+    const taggedEvents = sent.flat().filter(body => body.source_session_id === 'tagged-session')
+    expect(taggedEvents.map(body => body.event)).toEqual([
+      optional, { ...original, data: { projection: 'approved text' } }, { ...replacement, data: { projection: 'approved text' } },
+    ])
+    expect(taggedEvents.map(body => body.source_phase)).toEqual(['history_replay', undefined, undefined])
+    expect(original.data.content).toEqual([{ type: 'text', text: 'not sent' }])
+
+    const parent = await createStored('parent')
+    await backend.begin(parent, { runId: 'parent-run', triggerKind: 'manual', traceUserId: 'qa-group' })
+    parent.append('turn/start', { turn: 1 })
+    const child = ctx.sessions.create(SessionId('child'), { meta: { parentSession: parent.id, origin: 'subagent' } })
+    const childStarted = child.append('turn/start', { turn: 1 })
+    const childEnded = child.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    parent.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await backend.finish('parent-run', 'succeeded')
+    while (await backend.deliverNext('parent-run', signal)) { /* Drain only this isolated run. */ }
+    const childEvents = sent.flat().filter(body => body.source_session_id === 'child')
+    expect(childEvents.map(body => [body.run_id, body.root_session_id, body.parent_session_id, body.event])).toEqual([
+      ['parent-run', 'parent', 'parent', childStarted], ['parent-run', 'parent', 'parent', childEnded],
+    ])
+    await backend.begin(parent, { runId: 'later-run', triggerKind: 'manual', traceUserId: 'qa-group' })
+    const restoredId = SessionId('restored-child')
+    const restored = Session.fromRestore(restoredId, [], { ...child.header, id: restoredId }, SessionLogOffset(0), 'detached')
+    const detach = ctx.sessions.enter(restored)
+    try {
+      ctx.sessions.announce(restored)
+      restored.append('turn/start', { turn: 1 })
+    } finally {
+      detach()
+    }
+    child.append('turn/start', { turn: 2 })
+    parent.append('turn/start', { turn: 2 })
+    parent.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    await backend.finish('later-run', 'succeeded')
+    while (await backend.deliverNext('later-run', signal)) { /* Drain only this isolated run. */ }
+    const later = sent.flat().filter(body => body.run_id === 'later-run')
+    expect(later.map(body => body.source_session_id)).toEqual(['parent:service', 'parent', 'parent', 'parent:service'])
+
+    const scheduled = await createStored('scheduled')
+    const reminder = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'scheduled work' }] })
+    await backend.trackTurn(scheduled, { runId: 'scheduled-run', triggerKind: 'schedule', traceUserId: 'qa-group' }, String(reminder.id))
+    scheduled.append('turn/start', { turn: 1 })
+    scheduled.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    while (await backend.deliverNext('scheduled-run', signal)) { /* Drain only this isolated run. */ }
+    expect(sent.flat().filter(body => body.run_id === 'scheduled-run').some(body => body.final)).toBe(false)
+    scheduled.append('turn/start', { turn: 2 })
+    scheduled.append('user/message', reminder, { surfaceOp: 'append' })
+    scheduled.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    await vi.waitFor(() => { expect(backend.status('scheduled-run')?.pending).toBe(4) })
+    while (await backend.deliverNext('scheduled-run', signal)) { /* Drain only this isolated run. */ }
+    const terminal = sent.flat().filter(body => body.run_id === 'scheduled-run' && body.final)
+    expect(terminal).toHaveLength(1)
+    expect(terminal[0]).toMatchObject({ trigger_kind: 'schedule', event: { type: 'run/end', data: { status: 'succeeded' } } })
+  } finally {
+    await ctx.fiber.dispose()
+    for (const writer of writers) await writer.close()
+    await storage.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})

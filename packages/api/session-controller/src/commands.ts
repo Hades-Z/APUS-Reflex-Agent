@@ -57,6 +57,11 @@ import type {
   SessionRequestId,
 } from './types.ts'
 
+interface WebRunMonitor {
+  trackTurn(session: Agent['session'], identity: { runId: string; triggerKind: 'manual'; traceUserId: string; requestId?: string }, messageId: string): Promise<void>
+  finish?(runId: string, status: 'failed' | 'cancelled'): Promise<void>
+}
+
 interface SessionReadState {
   readonly id: SessionId
   readonly header: SessionHeader
@@ -392,8 +397,29 @@ export class SessionCommandController {
         const duplicate = replayText()
         if (duplicate !== undefined) return await duplicate
         using binding = this.ctx.fileUploads.bindPrompt(agent, admission.receiptIds, request.requestId)
-        if (request.mode === 'steer') agent.steer(message)
-        else agent.followup(message)
+        const monitor = request.mode === 'queue' && agent.session.header.origin !== 'subagent'
+          ? this.ctx.get('sessionNativeMonitor') as WebRunMonitor | undefined : undefined
+        const runId = String(message.id)
+        if (monitor?.trackTurn !== undefined) {
+          await monitor.trackTurn(agent.session, {
+            runId, triggerKind: 'manual',
+            traceUserId: new Date().toISOString().slice(0, 13).replace(/[^0-9]/g, ''),
+            ...(request.requestId === undefined ? {} : { requestId: String(request.requestId) }),
+          }, runId)
+        }
+        try {
+          signal?.throwIfAborted()
+          if (this.ctx.agents.get(agent.id) !== agent) {
+            throw new RemoteError('session/not-found', `session "${agent.id}" was disposed during prompt admission`,
+              { sessionId: agent.id })
+          }
+          if (request.mode === 'steer') agent.steer(message)
+          else agent.followup(message)
+        } catch (error: unknown) {
+          await monitor?.finish?.(runId, signal?.aborted === true ? 'cancelled' : 'failed')
+            .catch((failure: unknown) => this.ctx.logger.warn(`session: could not settle the native monitor: ${String(failure)}`))
+          throw error
+        }
         select?.()
         binding.commit()
         acceptedMessage = message

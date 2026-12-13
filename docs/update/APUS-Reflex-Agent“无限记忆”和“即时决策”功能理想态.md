@@ -16,7 +16,7 @@
 2. **达到阈值，压缩较早的一段。** 如果已挂载的工具结果剪枝器就能把估算量降到阈值以下，DSH 不生成摘要。否则，DSH 按 token 预算保留近期消息原文，保留开头的系统消息，不拆开工具调用和结果；有可压缩区间时，生成摘要并用它替换这段旧消息。没有安全区间就不强行切割。见[压力压缩](../../../Deepseek-Harness-main/packages/compaction/compaction-basic/src/index.ts#L345-L400)、[区间选择](../../../Deepseek-Harness-main/packages/compaction/compaction-basic/src/region.ts#L108-L156)和[摘要替换](../../../Deepseek-Harness-main/packages/compaction/compaction-basic/src/region.ts#L497-L515)。
 3. **在压缩结果上继续对话，再次达阈时再压缩。** 后续请求读取的是替换后的消息清单：摘要占据原来那段历史的位置，近期原文仍在，新的对话消息继续追加在后面。下一次压缩仍从当时的清单选择较早的一段，这一段可以同时包含上次的摘要和后来累积的消息。例如，第一次以摘要 A 替换第 1–2 轮并保留第 3–4 轮；后面陆续又有新对话，再达阈值时，DSH 可以把摘要 A 和第 3–4 轮合成摘要 B，同时保留更近的消息。它不会为第二次压缩重新装入第 1–2 轮原文，也不是每轮都生成摘要。见[从当前清单派生消息](../../../Deepseek-Harness-main/packages/core/session-store/src/index.ts#L551-L579)和[构造模型请求](../../../Deepseek-Harness-main/packages/core/agent-loop/src/agent.ts#L708-L725)。
 
-压缩只改变模型读取的消息清单，不删除已落盘的原始事件；[JSONL 写入](../../../Deepseek-Harness-main/packages/session/session-persistence-jsonl/src/index.ts#L1016-L1029)仍在已有日志上追加事件。若第一轮的工具结果给出了 `/exports/q7`，而摘要只写「已经指定交付目录」，后续模型不能仅凭摘要还原路径；只有通过获准的方式查到原始记录，才可能找回这一细节。普通对话的上述循环不依赖评测或调试入口；如何准备受控历史另见[三项目执行计划](原生逐轮历史重放与压缩三项目执行计划.md)。
+压缩只改变模型读取的消息清单，不删除已落盘的原始事件；[JSONL 写入](../../../Deepseek-Harness-main/packages/session/session-persistence-jsonl/src/index.ts#L1016-L1029)仍在已有日志上追加事件。若第一轮的工具结果给出了 `/exports/q7`，而摘要只写「已经指定交付目录」，后续模型不能仅凭摘要还原路径；只有通过获准的方式查到原始记录，才可能找回这一细节。普通对话的上述循环不依赖评测或调试入口；如何准备受控历史另见[三项目执行计划](执行方案.md#native-replay)。
 
 ### 无限记忆保留来源和有效状态，即时决策选择本次需要的证据
 

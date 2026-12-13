@@ -8,7 +8,7 @@
 
 测试：APUS 根目录，`PATH=/opt/node22/bin:$PATH ./node_modules/.bin/vitest run packages/bundle/headless packages/api/session-controller packages/acp/acp packages/schedule/schedule packages/webhook/webhook`，85 文件、2078 项通过、0 失败、0 跳过，退出 0。随后将调度同步拒绝投递的收尾限定在尚未投递的分支；调度单包复验 21 文件、849 项通过，退出 0，其余文件未变。编写 headless、webhook 与调度反例后，改前 4 失败、77 通过、退出 1；Web 与 ACP 的新拒绝用例在此基础上补验。
 
-证据：[失败基线](H8c-red.log)、[五入口回归](H8c-final.log)、[调度最后复验](H8c-schedule-settlement.log)。已有调度合成入口走运行时监控；其他入口分别在现有 Agent 或 RPC 夹具核对登记与实际投递。未取得真实服务下五入口逐一的 run/start、run/end 读回，不把夹具等同正式验收。
+证据：失败基线（本地日志：`H8c-red.log`）、五入口回归（本地日志：`H8c-final.log`）、调度最后复验（本地日志：`H8c-schedule-settlement.log`）。已有调度合成入口走运行时监控；其他入口分别在现有 Agent 或 RPC 夹具核对登记与实际投递。未取得真实服务下五入口逐一的 run/start、run/end 读回，不把夹具等同正式验收。
 
 已知缺口：P8b 的预登记缓冲与正式装配仍未接入，本期不验证已排队 Web 请求在该正式配置下的迟到收尾；真实六类触发与跨入口 lineage 的收口待 P10/P12。只做本地变更并保留锁定的历史状态。
 

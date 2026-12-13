@@ -6,9 +6,10 @@ import json
 import sys
 import threading
 import time
-from datetime import UTC, datetime
-from typing import Any
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -73,6 +74,7 @@ class _FakeHarness:
         exec_endpoint=None,
         history_messages=None,
         replay_id=None,
+        after_history_replay=None,
     ) -> RunResult:
         self.requested_cwd = cwd
         self.requested_preset = agent_preset
@@ -81,6 +83,10 @@ class _FakeHarness:
         self.replay_ids.append(replay_id)
         if before_deliver is not None:
             before_deliver()
+        # Mirrors api.Session.run: the seam runs after the replay receipt was
+        # validated and before the current query is delivered.
+        if history_messages and after_history_replay is not None:
+            after_history_replay()
         self.prompts.append((instruction, session_id or ""))
         self.started_gate.set()
         self.gate.wait(timeout=5)
@@ -187,6 +193,109 @@ def test_session_capacity_queues_a_second_session_until_one_finishes(monkeypatch
         assert accepted and accepted[0] != first
     finally:
         harness.gate.set()
+        service.close()
+
+
+def test_native_monitor_capability_moves_reporting_and_passes_the_run_context(tmp_path: Path) -> None:
+    class _NativeHarness(_FakeHarness):
+        def __init__(self) -> None:
+            super().__init__()
+            self.monitor_contexts: list[object] = []
+
+        @property
+        def capabilities(self) -> list[str]:
+            return ["session-monitor-v1"]
+
+        def run(self, instruction: str, **kwargs: object):
+            self.monitor_contexts.append(kwargs.get("monitor_context"))
+            return super().run(instruction, **{k: v for k, v in kwargs.items() if k != "monitor_context"})
+
+    harness = _NativeHarness()
+    harness.gate.set()
+    delivered: list[object] = []
+
+    class _Sink:
+        def post(self, url: str, payload: object, timeout: float) -> None:
+            delivered.append(payload)
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
+        harness_factory=lambda _config: harness,
+        event_callback=_Sink(),
+    )
+    try:
+        run_id = service.start_run({
+            "instruction": "ordinary task", "event_url": "http://monitor.invalid/v1/events",
+            "run_user": "eval-native",
+        })
+        _wait_for(lambda: bool(harness.prompts), "the monitored prompt")
+        context = harness.monitor_contexts[0]
+        assert context == {
+            "version": 1, "runId": run_id, "rootSessionId": harness.prompts[0][1],
+            "triggerKind": "sdk", "traceUserId": context["traceUserId"],
+            "harness": "APUS", "runUser": "eval-native", "traceUserIdSource": "hour-only",
+        }
+        _wait_for(lambda: service.run_state(run_id)["status"] == "completed", "the run to settle")
+        assert delivered == []
+    finally:
+        service.close()
+
+
+def test_native_monitor_refuses_a_different_run_event_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class NativeHarness(_FakeHarness):
+        capabilities = ["session-monitor-v1"]
+
+        def run(self, instruction: str, **kwargs: Any):
+            kwargs.pop("monitor_context", None)
+            return super().run(instruction, **kwargs)
+
+    monkeypatch.setenv("DSH_MONITOR_EVENT_URL", "http://default.invalid/v1/events")
+    harness = NativeHarness()
+    harness.gate.set()
+    service = HarnessService(DeepSeekHarnessConfig(dsh_home=str(tmp_path)), harness_factory=lambda _: harness)
+    try:
+        run_id = service.start_run({
+            "instruction": "Do not send this to a different receiver.",
+            "event_url": "http://other.invalid/v1/events",
+        })
+        _wait_for(lambda: service.run_state(run_id)["status"] in {"completed", "failed"}, "run settlement")
+        assert service.run_state(run_id)["status"] == "failed"
+        assert "native monitor receiver" in service.run_state(run_id)["error"]
+        assert not harness.prompts
+    finally:
+        service.close()
+
+
+def test_native_monitor_marks_a_debug_replay_run_with_its_real_trigger(tmp_path: Path) -> None:
+    class _NativeHarness(_FakeHarness):
+        def __init__(self) -> None:
+            super().__init__()
+            self.monitor_contexts: list[object] = []
+
+        @property
+        def capabilities(self) -> list[str]:
+            return ["session-monitor-v1"]
+
+        def run(self, instruction: str, **kwargs: object):
+            self.monitor_contexts.append(kwargs.get("monitor_context"))
+            return super().run(instruction, **{k: v for k, v in kwargs.items() if k != "monitor_context"})
+
+    harness = _NativeHarness()
+    harness.gate.set()
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
+        harness_factory=lambda _config: harness,
+        event_callback=type("_Sink", (), {"post": lambda *_args: None})(),
+    )
+    try:
+        run_id = service.start_run({
+            "history_messages": [{"role": "user", "content": "past"}],
+            "current_user_query": "now", "event_url": "http://monitor.invalid/v1/events",
+        })
+        _wait_for(lambda: bool(harness.monitor_contexts), "the monitored replay prompt")
+        assert harness.monitor_contexts[0]["triggerKind"] == "debug-replay"
+        assert harness.monitor_contexts[0]["runId"] == run_id
+    finally:
         service.close()
 
 
@@ -997,11 +1106,21 @@ def test_pending_legacy_result_is_compacted_on_recovery_without_rerunning(
         service.close()
     path = tmp_path / "evaluation-runs" / run_id / "state.json"
     stored = json.loads(path.read_text())
+    result_reference = stored.get("result_record")
+    body = (
+        json.loads((path.parent / "records" / result_reference["file"]).read_text())
+        if isinstance(result_reference, dict)
+        else stored["result"]
+    )
+    callback_reference = stored.pop("result_report_record")
+    stored["result_report"] = json.loads(
+        (path.parent / "records" / callback_reference["file"]).read_text()
+    )
     stored["result_report"]["result"] = {
-        **stored["result"],
+        **body,
         "usage": {"input_tokens": 12, "output_tokens": 3},
     }
-    original = stored["result"]
+    original = body
     path.write_text(json.dumps(stored))
     delivered = []
 
@@ -1055,6 +1174,7 @@ def test_each_finished_event_is_reported_while_the_run_is_going() -> None:
         {
             "instruction": "do it",
             "case_id": "case-7",
+            "evaluation_id": "eval-run-9",
             "event_url": "http://autoeval.invalid/v1/events",
             "run_user": "eval-user-9",
         }
@@ -1113,6 +1233,80 @@ def test_events_are_reported_under_the_evaluation_that_sent_the_case() -> None:
     assert all(event["run_id"] for event in events)
 
 
+@pytest.mark.parametrize(
+    "identity",
+    [
+        pytest.param({"case_id": "case-7"}, id="case-only"),
+        pytest.param({"evaluation_id": "eval-9"}, id="evaluation-only"),
+        pytest.param({"evaluation_id": "", "case_id": "case-7"}, id="empty-evaluation"),
+        pytest.param({"evaluation_id": "eval-9", "case_id": " "}, id="blank-case"),
+        pytest.param({"evaluation_id": 17, "case_id": "case-7"}, id="wrong-type"),
+        pytest.param({"evaluation_id": "eval-9", "case_id": None}, id="null-case"),
+    ],
+)
+def test_rejects_incomplete_case_identity_before_run_creation(tmp_path, identity) -> None:
+    harness = _FakeHarness()
+    posted: list[dict[str, Any]] = []
+
+    class _Events:
+        def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
+            posted.append(payload)
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
+        harness_factory=lambda _: harness,
+        event_callback=_Events(),
+        result_callback=_Events(),
+    )
+    try:
+        with pytest.raises(ValueError, match="evaluation_id.*case_id"):
+            service.start_run({
+                "instruction": "do it",
+                "request_id": "malformed-evaluation",
+                "event_url": "http://events.invalid/v1/events",
+                "callback_url": "http://results.invalid/v1/results",
+                **identity,
+            })
+        assert not list((tmp_path / "evaluation-runs").glob("*/state.json"))
+        assert harness.started == 0
+        assert not posted
+    finally:
+        harness.gate.set()
+        service.close()
+
+
+def test_ordinary_run_does_not_report_task_id_as_case_id() -> None:
+    harness = _FakeHarness()
+    events: list[dict[str, Any]] = []
+
+    class _Events:
+        def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
+            events.extend(payload if isinstance(payload, list) else [payload])
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(), harness_factory=lambda _: harness, event_callback=_Events(),
+    )
+    try:
+        run_id = service.start_run({
+            "instruction": "do it",
+            "task_id": "ordinary-task",
+            "request_id": "ordinary-request",
+            "event_url": "http://events.invalid/v1/events",
+        })
+        harness.gate.set()
+        _wait_for(
+            lambda: any(item["event"]["type"] == "run/end" for item in events),
+            "the final event report",
+        )
+        assert all(item["trace_kind"] == "run" for item in events)
+        assert all(item["run_id"] == run_id for item in events)
+        assert all(item["request_id"] == "ordinary-request" for item in events)
+        assert all(item["evaluation_id"] == item["case_id"] == "" for item in events)
+    finally:
+        harness.gate.set()
+        service.close()
+
+
 def test_explicit_trace_user_id_is_shared_by_events_and_run_end() -> None:
     harness = _FakeHarness()
     events: list[dict[str, Any]] = []
@@ -1129,6 +1323,7 @@ def test_explicit_trace_user_id_is_shared_by_events_and_run_end() -> None:
     )
     service.start_run({
         "instruction": "do it",
+        "evaluation_id": "eval-9",
         "case_id": "case-7",
         "event_url": "http://autoeval.invalid/v1/events",
         "trace_user_id": "eval-user-01",
@@ -1153,29 +1348,41 @@ def test_trace_user_id_defaults_from_the_account_and_creation_hour(tmp_path, mon
         def post(self, url: str, payload: dict[str, Any], timeout: float) -> None:
             events.extend(payload if isinstance(payload, list) else [payload])
 
-    before = datetime.now(UTC).strftime("%Y%m%d%H")
+    clock = datetime(2026, 12, 10, 14, 35, tzinfo=UTC)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz) if tz is not None else clock.replace(tzinfo=None)
+
+    monkeypatch.setattr("deepseek_harness.service.datetime", _Clock)
     service = HarnessService(
         DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
         harness_factory=lambda _config: harness,
         event_callback=_Events(),
     )
-    run_id = service.start_run({
-        "instruction": "do it",
-        "case_id": "case-7",
+    task = {
+        "instruction": "do it", "request_id": "same-across-hours",
         "event_url": "http://autoeval.invalid/v1/events",
-    })
-    harness.gate.set()
-    _wait_for(lambda: events, "the trace event")
-    after = datetime.now(UTC).strftime("%Y%m%d%H")
-    expected = {f"alice-{before}", f"alice-{after}"}
-
-    assert events[0]["trace_user_id"] in expected
-    assert events[0]["trace_user_id_source"] == "account-hour"
-    persisted = json.loads(
-        (tmp_path / "evaluation-runs" / run_id / "state.json").read_text(encoding="utf-8")
-    )
-    assert persisted["trace_user_id"] == events[0]["trace_user_id"]
-    assert persisted["trace_user_id_source"] == "account-hour"
+    }
+    try:
+        run_id = service.start_run(task)
+        _wait_for(lambda: harness.started_gate.is_set(), "one execution")
+        clock = clock.replace(hour=15)
+        assert service.start_run(task) == run_id
+        harness.gate.set()
+        _wait_for(lambda: any(item["event"]["type"] == "run/end" for item in events), "run/end")
+        assert {item["trace_user_id"] for item in events} == {"alice-2026121014"}
+        assert {item["trace_user_id_source"] for item in events} == {"account-hour"}
+        assert len(harness.prompts) == 1
+        persisted = json.loads(
+            (tmp_path / "evaluation-runs" / run_id / "state.json").read_text(encoding="utf-8")
+        )
+        assert persisted["trace_user_id"] == "alice-2026121014"
+        assert persisted["trace_user_id_source"] == "account-hour"
+    finally:
+        harness.gate.set()
+        service.close()
 
 
 def test_trace_user_id_without_an_account_uses_only_the_utc_hour(monkeypatch) -> None:
@@ -1193,7 +1400,7 @@ def test_trace_user_id_without_an_account_uses_only_the_utc_hour(monkeypatch) ->
         event_callback=_Events(),
     )
     service.start_run({
-        "instruction": "do it", "case_id": "case-7",
+        "instruction": "do it",
         "event_url": "http://autoeval.invalid/v1/events",
     })
     harness.gate.set()
@@ -1204,11 +1411,17 @@ def test_trace_user_id_without_an_account_uses_only_the_utc_hour(monkeypatch) ->
     assert events[0]["trace_user_id_source"] == "hour-only"
 
 
-@pytest.mark.parametrize("value", ["", "   ", "line\nbreak", "x" * 257, 7])
+@pytest.mark.parametrize("value", [None, "", "   ", "line\nbreak", "x" * 257, 7])
 def test_invalid_trace_user_id_is_rejected_before_the_run_starts(value) -> None:
-    service = _service(_FakeHarness())
-    with pytest.raises(ValueError, match="trace_user_id"):
-        service.start_run({"instruction": "do it", "trace_user_id": value})
+    harness = _FakeHarness()
+    service = _service(harness)
+    try:
+        with pytest.raises(ValueError, match="trace_user_id"):
+            service.start_run({"instruction": "do it", "trace_user_id": value})
+        assert harness.started == 0
+    finally:
+        harness.gate.set()
+        service.close()
 
 
 def test_trace_user_id_is_reused_when_the_run_is_recovered(tmp_path, monkeypatch) -> None:
@@ -1226,7 +1439,7 @@ def test_trace_user_id_is_reused_when_the_run_is_recovered(tmp_path, monkeypatch
         event_callback=_Events(),
     )
     run_id = service.start_run({
-        "instruction": "do it", "case_id": "case-7",
+        "instruction": "do it",
         "event_url": "http://autoeval.invalid/v1/events",
     })
     harness.gate.set()
@@ -1678,7 +1891,8 @@ def test_outbox_survives_service_restart_without_rerunning_the_task(
     assert "secret-test-value" not in record.read_text()
     assert record.stat().st_mode & 0o777 == 0o600
     assert (record.parent.stat().st_mode & 0o777) == 0o700
-    assert json.loads(record.read_text())["undelivered"]
+    body = json.loads(record.read_text())
+    assert body["undelivered"] or body["undelivered_records"]
 
     delivered: list[dict[str, Any]] = []
 
@@ -1784,13 +1998,17 @@ def test_request_identity_is_idempotent_and_conflicting_content_is_refused() -> 
     harness = _FakeHarness()
     service = _service(harness)
     try:
-        task = {"instruction": "do it", "request_id": "same-request"}
+        task = {
+            "instruction": "do it", "request_id": "same-request", "trace_user_id": " 评测用户 ",
+        }
         first = service.start_run(task)
         second = service.start_run(dict(task))
         assert first == second
         _wait_for(lambda: len(harness.prompts) == 1, "one execution")
         with pytest.raises(ValueError, match="different"):
             service.start_run({**task, "instruction": "different task"})
+        with pytest.raises(ValueError, match="different"):
+            service.start_run({**task, "trace_user_id": "评测用户"})
         assert len(harness.prompts) == 1
     finally:
         harness.gate.set()
@@ -2422,18 +2640,20 @@ def test_a_none_view_decision_survives_restart_and_is_not_refetched(
     _wait_for(
         lambda: service.run_state(run_id)["status"] == "completed", "the original run"
     )
+    # The gap is decided by the sender when it reaches the dispatch, not by
+    # the first failed delivery: run/start fails before that RPC otherwise.
+    _wait_for(lambda: bool(harness.client.calls), "the request view RPC")
     _wait_for(
-        lambda: service.run_state(run_id)["delivery_state"]["events"] == "failed",
-        "the failed delivery",
+        lambda: ("root-native", 9) in service._runs[run_id].request_views,
+        "the recorded gap",
     )
     assert harness.client.calls == [("root-native", 9)]
     service.close()
-
     record = json.loads(
         (tmp_path / "evaluation-runs" / run_id / "state.json").read_text()
     )
     assert record["request_views"] == [
-        {"source_session_id": "root-native", "dispatch_seq": 9, "view": None},
+        {"source_session_id": "root-native", "dispatch_seq": 9, "view_file": None},
     ]
 
     refetch = _ViewClient(_NATIVE_VIEW)
@@ -2824,8 +3044,14 @@ def test_a_pending_legacy_result_report_is_corrected_with_the_recovered_status(
         assert outcome["result"]["finish_reason"] == "error"
         record = json.loads((directory / "state.json").read_text())
         assert record["terminal_status"] == "failed"
-        assert record["result_report"]["status"] == "failed"
-        assert record["result"]["events"] == [failure]
+        assert record["result_report"] is None
+        callback_file = directory / "records" / record["result_report_record"]["file"]
+        assert json.loads(callback_file.read_text())["status"] == "failed"
+        assert record["result"] is None and record["result_record"]["bytes"] > 0
+        stored = json.loads(
+            (directory / "records" / record["result_record"]["file"]).read_text()
+        )
+        assert stored["events"] == [failure]
     finally:
         recovered.close()
 
@@ -3086,7 +3312,9 @@ def test_a_delivered_legacy_result_report_is_never_rewritten(tmp_path) -> None:
         record = json.loads((directory / "state.json").read_text())
         assert record["terminal_status"] == "failed"
         assert record["result_delivery"] == "delivered"
-        assert record["result_report"] == delivered_report
+        assert record["result_report"] is None
+        callback_file = directory / "records" / record["result_report_record"]["file"]
+        assert json.loads(callback_file.read_text()) == delivered_report
     finally:
         # Closing waits for any sender; nothing may have been posted at all.
         recovered.close()
@@ -3470,7 +3698,7 @@ _RUNTIME_SCRIPT = """
 import json, sys
 VIEW = {
     "sessionId": "s", "dispatchSeq": 10, "prefixEnd": 9, "turn": 1, "step": 1,
-    "header": {"config": {"provider": "p", "model": "m"}},
+    "header": {"config": {"provider": "p", "model": "m", "maxTokens": 321}},
     "messages": [{"role": "user", "content": [{"type": "text", "text": "over the wire"}]}],
     "toolHistory": {"tools": [], "updates": []},
     "settlementSeq": 11, "projectionTypes": ["image/offload"],
@@ -3519,7 +3747,8 @@ for line in sys.stdin:
 """
 
 
-def test_the_view_arrives_over_the_runtime_wire_not_a_stand_in(tmp_path) -> None:
+@pytest.mark.parametrize("variant", ["paired", "wrong-prefix", "history-replay", "unknown-budget"])
+def test_the_view_arrives_over_the_runtime_wire_not_a_stand_in(tmp_path, variant: str) -> None:
     """The sidecar is fetched through the SDK's own JSON-RPC client.
 
     A stubbed client would prove the sender-thread placement and nothing about
@@ -3529,7 +3758,17 @@ def test_the_view_arrives_over_the_runtime_wire_not_a_stand_in(tmp_path) -> None
     home = tmp_path / "home"
     home.mkdir()
     script = tmp_path / "fake_runtime.py"
-    script.write_text(f"#!{sys.executable}\n{_RUNTIME_SCRIPT}", encoding="utf-8")
+    runtime = _RUNTIME_SCRIPT
+    if variant == "wrong-prefix":
+        runtime = runtime.replace('"prefixEnd": 9', '"prefixEnd": 8', 1)
+    elif variant == "history-replay":
+        runtime = runtime.replace(
+            '"params": {"sessionId": "s", "event": {\n            "type": "llm/dispatch",',
+            '"params": {"sessionId": "s", "sourcePhase": "history_replay", "event": {\n            "type": "llm/dispatch",',
+        )
+    elif variant == "unknown-budget":
+        runtime = runtime.replace(', "maxTokens": 321', '', 1)
+    script.write_text(f"#!{sys.executable}\n{runtime}", encoding="utf-8")
     script.chmod(0o755)
     reports: list[dict[str, Any]] = []
 
@@ -3570,6 +3809,14 @@ def test_the_view_arrives_over_the_runtime_wire_not_a_stand_in(tmp_path) -> None
         )
         assert dispatch["request_view"]["projectionTypes"] == ["image/offload"]
         assert settled["request_view"]["dispatchSeq"] == 10
+        _wait_for(lambda: any(r["event"]["type"] == "run/end" for r in reports), "the final run report")
+        final = next(r["event"]["data"] for r in reports if r["event"]["type"] == "run/end")
+        if variant == "history-replay":
+            assert dispatch["source_phase"] == "history_replay"
+        assert final.get("modelDispatch") == ({
+            "status": "verified", "sessionId": "s", "dispatchSeq": 10,
+            "provider": "p", "model": "m", "outputBudget": 321 if variant == "paired" else None,
+        } if variant in {"paired", "unknown-budget"} else {"status": "unverified"})
     finally:
         service.close()
 
@@ -4177,7 +4424,8 @@ def test_persisting_a_run_does_not_iterate_request_views_while_a_dispatch_writes
         )
         dispatch = next(e for e in delivered if e["event"]["type"] == "llm/dispatch")
         assert dispatch["request_view"]["dispatchSeq"] == 9
-        assert run.request_views[("root-native", 9)] is not None
+        assert run.request_views[("root-native", 9)] is None
+        assert run.view_files[("root-native", 9)].is_file()
     finally:
         harness.turn_release.set()
         service.close()
@@ -4681,11 +4929,38 @@ def test_history_replay_defaults_to_debug_trigger() -> None:
         service.start_run({
             "history_messages": [{"role": "user", "content": "historical"}],
             "current_user_query": "current",
+            "trigger_kind": "debug-replay",
             "event_url": "http://monitor.invalid/v1/events",
         })
         _wait_for(lambda: events[-1].get("event", {}).get("type") == "run/end" if events else False, "run/end")
         assert events[0]["event"]["type"] == "run/start"
         assert all(event["trigger_kind"] == "debug-replay" for event in events)
+    finally:
+        service.close()
+
+
+def test_unspecified_trigger_kind_is_sdk_even_with_recorded_history() -> None:
+    harness = _FakeHarness()
+    harness.gate.set()
+    events: list[dict[str, Any]] = []
+
+    class _Events:
+        def post(self, url, payload, timeout):
+            events.extend(payload if isinstance(payload, list) else [payload])
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(patches=("declared-profile.yml",)),
+        harness_factory=lambda _: harness,
+        event_callback=_Events(),
+    )
+    try:
+        service.start_run({
+            "history_messages": [{"role": "user", "content": "historical"}],
+            "current_user_query": "current",
+            "event_url": "http://monitor.invalid/v1/events",
+        })
+        _wait_for(lambda: events[-1].get("event", {}).get("type") == "run/end" if events else False, "run/end")
+        assert all(event["trigger_kind"] == "sdk" for event in events)
     finally:
         service.close()
 
@@ -4720,6 +4995,236 @@ def test_two_phase_history_uses_the_native_arm_trigger_and_history_mode(tmp_path
         assert events[0]["event"]["data"]["historyMode"] == "native"
     finally:
         service.close()
+
+
+def test_effective_features_come_from_declared_runtime_facts_not_patch_text(tmp_path, monkeypatch) -> None:
+    patch = tmp_path / "looks-active.patch.yml"
+    patch.write_text(
+        "- id: continuum-memory\n  config:\n    enabled: true\n"
+        "- id: continuum-jev\n  config:\n    mode: \"active\"\n    selection: threshold\n"
+        "- config:\n    debugHistoryReplay: true\n"
+    )
+    monkeypatch.delenv("DSH_DEPLOYMENT_FEATURES", raising=False)
+    from deepseek_harness.service import _deployment_features
+
+    assert _deployment_features() == (False, False)
+
+    monkeypatch.setenv("DSH_DEPLOYMENT_FEATURES", json.dumps({"memory": True, "decisions": False}))
+    assert _deployment_features() == (True, False)
+
+    for invalid in ("[]", '{"memory": true}', '{"memory": 1, "decisions": false}',
+                    '{"memory": true, "decisions": false, "debugReplay": true}'):
+        monkeypatch.setenv("DSH_DEPLOYMENT_FEATURES", invalid)
+        with pytest.raises(ValueError, match="DSH_DEPLOYMENT_FEATURES"):
+            _deployment_features()
+
+
+def test_default_monitor_metadata_reports_undeclared_facts_as_unverified(monkeypatch) -> None:
+    from deepseek_harness.service import _monitor_metadata
+
+    monkeypatch.delenv("DSH_MONITOR_RUN_METADATA", raising=False)
+    monkeypatch.delenv("DSH_DEPLOYMENT_FEATURES", raising=False)
+    monkeypatch.delenv("DSH_ARTIFACT_DIGEST", raising=False)
+    metadata = _monitor_metadata(DeepSeekHarnessConfig(patches=("declared-profile.yml",)))
+    assert metadata["buildHash"] == "unverified"
+    assert metadata["featureConfig"]["unlimitedMemory"] is False
+    assert metadata["featureConfig"]["instantDecisions"] is False
+    assert metadata["historyMode"] == "native"
+
+
+def test_live_runtime_features_override_a_stale_declaration(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from deepseek_harness.service import _mounted_features_metadata
+
+    monkeypatch.delenv("DSH_MONITOR_RUN_METADATA", raising=False)
+    monkeypatch.setenv("DSH_DEPLOYMENT_FEATURES", json.dumps({"memory": True, "decisions": True}))
+    admitted = {
+        "instanceId": "arm", "buildHash": "a" * 64,
+        "featureConfig": {"unlimitedMemory": True, "instantDecisions": True, "sha256": "b" * 64},
+        "historyMode": "continuum-active", "outputBudget": 8192,
+    }
+    off = SimpleNamespace(runtime_features={"memory": False, "decisions": False})
+    refreshed = _mounted_features_metadata(admitted, off)
+    assert refreshed["featureConfig"]["unlimitedMemory"] is False
+    assert refreshed["featureConfig"]["instantDecisions"] is False
+    assert refreshed["historyMode"] == "native"
+
+    # Active admission is what the replay receipt means by `continuum-active`;
+    # a decision provider that is mounted but off must not rewrite it.
+    native_admission = SimpleNamespace(runtime_features={"memory": True, "decisions": False})
+    assert _mounted_features_metadata(admitted, native_admission)["historyMode"] == "continuum-active"
+    # The digest names the build, not the features, so it must not move here.
+    assert refreshed["buildHash"] == admitted["buildHash"]
+    assert refreshed["featureConfig"]["sha256"] != admitted["featureConfig"]["sha256"]
+
+    unknown = SimpleNamespace(runtime_features=None)
+    assert _mounted_features_metadata(admitted, unknown) == admitted
+    malformed = SimpleNamespace(runtime_features={"memory": True})
+    assert _mounted_features_metadata(admitted, malformed) == admitted
+
+
+def test_run_start_reports_the_verified_runtime_files(tmp_path, monkeypatch) -> None:
+    entry = tmp_path / "apps/cli/lib/bin.js"
+    entry.parent.mkdir(parents=True)
+    entry.write_text("run", encoding="utf-8")
+    chunk = tmp_path / "packages/sdk/server/lib/index.js"
+    chunk.parent.mkdir(parents=True)
+    chunk.write_text("服务", encoding="utf-8")
+    manifest_path = tmp_path / ".artifacts/runtime-build-manifest.json"
+    manifest_path.parent.mkdir()
+    digest = "56e3e667a829f7de2f2028bb2ff727b65fd25abe583be7a927f7cde60dc97608"
+    manifest_path.write_text(json.dumps({
+        "version": 1, "sourceCommit": "a" * 40, "worktreeState": "dirty",
+        "artifactDigest": digest,
+        "files": ["apps/cli/lib/bin.js", "packages/sdk/server/lib/index.js"],
+    }), encoding="utf-8")
+    monkeypatch.setenv("DSH_RUNTIME_MANIFEST", str(manifest_path))
+    monkeypatch.delenv("DSH_ARTIFACT_DIGEST", raising=False)
+    monkeypatch.delenv("DSH_MONITOR_RUN_METADATA", raising=False)
+    monkeypatch.setenv("DSH_MONITOR_EVENT_URL", "http://monitor.invalid/v1/events")
+    received: list[dict[str, Any]] = []
+
+    class Sink:
+        def post(self, url, payload, timeout):
+            received.extend(payload if isinstance(payload, list) else [payload])
+
+    homes = iter(tmp_path / f"runtime-{number}" for number in range(20))
+
+    def run(launched_entry=entry, node_facts=None):
+        from deepseek_harness.models import DeploymentFacts
+
+        harness = _FakeHarness()
+        harness.gate.set()
+        if node_facts is not None:
+            harness.deployment_facts = DeploymentFacts.model_validate(node_facts)
+        service = HarnessService(
+            DeepSeekHarnessConfig(dsh_home=str(next(homes)), dsh_bin=str(launched_entry)),
+            harness_factory=lambda _: harness,
+            event_callback=Sink(),
+        )
+        try:
+            run_id = service.start_run({"instruction": "ordinary SDK task"})
+            _wait_for(
+                lambda: any(body["run_id"] == run_id and body.get("final") is True for body in received),
+                "the monitored run to close",
+            )
+            return next(body["event"]["data"] for body in received if body["run_id"] == run_id
+                        and body["event"]["type"] == "run/start")
+        finally:
+            service.close()
+
+    def artifact_identity(facts):
+        return tuple(facts.get(field) for field in ("sourceCommit", "worktreeState", "artifactDigest", "buildHash"))
+
+    assert artifact_identity(run()) == ("a" * 40, "dirty", digest, digest)
+    unverified = ("unverified", "unknown", "unverified", "unverified")
+    node = {
+        "version": 1, "instanceId": "node-runtime-1", "sourceCommit": "a" * 40,
+        "worktreeState": "dirty", "artifactDigest": digest, "historyMode": "native",
+        "initializedRoute": {"provider": "recording", "model": "fixture"},
+    }
+    matched = run(node_facts=node)
+    assert artifact_identity(matched) == ("a" * 40, "dirty", digest, digest)
+    assert matched["instanceId"] == "node-runtime-1"
+    assert matched["deploymentFacts"] == node
+    different = run(node_facts={**node, "artifactDigest": "c" * 64})
+    assert artifact_identity(different) == unverified
+    assert different["deploymentFacts"]["artifactDigest"] == "unverified"
+    source_conflict = run(node_facts={**node, "sourceCommit": "b" * 40})
+    assert artifact_identity(source_conflict) == ("unverified", "unknown", digest, digest)
+    monkeypatch.setenv("DSH_ARTIFACT_DIGEST", "c" * 64)
+    assert artifact_identity(run()) == unverified
+    monkeypatch.setenv("DSH_ARTIFACT_DIGEST", digest)
+    assert artifact_identity(run()) == ("a" * 40, "dirty", digest, digest)
+    unlisted = tmp_path / "outside-manifest.js"
+    unlisted.write_text("run", encoding="utf-8")
+    assert artifact_identity(run(unlisted)) == unverified
+    chunk.write_text("different", encoding="utf-8")
+    assert artifact_identity(run()) == unverified
+    chunk.unlink()
+    assert artifact_identity(run()) == unverified
+    manifest_path.unlink()
+    monkeypatch.setenv("DSH_ARTIFACT_DIGEST", digest)
+    assert artifact_identity(run()) == unverified
+
+
+def test_run_start_digests_resolved_configuration_not_environment(tmp_path, monkeypatch) -> None:
+    from deepseek_harness.models import RuntimeConfiguration
+
+    monkeypatch.delenv("DSH_MONITOR_RUN_METADATA", raising=False)
+    monkeypatch.setenv("CONTINUUM_MEMORY_ADMISSION", "explicit")
+    monkeypatch.setenv("CONTINUUM_HISTORY_RETAIN_TOKENS", "9999")
+    monkeypatch.setenv("DSH_MONITOR_EVENT_URL", "http://monitor.invalid/v1/events")
+    bodies: list[dict[str, Any]] = []
+
+    class Sink:
+        def post(self, url, payload, timeout):
+            bodies.extend(payload if isinstance(payload, list) else [payload])
+
+    homes = iter(tmp_path / str(index) for index in range(20))
+
+    def report(config: dict[str, Any]):
+        harness = _FakeHarness()
+        harness.gate.set()
+        harness.runtime_features = {"memory": True, "decisions": True}
+        harness.runtime_configuration = RuntimeConfiguration.model_validate(config)
+        service = HarnessService(
+            DeepSeekHarnessConfig(dsh_home=str(next(homes))),
+            harness_factory=lambda _: harness,
+            event_callback=Sink(),
+        )
+        try:
+            run_id = service.start_run({"instruction": "ordinary SDK task"})
+            _wait_for(lambda: any(body["run_id"] == run_id and body.get("final") is True for body in bodies),
+                      "the monitored run to close")
+            data = [body["event"]["data"] for body in bodies if body["run_id"] == run_id
+                    and body["event"]["type"] in {"run/start", "run/end"}]
+            assert len(data) == 2
+            return data
+        finally:
+            service.close()
+
+    config = {
+        "version": 1,
+        "memory": {"enabled": True, "mode": "active", "admission": "user-message",
+                   "executionAdmission": "verified", "historyRetainTokens": 1234},
+        "jev": {"enabled": True, "mode": "active", "selection": "threshold", "minRelevance": 0.8},
+    }
+    expected = "3042577d28203fd4d0652120b7d7756c86e63a93dc31a66ed9fe1e43499ac3de"
+    for event in report(config):
+        assert event.get("runtimeConfiguration") == config
+        assert event["featureConfig"]["sha256"] == expected
+    monkeypatch.setenv("CONTINUUM_HISTORY_RETAIN_TOKENS", "5678")
+    for event in report(config):
+        assert event["featureConfig"]["sha256"] == expected
+    for changed in (
+        {**config, "jev": {**config["jev"], "minRelevance": 0.9}},
+        {**config, "memory": {**config["memory"], "historyRetainTokens": 4321}},
+        {**config, "memory": {**config["memory"], "admission": "explicit"}},
+    ):
+        for event in report(changed):
+            assert event["runtimeConfiguration"] == changed
+            assert event["featureConfig"]["sha256"] not in (expected, "unverified")
+    for event in report({"version": 1, "memory": config["memory"]}):
+        assert "jev" not in event["runtimeConfiguration"]
+        assert event["featureConfig"]["sha256"] == "unverified"
+    contradiction = {**config, "jev": {**config["jev"], "enabled": False}}
+    for event in report(contradiction):
+        assert "runtimeConfiguration" not in event
+        assert event["featureConfig"]["sha256"] == "unverified"
+
+
+def test_reported_build_identity_never_substitutes_a_source_checkout(monkeypatch) -> None:
+    from deepseek_harness.service import _monitor_metadata
+
+    monkeypatch.delenv("DSH_MONITOR_RUN_METADATA", raising=False)
+    monkeypatch.delenv("DSH_RUNTIME_MANIFEST", raising=False)
+    monkeypatch.setenv("DSH_BUILD_HASH", "a" * 40)
+    monkeypatch.setenv("DSH_ARTIFACT_DIGEST", "c" * 64)
+    metadata = _monitor_metadata(DeepSeekHarnessConfig())
+    assert metadata["sourceCommit"] == "unverified"
+    assert metadata["artifactDigest"] == "unverified"
+    assert metadata["buildHash"] == "unverified"
 
 
 def test_start_run_accepts_explicit_history_and_current_user_query() -> None:
@@ -5143,3 +5648,616 @@ def test_startup_recovery_does_not_block_listening(tmp_path) -> None:
             service.close()
     finally:
         HarnessService._recover_reports = real_recover
+
+
+def test_a_recovered_dispatch_starts_its_route_to_answer_the_request_view() -> None:
+    from types import SimpleNamespace
+    from deepseek_harness.service import _Run
+
+    harness = _FakeHarness()
+    harness.client = SimpleNamespace(
+        session_request_view=lambda session_id, dispatch: {
+            "sessionId": session_id, "dispatchSeq": dispatch, "messages": [],
+        }
+    )
+    service = HarnessService(
+        DeepSeekHarnessConfig(), harness_factory=lambda _: harness,
+    )
+    try:
+        run = _Run(
+            run_id="recovered", task_id="", instruction="", session_id="s",
+            route=("recording", "m", "", ""),
+        )
+        body = {
+            "source_session_id": "s",
+            "event": {"type": "llm/dispatch", "seq": 60, "data": {}},
+        }
+        service._attach_request_view(run, body)
+        assert body["request_view"]["dispatchSeq"] == 60
+        assert harness.started == 1
+    finally:
+        service.close()
+
+
+def test_serve_loads_the_deployment_file_before_constructing_callback_sinks(
+    tmp_path, monkeypatch,
+) -> None:
+    import os
+    import deepseek_harness.service as module
+
+    url = "http://monitor.invalid/v1/events"
+    deployment = tmp_path / "monitor.env"
+    deployment.write_text(
+        f"DSH_EVENT_CALLBACK_URLS={url}\nDSH_MONITOR_EVENT_URL={url}\n"
+    )
+    monkeypatch.setenv("DSH_DEPLOYMENT_ENV_FILE", str(deployment))
+    monkeypatch.setenv("DSH_SERVICE_TOKEN", "service-token")
+    monkeypatch.setenv("DSH_EVENT_CALLBACK_URLS", "http://stale.invalid/v1/events")
+    monkeypatch.setattr(module, "config_from_environment", DeepSeekHarnessConfig)
+    captured: dict[str, Any] = {}
+
+    class _Service:
+        def __init__(self, config, *, result_callback, event_callback) -> None:
+            captured["event_callback"] = event_callback
+
+        def close(self) -> None:
+            pass
+
+    class _Server:
+        def __init__(self, address, handler) -> None:
+            pass
+
+        def serve_forever(self) -> None:
+            pass
+
+        def server_close(self) -> None:
+            pass
+
+    monkeypatch.setattr(module, "HarnessService", _Service)
+    monkeypatch.setattr(module, "ThreadingHTTPServer", _Server)
+    module.serve("127.0.0.1", 0)
+    captured["event_callback"].validate_target(url)
+    assert os.environ["DSH_MONITOR_EVENT_URL"] == url
+
+
+@pytest.mark.parametrize("with_history", [False, True])
+def test_native_evaluation_context_uses_registered_case_identity(with_history: bool, tmp_path: Path) -> None:
+    contexts: list[dict[str, Any]] = []
+
+    class NativeHarness(_FakeHarness):
+        capabilities = ["session-monitor-v1"]
+
+        def run(self, instruction: str, **kwargs: Any):
+            contexts.append(kwargs.pop("monitor_context"))
+            after_replay = kwargs.pop("after_history_replay", None)
+            if after_replay is not None:
+                after_replay()
+            return super().run(instruction, **kwargs)
+
+    harness = NativeHarness()
+    harness.gate.set()
+    service = HarnessService(DeepSeekHarnessConfig(dsh_home=str(tmp_path)), harness_factory=lambda _: harness)
+    try:
+        run_id = service.start_run({
+            "session_id": "root", "request_id": "request-1",
+            "evaluation_id": "eval-1", "case_id": "case-1", "trace_user_id": " trace-user ",
+            "run_user": "batch-user", "benchmark": "longmemevalv2", "dataset_version": "small",
+            "dataset_sha256": "b" * 64,
+            **({"history_messages": [{"role": "user", "content": "Earlier question"}],
+                "current_user_query": "Current question"} if with_history else {"instruction": "Current question"}),
+        })
+        _wait_for(lambda: service.run_state(run_id)["status"] == "completed", "the evaluation run")
+        assert contexts == [{
+            "version": 1, "runId": run_id, "rootSessionId": "root", "triggerKind": "evaluation",
+            "requestId": "request-1", "evaluationId": "eval-1", "caseId": "case-1",
+            "traceUserId": " trace-user ", "traceUserIdSource": "explicit", "runUser": "batch-user",
+            "benchmark": "longmemevalv2", "datasetVersion": "small", "datasetSha256": "b" * 64, "harness": "APUS",
+        }]
+    finally:
+        service.close()
+
+
+def test_run_state_reads_native_monitor_state_without_python_reporting(tmp_path: Path) -> None:
+    """A native owner's cursor comes from the SDK, not from Python's own outbox.
+
+    The runtime reports what it accepted, stored and closed. Reading that back
+    is the only way ``run_state`` can tell a stored trace from a queued one;
+    when the runtime is gone the answer is ``unverified``, never last-known
+    counters presented as current.
+    """
+    calls: list[tuple[str, str]] = []
+
+    class _NativeHarness(_FakeHarness):
+        @property
+        def capabilities(self) -> list[str]:
+            return ["session-monitor-v1"]
+
+        monitor_contexts: list[object]
+        phase = "accepted"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.monitor_contexts = []
+
+        def run(self, instruction: str, **kwargs: object):
+            self.monitor_contexts.append(kwargs.get("monitor_context"))
+            return super().run(instruction, **{k: v for k, v in kwargs.items() if k != "monitor_context"})
+
+        def monitor_status(self, session_id: str, run_id: str) -> dict[str, Any]:
+            calls.append((session_id, run_id))
+            phase = self.phase
+            return {
+                "sessionId": session_id,
+                "runId": run_id,
+                "phase": phase,
+                "acceptedThrough": 4,
+                "pending": 0 if phase != "accepted" else 1,
+                **({"storedThrough": 4, "traceId": "trace-native"}
+                   if phase in {"stored", "closed"} else {}),
+            }
+
+    harness = _NativeHarness()
+    harness.gate.set()
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
+        harness_factory=lambda _config: harness,
+    )
+    try:
+        run_id = service.start_run({"instruction": "native run", "session_id": "native-run"})
+        _wait_for(lambda: service.run_state(run_id)["status"] == "completed", "the run")
+        state = service.run_state(run_id)
+        assert state["delivery_state"]["monitor"] == {
+            "state": "accepted",
+            "accepted_through": 4,
+            "stored_through": None,
+            "trace_id": None,
+            "source": "native",
+        }
+        harness.phase = "stored"
+        assert service.run_state(run_id)["delivery_state"]["monitor"] == {
+            "state": "stored",
+            "accepted_through": 4,
+            "stored_through": 4,
+            "trace_id": "trace-native",
+            "source": "native",
+        }
+        harness.phase = "closed"
+        assert service.run_state(run_id)["delivery_state"]["monitor"] == {
+            "state": "closed",
+            "accepted_through": 4,
+            "stored_through": 4,
+            "trace_id": "trace-native",
+            "source": "native",
+        }
+        assert calls and calls[-1][1] == run_id
+
+        def unreachable(*_args: object) -> dict[str, Any]:
+            raise RuntimeError("runtime is gone")
+
+        harness.monitor_status = unreachable  # type: ignore[method-assign]
+        state = service.run_state(run_id)
+        assert state["delivery_state"]["monitor"] == {
+            "state": "unverified",
+            "accepted_through": None,
+            "stored_through": None,
+            "trace_id": None,
+            "source": "native",
+            "error": "RuntimeError",
+        }
+    finally:
+        service.close()
+
+
+def test_python_owner_run_state_makes_no_monitor_status_rpc() -> None:
+    """The Python owner already knows its own outbox; it must not ask the runtime."""
+    calls: list[tuple[str, str]] = []
+
+    class _PythonHarness(_FakeHarness):
+        def monitor_status(self, session_id: str, run_id: str) -> dict[str, Any]:
+            calls.append((session_id, run_id))
+            raise AssertionError("a python-owned run must not read native monitor state")
+
+    harness = _PythonHarness()
+    harness.gate.set()
+    service = HarnessService(DeepSeekHarnessConfig(), harness_factory=lambda _: harness)
+    try:
+        run_id = service.start_run(
+            {"instruction": "python run", "session_id": "python-run",
+             "event_url": "http://monitor.invalid/v1/events"},
+        )
+        _wait_for(lambda: service.run_state(run_id)["status"] == "completed", "the run")
+        monitor = service.run_state(run_id)["delivery_state"]["monitor"]
+        assert calls == []
+        assert "source" not in monitor
+    finally:
+        service.close()
+
+
+def test_a_recovered_query_sent_run_is_not_resent(tmp_path) -> None:
+    """A restart after the query was sent cannot know whether it ran.
+
+    It must keep the original run identity and evidence, publish that exactly,
+    and never start the model call again. The recorded ``lifecycle`` is the
+    only fact that distinguishes this from a run that never sent its query.
+    """
+    import json
+
+    home = tmp_path / "home"
+    directory = home / "evaluation-runs" / "query-sent-run"
+    directory.mkdir(parents=True)
+    (directory / "state.json").write_text(json.dumps({
+        "protocol_version": "2.0",
+        "run_id": "query-sent-run",
+        "task_id": "case",
+        "session_id": "sent-session",
+        "instruction": "already asked",
+        "callback_url": "http://b.invalid/jobs/one/backend-result",
+        "event_url": "http://a.invalid/v1/events",
+        "request_id": "sent-request",
+        "request_digest": "digest",
+        "evaluation_id": "eval",
+        "case_id": "case",
+        "run_user": "",
+        "cwd": "",
+        "agent_preset": "",
+        "model": "m",
+        "benchmark": "b",
+        "question_type": "unknown",
+        "dataset_version": "",
+        "dataset_sha256": "",
+        "reported": 1,
+        "undelivered": [],
+        "reports_closed": False,
+        "event_delivery": "pending",
+        "result_delivery": "idle",
+        "result_report": None,
+        "result": None,
+        "error": None,
+        "release_state": "not_required",
+        "cancel_state": "none",
+        "terminal_status": None,
+        "done": False,
+        "lifecycle": "query-sent",
+    }))
+
+    started: list[str] = []
+
+    def refuse_execution(_config):
+        started.append("started")
+        raise AssertionError("a query-sent run must not be resent")
+
+    recovered = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(home)),
+        harness_factory=refuse_execution,
+    )
+    recovered._await_recovery(timeout=30.0)
+    try:
+        state = recovered.run_state("query-sent-run")
+        assert state["status"] == "failed"
+        assert "not resent" in state["error"]
+        assert state["run_id"] == "query-sent-run"
+        assert started == []
+    finally:
+        recovered.close()
+
+
+def _replay_pending_state(tmp_path: Path, *, corrupt: bool = False) -> Path:
+    """A run that stopped just before its replay, with its history on record."""
+    from deepseek_harness.service import _RecordStore
+
+    home = tmp_path / "home"
+    directory = home / "evaluation-runs" / "resume-run"
+    directory.mkdir(parents=True)
+    history = [
+        {"role": "user", "content": "earlier question"},
+        {"role": "assistant", "content": "earlier answer"},
+    ]
+    store = _RecordStore(directory)
+    key = _RecordStore.key("replay", "resume-run")
+    reference = store.put(key, history)
+    if corrupt:
+        (directory / "records" / reference["file"]).write_text("[]")
+    (directory / "state.json").write_text(json.dumps({
+        "protocol_version": "2.0",
+        "run_id": "resume-run",
+        "task_id": "case",
+        "session_id": "original-session",
+        "instruction": "current question",
+        "callback_url": "",
+        "event_url": "",
+        "request_id": "original-request",
+        "request_digest": "digest",
+        "evaluation_id": "",
+        "case_id": "",
+        "run_user": "",
+        "cwd": "",
+        "agent_preset": "",
+        "model": "m",
+        "monitor_owner": "python",
+        "benchmark": "",
+        "question_type": "unknown",
+        "dataset_version": "",
+        "dataset_sha256": "",
+        "reported": 0,
+        "undelivered": [],
+        "reports_closed": False,
+        "event_delivery": "idle",
+        "result_delivery": "idle",
+        "result_report": None,
+        "result": None,
+        "error": None,
+        "release_state": "not_required",
+        "cancel_state": "none",
+        "terminal_status": None,
+        "done": False,
+        "stage": "executing",
+        "lifecycle": "replay-pending",
+        "replay_id": "original-replay",
+        "replay_record": reference,
+    }))
+    return home
+
+
+def test_a_replay_pending_run_resumes_its_original_session_and_replay_once(
+    tmp_path,
+) -> None:
+    """A restart before the replay continues that same case, not a new one.
+
+    The resumed call must carry the recorded Session, replay id and history,
+    and it must happen exactly once; a second send would replay the case twice.
+    """
+    home = _replay_pending_state(tmp_path)
+    harness = _FakeHarness()
+    harness.gate.set()
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(home)),
+        harness_factory=lambda _config: harness,
+    )
+    service._await_recovery(timeout=30.0)
+    try:
+        _wait_for(
+            lambda: service.run_state("resume-run")["status"] == "completed",
+            "the resumed run to settle",
+        )
+        assert harness.prompts == [("current question", "original-session")]
+        assert harness.histories == [
+            [
+                {"role": "user", "content": "earlier question"},
+                {"role": "assistant", "content": "earlier answer"},
+            ]
+        ]
+        assert harness.replay_ids == ["original-replay"]
+        assert service.run_state("resume-run")["run_id"] == "resume-run"
+    finally:
+        service.close()
+
+
+def test_a_corrupt_replay_record_is_refused_instead_of_replayed(tmp_path) -> None:
+    """A record that no longer matches its digest cannot be replayed.
+
+    Replaying whatever the file now says would send a different history under
+    the original replay id. The run is published as failed with that cause.
+    """
+    home = _replay_pending_state(tmp_path, corrupt=True)
+    started: list[str] = []
+
+    def record_execution(_config):
+        started.append("started")
+        raise AssertionError("no harness")
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(home)),
+        harness_factory=record_execution,
+    )
+    service._await_recovery(timeout=30.0)
+    try:
+        state = service.run_state("resume-run")
+        assert state["status"] == "failed"
+        assert state["error"] == (
+            "replay record missing or digest mismatch; replay not resumed"
+        )
+        assert started == []
+    finally:
+        service.close()
+
+
+def test_a_second_restart_does_not_resume_the_same_replay_again(tmp_path) -> None:
+    """Resuming is a one-shot decision recorded before the replay runs.
+
+    A restart that finds the replay already resumed must not send it again:
+    the first resume may have reached the runtime. It reports that state and
+    starts no harness.
+    """
+    home = _replay_pending_state(tmp_path)
+    path = home / "evaluation-runs" / "resume-run" / "state.json"
+    record = json.loads(path.read_text())
+    record["lifecycle"] = "replay-resumed"
+    path.write_text(json.dumps(record))
+    started: list[str] = []
+
+    def record_execution(_config):
+        started.append("started")
+        raise AssertionError("no harness")
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(home)),
+        harness_factory=record_execution,
+    )
+    service._await_recovery(timeout=30.0)
+    try:
+        state = service.run_state("resume-run")
+        assert state["status"] == "failed"
+        assert "already resumed before the service restarted" in state["error"]
+        assert started == []
+    finally:
+        service.close()
+
+
+def test_the_resume_marker_is_written_before_the_replay_is_sent(tmp_path) -> None:
+    """A crash after the marker but before the call still forbids a resend.
+
+    The first service dies inside ``run``; its recorded state must already say
+    the replay was resumed, so the next service refuses instead of replaying.
+    """
+    home = _replay_pending_state(tmp_path)
+
+    observed: list[object] = []
+
+    class _CrashingHarness(_FakeHarness):
+        def run(self, instruction: str, **kwargs: object):
+            if kwargs.get("history_messages") is not None:
+                record = json.loads(
+                    (home / "evaluation-runs" / "resume-run" / "state.json").read_text()
+                )
+                observed.append(record["lifecycle"])
+                raise RuntimeError("runtime died before delivering")
+            return super().run(instruction, **kwargs)
+
+    harness = _CrashingHarness()
+    harness.gate.set()
+    first = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(home)),
+        harness_factory=lambda _config: harness,
+    )
+    first._await_recovery(timeout=30.0)
+    try:
+        _wait_for(
+            lambda: first.run_state("resume-run")["status"] == "failed",
+            "the crashing resume",
+        )
+        assert observed == ["replay-resumed"]
+    finally:
+        first.close()
+    started: list[str] = []
+
+    def record_execution(_config):
+        started.append("started")
+        raise AssertionError("no harness")
+
+    second = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(home)),
+        harness_factory=record_execution,
+    )
+    second._await_recovery(timeout=30.0)
+    try:
+        state = second.run_state("resume-run")
+        assert state["status"] == "failed"
+        assert started == []
+    finally:
+        second.close()
+
+
+def test_a_crash_after_the_replay_receipt_records_the_query_as_unsent(tmp_path) -> None:
+    """The gap between a reliable replay receipt and the query has its own stage.
+
+    ``before_deliver`` runs at the query delivery point, after the receipt was
+    validated. Dying there means the replay is done and the query is not, so
+    the recorded stage must say so; ``replay-pending`` would replay again and
+    ``query-sent`` would refuse a query that never left.
+    """
+    home = tmp_path / "home"
+    harness = _FakeHarness()
+    harness.gate.set()
+
+    class _DieAfterReceipt(_FakeHarness):
+        def run(self, instruction: str, **kwargs: object):
+            before_deliver = kwargs.get("before_deliver")
+            if before_deliver is not None:
+                before_deliver()
+            after = kwargs.get("after_history_replay")
+            if after is not None:
+                after()
+            raise RuntimeError("process died before the query was written")
+
+    crashing = _DieAfterReceipt()
+    crashing.gate.set()
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(home)),
+        harness_factory=lambda _config: crashing,
+    )
+    run_id = service.start_run({
+        "history_messages": [{"role": "user", "content": "past"}],
+        "current_user_query": "now",
+        "session_id": "original-session",
+    })
+    try:
+        _wait_for(lambda: service.run_state(run_id)["status"] == "failed", "the crash")
+    finally:
+        service.close()
+    record = json.loads(
+        (home / "evaluation-runs" / run_id / "state.json").read_text()
+    )
+    assert record["lifecycle"] == "query-pending"
+    assert record["replay_id"]
+
+
+def test_a_query_pending_run_continues_the_query_without_replaying(tmp_path) -> None:
+    """A restart at the query stage sends the current turn only.
+
+    The recorded replay already ran; sending history again would duplicate it.
+    The run keeps its Session and replay id, so the query still belongs to the
+    same case, and it is delivered exactly once.
+    """
+    from deepseek_harness.service import _RecordStore
+
+    home = tmp_path / "home"
+    directory = home / "evaluation-runs" / "query-stage-run"
+    directory.mkdir(parents=True)
+    history = [{"role": "user", "content": "past turn"}]
+    store = _RecordStore(directory)
+    reference = store.put(_RecordStore.key("replay", "query-stage-run"), history)
+    (directory / "state.json").write_text(json.dumps({
+        "protocol_version": "2.0",
+        "run_id": "query-stage-run",
+        "task_id": "case",
+        "session_id": "original-session",
+        "instruction": "current question",
+        "callback_url": "",
+        "event_url": "",
+        "request_id": "original-request",
+        "request_digest": "digest",
+        "evaluation_id": "",
+        "case_id": "",
+        "run_user": "",
+        "cwd": "",
+        "agent_preset": "",
+        "model": "m",
+        "monitor_owner": "python",
+        "benchmark": "",
+        "question_type": "unknown",
+        "dataset_version": "",
+        "dataset_sha256": "",
+        "reported": 0,
+        "undelivered": [],
+        "reports_closed": False,
+        "event_delivery": "idle",
+        "result_delivery": "idle",
+        "result_report": None,
+        "result": None,
+        "error": None,
+        "release_state": "not_required",
+        "cancel_state": "none",
+        "terminal_status": None,
+        "done": False,
+        "stage": "executing",
+        "lifecycle": "query-pending",
+        "replay_id": "original-replay",
+        "replay_record": reference,
+    }))
+    harness = _FakeHarness()
+    harness.gate.set()
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(home)),
+        harness_factory=lambda _config: harness,
+    )
+    service._await_recovery(timeout=30.0)
+    try:
+        _wait_for(
+            lambda: service.run_state("query-stage-run")["status"] == "completed",
+            "the continued query",
+        )
+        assert harness.prompts == [("current question", "original-session")]
+        assert harness.histories == [None]
+        assert service.run_state("query-stage-run")["run_id"] == "query-stage-run"
+    finally:
+        service.close()

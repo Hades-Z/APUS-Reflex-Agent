@@ -39,6 +39,8 @@ export function gatedScheduleBackend(
         const backup = unit.backupRecord?.bind(unit)
         return {
           loadAll: () => unit.loadAll(),
+          getRecord: (table, key) => unit.getRecord(table, key),
+          getGlobal: () => unit.getGlobal(),
           putRecord: async (table, key, value) => {
             await traps.putRecord?.(table, key)
             await unit.putRecord(table, key, value)

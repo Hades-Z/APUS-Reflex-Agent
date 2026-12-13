@@ -1,4 +1,5 @@
 import { Context } from '@deepseek-ai/cordis'
+import { thresholdEvidence } from './threshold-evidence.ts'
 import { agentEvents } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it, onTestFinished } from 'vitest'
@@ -262,6 +263,7 @@ describe('Continuum recall source facts', () => {
       { maxCandidates: 4, maxExcerptBytes: 200, maxTotalBytes: 1024, trace: true },
       () => ({ select: async () => ({
         mode: 'active', selectedIds: ['migration', 'migration', 'unknown'], baselineIds: ['migration'], outcome: 'jev',
+        evaluation: thresholdEvidence(['migration']),
       }) }))
     const request = user('Migration')
     await agentEvents(ctx, { session } as Agent).waterfall('agent/pre-step', {

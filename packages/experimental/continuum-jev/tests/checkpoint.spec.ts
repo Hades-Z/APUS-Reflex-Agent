@@ -12,7 +12,7 @@ const candidates = [
 ] as const
 const input = { isCurrent: () => true, query: 'which memory?', candidates }
 const config = {
-  mode: 'active', timeoutMs: 2000, maxRequestBytes: 131_072, sessionDataClasses: ['workspace'],
+  mode: 'active', selection: 'threshold', timeoutMs: 2000, maxRequestBytes: 131_072, sessionDataClasses: ['workspace'],
   privacyPolicy: { mode: 'controlled', approvedRemoteIds: ['fake'], approvedRemoteDataClasses: ['workspace'] },
 } satisfies ContinuumJevConfig
 const contexts: Context[] = []

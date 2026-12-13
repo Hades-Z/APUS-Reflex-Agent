@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { Session, SessionEvent, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
@@ -14,6 +15,7 @@ export interface MemoryRecordPredecessor {
   readonly revision: number
   readonly status: MemoryStatus
   readonly sourceRefs: readonly [MemorySourceRef, ...MemorySourceRef[]]
+  readonly attachmentDerivations?: MemoryRecord['attachmentDerivations']
 }
 
 /** Event payload for one accepted Continuum record transition. */
@@ -441,6 +443,8 @@ export interface MemoryRecallDecisionEventData {
   /** `injected` means a recall message was appended in this judgement, not that a candidate merely existed. */
   readonly outcome: 'injected' | 'skipped' | 'failed'
   readonly reason: MemoryRecallDecisionReason
+  /** A required selector was not mounted when recall started. */
+  readonly failureCode?: 'selector-required'
   /** Compatibility field: present only when the query was the latest user message. */
   readonly querySource?: 'latest-user-message'
   /** Where the query actually came from, including the Session-goal and executed-text fallbacks. */
@@ -620,6 +624,10 @@ export interface MemoryExecutionCandidate {
 }
 
 /** Exact message membership one Continuum request-history view adopted; log-only and never model-visible. */
+/** Whether one active request's capacity could be checked at all. */
+export type HistoryCapacityStatus = 'unknown'
+
+/** One bounded request-history projection, including whether its capacity was proven before dispatch. */
 export interface HistoryProjectionEventData {
   readonly version: 1
   readonly turn: number
@@ -628,6 +636,12 @@ export interface HistoryProjectionEventData {
   readonly retainedCount: number
   readonly omittedCount: number
   readonly historyRetainTokens: number
+  /**
+   * Present as `unknown` when the route supplied no context window, so the pre-dispatch fit check could not run and
+   * capacity stays unproven. Absent means the route had a known window: the existing pre-dispatch check then blocks an
+   * oversized request, so absence is not itself a claim that this projection passed.
+   */
+  readonly capacityStatus?: HistoryCapacityStatus
 }
 
 declare module '@deepseek-ai/dsh-session/types' {
@@ -1098,13 +1112,14 @@ function assertEquivalentRecord(actual: MemoryRecord, replayed: MemoryRecord): v
       return other !== undefined && ref.sessionId === other.sessionId && ref.eventSeq === other.eventSeq
     })
   if (!sameRefs) differing.push('sourceRefs')
+  if (!isDeepStrictEqual(actual.attachmentDerivations, replayed.attachmentDerivations)) differing.push('attachmentDerivations')
   if (differing.length > 0) {
     throw new Error(`memory ${replayed.id} record event conflicts with the restored record: ${differing.join(', ')}`)
   }
 }
 
 function assertRestoredRecord(actual: MemoryRecord, expected: MemoryRecord): void {
-  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+  if (!isDeepStrictEqual(actual, expected)) {
     throw new Error(`memory ${expected.id} event does not match its store transition`)
   }
 }
