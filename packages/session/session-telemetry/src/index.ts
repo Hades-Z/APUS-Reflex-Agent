@@ -16,6 +16,7 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type { SessionRunContextRegistry } from './coordinator.ts'
 
 /**
  * Identity a native trigger entry assigns to the work it is about to deliver.

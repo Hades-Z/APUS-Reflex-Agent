@@ -12574,6 +12574,9 @@ importers:
 
   packages/session/session-telemetry-autoeval:
     dependencies:
+      '@deepseek-ai/dsh-compaction':
+        specifier: workspace:*
+        version: link:../../compaction/compaction
       '@deepseek-ai/dsh-session':
         specifier: workspace:*
         version: link:../../core/session

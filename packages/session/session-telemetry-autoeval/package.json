@@ -20,6 +20,7 @@
   },
   "license": "MIT",
   "dependencies": {
+    "@deepseek-ai/dsh-compaction": "workspace:*",
     "@deepseek-ai/dsh-session": "workspace:*",
     "@deepseek-ai/dsh-session-persistence": "workspace:*",
     "@deepseek-ai/dsh-session-query": "workspace:*",

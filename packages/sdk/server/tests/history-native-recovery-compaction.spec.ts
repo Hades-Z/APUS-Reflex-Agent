@@ -166,8 +166,9 @@ it('infers below-threshold without fabricating token counts for a closed turn wi
 })
 
 function replaySources(events: readonly SessionEvent[]) {
-  return events.filter(event => event.type === 'assistant/message'
-    || (event.type === 'user/message' && event.data.source.kind === 'user'))
+  return events.filter((event): event is SessionEvent<'assistant/message'> | SessionEvent<'user/message'> =>
+    event.type === 'assistant/message' || (event.type === 'user/message' && event.data.source.kind === 'user'),
+  )
 }
 
 it.each(['before-turn-end', 'after-turn-end', 'start-only', 'summary-without-end', 'wrong-range', 'wrong-turn'] as const)('recovers a replay interrupted at %s without repeating durable work', async (interruption) => {
@@ -219,10 +220,14 @@ it.each(['before-turn-end', 'after-turn-end', 'start-only', 'summary-without-end
       expect(await ctx.sessions.flush(live)).toBe(true)
       const events = live.snapshotEvents()
       if (compactedTurn === undefined) throw new Error('the replay compacted no historical turn')
-      const starts = events.filter(event => event.type === 'compaction/start' && event.data.turn === compactedTurn)
+      const starts = events.filter((event): event is SessionEvent<'compaction/start'> =>
+        event.type === 'compaction/start' && event.data.turn === compactedTurn,
+      )
       expect(starts).toHaveLength(1)
       const compactionId = starts[0]?.data.compactionId
-      const ends = events.filter(event => event.type === 'compaction/end' && event.data.compactionId === compactionId)
+      const ends = events.filter((event): event is SessionEvent<'compaction/end'> =>
+        event.type === 'compaction/end' && event.data.compactionId === compactionId,
+      )
       expect(ends).toHaveLength(incomplete ? 0 : 1)
       expect(ends[0]?.data.error).toBeUndefined()
       expect(events.filter(event => event.type === 'compaction/summary' && event.data.compactionId === compactionId))

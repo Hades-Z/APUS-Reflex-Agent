@@ -112,6 +112,7 @@ function selectiveFailureBackend(
         const unit = await inner.kv.open(descriptor)
         return {
           loadAll: () => unit.loadAll(),
+          listRecordKeys: table => unit.listRecordKeys(table),
           getRecord: (table, key) => unit.getRecord(table, key),
           getGlobal: () => unit.getGlobal(),
           putRecord: async (table, key, value) => {

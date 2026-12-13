@@ -12,7 +12,7 @@ import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { ContinuumMemoryController, MemoryId, MemoryRecordStore, installContinuumMemoryControllerContext } from '../src/index.ts'
-import { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { Session, SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ContinuumMemorySelection, ContinuumMemorySelector } from '../src/context.ts'
 
 function store(): MemoryRecordStore {
@@ -53,7 +53,7 @@ async function recall(
   ctx: Context,
   session: Session,
 ): Promise<{ readonly messages: readonly { readonly source: { readonly kind: string; readonly recordIds?: readonly string[] } }[]
-  readonly decisions: readonly Record<string, unknown>[] }> {
+  readonly decisions: readonly SessionEvent<'continuum/memory-recall-decision'>['data'][] }> {
   const result = await agentEvents(ctx, { session } as Agent).waterfall('agent/pre-step', {
     messages: [user], turn: 1, step: 1, signal: new AbortController().signal,
   }, () => Promise.resolve({ kind: 'enter' as const, messages: [user] }))
@@ -71,16 +71,21 @@ function settled(ids: readonly string[], overrides: {
   readonly scores?: readonly number[]
 } = {}): NonNullable<ContinuumMemorySelection['evaluation']> {
   const questionBindings = ids.map((candidateId, index) => ({ key: `m${index}`, candidateId, stage: 'relevance' as const }))
-  const scored = { scores: overrides.scores ?? ids.map(() => 0.9) }
-  return {
+  const scores = overrides.scores ?? ids.map(() => 0.9)
+  const evaluation: NonNullable<ContinuumMemorySelection['evaluation']> = {
     strategy: 'batch-relevance',
     phase: 'settled',
     ...(overrides.omitPolicy === true ? {} : { policy: { selection: overrides.policySelection ?? 'threshold', minRelevance: 0.75 } }),
-    ...(overrides.omitUnscored === true ? {} : { unscoredIds: [] }),
+    unscoredIds: [],
     questionBindings,
-    response: { answers: Object.fromEntries(questionBindings.map(({ key }, index) =>
-      [key, { type: 'noul', noul: scored.scores[index] }])) },
-  } as NonNullable<ContinuumMemorySelection['evaluation']>
+    response: { answers: Object.fromEntries(questionBindings.map(({ key }, index) => {
+      const noul = scores[index]
+      return [key, { type: 'noul', ...(noul === undefined ? {} : { noul }) }] as const
+    })) },
+  }
+  // Simulate a malformed receipt that omits a required field.
+  if (overrides.omitUnscored === true) Reflect.deleteProperty(evaluation, 'unscoredIds')
+  return evaluation
 }
 
 function selection(
@@ -89,7 +94,7 @@ function selection(
   mode: ContinuumMemorySelection['mode'] = 'active',
   outcome: ContinuumMemorySelection['outcome'] = mode === 'active' ? 'jev' : 'baseline',
 ): ContinuumMemorySelection {
-  return { mode, selectedIds, baselineIds: ['migration', 'budget'], outcome, evaluation }
+  return { mode, selectedIds, baselineIds: ['migration', 'budget'], outcome, ...(evaluation === undefined ? {} : { evaluation }) }
 }
 
 describe('dual-function active recall injects only evidenced candidates', () => {
@@ -120,7 +125,7 @@ describe('dual-function active recall injects only evidenced candidates', () => 
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())
     const session = Session.create(SessionId('active-unknown-policy'))
-    const evaluation = { ...settled(['migration']) as object, policy: { selection: 'top-k', minRelevance: 0.75 } } as NonNullable<ContinuumMemorySelection['evaluation']>
+    const evaluation = { ...settled(['migration']), policy: { selection: 'top-k', minRelevance: 0.75 } }
     install(ctx, { selector: { select: async () => selection(['migration'], evaluation) } })
     const { messages } = await recall(ctx, session)
     expect(messages).toHaveLength(1)
@@ -141,9 +146,7 @@ describe('dual-function active recall injects only evidenced candidates', () => 
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())
     const session = Session.create(SessionId('active-rank-unscored'))
-    const evaluation: NonNullable<ContinuumMemorySelection['evaluation']> = {
-      ...settled(['migration'], { policySelection: 'rank' } as object) as object, unscoredIds: ['migration'],
-    } as NonNullable<ContinuumMemorySelection['evaluation']>
+    const evaluation = { ...settled(['migration'], { policySelection: 'rank' }), unscoredIds: ['migration'] }
     install(ctx, { selector: { select: async () => selection(['migration'], evaluation) } })
     const { messages } = await recall(ctx, session)
     expect(messages).toHaveLength(1)
@@ -194,9 +197,7 @@ describe('dual-function active recall injects only evidenced candidates', () => 
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())
     const session = Session.create(SessionId('active-listed-unscored'))
-    const evaluation: NonNullable<ContinuumMemorySelection['evaluation']> = {
-      ...settled(['migration']) as object, unscoredIds: ['migration'],
-    } as NonNullable<ContinuumMemorySelection['evaluation']>
+    const evaluation = { ...settled(['migration']), unscoredIds: ['migration'] }
     install(ctx, { selector: { select: async () => selection(['migration'], evaluation) } })
     const { messages } = await recall(ctx, session)
     expect(messages).toHaveLength(1)

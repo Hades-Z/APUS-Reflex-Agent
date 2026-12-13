@@ -3,6 +3,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
+// Load the summary event declaration without loading a compaction provider.
+import type {} from '@deepseek-ai/dsh-compaction'
 import { SessionId, SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { buildRequestView } from '@deepseek-ai/dsh-session-query'
 import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'

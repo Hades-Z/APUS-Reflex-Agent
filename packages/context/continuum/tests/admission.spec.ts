@@ -32,9 +32,9 @@ async function harness(admission: 'explicit' | 'user-message' = 'user-message', 
   const adapter = new MockAdapter([textResponse('ack'), textResponse('recalled')])
   ctx.llm.registerAdapter(['recording'], adapter)
   await ctx.plugin(Jev, { endpoint: 'http://127.0.0.1:1', model: 'jev-test' })
-  const config: ContinuumConfig = {
+  const config = {
     enabled: true, mode: 'active', admission, scopes, maxCandidates: 8, maxExcerptBytes: 2048, maxTotalBytes: 8192,
-  }
+  } satisfies ContinuumConfig
   if (!lateMount) await ctx.plugin(ContinuumMemory, config)
   const agent = await ctx.agentLoop.create(SessionId('continuum-admission'), { provider: 'recording', model: 'recording' })
   if (lateMount) await ctx.plugin(ContinuumMemory, config)
