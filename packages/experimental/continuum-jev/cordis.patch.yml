@@ -7,7 +7,7 @@
       name: ./lib/index.js
       config:
         mode: active
-        selection: threshold
+        selection: rank
         minRelevance: 0.7
         routeAbove: 16
         minRouteProbability: 0.5
@@ -26,7 +26,7 @@
         mode: active
         admission: user-message
         executionAdmission: verified
-        candidatePool: all
+        candidatePool: lexical
         scopes: [workspace]
         maxCandidates: 8
         maxPool: 200

@@ -58,6 +58,12 @@ export class ContinuumRequestHistory extends RequestHistory {
     return !state.enabled || state.mode !== 'active'
   }
 
+  /**
+   * Block one active request that a known window cannot hold. The projection event already recorded `capacityStatus:
+   * 'unknown'` when the route supplied no window; a known window is checked here before dispatch.
+   * @param request - exact messages, tools, route and output reservation being dispatched.
+   * @param contextWindow - adapter-owned combined input/output capacity, when known.
+   */
   override assertRequestFits(request: GenerateOptions, contextWindow: number | undefined): void {
     const state = this.memory.state()
     if (!state.enabled || state.mode !== 'active' || contextWindow === undefined) return
@@ -146,6 +152,8 @@ export class ContinuumRequestHistory extends RequestHistory {
       remaining -= cost
     }
     const view = messages.filter(message => mandatory.has(String(message.id)) || recent.has(String(message.id)))
+    // The route's window is the one this dispatch just recorded; absent means the fit check cannot run.
+    const capacityStatus = session.requestContext()?.contextWindow === undefined ? 'unknown' as const : undefined
     session.append('continuum/history-projection', {
       version: 1,
       turn: position.turn,
@@ -154,6 +162,7 @@ export class ContinuumRequestHistory extends RequestHistory {
       retainedCount: view.length,
       omittedCount: messages.length - view.length,
       historyRetainTokens: retainTokens,
+      ...(capacityStatus === undefined ? {} : { capacityStatus }),
     })
     return view
   }

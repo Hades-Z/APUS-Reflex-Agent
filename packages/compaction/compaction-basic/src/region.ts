@@ -573,7 +573,7 @@ function commitCompactionBody(
   const callRecord = summarized.llmStreamCall === true
     ? { rawOutput: summarized.rawOutput, llmStreamCall: true as const }
     : summarized.rawOutput === undefined ? {} : { rawOutput: summarized.rawOutput }
-  const summaryEvent = session.append('compaction/summary', {
+  const appendSummary = () => session.append('compaction/summary', {
     compactionId: startEvent.data.compactionId,
     ...startEvent.data.sourceCommandId === undefined
       ? {}
@@ -588,6 +588,8 @@ function commitCompactionBody(
     ...maxTokens === undefined ? {} : { maxTokens },
     ...usage === undefined ? {} : { usage },
   })
+  const summaryEvent = summarized.llmStreamCall === true && summarized.requestHandoff !== undefined
+    ? summarized.requestHandoff(String(startEvent.data.compactionId), appendSummary) : appendSummary()
   session.append('user/message', footer
     ? withRecallFooter(checkpointMessage, summaryEvent.seq, start, end)
     : checkpointMessage, {

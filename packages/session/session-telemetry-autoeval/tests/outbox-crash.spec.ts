@@ -1,0 +1,179 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
+import { expect, it, vi } from 'vitest'
+import { DurableMonitorOutbox, type MonitorEnvelope } from '../src/outbox.ts'
+
+const roots: string[] = []
+const descriptor = { name: 'monitor_crash', version: 1, tables: ['events'], hasGlobal: true, layout: 'per-record' as const }
+const signal = new AbortController().signal
+const limits = { maxBytes: 8192, batchItems: 4 }
+const ack = (count: number) => ({ status: 'accepted', durable: true, count })
+const source = (seq: number, final = false) => ({
+  run_id: 'run-c', source_session_id: 'root', first_seq: 0, seq, final, event: { body: `source ${seq}` },
+})
+
+async function fixture() {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-monitor-crash-'))
+  roots.push(root)
+  return root
+}
+
+async function service(root: string) {
+  const backend = new JsonStorageBackend(root)
+  const unit = await backend.kv.open(descriptor)
+  return { backend, unit, close: async () => backend.close() }
+}
+
+it('commits the accepted cursor before deleting acknowledged shards', async () => {
+  const root = await fixture()
+  const { backend, unit } = await service(root)
+  const outbox = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+  await outbox.enqueue(source(0))
+  const crash = vi.spyOn(unit, 'deleteRecord').mockRejectedValueOnce(new Error('crash before delete'))
+  await expect(outbox.deliverNext(async batch => ack(batch.length), signal)).rejects.toThrow(/before delete/)
+  crash.mockRestore()
+  // The cursor moved first: a reopen neither resends the batch nor replays it.
+  const recovered = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+  expect(recovered.status()).toMatchObject({ acceptedThrough: 1, pending: 0 })
+  expect(await unit.getRecord('events', '1')).toBeUndefined()
+  await backend.close()
+})
+
+it('claims a shard written before its cursor commit and rejects a gap', async () => {
+  const root = await fixture()
+  const { backend, unit } = await service(root)
+  const outbox = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+  await outbox.enqueue(source(0))
+  await outbox.deliverNext(async batch => ack(batch.length), signal)
+  // Simulate a crash between putRecord('events','2') and the global commit by
+  // dropping the commit that followed: rewrite the global with the old cursor.
+  const committed = await unit.getGlobal()
+  await unit.putRecord('events', '2', { ...source(1, true), delivery_seq: 2 })
+  await unit.setGlobal({ ...(committed as Record<string, unknown>) })
+  const recovered = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+  expect(recovered.status()).toMatchObject({ acceptedThrough: 1, pending: 1 })
+  const delivered: (readonly MonitorEnvelope[])[] = []
+  expect(await recovered.deliverNext(async (batch) => {
+    delivered.push(batch)
+    return ack(batch.length)
+  }, signal)).toBe(true)
+  expect(delivered[0]?.map(event => event.event)).toEqual([{ body: 'source 1' }])
+  expect(recovered.status()).toMatchObject({ acceptedThrough: 2, pending: 0 })
+
+  // A missing interior shard is a conflict, not silently skipped.
+  const second = await fixture()
+  const torn = await service(second)
+  const empty = await DurableMonitorOutbox.open(torn.unit, 'run-c', limits)
+  await empty.enqueue(source(0))
+  await torn.unit.deleteRecord('events', '1')
+  await expect(DurableMonitorOutbox.open(torn.unit, 'run-c', limits)).rejects.toThrow(/cover|conflict/)
+  await torn.backend.close()
+  await backend.close()
+})
+
+it('recovers the first shard of a source when the cursor write was interrupted', async () => {
+  const root = await fixture()
+  const { backend, unit } = await service(root)
+  try {
+    const outbox = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+    const crash = vi.spyOn(unit, 'setGlobal').mockRejectedValueOnce(new Error('crash before first source commit'))
+    await expect(outbox.enqueue(source(0))).rejects.toThrow(/first source commit/)
+    crash.mockRestore()
+    const forbidden = vi.spyOn(unit, 'loadAll').mockRejectedValue(new Error('recovery must not read every record body'))
+    const recovered = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+    expect(recovered.status()).toMatchObject({ acceptedThrough: 0, pending: 1 })
+    expect(forbidden).not.toHaveBeenCalled()
+    await expect(recovered.deliverNext(async (batch) => {
+      expect(batch).toEqual([{ ...source(0), delivery_seq: 1 }])
+      return ack(batch.length)
+    }, signal)).resolves.toBe(true)
+  } finally {
+    await backend.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('rejects conflicting payloads for older events still waiting to be delivered', async () => {
+  const root = await fixture()
+  const { backend, unit } = await service(root)
+  try {
+    const outbox = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+    await outbox.enqueue(source(0))
+    await outbox.enqueue(source(1))
+    await expect(outbox.enqueue(source(0))).resolves.toBe(false)
+    await expect(outbox.enqueue({ ...source(0), event: { body: 'different' } })).rejects.toThrow(/conflicts/)
+    expect(await unit.getRecord('events', '1')).toMatchObject({ event: { body: 'source 0' } })
+  } finally {
+    await backend.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('refuses a shard stamped with another run and marks the queue degraded', async () => {
+  const root = await fixture()
+  const { backend, unit } = await service(root)
+  await DurableMonitorOutbox.open(unit, 'run-c', limits)
+  await unit.putRecord('events', '1', { ...source(0), run_id: 'somebody-else', delivery_seq: 1 })
+  await expect(DurableMonitorOutbox.open(unit, 'run-c', limits)).rejects.toThrow(/conflict|identity/)
+  expect(await unit.getGlobal()).toMatchObject({ phase: 'degraded' })
+  await backend.close()
+})
+
+it('migrates the legacy inline queue only after every shard reads back', async () => {
+  const root = await fixture()
+  const { backend, unit } = await service(root)
+  const legacy = {
+    version: 1, runId: 'run-c', acceptedThrough: 0, inFlightCount: 0,
+    sources: [{ id: 'root', seq: 0 }], finalEnqueued: false, phase: 'queued',
+    pending: [{ ...source(0), delivery_seq: 1 }],
+  }
+  await unit.setGlobal(legacy)
+  const failed = vi.spyOn(unit, 'putRecord').mockRejectedValueOnce(new Error('disk full'))
+  await expect(DurableMonitorOutbox.open(unit, 'run-c', limits)).rejects.toThrow(/disk full/)
+  failed.mockRestore()
+  // The legacy snapshot is still authoritative and no half-written cursor exists.
+  expect(await unit.getGlobal()).toMatchObject({ version: 1, pending: [expect.objectContaining({ seq: 0 })] })
+  expect(await unit.getRecord('events', '1')).toBeUndefined()
+
+  const migrated = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+  expect(migrated.status()).toMatchObject({ acceptedThrough: 0, pending: 1 })
+  expect(await unit.getGlobal()).toMatchObject({ version: 2, pending: [] })
+  expect(await unit.getRecord('events', '1')).toMatchObject({ seq: 0, delivery_seq: 1 })
+  await backend.close()
+})
+
+it('bounds the queue by item count as well as bytes and reports persisted bytes', async () => {
+  const root = await fixture()
+  const { backend, unit } = await service(root)
+  const outbox = await DurableMonitorOutbox.open(unit, 'run-c', { ...limits, maxItems: 1 })
+  await outbox.enqueue(source(0))
+  const before = outbox.status()
+  expect(before.queuedBytes).toBeGreaterThan(0)
+  await expect(outbox.enqueue(source(1))).rejects.toThrow(/item limit/)
+  expect(outbox.status()).toMatchObject({ phase: 'degraded', pending: 1 })
+  expect(await outbox.deliverNext(async batch => ack(batch.length), signal)).toBe(true)
+  expect(outbox.status()).toMatchObject({ acceptedThrough: 1, pending: 0, queuedBytes: 0 })
+  await expect(outbox.enqueue(source(1))).resolves.toBe(true)
+  await backend.close()
+  await rm(root, { recursive: true, force: true })
+})
+
+it('cleans shards left behind by an earlier cursor without losing later records', async () => {
+  const root = await fixture()
+  const { backend, unit } = await service(root)
+  const outbox = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+  await outbox.enqueue(source(0))
+  await outbox.enqueue(source(1))
+  await outbox.deliverNext(async batch => ack(batch.length), signal)
+  // Recreate the acknowledged shard the crash-before-delete path would leave.
+  const committed = await unit.getGlobal() as Record<string, unknown>
+  await unit.putRecord('events', '1', { ...source(0), delivery_seq: 1 })
+  await unit.setGlobal(committed)
+  const recovered = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+  expect(recovered.status()).toMatchObject({ acceptedThrough: 2, pending: 0 })
+  expect(await unit.getRecord('events', '1')).toBeUndefined()
+  await expect(recovered.enqueue(source(0))).resolves.toBe(false)
+  await backend.close()
+})

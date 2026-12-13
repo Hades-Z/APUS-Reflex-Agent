@@ -68,6 +68,8 @@ export {
   SESSION_QUERY_READ_WINDOW_MAX,
   SessionQueryError,
 } from './config.ts'
+export { buildRequestView, RequestViewError, RequestViewUnsupportedError } from './request-view.ts'
+export type { RequestView, RequestViewErrorCode, RequestViewQuery } from './request-view.ts'
 export { readColdSessionLog } from './cold-read.ts'
 export type { ColdSessionLog } from './cold-read.ts'
 export { extractSessionEventText } from './extraction.ts'
