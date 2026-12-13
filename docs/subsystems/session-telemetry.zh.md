@@ -45,6 +45,8 @@ interface SessionTelemetryRecord {
    * body is intentionally NOT duplicated here.
    */
   attributes: Record<string, string | number>
+  /** Optional native ledger markers required to reconstruct the source event. */
+  ledgerEnvelope?: Pick<SessionEvent, 'surfaceOp' | 'sourceEventSeqs' | 'ignorable'>
   /**
    * The complete payload: a deep copy of the session event's `data` for
    * ledger records (JSON-serializable by `Session.append`'s own

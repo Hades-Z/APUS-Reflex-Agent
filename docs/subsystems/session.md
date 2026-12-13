@@ -562,6 +562,8 @@ declare class Session {
    * complete stored prefix. This in-process capture offset is not persisted.
    */
   readonly firstLifecycleSeq: SessionLogOffset;
+  /** Whether this object was restored from a stored log rather than created or forked. */
+  readonly restoredFromLog: boolean;
 
   /**
    * Create a detached session by validating and snapshotting borrowed seed
@@ -681,8 +683,10 @@ declare class Session {
   append<T extends SessionEventType>(
     type: T,
     data: SessionEventMap[T],
-    ...opts: T extends SurfaceEventType ? [opts: SurfaceIntent<T>] : []
-    ): SessionEvent<T>;
+    ...opts: T extends SurfaceEventType
+      ? [opts: SurfaceIntent<T> & { ignorable?: never }]
+      : [opts?: { ignorable: true }]
+  ): SessionEvent<T>;
   /**
    * The {@link EpochHeader} in force after the log's last header event — the
    * header the NEXT request will be compared against — or undefined before

@@ -250,6 +250,14 @@ interface ToolExecutionInput {
  * `tool/result`.
  */
 interface ToolRunContext extends ToolExecution {
+  /** Report a native record supporting the version this tool body read.
+   * @param event - exact event from the owning Session, not a copy.
+   */
+  recordSessionRead?(event: SessionEvent): void
+  /** Report a committed write in the owning Session from inside this tool body.
+   * @param event - exact event returned by the owning Session's append.
+   */
+  recordSessionWrite?(event: SessionEvent): void
   /**
    * Defer one context — typically a nested-dispatch context ferried by a
    * composite tool, or a fresh plugin-sourced instruction — until this tool's
