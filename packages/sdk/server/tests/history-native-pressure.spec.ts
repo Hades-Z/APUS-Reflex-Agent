@@ -7,7 +7,7 @@ import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { type SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -146,7 +146,7 @@ it('records the pressure left behind by a compacted replay turn', async () => {
       historyMessages,
     })
     const { events } = await (await ctx.sessionPersistence.open(sessionId, 'read')).read()
-    const compacted = events.filter(event =>
+    const compacted = events.filter((event): event is SessionEvent<'debug/history-replay-progress'> =>
       event.type === 'debug/history-replay-progress' && event.data.pressureOutcome === 'compacted'
       && event.data.pressureTokens !== undefined)
     expect(compacted.length).toBeGreaterThan(0)

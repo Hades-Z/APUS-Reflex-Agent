@@ -3,7 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { type SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -149,7 +149,8 @@ describe('Continuum automatic admission durable profile path', () => {
     const again = await ctx.continuumMemory.prepareTaxonomy(agent!, 1, new AbortController().signal)
     expect(again).toMatchObject({ alreadyComplete: 1, completed: 0, pending: 0 })
     expect(calls).toBe(2)
-    const classified = agent!.session.snapshotEvents().filter(event => event.type === 'continuum/memory-index' && event.data.entry.taxonomy !== undefined)
+    const classified = agent!.session.snapshotEvents().filter((event): event is SessionEvent<'continuum/memory-index'> =>
+      event.type === 'continuum/memory-index' && event.data.entry.taxonomy !== undefined)
     expect(classified.map(event => event.data.entry.tags)).toEqual([['old-tag'], ['new-tag']])
     expect(await ctx.sessions.flush(agent!.session)).toBe(true)
     await using handle = await ctx.sessionPersistence.open(agent!.session.id, 'read')
