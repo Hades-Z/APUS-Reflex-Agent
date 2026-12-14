@@ -47,7 +47,12 @@
         endpoint: !!js 'process.env.DSH_MONITOR_EVENT_URL?.trim()'
         approvedEndpoints: !!js '(process.env.DSH_EVENT_CALLBACK_URLS || "").split(",").map(url => url.trim().replace(/\/+$/, "")).filter(Boolean)'
         outboxRoot: !!js 'process.env.DSH_NATIVE_MONITOR_OUTBOX_ROOT || (process.env.DSH_HOME || "/var/lib/dsh") + "/native-monitor-outbox"'
-        pendingHandoffs: 256
+        # Handoff slots in flight before the queue refuses the run. The default
+        # 256 is smaller than one replay burst: native-mode replay emits faster
+        # than the write chain drains, and `emit()` turns an exhausted handoff
+        # budget into a permanent run error, so the run never reaches its
+        # current query. Both arms deploy the same value to stay comparable.
+        pendingHandoffs: 65536
         maxQueueBytes: 67108864
         maxQueueItems: 8192
         batchItems: 32

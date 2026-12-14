@@ -133,3 +133,29 @@ it('does not allow the current question after the pressure summary fails', async
     expect(adapter.requests.every(request => JSON.stringify(request.messages).includes('Current question') === false)).toBe(true)
   })
 })
+
+it('records the pressure left behind by a compacted replay turn', async () => {
+  await withRuntime(async (sdk, ctx) => {
+    const sessionId = SessionId('native-pressure-post-compaction')
+    const historyMessages = Array.from({ length: 8 }, (_, index) => ({
+      role: 'user' as const, content: `Historical user ${index}: ${'past conversation '.repeat(110)}`,
+    }))
+    await sdk.handleRequest('debug/session/replay-history', {
+      replayId: 'native-pressure-post-compaction',
+      sessionId: String(sessionId),
+      historyMessages,
+    })
+    const { events } = await (await ctx.sessionPersistence.open(sessionId, 'read')).read()
+    const compacted = events.filter(event =>
+      event.type === 'debug/history-replay-progress' && event.data.pressureOutcome === 'compacted'
+      && event.data.pressureTokens !== undefined)
+    expect(compacted.length).toBeGreaterThan(0)
+    for (const progress of compacted) {
+      // A live compaction records the measurement taken after the replacement.
+      // Reporting only the pre-compaction value makes a working compaction read
+      // as one that left pressure unchanged or higher.
+      expect(progress.data.pressureAfterTokens).toBeDefined()
+      expect(progress.data.pressureAfterTokens!).toBeLessThan(progress.data.pressureTokens!)
+    }
+  })
+})

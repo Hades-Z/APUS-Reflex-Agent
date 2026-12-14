@@ -88,13 +88,27 @@ interface ActiveRun {
   readonly unit: KvUnit
   readonly withdraw: () => void
   writes: Promise<void>
+  /** Writes handed over and not yet settled. */
   pending: number
+  /** Records accepted for this run and waiting for a write slot. */
+  queue: QueuedRecord[]
+  /** Whether a scheduled drain is already queued on the microtask queue. */
+  draining: boolean
   error: Error | undefined
   messageBound?: true
   unwatch?: () => void
   pump?: Promise<void>
   autoPaused?: true
   ended: boolean
+}
+
+/** One accepted record waiting for a write slot, with everything its write needs. */
+interface QueuedRecord {
+  readonly source: string
+  readonly seq: number
+  readonly firstSeq: number
+  readonly type: string
+  readonly record: SessionTelemetryRecord
 }
 
 /** A Session backend that accepts only records from registered native runs. */
@@ -183,7 +197,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       const withdraw = this.registry.assign(session, registered)
       const run: ActiveRun = {
         identity: registered, root, ...(replay ? { replay } : {}), firstSeq, childStarts: new Map(), outbox,
-        unit, withdraw: () => { withdraw(); this.owners.delete(session) }, writes: Promise.resolve(), pending: preludeCount,
+        unit, withdraw: () => { withdraw(); this.owners.delete(session) }, writes: Promise.resolve(), pending: preludeCount, queue: [], draining: false,
         error: undefined, ended: false,
       }
       registration = run
@@ -192,7 +206,12 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
         this.coordinator.skipQueuedPrefix(session, SessionSeq(firstSeq + preludeCount - 1))
         const prelude = this.enqueueRegistrationPrefix(session, run, preludeCount).catch((error: unknown) => {
           run.error ??= error instanceof Error ? error : new Error(String(error))
-        }).finally(() => { run.pending -= preludeCount })
+        }).finally(() => {
+          run.pending -= preludeCount
+          // Records that arrived while the registration prefix held the slots
+          // are waited on this run; release them now that the prefix settled.
+          if (run.queue.length > 0) this.scheduleDrain(run)
+        })
         run.writes = prelude
         await prelude
       }
@@ -317,7 +336,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       this.owners.add(session)
       const run: ActiveRun = {
         identity: registration, root, replay: true, firstSeq, childStarts: new Map(), outbox, unit: opened,
-        withdraw: () => { detach(); this.owners.delete(session) }, writes: Promise.resolve(), pending: 0, error: undefined, ended: false,
+        withdraw: () => { detach(); this.owners.delete(session) }, writes: Promise.resolve(), pending: 0, queue: [], draining: false, error: undefined, ended: false,
       }
       this.runs.set(identity.runId, run)
       return () => {
@@ -437,7 +456,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       }
       this.assertOpen()
       this.runs.set(runId, { identity, root, firstSeq: 0, childStarts: new Map(), outbox, unit,
-        withdraw: () => {}, writes: Promise.resolve(), pending: 0, error: undefined, ended: true,
+        withdraw: () => {}, writes: Promise.resolve(), pending: 0, queue: [], draining: false, error: undefined, ended: true,
       })
       this.requestDrain(runId)
     } catch (error: unknown) {
@@ -643,18 +662,67 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     const firstSeq = source === run.root ? run.firstSeq : run.childStarts.get(source) ?? seq
     if (seq < firstSeq) return
     if (source !== run.root) run.childStarts.set(source, firstSeq)
-    if (run.pending >= this.options.pendingHandoffs) {
-      run.error = new Error('native monitor handoff capacity exhausted')
+    const queued: QueuedRecord = { source, seq, firstSeq, type, record }
+    // Below the budget the write starts here, exactly as before: capture stays
+    // synchronous, so a caller observes the same ordering it always did.
+    if (run.pending < this.options.pendingHandoffs && run.queue.length === 0) {
+      this.startWrite(run, queued)
       return
     }
-    const summary = type === 'compaction/summary' ? this.summaryRequestFor(record, run.identity.runId, source, seq) : undefined
+    // At the budget this record waits for a slot instead of ending the run. The
+    // budget bounds writes in flight; it never bounds how much history a run may
+    // hand over, so an exhausted budget must not become a permanent failure.
+    run.queue.push(queued)
+    this.scheduleDrain(run)
+  }
+
+  /**
+   * Append one record to the run's write chain and release its slot afterwards.
+   * @param run - registered run receiving this record.
+   * @param next - accepted record with everything its write needs.
+   */
+  private startWrite(run: ActiveRun, next: QueuedRecord): void {
+    const summary = next.type === 'compaction/summary'
+      ? this.summaryRequestFor(next.record, run.identity.runId, next.source, next.seq)
+      : undefined
     run.pending += 1
     run.writes = run.writes.then(async () => {
-      const event = await this.ledgerReport(run.identity, run.root, source, seq, firstSeq, type, record)
+      const event = await this.ledgerReport(
+        run.identity, run.root, next.source, next.seq, next.firstSeq, next.type, next.record,
+      )
       await run.outbox.enqueue(summary === undefined ? event : { ...event, summary_request_view: summary })
       this.requestDrain(run.identity.runId)
-    }).catch((error: unknown) => { run.error ??= error instanceof Error ? error : new Error(String(error)) })
-      .finally(() => { run.pending -= 1 })
+    }).catch((error: unknown) => {
+      run.error ??= error instanceof Error ? error : new Error(String(error))
+    }).finally(() => {
+      run.pending -= 1
+      if (run.queue.length > 0) this.scheduleDrain(run)
+    })
+  }
+
+  /**
+   * Hand queued records to the write chain while slots remain.
+   * @param run - registered run receiving this run's records.
+   */
+  private drainQueue(run: ActiveRun): void {
+    run.draining = false
+    if (this.closed || run.ended || run.error !== undefined) {
+      run.queue.length = 0
+      return
+    }
+    while (run.queue.length > 0 && run.pending < this.options.pendingHandoffs) {
+      this.startWrite(run, run.queue.shift() as QueuedRecord)
+    }
+  }
+
+  /**
+   * Run one drain pass after the current synchronous capture settles.
+   * @param run - registered run whose queue should advance.
+   */
+  private scheduleDrain(run: ActiveRun): void {
+    if (run.draining || this.closed) return
+    run.draining = true
+    queueMicrotask(() => { this.drainQueue(run) })
   }
 
   /**
@@ -665,6 +733,14 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
   async finish(runId: string, status: TerminalStatus): Promise<void> {
     const run = this.runs.get(runId)
     if (run === undefined || run.ended) throw new Error('native monitor run is not open')
+    // Records accepted before the terminal turn are still this run's history:
+    // drain the queue first, then close, or they would be silently dropped.
+    while ((run.queue.length > 0 || run.pending > 0) && run.error === undefined) {
+      this.drainQueue(run)
+      const settled = run.writes
+      await settled
+      if (run.queue.length === 0 && run.pending === 0) break
+    }
     run.ended = true
     run.unwatch?.()
     run.withdraw()

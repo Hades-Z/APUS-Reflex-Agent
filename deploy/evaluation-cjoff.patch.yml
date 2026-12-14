@@ -52,7 +52,10 @@
         endpoint: !!js 'process.env.DSH_MONITOR_EVENT_URL?.trim()'
         approvedEndpoints: !!js '(process.env.DSH_EVENT_CALLBACK_URLS || "").split(",").map(url => url.trim().replace(/\/+$/, "")).filter(Boolean)'
         outboxRoot: !!js 'process.env.DSH_NATIVE_MONITOR_OUTBOX_ROOT || (process.env.DSH_HOME || "/var/lib/dsh") + "/native-monitor-outbox"'
-        pendingHandoffs: 256
+        # Same budget as the on arm: this arm replays in native mode, where the
+        # event burst is larger, and an exhausted handoff budget makes `emit()`
+        # record a permanent run error before the current query is bound.
+        pendingHandoffs: 65536
         maxQueueBytes: 67108864
         maxQueueItems: 8192
         batchItems: 32

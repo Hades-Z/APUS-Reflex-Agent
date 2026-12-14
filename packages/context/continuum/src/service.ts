@@ -12,7 +12,7 @@ import {
   appendMemoryIndexEvent, appendMemoryRecordEvent, appendMemoryWriteCandidatesEvent, appendMemoryWriteDecision,
   appendMemoryWriteResultEvent, executionSourceScan, foldMemoryRecordEvents, memorySourceText,
   type MemoryAttemptResultFact, type MemoryCandidateResultFact, type MemoryWriteCandidateFact,
-  type MemoryRecordRefFact, type MemoryWriteCandidatesEventData, type MemoryWriteDecisionEventData,
+  type MemoryRecordRefFact, type MemoryTaxonomyIdentity, type MemoryWriteCandidatesEventData, type MemoryWriteDecisionEventData,
   type MemoryWriteExclusionFact,
   type MemoryWriteOrigin, type MemoryWriteResultEventData, type MemoryWriteTriggerRef, type MemoryWriteWindowFact,
 } from './persistence.ts'
@@ -29,6 +29,7 @@ import {
 } from './context.ts'
 import { ContinuumRequestHistory } from './request-history.ts'
 import type { MemoryCandidatePool } from './retrieval.ts'
+import { ContinuumL1Index } from './l1.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -78,7 +79,7 @@ interface MemoryProjection {
   readonly controller: ContinuumMemoryController
   readonly store: MemoryRecordStore
   /** L1 index tags by record ID, derived from `continuum/memory-index` events. */
-  readonly tags: Map<MemoryId, readonly string[]>
+  readonly tags: ContinuumL1Index
 }
 
 interface OpenStep {
@@ -136,6 +137,17 @@ export const ContinuumConfigFields = {
 /** Schemastery validation for {@link ContinuumConfig}. */
 export const ContinuumConfig = z.object(ContinuumConfigFields)
 
+/** Coverage of one bounded historical classification preparation call. */
+export interface ContinuumTaxonomyPreparation {
+  readonly taxonomy: MemoryTaxonomyIdentity
+  readonly eligible: number
+  readonly alreadyComplete: number
+  readonly completed: number
+  readonly missingSource: number
+  readonly failed: number
+  readonly pending: number
+}
+
 /** Public service seam used by profile consumers and tests. */
 export interface ContinuumMemoryService {
   /**
@@ -186,6 +198,13 @@ export interface ContinuumMemoryService {
    * @returns a promise that settles when the Agent's current admissions have settled.
    */
   whenSettled(agent: Agent): Promise<void>
+  /** Prepare a secondary classification without activating it or changing the source record.
+   * @param agent - Agent whose Session owns the records and classifications.
+   * @param maxRecords - Maximum original messages to judge in this call.
+   * @param signal - Cancellation for preparation and its provider requests.
+   * @returns Coverage of current in-scope records, including missing source or incomplete classifications.
+   */
+  prepareTaxonomy(agent: Agent, maxRecords: number, signal: AbortSignal): Promise<ContinuumTaxonomyPreparation>
 }
 
 /**
@@ -241,7 +260,11 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       installContinuumMemoryControllerContext(ctx, agent => this.reflexReady() ? this.projectionFor(agent, {
         enabled: readSetting(config.enabled), mode: readSetting(config.mode), reflexMounted: ctx.get('jev') !== undefined,
       }).controller : undefined, () => principal, retrievalConfig, () => ctx.get('continuumMemorySelector'),
-      agent => this.admissions.get(agent)?.settled, (agent, id) => this.projections.get(agent)?.tags.get(id) ?? [])
+      agent => this.admissions.get(agent)?.settled, (agent, id, revision, taxonomy) => {
+        const entry = this.projections.get(agent)?.tags.lookup(id, revision, taxonomy)
+        if (entry === undefined) return { tags: [] }
+        return { tags: entry.tags, ...(entry.taxonomy === undefined ? {} : { taxonomy: entry.taxonomy }) }
+      }, (agent, categories) => this.projections.get(agent)?.tags.ids(categories))
     })
     ctx.on('agent/created', ({ agent }) => { this.agentsBySession.set(agent.session.id, agent) })
     ctx.on('agent/pre-step', ({ agent, signal }, next) => {
@@ -272,7 +295,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       // defer admission until the source append has completed.
       queueMicrotask(() => {
         try {
-          this.admitUserMessage(session, event)
+          this.admitUserMessage(session, event, undefined, undefined, (agent, classify) => this.queueUserClassification(agent, classify))
         } catch (error: unknown) {
           this.ctx.logger.warn(`continuum memory admission failed: ${String(error)}`)
         }
@@ -497,6 +520,68 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     return this.admissions.get(agent)?.settled ?? Promise.resolve()
   }
 
+  async prepareTaxonomy(agent: Agent, maxRecords: number, signal: AbortSignal): Promise<ContinuumTaxonomyPreparation> {
+    if (!Number.isSafeInteger(maxRecords) || maxRecords < 1) throw new RangeError('maxRecords must be a positive integer')
+    signal.throwIfAborted()
+    const previous = this.admissions.get(agent)
+    const abort = previous?.abort ?? new AbortController()
+    const operation = AbortSignal.any([signal, abort.signal])
+    const done = Promise.resolve(previous?.settled).then(() => this.prepareHistoricalMessages(agent, maxRecords, operation))
+    this.admissions.set(agent, { abort, settled: done.then(() => undefined, () => undefined) })
+    return done
+  }
+
+  private async prepareHistoricalMessages(agent: Agent, maxRecords: number, signal: AbortSignal): Promise<ContinuumTaxonomyPreparation> {
+    signal.throwIfAborted()
+    const admitter = this.ctx.get('continuumMemoryAdmitter')
+    const taxonomy = admitter?.preparationTaxonomy?.()
+    if (admitter === undefined || taxonomy === undefined || admitter.prepareStoredMessage === undefined) {
+      throw new Error('Continuum has no prepared taxonomy configured')
+    }
+    const projection = this.projectionFor(agent, this.switchConfig())
+    const ticket = projection.controller.beginRead({ scopes: this.config.scopes })
+    const records = ticket === undefined ? undefined : projection.controller.authorizedCorpus(ticket)
+    if (ticket === undefined || records === undefined || this.disposedAgents.has(agent)) throw new Error('Continuum memory is not available')
+    const session = agent.session
+    const sources = new Map(session.snapshotEvents().map(event => [event.seq, event]))
+    const result = { taxonomy, eligible: records.length, alreadyComplete: 0, completed: 0, missingSource: 0, failed: 0, pending: 0 }
+    let attempted = 0
+    for (const record of records.toReversed()) {
+      signal.throwIfAborted()
+      if (!projection.controller.isCurrent(ticket) || this.ctx.get('continuumMemoryAdmitter') !== admitter) {
+        throw new Error('Continuum preparation lost its current taxonomy or read authorization')
+      }
+      const known = projection.tags.lookup(record.id, record.revision, taxonomy)?.taxonomy
+      if (known?.version === taxonomy.version && known.sha256 === taxonomy.sha256) { result.alreadyComplete += 1; continue }
+      const source = record.sourceRefs.find((ref) => {
+        if (ref.sessionId !== session.id) return false
+        const event = sources.get(ref.eventSeq)
+        return event?.type === 'user/message' && event.data.source.kind === 'user' && memorySourceText(event) === record.content
+      })
+      if (source === undefined) { result.missingSource += 1; continue }
+      if (attempted >= maxRecords) { result.pending += 1; continue }
+      attempted += 1
+      const isCurrent = (): boolean => !signal.aborted && projection.controller.isCurrent(ticket)
+        && this.ctx.get('continuumMemoryAdmitter') === admitter && projection.store.get(record.id) === record
+      try {
+        const writeId = randomUUID()
+        const classified = await admitter.prepareStoredMessage(agent, { id: record.id, content: record.content }, writeId, isCurrent, signal)
+        signal.throwIfAborted()
+        if (!isCurrent() || classified?.id !== record.id || classified.taxonomy?.version !== taxonomy.version
+          || classified.taxonomy.sha256 !== taxonomy.sha256) { result.failed += 1; continue }
+        const event = appendMemoryIndexEvent(session, { id: record.id, scope: record.scope, source, ...indexClassification(record, classified) },
+          { source: 'user-message', tagSource: 'reflex' })
+        projection.tags.add(event.data.entry)
+        result.completed += 1
+      } catch (error: unknown) {
+        signal.throwIfAborted()
+        result.failed += 1
+        this.ctx.logger.warn(`Continuum taxonomy preparation failed: ${errorMessage(error)}`)
+      }
+    }
+    return result
+  }
+
   private synchronizeControllers(): void {
     const switchConfig = this.switchConfig()
     for (const { controller } of this.projections.values()) controller.setSwitch(switchConfig)
@@ -572,10 +657,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       existing.controller.setSwitch(switchConfig)
       return existing
     }
-    const tags = new Map<MemoryId, readonly string[]>()
+    const tags = new ContinuumL1Index()
     // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
     const store = foldMemoryRecordEvents(
-      agent.session.snapshotEvents(), new MemoryRecordStore(), tags, agent.session.id,
+      agent.session.snapshotEvents(), new MemoryRecordStore(), undefined, agent.session.id, entry => tags.add(entry),
     )
     const controller = new ContinuumMemoryController(store, switchConfig)
     const projection = { controller, store, tags }
@@ -646,7 +731,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       return
     }
     const judged = await this.admitted(agent, candidates, signal, writeId)
-    const admitted = new Map(judged.admitted.map(memory => [memory.id, memory.tags]))
+    const admitted = new Map(judged.admitted.map(memory => [memory.id, memory]))
     if (!this.state().enabled) {
       appendMemoryWriteResultEvent(session, writeResultOf(writeId, 'compaction', triggerRef, offered, [], [], [], [], ['consumer disabled before any record was written']), warn(this.ctx))
       return
@@ -657,8 +742,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const indexEventRefs: { sessionId: SessionId; seq: SessionSeq; kind: 'l1' | 'lexical' }[] = []
     for (const candidate of candidates) {
       const id = createMemoryId(candidate.id)
-      const tags = admitted.get(candidate.id)
-      if (tags === undefined) { candidateResults.push({ candidateId: candidate.id, status: 'rejected', reason: 'not-admitted' }); continue }
+      const classification = admitted.get(candidate.id)
+      if (classification === undefined) { candidateResults.push({ candidateId: candidate.id, status: 'rejected', reason: 'not-admitted' }); continue }
       if (store.get(id) !== undefined) { candidateResults.push({ candidateId: candidate.id, status: 'already_exists', reason: 'existing-record' }); continue }
       const source = { sessionId: session.id, eventSeq: candidate.seq }
       const attemptId = randomUUID()
@@ -687,10 +772,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         candidateResult = { candidateId: candidate.id, status: 'failed', reason: 'record-append-rejected', record: recordRefOf(attempt.created), attemptId }
       } else {
         try {
-          const indexEvent = appendMemoryIndexEvent(session, { id, scope, tags: [...tags], source },
+          const indexEvent = appendMemoryIndexEvent(session, { id, scope, source, ...indexClassification(attempt.created, classification) },
             { source: 'compaction', tagSource: judged.tagSource }, { writeId, origin: 'compaction', attemptId })
           indexEventRefs.push({ sessionId: session.id, seq: indexEvent.seq, kind: 'l1' })
-          projection.tags.set(id, tags)
+          projection.tags.add(indexEvent.data.entry)
           l1Status = 'added'
           candidateResult = { candidateId: candidate.id, status: 'record_accepted', record: recordRefOf(attempt.created), attemptId }
         } catch (error: unknown) {
@@ -932,7 +1017,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       const id = createMemoryId(`${String(session.id)}:execution:${String(stepEndSeq)}:${candidate.id}`)
       if (projection.store.get(id) !== undefined) {
         const recovered = replay?.recoveryWrites === undefined ? undefined : this.restoreRecordIndex(
-          agent, id, writeId, 'execution', sourceRefOf(session.id, SessionSeq(candidate.seq)), memory.tags, replay.recoveryWrites,
+          agent, id, writeId, 'execution', sourceRefOf(session.id, SessionSeq(candidate.seq)), memory, replay.recoveryWrites,
         )
         if (recovered === undefined) {
           candidateResults.push({ candidateId: candidate.id, status: 'already_exists', reason: 'existing-record' })
@@ -977,11 +1062,11 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           // only, and execution has no untagged fallback because the admitter must return `judgeExecution`, so no
           // separate tag source is recorded here.
           const indexEvent = appendMemoryIndexEvent(session, {
-            id, scope, tags: [...memory.tags],
+            id, scope, ...indexClassification(attempt.created, memory),
             source: { sessionId: session.id, eventSeq: SessionSeq(candidate.seq) },
           }, undefined, { writeId, origin: 'execution', attemptId })
           indexEventRefs.push({ sessionId: session.id, seq: indexEvent.seq, kind: 'l1' })
-          projection.tags.set(id, [...memory.tags])
+          projection.tags.add(indexEvent.data.entry)
           l1Status = 'added'
           candidateResult = { candidateId: candidate.id, status: 'record_accepted', record: recordRefOf(attempt.created), attemptId }
         } catch (error: unknown) {
@@ -1061,7 +1146,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       ) return undefined
       const indexed = writes.l1.get(id)
       if (indexed === undefined || indexed.data.writeId !== step.writeId) return undefined
-      kept.push({ id: candidate.id, tags: indexed.data.entry.tags })
+      const { tags, taxonomy, judgementSeq } = indexed.data.entry
+      kept.push({ id: candidate.id, tags, ...(taxonomy === undefined ? {} : { taxonomy }),
+        ...(judgementSeq === undefined ? {} : { judgementSeq }) })
     }
     return kept
   }
@@ -1089,7 +1176,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   /** Restore only the missing index facts of an accepted record. */
   private restoreRecordIndex(
     agent: Agent, id: MemoryId, writeId: string, origin: 'execution' | 'user-message',
-    source: MemorySourceRef, tags: readonly string[], evidence: ReturnType<typeof replayWriteEvidence>,
+    source: MemorySourceRef, classification: Omit<ContinuumAdmittedMemory, 'id'>, evidence: ReturnType<typeof replayWriteEvidence>,
   ) {
     const stored = evidence.records.get(id)
     if (stored === undefined || stored.data.writeId !== writeId || stored.data.origin !== origin
@@ -1113,10 +1200,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     }
     const currentL1 = evidence.l1.get(id)
     const l1 = currentL1 !== undefined && currentL1.data.writeId === writeId ? currentL1 : appendMemoryIndexEvent(
-      session, { id, scope: value.scope, tags: [...tags], source },
+      session, { id, scope: value.scope, source, ...indexClassification(value, classification) },
       origin === 'user-message' ? { source: 'user-message', tagSource: 'unjudged' } : undefined, attribution,
     )
-    this.projectionFor(agent, this.switchConfig()).tags.set(id, [...l1.data.entry.tags])
+    this.projectionFor(agent, this.switchConfig()).tags.add(l1.data.entry)
     indexes.push({ sessionId: session.id, seq: l1.seq, kind: 'l1' })
     const record = { sessionId: session.id, seq: stored.seq }
     const attempt: MemoryAttemptResultFact = {
@@ -1129,6 +1216,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   /** Admit one committed human message when the protected automatic mode is enabled. */
   private admitUserMessage(
     session: Session, event: SessionEvent, replayWrite?: string, recovery?: ReturnType<typeof replayWriteEvidence>,
+    classify?: (agent: Agent, run: (signal: AbortSignal) => Promise<void>) => void,
   ): void {
     if ((this.config.admission ?? 'explicit') !== 'user-message' || !this.state().enabled || event.type !== 'user/message') return
     // Recall output and runtime context ride the user role but no person wrote
@@ -1175,7 +1263,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     }]
     if (store.get(id) !== undefined) {
       const recovered = recovery === undefined ? undefined : this.restoreRecordIndex(
-        agent, id, writeId, 'user-message', sourceRefs[0], [], recovery,
+        agent, id, writeId, 'user-message', sourceRefs[0], { tags: [] }, recovery,
       )
       if (recovered !== undefined) {
         appendMemoryWriteResultEvent(session, writeResultOf(
@@ -1217,6 +1305,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           id, scope, tags: [], source: { sessionId: session.id, eventSeq: event.seq },
         }, { source: 'user-message', tagSource: 'unjudged' }, { writeId, origin: 'user-message', attemptId })
         indexEventRefs.push({ sessionId: session.id, seq: indexEvent.seq, kind: 'l1' })
+        this.projectionFor(agent, this.switchConfig()).tags.add(indexEvent.data.entry)
         l1Status = 'added'
         result = { candidateId: String(id), status: 'record_accepted', record: recordRefOf(attempt.created), attemptId }
       } catch (error: unknown) {
@@ -1230,7 +1319,36 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       attempt.attempt.recordEventRef === undefined ? [] : [attempt.attempt.recordEventRef], indexEventRefs,
       writeStagesNotCompleted([{ ...attempt.attempt, candidateId: String(id), l1Status }]),
     ), warn(this.ctx))
+    const admitter = this.ctx.get('continuumMemoryAdmitter')
+    const classifyMessage = admitter?.classifyStoredMessage?.bind(admitter)
+    if (classify === undefined || classifyMessage === undefined || attempt.attempt.appendStatus !== 'accepted' || l1Status !== 'added') return
+    const record = attempt.created
+    classify(agent, async (signal) => {
+      const isCurrent = (): boolean => !signal.aborted && !this.disposedAgents.has(agent) && this.state().enabled
+        && this.ctx.get('continuumMemoryAdmitter') === admitter && store.get(id) === record
+      if (!isCurrent()) return
+      const judged = await classifyMessage(agent, { id, content: record.content }, writeId, isCurrent, signal)
+      if (!isCurrent() || judged?.id !== id || judged.taxonomy === undefined) return
+      const index = appendMemoryIndexEvent(session, { id, scope, source: sourceRefs[0], ...indexClassification(record, judged) },
+        { source: 'user-message', tagSource: 'reflex' }, { writeId, origin: 'user-message', attemptId })
+      this.projectionFor(agent, this.switchConfig()).tags.add(index.data.entry)
+    })
   }
+
+  private queueUserClassification(agent: Agent, classify: (signal: AbortSignal) => Promise<void>): void {
+    const previous = this.admissions.get(agent)
+    const abort = previous?.abort ?? new AbortController()
+    const settled = Promise.resolve(previous?.settled).then(() => classify(abort.signal)).catch((error: unknown) => {
+      if (!abort.signal.aborted) this.ctx.logger.warn(`continuum user-message classification failed: ${String(error)}`)
+    })
+    this.admissions.set(agent, { settled, abort })
+  }
+}
+
+function indexClassification(record: MemoryRecord, classification: Omit<ContinuumAdmittedMemory, 'id'>) {
+  return { tags: [...classification.tags],
+    ...(classification.taxonomy === undefined ? {} : { revision: record.revision, taxonomy: classification.taxonomy }),
+    ...(classification.judgementSeq === undefined ? {} : { judgementSeq: classification.judgementSeq }) }
 }
 
 function recordIndexKey(id: MemoryId, revision: number): string {
@@ -1248,7 +1366,7 @@ function replayWriteEvidence(sessionId: SessionId, events: readonly SessionEvent
   const l1 = new Map<MemoryId, SessionEvent<'continuum/memory-index'>>()
   for (const event of events) {
     if (event.type === 'continuum/memory-record' && event.data.operation === 'create') records.set(event.data.record.id, event)
-    if (event.type === 'continuum/memory-index') l1.set(event.data.entry.id, event)
+    if (event.type === 'continuum/memory-index' && event.data.writeId !== undefined) l1.set(event.data.entry.id, event)
     if (event.type === 'continuum/memory-index-queued' && event.data.revision !== undefined) {
       queued.set(recordIndexKey(event.data.recordId, event.data.revision), event)
     }

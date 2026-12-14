@@ -138,6 +138,16 @@ export class ContinuumMemoryController {
     return retrieveMemoryWorkingSetWithReport(visible, { ...config, index: this.index }, query)
   }
 
+  /** Return the full active corpus available to a current read, before any candidate limit.
+   * @param ticket - Read authorization owned by this controller.
+   * @returns Active records in its exact scopes, or undefined after invalidation.
+   */
+  authorizedCorpus(ticket: ContinuumMemoryReadTicket): readonly MemoryRecord[] | undefined {
+    if (!this.isCurrent(ticket)) return undefined
+    const scopes = new Set(ticket.principal.scopes)
+    return this.store.snapshot().filter(record => record.status === 'active' && scopes.has(record.scope))
+  }
+
   /** Build a current authorized summary navigation view without model calls.
    * @param ticket - Generation-bound authorization ticket.
    * @param config - Summary tree bounds.

@@ -35,10 +35,10 @@ The [format references](persistence-changes/historical-formats/README.md) cover 
 | `event:compaction/start` | event | `7a555dc46fd3452b9511462391a26980c6a6f6bebd0fdc8a64aa882331a4cf47` | [`{ type: "compaction/start" }`](#persistence-type-sha256-7a555dc46fd3452b9511462391a26980c6a6f6bebd0fdc8a64aa882331a4cf47) |
 | `event:compaction/summary` | event | `e2f9a41e0989f54ed8cee80f8db2bcf9d60a5c810dc9d45b83fa050b9dce7602` | [`{ type: "compaction/summary" }`](#persistence-type-sha256-e2f9a41e0989f54ed8cee80f8db2bcf9d60a5c810dc9d45b83fa050b9dce7602) |
 | `event:continuum/history-projection` | event | `effbc9557a4a342a10a5d6d263723db0bd26ab018a865912fad2c6ee5496fd92` | [`{ type: "continuum/history-projection" }`](#persistence-type-sha256-effbc9557a4a342a10a5d6d263723db0bd26ab018a865912fad2c6ee5496fd92) |
-| `event:continuum/memory-admission` | event | `d4c56ac107ceba993dcdfe7b1bbc475c015b24e4debba1f3c8fec345119567a6` | [`{ type: "continuum/memory-admission" }`](#persistence-type-sha256-d4c56ac107ceba993dcdfe7b1bbc475c015b24e4debba1f3c8fec345119567a6) |
+| `event:continuum/memory-admission` | event | `fa261b23dace1530a6a4e7c732bfd0d54f080b99ef73c2f35898163031681a52` | [`{ type: "continuum/memory-admission" }`](#persistence-type-sha256-fa261b23dace1530a6a4e7c732bfd0d54f080b99ef73c2f35898163031681a52) |
 | `event:continuum/memory-budgeted` | event | `9eee829dcefab670816662d26caf5cdbd72030c8857a37439418124a6fb022f4` | [`{ type: "continuum/memory-budgeted" }`](#persistence-type-sha256-9eee829dcefab670816662d26caf5cdbd72030c8857a37439418124a6fb022f4) |
-| `event:continuum/memory-decision` | event | `5d5f00d8934a742f06e5417646bd0876e256c8a99dd34d4df60b793ccb2a0a91` | [`{ type: "continuum/memory-decision" }`](#persistence-type-sha256-5d5f00d8934a742f06e5417646bd0876e256c8a99dd34d4df60b793ccb2a0a91) |
-| `event:continuum/memory-index` | event | `8d13957d44bf5fe029187cc8dcd7d2136b485a368ecc0491f2de6636faa0608d` | [`{ type: "continuum/memory-index" }`](#persistence-type-sha256-8d13957d44bf5fe029187cc8dcd7d2136b485a368ecc0491f2de6636faa0608d) |
+| `event:continuum/memory-decision` | event | `bd95871cb05b8701a15adb949d45e626f5026ff95226ddecfe06f1be94708ad0` | [`{ type: "continuum/memory-decision" }`](#persistence-type-sha256-bd95871cb05b8701a15adb949d45e626f5026ff95226ddecfe06f1be94708ad0) |
+| `event:continuum/memory-index` | event | `df6814bce0d1bd31bde334d70c10252754dcaf20d6358aafe2d274e2926bbce1` | [`{ type: "continuum/memory-index" }`](#persistence-type-sha256-df6814bce0d1bd31bde334d70c10252754dcaf20d6358aafe2d274e2926bbce1) |
 | `event:continuum/memory-index-queued` | event | `e026850b847da4f077e1e21bb40df80ef0fb1bff2cfe667a7d86ef954484a37f` | [`{ type: "continuum/memory-index-queued" }`](#persistence-type-sha256-e026850b847da4f077e1e21bb40df80ef0fb1bff2cfe667a7d86ef954484a37f) |
 | `event:continuum/memory-index-rebuilt` | event | `a980fdffd572f50c0481ce57f650d631392d9fec505bdca57ce86ed618fdded2` | [`{ type: "continuum/memory-index-rebuilt" }`](#persistence-type-sha256-a980fdffd572f50c0481ce57f650d631392d9fec505bdca57ce86ed618fdded2) |
 | `event:continuum/memory-injected` | event | `c46d236e588f7d38794fb580b7c90c251de6aa5756906f41ef8db5f1b7446675` | [`{ type: "continuum/memory-injected" }`](#persistence-type-sha256-c46d236e588f7d38794fb580b7c90c251de6aa5756906f41ef8db5f1b7446675) |
@@ -622,7 +622,7 @@ Source: [`packages/compaction/compaction/src/types.ts:80`](../packages/compactio
 'continuum/history-projection': HistoryProjectionEventData
 ```
 
-Source: [`packages/context/continuum/src/persistence.ts:674`](../packages/context/continuum/src/persistence.ts)
+Source: [`packages/context/continuum/src/persistence.ts:688`](../packages/context/continuum/src/persistence.ts)
 
 <a id="continuummemory-admission--log-only"></a>
 
@@ -633,7 +633,7 @@ Source: [`packages/context/continuum/src/persistence.ts:674`](../packages/contex
 'continuum/memory-admission': ContinuumMemoryAdmissionReceipt
 ```
 
-Source: [`packages/experimental/continuum-jev/src/index.ts:293`](../packages/experimental/continuum-jev/src/index.ts)
+Source: [`packages/experimental/continuum-jev/src/index.ts:332`](../packages/experimental/continuum-jev/src/index.ts)
 
 <a id="continuummemory-budgeted--log-only"></a>
 
@@ -644,7 +644,7 @@ Source: [`packages/experimental/continuum-jev/src/index.ts:293`](../packages/exp
 'continuum/memory-budgeted': MemoryBudgetEventData
 ```
 
-Source: [`packages/context/continuum/src/persistence.ts:662`](../packages/context/continuum/src/persistence.ts)
+Source: [`packages/context/continuum/src/persistence.ts:676`](../packages/context/continuum/src/persistence.ts)
 
 <a id="continuummemory-decision--log-only"></a>
 
@@ -655,7 +655,7 @@ Source: [`packages/context/continuum/src/persistence.ts:662`](../packages/contex
 'continuum/memory-decision': ContinuumMemoryDecisionReceipt
 ```
 
-Source: [`packages/experimental/continuum-jev/src/index.ts:215`](../packages/experimental/continuum-jev/src/index.ts)
+Source: [`packages/experimental/continuum-jev/src/index.ts:246`](../packages/experimental/continuum-jev/src/index.ts)
 
 <a id="continuummemory-index--log-only"></a>
 
@@ -666,7 +666,7 @@ Source: [`packages/experimental/continuum-jev/src/index.ts:215`](../packages/exp
 'continuum/memory-index': MemoryIndexEventData
 ```
 
-Source: [`packages/context/continuum/src/persistence.ts:652`](../packages/context/continuum/src/persistence.ts)
+Source: [`packages/context/continuum/src/persistence.ts:666`](../packages/context/continuum/src/persistence.ts)
 
 <a id="continuummemory-index-queued--log-only"></a>
 
@@ -677,7 +677,7 @@ Source: [`packages/context/continuum/src/persistence.ts:652`](../packages/contex
 'continuum/memory-index-queued': MemoryIndexQueuedEventData
 ```
 
-Source: [`packages/context/continuum/src/persistence.ts:668`](../packages/context/continuum/src/persistence.ts)
+Source: [`packages/context/continuum/src/persistence.ts:682`](../packages/context/continuum/src/persistence.ts)
 
 <a id="continuummemory-index-rebuilt--log-only"></a>
 
@@ -688,7 +688,7 @@ Source: [`packages/context/continuum/src/persistence.ts:668`](../packages/contex
 'continuum/memory-index-rebuilt': MemoryIndexRebuiltEventData
 ```
 
-Source: [`packages/context/continuum/src/persistence.ts:666`](../packages/context/continuum/src/persistence.ts)
+Source: [`packages/context/continuum/src/persistence.ts:680`](../packages/context/continuum/src/persistence.ts)
 
 <a id="continuummemory-injected--log-only"></a>
 
@@ -699,7 +699,7 @@ Source: [`packages/context/continuum/src/persistence.ts:666`](../packages/contex
 'continuum/memory-injected': MemoryInjectedEventData
 ```
 
-Source: [`packages/context/continuum/src/persistence.ts:664`](../packages/context/continuum/src/persistence.ts)
+Source: [`packages/context/continuum/src/persistence.ts:678`](../packages/context/continuum/src/persistence.ts)
 
 <a id="continuummemory-recall-decision--log-only"></a>
 
@@ -710,7 +710,7 @@ Source: [`packages/context/continuum/src/persistence.ts:664`](../packages/contex
 'continuum/memory-recall-decision': MemoryRecallDecisionEventData
 ```
 
-Source: [`packages/context/continuum/src/persistence.ts:654`](../packages/context/continuum/src/persistence.ts)
+Source: [`packages/context/continuum/src/persistence.ts:668`](../packages/context/continuum/src/persistence.ts)
 
 <a id="continuummemory-record--log-only"></a>
 
@@ -721,7 +721,7 @@ Source: [`packages/context/continuum/src/persistence.ts:654`](../packages/contex
 'continuum/memory-record': MemoryRecordEventData
 ```
 
-Source: [`packages/context/continuum/src/persistence.ts:650`](../packages/context/continuum/src/persistence.ts)
+Source: [`packages/context/continuum/src/persistence.ts:664`](../packages/context/continuum/src/persistence.ts)
 
 <a id="continuummemory-retrieval--log-only"></a>
 
@@ -732,7 +732,7 @@ Source: [`packages/context/continuum/src/persistence.ts:650`](../packages/contex
 'continuum/memory-retrieval': MemoryRetrievalEventData
 ```
 
-Source: [`packages/context/continuum/src/persistence.ts:658`](../packages/context/continuum/src/persistence.ts)
+Source: [`packages/context/continuum/src/persistence.ts:672`](../packages/context/continuum/src/persistence.ts)
 
 <a id="continuummemory-scored--log-only"></a>
 
@@ -743,7 +743,7 @@ Source: [`packages/context/continuum/src/persistence.ts:658`](../packages/contex
 'continuum/memory-scored': MemoryScoredEventData
 ```
 
-Source: [`packages/context/continuum/src/persistence.ts:660`](../packages/context/continuum/src/persistence.ts)
+Source: [`packages/context/continuum/src/persistence.ts:674`](../packages/context/continuum/src/persistence.ts)
 
 <a id="continuummemory-write-candidates--log-only"></a>
 
@@ -754,7 +754,7 @@ Source: [`packages/context/continuum/src/persistence.ts:660`](../packages/contex
 'continuum/memory-write-candidates': MemoryWriteCandidatesEventData
 ```
 
-Source: [`packages/context/continuum/src/persistence.ts:670`](../packages/context/continuum/src/persistence.ts)
+Source: [`packages/context/continuum/src/persistence.ts:684`](../packages/context/continuum/src/persistence.ts)
 
 <a id="continuummemory-write-decision--log-only"></a>
 
@@ -765,7 +765,7 @@ Source: [`packages/context/continuum/src/persistence.ts:670`](../packages/contex
 'continuum/memory-write-decision': MemoryWriteDecisionEventData
 ```
 
-Source: [`packages/context/continuum/src/persistence.ts:656`](../packages/context/continuum/src/persistence.ts)
+Source: [`packages/context/continuum/src/persistence.ts:670`](../packages/context/continuum/src/persistence.ts)
 
 <a id="continuummemory-write-result--log-only"></a>
 
@@ -776,7 +776,7 @@ Source: [`packages/context/continuum/src/persistence.ts:656`](../packages/contex
 'continuum/memory-write-result': MemoryWriteResultEventData
 ```
 
-Source: [`packages/context/continuum/src/persistence.ts:672`](../packages/context/continuum/src/persistence.ts)
+Source: [`packages/context/continuum/src/persistence.ts:686`](../packages/context/continuum/src/persistence.ts)
 
 <a id="continuumtask-binding--log-only"></a>
 
@@ -834,7 +834,7 @@ Source: [`packages/context/continuum/src/task-types.ts:130`](../packages/context
 }
 ```
 
-Source: [`packages/sdk/server/src/server.ts:301`](../packages/sdk/server/src/server.ts)
+Source: [`packages/sdk/server/src/server.ts:305`](../packages/sdk/server/src/server.ts)
 
 <a id="debughistory-replay-intent--log-only"></a>
 
@@ -851,7 +851,7 @@ Source: [`packages/sdk/server/src/server.ts:301`](../packages/sdk/server/src/ser
 }
 ```
 
-Source: [`packages/sdk/server/src/server.ts:285`](../packages/sdk/server/src/server.ts)
+Source: [`packages/sdk/server/src/server.ts:289`](../packages/sdk/server/src/server.ts)
 
 <a id="debughistory-replay-progress--log-only"></a>
 
@@ -868,7 +868,7 @@ Source: [`packages/sdk/server/src/server.ts:285`](../packages/sdk/server/src/ser
 }
 ```
 
-Source: [`packages/sdk/server/src/server.ts:293`](../packages/sdk/server/src/server.ts)
+Source: [`packages/sdk/server/src/server.ts:297`](../packages/sdk/server/src/server.ts)
 
 ### `deliverables/*`
 
@@ -1435,7 +1435,7 @@ Source: [`packages/core/session/src/types.ts:521`](../packages/core/session/src/
 }
 ```
 
-Source: [`packages/sdk/server/src/server.ts:279`](../packages/sdk/server/src/server.ts)
+Source: [`packages/sdk/server/src/server.ts:283`](../packages/sdk/server/src/server.ts)
 
 <a id="sessiontitle--log-only"></a>
 
@@ -3669,6 +3669,14 @@ SHA-256: `7593a7295f8ba58407f9e62bd6ad327906724d5d0f9cb52c88d2f61ac1fef1d1`
 
 `"empty"`
 
+<a id="persistence-type-sha256-53fc7d7007d1f8512d06f77ff738057227295cebd3b1b847f37a531ffc81fd32"></a>
+
+### `"empty-categories"`
+
+SHA-256: `53fc7d7007d1f8512d06f77ff738057227295cebd3b1b847f37a531ffc81fd32`
+
+`"empty-categories"`
+
 <a id="persistence-type-sha256-2332ad5945e5d042b834579921bac629aa6a6a6a22399283e660c90ea60ca41a"></a>
 
 ### `"empty-store"`
@@ -3924,6 +3932,14 @@ SHA-256: `5a64e229ca6ef9809013d128bd9259225e1b43073cd6668d1294cec580f22c14`
 SHA-256: `89471e3738f271f5d1062b27aa35cbc52b54791d759159f3a9c689ba20e54468`
 
 `"file-update"`
+
+<a id="persistence-type-sha256-34a1621086faddb0104c43ec01f69bf4828ce91f9bc17f942801cc32c22846bd"></a>
+
+### `"filtered"`
+
+SHA-256: `34a1621086faddb0104c43ec01f69bf4828ce91f9bc17f942801cc32c22846bd`
+
+`"filtered"`
 
 <a id="persistence-type-sha256-1597a66640b002f2892daebdfa0cc574b0e8482bda15646537fd5266d50f33c8"></a>
 
@@ -6695,7 +6711,7 @@ SHA-256: `51aed85984f2f8f4c771b5cb8f69e093f04f08dad607915acce687cf1f9e077b`
 
 SHA-256: `05a2796621b1ee6c03ef7abe560b25116bb4da4d592312117242a78415a32b04`
 
-Sources: [`packages/context/continuum/src/persistence.ts:628`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:642`](../packages/context/continuum/src/persistence.ts)
 
 `"unknown"`
 
@@ -7294,7 +7310,7 @@ Sources: [`packages/subagent/subagent/src/descriptor.ts:72`](../packages/subagen
 
 SHA-256: `8e864843108a0d21cd2301ab5d0f30774ce699b393eab6ce4574bf9bd2675acb`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:16`](../packages/experimental/continuum-jev/src/index.ts) · [`packages/experimental/system3/src/decision-kernel.ts:12`](../packages/experimental/system3/src/decision-kernel.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:19`](../packages/experimental/continuum-jev/src/index.ts) · [`packages/experimental/system3/src/decision-kernel.ts:12`](../packages/experimental/system3/src/decision-kernel.ts)
 
 One of:
 
@@ -7312,14 +7328,14 @@ One of:
 
 SHA-256: `2bd4d155e0d70fb47ca6b81a759c522059e8488a5ea533a62403ab6c5ca373d2`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:22`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:25`](../packages/experimental/continuum-jev/src/index.ts)
 
 One of:
 
 - `"rank"`
 - `"threshold"`
 
-<a id="persistence-type-sha256-e74cf3b0bac0431f87dcb1edad38eb11d6cfd012a099b5be9b43152bf56d1a10"></a>
+<a id="persistence-type-sha256-6f945c7493a06a1e2d6a1a74ec9a7a2763657bc102265b3e229d7afcf0cc898e"></a>
 
 <a id="persistence-type-continuummemoryadmissionreceipt"></a>
 
@@ -7327,9 +7343,9 @@ One of:
 
 ### `ContinuumMemoryAdmissionReceipt`
 
-SHA-256: `e74cf3b0bac0431f87dcb1edad38eb11d6cfd012a099b5be9b43152bf56d1a10`
+SHA-256: `6f945c7493a06a1e2d6a1a74ec9a7a2763657bc102265b3e229d7afcf0cc898e`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:251`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:284`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7338,6 +7354,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:251`](../packages/ex
 | `batchIndex` | optional | `number` |
 | `batchSize` | optional | `number` |
 | `batchTotal` | optional | `number` |
+| `batches` | optional | [`TaxonomyBatchReceipt[]`](#persistence-type-sha256-e46203b8f6c1f0500028bca075a6d7b59475d352d8c1ac7f24c76b929aae65f8) |
 | `candidateIds` | required | [`string[]`](#persistence-type-sha256-93c33d9687613293f8c95d46c4d922fe9ceae83b84c384beff5c3315abe005f2) |
 | `failure` | optional | `string` |
 | `mode` | required | [`ContinuumJevMode`](#persistence-type-sha256-8e864843108a0d21cd2301ab5d0f30774ce699b393eab6ce4574bf9bd2675acb) |
@@ -7349,10 +7366,12 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:251`](../packages/ex
 | `request` | required | [`union (2 variants)`](#persistence-type-sha256-7ee064a4547ab8ee2673099ef72df06ab2a1f8795c7ad295ac42125289713156) |
 | `requestStatus` | optional | [`union (2 variants)`](#persistence-type-sha256-7706f63dbf208412aeef964367a6b5cb69eea5853caddcc3559d684b9b3eca11) |
 | `response` | optional | [`JevResponse`](#persistence-type-sha256-693f3aa30e2f5006d86aef1dbf1459d83bf5a0820f8c82a11c64d99a24556eb8) |
+| `taxonomy` | optional | [`MemoryTaxonomyIdentity`](#persistence-type-sha256-c94eeef1ad4aa4570480b548696bde7512fb9727f5fa799f7067f185bb1544f6) |
+| `userMessage` | optional | `true` |
 | `version` | required | `1` |
 | `writeId` | optional | `string` |
 
-<a id="persistence-type-sha256-57be0b8c8cd9eb963bcd93b2dfc4ebc91da7786cb29f6b54f218026b34fe1e99"></a>
+<a id="persistence-type-sha256-5f0b7bb0e89af12a6656688c1eb525a104c239521be2fdb33852f10e51df4432"></a>
 
 <a id="persistence-type-continuummemorydecisionpolicy"></a>
 
@@ -7360,18 +7379,19 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:251`](../packages/ex
 
 ### `ContinuumMemoryDecisionPolicy`
 
-SHA-256: `57be0b8c8cd9eb963bcd93b2dfc4ebc91da7786cb29f6b54f218026b34fe1e99`
+SHA-256: `5f0b7bb0e89af12a6656688c1eb525a104c239521be2fdb33852f10e51df4432`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:25`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:28`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
 | `minRelevance` | required | `number` |
 | `minRouteProbability` | required | `number` |
+| `protectLexicalRecall` | optional | `true` |
 | `routeAbove` | required | `number` |
 | `selection` | required | [`ContinuumJevSelection`](#persistence-type-sha256-2bd4d155e0d70fb47ca6b81a759c522059e8488a5ea533a62403ab6c5ca373d2) |
 
-<a id="persistence-type-sha256-aca18eb0124860c43b8b4a103c6bb2ba589488140a8caeb53331ac34852ca52c"></a>
+<a id="persistence-type-sha256-0b9ff5dad226ae7ff0979cf00e7445547d77b5ac9e81d207f1788480e1c82dc3"></a>
 
 <a id="persistence-type-continuummemorydecisionreceipt"></a>
 
@@ -7379,15 +7399,15 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:25`](../packages/exp
 
 ### `ContinuumMemoryDecisionReceipt`
 
-SHA-256: `aca18eb0124860c43b8b4a103c6bb2ba589488140a8caeb53331ac34852ca52c`
+SHA-256: `0b9ff5dad226ae7ff0979cf00e7445547d77b5ac9e81d207f1788480e1c82dc3`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:198`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:229`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
 | `baselineIds` | required | [`string[]`](#persistence-type-sha256-93c33d9687613293f8c95d46c4d922fe9ceae83b84c384beff5c3315abe005f2) |
 | `confidence` | optional | `number` |
-| `evaluation` | optional | [`ContinuumMemoryEvaluation`](#persistence-type-sha256-a65b9bc2d35861bf4fb38bd121d468e876a28997d49db1caab62f083aded1055) |
+| `evaluation` | optional | [`ContinuumMemoryEvaluation`](#persistence-type-sha256-79a77a8cfab985cf4837c666fb6d5bb34dade5258eb4fd0d5bbfe6d3718dc6da) |
 | `failure` | optional | `string` |
 | `mode` | required | [`ContinuumJevMode`](#persistence-type-sha256-8e864843108a0d21cd2301ab5d0f30774ce699b393eab6ce4574bf9bd2675acb) |
 | `outcome` | required | [`union (4 variants)`](#persistence-type-sha256-47a686785a2a30964410c730b866f930c198a8a85d3a8b41e1732d64a7d0751b) |
@@ -7395,7 +7415,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:198`](../packages/ex
 | `selectedIds` | required | [`string[]`](#persistence-type-sha256-93c33d9687613293f8c95d46c4d922fe9ceae83b84c384beff5c3315abe005f2) |
 | `version` | required | `1` |
 
-<a id="persistence-type-sha256-a65b9bc2d35861bf4fb38bd121d468e876a28997d49db1caab62f083aded1055"></a>
+<a id="persistence-type-sha256-79a77a8cfab985cf4837c666fb6d5bb34dade5258eb4fd0d5bbfe6d3718dc6da"></a>
 
 <a id="persistence-type-continuummemoryevaluation"></a>
 
@@ -7403,15 +7423,17 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:198`](../packages/ex
 
 ### `ContinuumMemoryEvaluation`
 
-SHA-256: `a65b9bc2d35861bf4fb38bd121d468e876a28997d49db1caab62f083aded1055`
+SHA-256: `79a77a8cfab985cf4837c666fb6d5bb34dade5258eb4fd0d5bbfe6d3718dc6da`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:134`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:153`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
+| `l1Gate` | optional | [`{ candidateCount, excludedIds, outcome }`](#persistence-type-sha256-ce760a1915b58316d4426f69f1b76d8dea9d307c3655604b7e5809dfc78b9c1a) |
+| `l1Route` | optional | [`L1RouteEvidence`](#persistence-type-sha256-6153aa78920cb78ac7a962bb8e11f8abb874e574dc7edcca0b5765b5058cf0ec) |
 | `limits` | optional | [`MemorySelectionLimits`](#persistence-type-sha256-ec8090893b4835c24289c291bba387748de11d20b46a117d54a184bb1b9f0f33) |
 | `phase` | required | [`union (2 variants)`](#persistence-type-sha256-7706f63dbf208412aeef964367a6b5cb69eea5853caddcc3559d684b9b3eca11) |
-| `policy` | optional | [`ContinuumMemoryDecisionPolicy`](#persistence-type-sha256-57be0b8c8cd9eb963bcd93b2dfc4ebc91da7786cb29f6b54f218026b34fe1e99) |
+| `policy` | optional | [`ContinuumMemoryDecisionPolicy`](#persistence-type-sha256-5f0b7bb0e89af12a6656688c1eb525a104c239521be2fdb33852f10e51df4432) |
 | `preparedSeq` | optional | `number` |
 | `questionBindings` | optional | [`ContinuumMemoryQuestionBinding[]`](#persistence-type-sha256-625be6de904fd0dfa549730f68adfa68508050ae7b2b41194d946c73f4cf12b4) |
 | `rankedIds` | required | [`string[]`](#persistence-type-sha256-93c33d9687613293f8c95d46c4d922fe9ceae83b84c384beff5c3315abe005f2) |
@@ -7419,7 +7441,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:134`](../packages/ex
 | `recallId` | optional | `string` |
 | `request` | required | [`union (2 variants)`](#persistence-type-sha256-7ee064a4547ab8ee2673099ef72df06ab2a1f8795c7ad295ac42125289713156) |
 | `response` | optional | [`JevResponse`](#persistence-type-sha256-693f3aa30e2f5006d86aef1dbf1459d83bf5a0820f8c82a11c64d99a24556eb8) |
-| `routing` | optional | [`ContinuumMemoryRouting`](#persistence-type-sha256-54fad06eed39bfe7b3112dc37fd5a76e8a151b3a90975a7916b6128d570e728e) |
+| `routing` | optional | [`ContinuumMemoryRouting`](#persistence-type-sha256-4dcd2c62eaf68317f3767675f88372634e2354fd4851ba7efdf14169470efc5b) |
 | `strategy` | required | `"batch-relevance"` |
 | `unscoredIds` | required | [`string[]`](#persistence-type-sha256-93c33d9687613293f8c95d46c4d922fe9ceae83b84c384beff5c3315abe005f2) |
 | `version` | required | `1` |
@@ -7434,7 +7456,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:134`](../packages/ex
 
 SHA-256: `cfd25744094d2310920781b3300d0a782f90e918740f5f79838e0a013618db24`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:169`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:196`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7450,7 +7472,7 @@ SHA-256: `625be6de904fd0dfa549730f68adfa68508050ae7b2b41194d946c73f4cf12b4`
 
 Array of [`ContinuumMemoryQuestionBinding`](#persistence-type-sha256-cfd25744094d2310920781b3300d0a782f90e918740f5f79838e0a013618db24).
 
-<a id="persistence-type-sha256-54fad06eed39bfe7b3112dc37fd5a76e8a151b3a90975a7916b6128d570e728e"></a>
+<a id="persistence-type-sha256-4dcd2c62eaf68317f3767675f88372634e2354fd4851ba7efdf14169470efc5b"></a>
 
 <a id="persistence-type-continuummemoryrouting"></a>
 
@@ -7458,15 +7480,17 @@ Array of [`ContinuumMemoryQuestionBinding`](#persistence-type-sha256-cfd25744094
 
 ### `ContinuumMemoryRouting`
 
-SHA-256: `54fad06eed39bfe7b3112dc37fd5a76e8a151b3a90975a7916b6128d570e728e`
+SHA-256: `4dcd2c62eaf68317f3767675f88372634e2354fd4851ba7efdf14169470efc5b`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:179`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:206`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
+| `batches` | optional | [`TaxonomyBatchReceipt[]`](#persistence-type-sha256-e46203b8f6c1f0500028bca075a6d7b59475d352d8c1ac7f24c76b929aae65f8) |
 | `request` | required | [`union (2 variants)`](#persistence-type-sha256-7ee064a4547ab8ee2673099ef72df06ab2a1f8795c7ad295ac42125289713156) |
 | `response` | optional | [`JevResponse`](#persistence-type-sha256-693f3aa30e2f5006d86aef1dbf1459d83bf5a0820f8c82a11c64d99a24556eb8) |
 | `tags` | required | [`string[]`](#persistence-type-sha256-93c33d9687613293f8c95d46c4d922fe9ceae83b84c384beff5c3315abe005f2) |
+| `taxonomy` | optional | [`MemoryTaxonomyIdentity`](#persistence-type-sha256-c94eeef1ad4aa4570480b548696bde7512fb9727f5fa799f7067f185bb1544f6) |
 
 <a id="persistence-type-sha256-3651a7f1d68099fdb0190e7b83c590f74801cf16a8473b1df6fe6a9b6c12103f"></a>
 
@@ -7478,7 +7502,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:179`](../packages/ex
 
 SHA-256: `3651a7f1d68099fdb0190e7b83c590f74801cf16a8473b1df6fe6a9b6c12103f`
 
-Sources: [`packages/context/continuum/src/context.ts:25`](../packages/context/continuum/src/context.ts)
+Sources: [`packages/context/continuum/src/context.ts:27`](../packages/context/continuum/src/context.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7919,7 +7943,7 @@ Sources: [`packages/session/session-persistence-jsonl/src/format.ts:84`](../pack
 
 SHA-256: `05eeeeb3b2f8ac723b2146b96400c63fd39f597dbff120833f5dc36073fe54b2`
 
-Sources: [`packages/context/continuum/src/persistence.ts:631`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:645`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8323,6 +8347,57 @@ SHA-256: `72ec79127a9c0d0241b1106a74cc2b24c81ce467170f1c3c93f7b71a9496d227`
 
 Array of [`JsonValue`](#persistence-type-sha256-c592ce75aab73fcab19c1d7845684c72cf402b78d2e1f2833a58ecf9f3598ed6).
 
+<a id="persistence-type-sha256-6153aa78920cb78ac7a962bb8e11f8abb874e574dc7edcca0b5765b5058cf0ec"></a>
+
+<a id="persistence-type-l1routeevidence"></a>
+
+<a id="persistence-type-packagescontextcontinuumsrcl1tsl1routeevidence"></a>
+
+### `L1RouteEvidence`
+
+SHA-256: `6153aa78920cb78ac7a962bb8e11f8abb874e574dc7edcca0b5765b5058cf0ec`
+
+Sources: [`packages/context/continuum/src/l1.ts:45`](../packages/context/continuum/src/l1.ts)
+
+| Property | Presence | Type |
+|---|---|---|
+| `compensated` | required | `number` |
+| `matched` | required | `number` |
+| `offered` | required | `number` |
+| `rows` | required | [`L1RouteRecord[]`](#persistence-type-sha256-74628507c410a423c6214d5061b1b0b8df3a4b5103a8285ab899af818877ad21) |
+| `status` | required | [`union (3 variants)`](#persistence-type-sha256-a7165c5014e1f9f1f60f4000000b38d4c6778d03136d10d2ee7ace537f84a0f1) |
+
+<a id="persistence-type-sha256-1bddb4e102f9866c8bd2426ecbcffe9db55146139ef12076c9869652a09e1b1d"></a>
+
+<a id="persistence-type-l1routerecord"></a>
+
+<a id="persistence-type-packagescontextcontinuumsrcl1tsl1routerecord"></a>
+
+### `L1RouteRecord`
+
+SHA-256: `1bddb4e102f9866c8bd2426ecbcffe9db55146139ef12076c9869652a09e1b1d`
+
+Sources: [`packages/context/continuum/src/l1.ts:39`](../packages/context/continuum/src/l1.ts)
+
+| Property | Presence | Type |
+|---|---|---|
+| `compensation` | required | `boolean` |
+| `fusedRank` | required | `number` |
+| `fusedScore` | required | `number` |
+| `matchSpan` | optional | [`{ end, start }`](#persistence-type-sha256-9e41386b3a0c9572b0d63078492ebb3997da7d3a830d44e0259418bd02f4bcb2) |
+| `matchedTags` | required | [`string[]`](#persistence-type-sha256-93c33d9687613293f8c95d46c4d922fe9ceae83b84c384beff5c3315abe005f2) |
+| `recordId` | required | `string` |
+| `revision` | required | `number` |
+| `routeContributions` | required | [`JevUsage`](#persistence-type-sha256-51418d209d3ad7c6f8a841c0927ca89d93d3780afbcc83500045bcdaf5d25b7e) |
+
+<a id="persistence-type-sha256-74628507c410a423c6214d5061b1b0b8df3a4b5103a8285ab899af818877ad21"></a>
+
+### `L1RouteRecord[]`
+
+SHA-256: `74628507c410a423c6214d5061b1b0b8df3a4b5103a8285ab899af818877ad21`
+
+Array of [`L1RouteRecord`](#persistence-type-sha256-1bddb4e102f9866c8bd2426ecbcffe9db55146139ef12076c9869652a09e1b1d).
+
 <a id="persistence-type-sha256-3fdf9582c3b5597df104d32d97dab6c6ee3a93794f3034ec6ada6272404ea27f"></a>
 
 <a id="persistence-type-legacyafterschedulerecord"></a>
@@ -8540,7 +8615,7 @@ Array of [`MemoryAttachmentDerivation`](#persistence-type-sha256-1e5d80247ff9ff6
 
 SHA-256: `d956d37f88c6eea6cfdd48d65e3221f42fcf41a702efb2d092965f443914a85d`
 
-Sources: [`packages/context/continuum/src/persistence.ts:552`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:566`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8573,7 +8648,7 @@ Array of [`MemoryAttemptResultFact`](#persistence-type-sha256-d956d37f88c6eea6cf
 
 SHA-256: `8420f2566c57e1d8f7723eccbf11e8e45764e965ec9ce62af456147ad695d1c4`
 
-Sources: [`packages/context/continuum/src/persistence.ts:378`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:392`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8593,7 +8668,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:378`](../packages/conte
 
 SHA-256: `2fed505c147f845adbadb71b7a33be2c843582ea5e2f1fa5e8bb4446d676cb3d`
 
-Sources: [`packages/context/continuum/src/persistence.ts:543`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:557`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8621,7 +8696,7 @@ Array of [`MemoryCandidateResultFact`](#persistence-type-sha256-2fed505c147f845a
 
 SHA-256: `eed029093648395f77393f78b9907731064dcc9d6e337e8f78a41429c73c8e90`
 
-Sources: [`packages/context/continuum/src/persistence.ts:539`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:553`](../packages/context/continuum/src/persistence.ts)
 
 One of:
 
@@ -8664,7 +8739,7 @@ One of:
 
 SHA-256: `c35f5f4e642ab312437c56869e5a2e5567c18b847550f675ec9790672900af73`
 
-Sources: [`packages/context/continuum/src/persistence.ts:242`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:256`](../packages/context/continuum/src/persistence.ts)
 
 One of:
 
@@ -8709,7 +8784,7 @@ Array of [`MemoryDroppedRecord`](#persistence-type-sha256-0dcd87b86d782d8f6d5f2e
 
 SHA-256: `ca4dedb22fc17add3919b36c5e02acef80fa043406629395e4a3f5f13ba7590d`
 
-Sources: [`packages/context/continuum/src/persistence.ts:291`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:305`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8726,7 +8801,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:291`](../packages/conte
 
 SHA-256: `674988786a8c00b8d830432a22ccd29b3eeec5a06a27da233b695bc767c46861`
 
-Sources: [`packages/context/continuum/src/persistence.ts:245`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:259`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8753,7 +8828,7 @@ Array of [`MemoryFilterCandidateFact`](#persistence-type-sha256-674988786a8c00b8
 
 SHA-256: `bdb3ae75f119529c0a3aab57ca5baa0b6f715854830f69c0fc66935e496e85ec`
 
-Sources: [`packages/context/continuum/src/persistence.ts:271`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:285`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8779,7 +8854,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:271`](../packages/conte
 
 SHA-256: `75ee894f54b997e750f319061565b33fb7470a9d69ba83ddec15db861e4ec68e`
 
-Sources: [`packages/context/continuum/src/persistence.ts:253`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:267`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8806,7 +8881,7 @@ Array of [`MemoryFilterMessageFact`](#persistence-type-sha256-75ee894f54b997e750
 
 SHA-256: `ced6831a3c9bc7724d5eba7a77c1fd6cd821520da6e05f06364aa68a188c348d`
 
-Sources: [`packages/context/continuum/src/persistence.ts:262`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:276`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8826,14 +8901,14 @@ Sources: [`packages/context/continuum/src/persistence.ts:262`](../packages/conte
 
 SHA-256: `2978f9357e948260d9408c79b940d5bc34eb69d2852755a1c9f04f8bae175866`
 
-Sources: [`packages/context/continuum/src/persistence.ts:59`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:73`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
 | `source` | required | [`union (2 variants)`](#persistence-type-sha256-ad46e90c2f3147fcfb15493958d46885a0d99835fe19f12e8edce874c177b10d) |
 | `tagSource` | required | [`union (3 variants)`](#persistence-type-sha256-5a2ded6ecfc82b945c7d6b75109088d5897e690fce9ef44229a5b4cf56c04571) |
 
-<a id="persistence-type-sha256-4b453d1459e3d596bc3f138d2a9f493c3612fc99935bcb79bbc41a7398b6b27f"></a>
+<a id="persistence-type-sha256-af7491a58b5efc2879655d98987f87ec336b44f099b6832ac84bb87154663a7d"></a>
 
 <a id="persistence-type-memoryindexentry"></a>
 
@@ -8841,18 +8916,21 @@ Sources: [`packages/context/continuum/src/persistence.ts:59`](../packages/contex
 
 ### `MemoryIndexEntry`
 
-SHA-256: `4b453d1459e3d596bc3f138d2a9f493c3612fc99935bcb79bbc41a7398b6b27f`
+SHA-256: `af7491a58b5efc2879655d98987f87ec336b44f099b6832ac84bb87154663a7d`
 
-Sources: [`packages/context/continuum/src/persistence.ts:49`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:57`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
 | `id` | required | `string` |
+| `judgementSeq` | optional | `number` |
+| `revision` | optional | `number` |
 | `scope` | required | `string` |
 | `source` | required | [`MemorySourceRef`](#persistence-type-sha256-eacebfa7807a6a4687b00c21e29a44f7ae1f90c9c0f98521bac02480e29462cc) |
 | `tags` | required | [`string[]`](#persistence-type-sha256-93c33d9687613293f8c95d46c4d922fe9ceae83b84c384beff5c3315abe005f2) |
+| `taxonomy` | optional | [`MemoryTaxonomyIdentity`](#persistence-type-sha256-c94eeef1ad4aa4570480b548696bde7512fb9727f5fa799f7067f185bb1544f6) |
 
-<a id="persistence-type-sha256-7b3825fea66164b55b65ecccbb9d3dbcb6d20e3011442f5758eebbde652e6edb"></a>
+<a id="persistence-type-sha256-3188be919836a773be4897471dea54277f383fec4aab3551a901213c49fee45d"></a>
 
 <a id="persistence-type-memoryindexeventdata"></a>
 
@@ -8860,15 +8938,15 @@ Sources: [`packages/context/continuum/src/persistence.ts:49`](../packages/contex
 
 ### `MemoryIndexEventData`
 
-SHA-256: `7b3825fea66164b55b65ecccbb9d3dbcb6d20e3011442f5758eebbde652e6edb`
+SHA-256: `3188be919836a773be4897471dea54277f383fec4aab3551a901213c49fee45d`
 
-Sources: [`packages/context/continuum/src/persistence.ts:67`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:81`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
 | `admission` | optional | [`MemoryIndexAdmission`](#persistence-type-sha256-2978f9357e948260d9408c79b940d5bc34eb69d2852755a1c9f04f8bae175866) |
 | `attemptId` | optional | `string` |
-| `entry` | required | [`MemoryIndexEntry`](#persistence-type-sha256-4b453d1459e3d596bc3f138d2a9f493c3612fc99935bcb79bbc41a7398b6b27f) |
+| `entry` | required | [`MemoryIndexEntry`](#persistence-type-sha256-af7491a58b5efc2879655d98987f87ec336b44f099b6832ac84bb87154663a7d) |
 | `operation` | required | `"add"` |
 | `origin` | optional | [`MemoryWriteOrigin`](#persistence-type-sha256-4fd86eb5369c5428bf1a5a05e3a6abe025b77c7205e365ce752dee5fe229ee2e) |
 | `writeId` | optional | `string` |
@@ -8883,7 +8961,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:67`](../packages/contex
 
 SHA-256: `5035928060f3c08bf38d5ea03f8bfa7b5ad8764e94a8f6a6f1c3de820a8fac11`
 
-Sources: [`packages/context/continuum/src/persistence.ts:710`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:724`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8902,7 +8980,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:710`](../packages/conte
 
 SHA-256: `6b2a3e4f6ac8f80c3a38f7389707b8820e0377cf8379436fdb9fd6fc36fbe392`
 
-Sources: [`packages/context/continuum/src/persistence.ts:679`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:693`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8924,7 +9002,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:679`](../packages/conte
 
 SHA-256: `31b7aad859e81406a5691fa6f752958e59a4f925278d7d6be189365100785f8a`
 
-Sources: [`packages/context/continuum/src/persistence.ts:405`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:419`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8944,7 +9022,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:405`](../packages/conte
 
 SHA-256: `2fa0e8f608e6d6da9bf04945ebb6c6cd2160244cab09e8928ffb5e23cae9833d`
 
-Sources: [`packages/context/continuum/src/persistence.ts:202`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:216`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8970,7 +9048,7 @@ Array of [`MemoryParticipantFact`](#persistence-type-sha256-2fa0e8f608e6d6da9bf0
 
 SHA-256: `0aa94f6359bdc15846567f98d51d10232f0b1cec21a2179bddec0eb7daeff255`
 
-Sources: [`packages/context/continuum/src/persistence.ts:152`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:166`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8998,7 +9076,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:152`](../packages/conte
 
 SHA-256: `04dc9720eefc9af65f84d63cc1f5dc9523a76bf42794eb38c553d2cd66d988fb`
 
-Sources: [`packages/context/continuum/src/persistence.ts:146`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:160`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9015,7 +9093,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:146`](../packages/conte
 
 SHA-256: `a726f87c6355faf17a494432d3db13bacf78156e79a46acb1416fde9064eda83`
 
-Sources: [`packages/context/continuum/src/persistence.ts:126`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:140`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9042,7 +9120,7 @@ Array of [`MemoryQueryMessageFact`](#persistence-type-sha256-a726f87c6355faf17a4
 
 SHA-256: `22c37246bf62ba3b0d195f0abaf0fa0806d322adb7030a1dddb2572436469f13`
 
-Sources: [`packages/context/continuum/src/persistence.ts:139`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:153`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9067,7 +9145,7 @@ Array of [`MemoryQuerySourceCheck`](#persistence-type-sha256-22c37246bf62ba3b0d1
 
 SHA-256: `4a2182e1c7dad6491aa0b45611cee2d88420da456d1321008703b9edf6dfccc7`
 
-Sources: [`packages/context/continuum/src/persistence.ts:439`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:453`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9098,7 +9176,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:439`](../packages/conte
 
 SHA-256: `029d96748356b84149c9164ee93a55ce3567a00cb46026bf3f644f37c232c7dc`
 
-Sources: [`packages/context/continuum/src/persistence.ts:422`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:436`](../packages/context/continuum/src/persistence.ts)
 
 One of:
 
@@ -9211,7 +9289,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:13`](../packages/contex
 
 SHA-256: `c3fc84b7251ee4cde40f1704ef7d381e9c68f6f838c478e07d367cb1d674581f`
 
-Sources: [`packages/context/continuum/src/persistence.ts:176`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:190`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9238,7 +9316,7 @@ Array of [`MemoryRecordRefFact`](#persistence-type-sha256-c3fc84b7251ee4cde40f17
 
 SHA-256: `24ea7513b7959b7823215762ecfd2b328b857b3e872bfec469d60f76f15e75aa`
 
-Sources: [`packages/context/continuum/src/persistence.ts:194`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:208`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9265,7 +9343,7 @@ Array of [`MemoryRetrievalCandidateFact`](#persistence-type-sha256-24ea7513b7959
 
 SHA-256: `8818dcf86ecf9513a345fe0f1f6d0137f15493f16d0c44452af8317110adef67`
 
-Sources: [`packages/context/continuum/src/persistence.ts:90`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:104`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9297,7 +9375,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:90`](../packages/contex
 
 SHA-256: `c27f1ab988d9bb74d53adba5dd12c197af8a4496d5a1a713211cb284ba2753dd`
 
-Sources: [`packages/context/continuum/src/persistence.ts:228`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:242`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9322,7 +9400,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:228`](../packages/conte
 
 SHA-256: `e125033e8845bb18761caf8ea58336ebae0a816c58931001d9994ccea04ca3ec`
 
-Sources: [`packages/context/continuum/src/persistence.ts:81`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:95`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9341,7 +9419,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:81`](../packages/contex
 
 SHA-256: `f325142c0b1dc10c929f2526930ad61c51ec29a5abca60e5ccfae522e4044b7e`
 
-Sources: [`packages/context/continuum/src/persistence.ts:218`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:232`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9362,7 +9440,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:218`](../packages/conte
 
 SHA-256: `39f829e06b411e8fb7eee54326549dc57bb8b54701a628d4cb3315445665fe33`
 
-Sources: [`packages/context/continuum/src/persistence.ts:209`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:223`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9390,7 +9468,7 @@ Array of [`MemoryRetrievalRouteFact`](#persistence-type-sha256-39f829e06b411e8fb
 
 SHA-256: `a46a8ccb1087e5b09e7cfe50013a6ee9c39d1cd11b31ccf5150b45e8bb8b79c4`
 
-Sources: [`packages/context/continuum/src/persistence.ts:361`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:375`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9416,7 +9494,7 @@ Array of [`MemoryScoredCandidate`](#persistence-type-sha256-a46a8ccb1087e5b09e7c
 
 SHA-256: `26bd98a7b13b12be62149f44ab145d6e513edf8e616d7ae48a766937d389cd2d`
 
-Sources: [`packages/context/continuum/src/persistence.ts:368`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:382`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9434,7 +9512,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:368`](../packages/conte
 
 SHA-256: `4aa81f9e3375a54da44aaf491c486cb621b0a901014b9f37eea095f5eabe29d3`
 
-Sources: [`packages/context/continuum/src/persistence.ts:320`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:334`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9461,7 +9539,7 @@ Array of [`MemorySelectedCandidateFact`](#persistence-type-sha256-4aa81f9e3375a5
 
 SHA-256: `d9ec3976d0c58d3d0d8be08d92c53655b6e27234bb6487d43bf96098e1032da5`
 
-Sources: [`packages/context/continuum/src/persistence.ts:306`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:320`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9487,7 +9565,7 @@ Array of [`MemorySelectionDuplicateFact`](#persistence-type-sha256-d9ec3976d0c58
 
 SHA-256: `cfaf63311125091d7f52c8a31664cfc8e0ad7cd8ce17ee3b3d35b54417b95978`
 
-Sources: [`packages/context/continuum/src/persistence.ts:328`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:342`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9518,7 +9596,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:328`](../packages/conte
 
 SHA-256: `9c627acb4435fc2a45b1722118f9d9e37311d9086fc6d400c719742bf1b39455`
 
-Sources: [`packages/context/continuum/src/persistence.ts:313`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:327`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9544,7 +9622,7 @@ Array of [`MemorySelectionInvalidFact`](#persistence-type-sha256-9c627acb4435fc2
 
 SHA-256: `ec8090893b4835c24289c291bba387748de11d20b46a117d54a184bb1b9f0f33`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:36`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:41`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9565,7 +9643,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:36`](../packages/exp
 
 SHA-256: `8eabef29b737f10b983e87cbff46e8125214c5c0ffa150768d76652a8e352368`
 
-Sources: [`packages/context/continuum/src/persistence.ts:392`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:406`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9584,7 +9662,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:392`](../packages/conte
 
 SHA-256: `55154efcfad1a2f64abf246346125d512ff7fe5e6e35ddb106cc8bc9022d1933`
 
-Sources: [`packages/context/continuum/src/persistence.ts:297`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:311`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9637,6 +9715,27 @@ One of:
 - `"deactivated"`
 - `"superseded"`
 
+<a id="persistence-type-sha256-c94eeef1ad4aa4570480b548696bde7512fb9727f5fa799f7067f185bb1544f6"></a>
+
+<a id="persistence-type-memorytaxonomyidentity"></a>
+
+<a id="persistence-type-packagescontextcontinuumsrcpersistencetsmemorytaxonomyidentity"></a>
+
+<a id="persistence-type-packagesexperimentalcontinuum-jevsrctaxonomytstaxonomyidentity"></a>
+
+<a id="persistence-type-taxonomyidentity"></a>
+
+### `MemoryTaxonomyIdentity`
+
+SHA-256: `c94eeef1ad4aa4570480b548696bde7512fb9727f5fa799f7067f185bb1544f6`
+
+Sources: [`packages/context/continuum/src/persistence.ts:49`](../packages/context/continuum/src/persistence.ts) · [`packages/experimental/continuum-jev/src/taxonomy.ts:18`](../packages/experimental/continuum-jev/src/taxonomy.ts)
+
+| Property | Presence | Type |
+|---|---|---|
+| `sha256` | required | `string` |
+| `version` | required | `string` |
+
 <a id="persistence-type-sha256-90286031db937d5219072d6b94442f7fef23d5d0d7c0aecc281f50506192db9f"></a>
 
 <a id="persistence-type-memorywritecandidatefact"></a>
@@ -9647,7 +9746,7 @@ One of:
 
 SHA-256: `90286031db937d5219072d6b94442f7fef23d5d0d7c0aecc281f50506192db9f`
 
-Sources: [`packages/context/continuum/src/persistence.ts:476`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:490`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9674,7 +9773,7 @@ Array of [`MemoryWriteCandidateFact`](#persistence-type-sha256-90286031db937d521
 
 SHA-256: `7011237a89b132ddafdb5bfc9d15c0b9692ddd27190072e4268567c1d1b6509f`
 
-Sources: [`packages/context/continuum/src/persistence.ts:507`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:521`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9700,7 +9799,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:507`](../packages/conte
 
 SHA-256: `b0de33445d942827a379b959d861bab53431c6fcb9b6726c1072edfcffb2709c`
 
-Sources: [`packages/context/continuum/src/persistence.ts:494`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:508`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9718,7 +9817,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:494`](../packages/conte
 
 SHA-256: `118a6aade098793306eea52ef0f6ae6b47ebe72c142c887ec778aeecd1b6c2ec`
 
-Sources: [`packages/context/continuum/src/persistence.ts:604`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:618`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9739,7 +9838,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:604`](../packages/conte
 
 SHA-256: `98b1e16566a8a6bf2c17f00861d97eddeaa80c75c68c713b51270895f640a4d5`
 
-Sources: [`packages/context/continuum/src/persistence.ts:591`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:605`](../packages/context/continuum/src/persistence.ts)
 
 One of:
 
@@ -9761,7 +9860,7 @@ One of:
 
 SHA-256: `53e4d052502a25900ac739f9eca0700534c8ec73c567e5df5fc931d53a6b100b`
 
-Sources: [`packages/context/continuum/src/persistence.ts:501`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:515`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9786,7 +9885,7 @@ Array of [`MemoryWriteExclusionFact`](#persistence-type-sha256-53e4d052502a25900
 
 SHA-256: `4fd86eb5369c5428bf1a5a05e3a6abe025b77c7205e365ce752dee5fe229ee2e`
 
-Sources: [`packages/context/continuum/src/persistence.ts:473`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:487`](../packages/context/continuum/src/persistence.ts)
 
 One of:
 
@@ -9805,7 +9904,7 @@ One of:
 
 SHA-256: `0b1cc94254a3d93c88c677e96d15153abcd0d56e8d8ecf8239ec453842f785bd`
 
-Sources: [`packages/context/continuum/src/persistence.ts:566`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:580`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9832,7 +9931,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:566`](../packages/conte
 
 SHA-256: `c337db5bd413864153484d1763ce660ae684d0d844f2f91949bf11d21e99493c`
 
-Sources: [`packages/context/continuum/src/persistence.ts:526`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:540`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -11928,6 +12027,32 @@ SHA-256: `6de60ff8583f0ab928a4b3f477226c6fe4d15db24705573e21e6677e2a2c1c38`
 
 Array of [`TaskRetirementBasis`](#persistence-type-sha256-d22515c1c96133c182de2ae54193c15108ecd3e9398e09e116af9ef06f695681).
 
+<a id="persistence-type-sha256-619af1c5f22dad8f7c90b5a32c8dc6d41e3136c61dc325ec0c89ffe93edff5ea"></a>
+
+<a id="persistence-type-packagesexperimentalcontinuum-jevsrcindextstaxonomybatchreceipt"></a>
+
+<a id="persistence-type-taxonomybatchreceipt"></a>
+
+### `TaxonomyBatchReceipt`
+
+SHA-256: `619af1c5f22dad8f7c90b5a32c8dc6d41e3136c61dc325ec0c89ffe93edff5ea`
+
+Sources: [`packages/experimental/continuum-jev/src/index.ts:693`](../packages/experimental/continuum-jev/src/index.ts)
+
+| Property | Presence | Type |
+|---|---|---|
+| `preparedSeq` | optional | `number` |
+| `request` | required | [`JevRequest`](#persistence-type-sha256-7c31abfc906200f1d334b4a59dd2d2578772bfbdfddc05d9e3b7449491898079) |
+| `response` | required | [`JevResponse`](#persistence-type-sha256-693f3aa30e2f5006d86aef1dbf1459d83bf5a0820f8c82a11c64d99a24556eb8) |
+
+<a id="persistence-type-sha256-e46203b8f6c1f0500028bca075a6d7b59475d352d8c1ac7f24c76b929aae65f8"></a>
+
+### `TaxonomyBatchReceipt[]`
+
+SHA-256: `e46203b8f6c1f0500028bca075a6d7b59475d352d8c1ac7f24c76b929aae65f8`
+
+Array of [`TaxonomyBatchReceipt`](#persistence-type-sha256-619af1c5f22dad8f7c90b5a32c8dc6d41e3136c61dc325ec0c89ffe93edff5ea).
+
 <a id="persistence-type-sha256-dfce5db4aa42b7ebe0bb79eca92553587287e18c06b9eba85cbfb9d332e26acd"></a>
 
 <a id="persistence-type-packagesexperimentalagent-teamsrctypeststeammemberphase"></a>
@@ -13615,6 +13740,18 @@ One of:
 - `"agent/request-error"`
 - `null`
 
+<a id="persistence-type-sha256-a7165c5014e1f9f1f60f4000000b38d4c6778d03136d10d2ee7ace537f84a0f1"></a>
+
+### `union (3 variants)`
+
+SHA-256: `a7165c5014e1f9f1f60f4000000b38d4c6778d03136d10d2ee7ace537f84a0f1`
+
+One of:
+
+- `"empty"`
+- `"ranked"`
+- `"unavailable"`
+
 <a id="persistence-type-sha256-ae273c72afff9e9bb9d4e855a26d7fc1069459862bb6e9cad0d0922eb69c5ac1"></a>
 
 ### `union (3 variants)`
@@ -13698,6 +13835,18 @@ One of:
 - `"failed"`
 - `"succeeded"`
 - `"unknown"`
+
+<a id="persistence-type-sha256-cfb85ee1201398cd3f7c7b1f94fab1647f47c3c86085dba22bd2805bfff13978"></a>
+
+### `union (3 variants)`
+
+SHA-256: `cfb85ee1201398cd3f7c7b1f94fab1647f47c3c86085dba22bd2805bfff13978`
+
+One of:
+
+- `"empty-categories"`
+- `"filtered"`
+- `"unavailable"`
 
 <a id="persistence-type-sha256-e492542a616728164d95ff0735e3a98457661220946bdb27953cc88587df6d72"></a>
 
@@ -14349,7 +14498,7 @@ Sources: [`packages/interaction/user-questions/src/types.ts:90`](../packages/int
 
 SHA-256: `f7040304f43b15055892dd6ee0156401fc8069b9a45cb6c2268828d1f902c796`
 
-Sources: [`packages/context/continuum/src/persistence.ts:339`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:353`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -14527,7 +14676,7 @@ Sources: [`packages/interaction/user-approval/src/types.ts:73`](../packages/inte
 
 SHA-256: `25adb2bdad7a2bf81b39c2907706df555404d396fb2014c6634540492158be17`
 
-Sources: [`packages/context/continuum/src/persistence.ts:481`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:495`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -14538,13 +14687,27 @@ Sources: [`packages/context/continuum/src/persistence.ts:481`](../packages/conte
 | `trim` | required | `boolean` |
 | `truncated` | required | `boolean` |
 
+<a id="persistence-type-sha256-ce760a1915b58316d4426f69f1b76d8dea9d307c3655604b7e5809dfc78b9c1a"></a>
+
+### `{ candidateCount, excludedIds, outcome }`
+
+SHA-256: `ce760a1915b58316d4426f69f1b76d8dea9d307c3655604b7e5809dfc78b9c1a`
+
+Sources: [`packages/experimental/continuum-jev/src/index.ts:169`](../packages/experimental/continuum-jev/src/index.ts)
+
+| Property | Presence | Type |
+|---|---|---|
+| `candidateCount` | required | `number` |
+| `excludedIds` | required | [`string[]`](#persistence-type-sha256-93c33d9687613293f8c95d46c4d922fe9ceae83b84c384beff5c3315abe005f2) |
+| `outcome` | required | [`union (3 variants)`](#persistence-type-sha256-cfb85ee1201398cd3f7c7b1f94fab1647f47c3c86085dba22bd2805bfff13978) |
+
 <a id="persistence-type-sha256-dd335e540896ccfbf38d2fe803f8866f35d1efea8dd79346e97b97de3e78c54e"></a>
 
 ### `{ candidateRecords, writtenRecords? }`
 
 SHA-256: `dd335e540896ccfbf38d2fe803f8866f35d1efea8dd79346e97b97de3e78c54e`
 
-Sources: [`packages/context/continuum/src/persistence.ts:580`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:594`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -14719,7 +14882,7 @@ Sources: [`packages/core/tools/src/types.ts:66`](../packages/core/tools/src/type
 
 SHA-256: `d33ca76f313557c11ef94c1b4dafded907106a414018ecd25d58af13d4494015`
 
-Sources: [`packages/context/continuum/src/persistence.ts:562`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:576`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -14999,7 +15162,7 @@ Array of [`{ end, firstLine, lastLine, start }`](#persistence-type-sha256-a9ded4
 
 SHA-256: `9e41386b3a0c9572b0d63078492ebb3997da7d3a830d44e0259418bd02f4bcb2`
 
-Sources: [`packages/compaction/compaction/src/types.ts:146`](../packages/compaction/compaction/src/types.ts) · [`packages/compaction/compaction/src/types.ts:84`](../packages/compaction/compaction/src/types.ts)
+Sources: [`packages/compaction/compaction/src/types.ts:146`](../packages/compaction/compaction/src/types.ts) · [`packages/compaction/compaction/src/types.ts:84`](../packages/compaction/compaction/src/types.ts) · [`packages/context/continuum/src/l1.ts:17`](../packages/context/continuum/src/l1.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -15068,7 +15231,7 @@ Sources: [`packages/core/session/src/types.ts:451`](../packages/core/session/src
 
 SHA-256: `d6d61991214ef6d1cea8f0ffa1d05a97f59ec89d94c50e4de3a07ab8eccc8353`
 
-Sources: [`packages/context/continuum/src/persistence.ts:331`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:345`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -15129,7 +15292,7 @@ SHA-256: `55b4069f72df33ac53843b148ec4a960b5a4ebf93de38bc9a97edaa122f6614e`
 
 SHA-256: `aefdecd1433e318e004a585d070b1fc2652f1bc9dba6ab1ea37794484b3ade1e`
 
-Sources: [`packages/sdk/server/src/server.ts:285`](../packages/sdk/server/src/server.ts)
+Sources: [`packages/sdk/server/src/server.ts:289`](../packages/sdk/server/src/server.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -15145,7 +15308,7 @@ Sources: [`packages/sdk/server/src/server.ts:285`](../packages/sdk/server/src/se
 
 SHA-256: `754d4005efe286c5aa09acaf562e5c879ccc22a22abfcf81affeab21edf3517f`
 
-Sources: [`packages/sdk/server/src/server.ts:301`](../packages/sdk/server/src/server.ts)
+Sources: [`packages/sdk/server/src/server.ts:305`](../packages/sdk/server/src/server.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -15264,7 +15427,7 @@ Sources: [`packages/core/session/src/types.ts:521`](../packages/core/session/src
 
 SHA-256: `104940e2c8773a77b3198160d8725cb6173be389e4046ab46ab0ff445ac11658`
 
-Sources: [`packages/context/continuum/src/persistence.ts:277`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:291`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -15287,7 +15450,7 @@ Array of [`{ inputRank, matchedMessageId, reason, record }`](#persistence-type-s
 
 SHA-256: `89af85e207ef74f1b4f935a8dff4f033858681f11c4dc90436cc527d037b4822`
 
-Sources: [`packages/context/continuum/src/persistence.ts:276`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:290`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -15309,7 +15472,7 @@ Array of [`{ inputRank, outputRank, record }`](#persistence-type-sha256-89af85e2
 
 SHA-256: `dde529a89226a96117cfe850017837515480c89251c32a33628998249c3ef26c`
 
-Sources: [`packages/context/continuum/src/persistence.ts:343`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:357`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -15401,7 +15564,7 @@ Array of [`{ kind, path? }`](#persistence-type-sha256-3cdca2882d4929c42e766811ba
 
 SHA-256: `af3ac13bf23f2b87ee53510f487690314b2d9240e00d9397a25e61fb650c9c6c`
 
-Sources: [`packages/context/continuum/src/persistence.ts:576`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:590`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -15478,7 +15641,7 @@ Sources: [`packages/context/continuum/src/task-types.ts:103`](../packages/contex
 
 SHA-256: `fa63dd00b826ffc963fb24fba65aa19e47c0b7e4452b4591f9aa6443e9f968cc`
 
-Sources: [`packages/context/continuum/src/persistence.ts:535`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:549`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -15634,7 +15797,7 @@ SHA-256: `ba4c40b4381e0dcdfab8fc9fc75b5c9b3e8f09ef56deeb1bec8e703b0ef8cd6d`
 
 SHA-256: `06fd8705bd664f562b84666d534eb8e3a96b9acb1253ef3b03393fadcc5f0b80`
 
-Sources: [`packages/context/continuum/src/persistence.ts:536`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:550`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -16832,7 +16995,7 @@ SHA-256: `5654685d7557ec747e74887237065e626a5bdfa426ca43f7fbb0b6fee9b0916c`
 
 SHA-256: `e791bb53dac1fbd7bbfe65211ce49cf08c933178d1e4e28ca4f69a0e37ad4019`
 
-Sources: [`packages/context/continuum/src/persistence.ts:534`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:548`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -16863,7 +17026,7 @@ Sources: [`packages/webhook/webhook/src/types.ts:74`](../packages/webhook/webhoo
 
 SHA-256: `839bf31f8034acf5fe4b9c762e919ab0304c32559bca43cdf7034a98c5bbfca4`
 
-Sources: [`packages/context/continuum/src/persistence.ts:166`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:180`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -16932,7 +17095,7 @@ Sources: [`packages/experimental/agent-team/src/types.ts:236`](../packages/exper
 
 SHA-256: `7596a88af3a92ce97800cec38b2a1a259d828237d6a6d292d6318486d746c2a6`
 
-Sources: [`packages/context/continuum/src/persistence.ts:166`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:180`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -17124,7 +17287,7 @@ Sources: [`packages/experimental/system3/src/entry-routing.ts:124`](../packages/
 
 SHA-256: `34d4614ae9b46fcbd497bef8bb636a7356641c76158b08918fa638d0f87f6918`
 
-Sources: [`packages/context/continuum/src/persistence.ts:234`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:248`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -17158,7 +17321,7 @@ Sources: [`packages/core/tools/src/types.ts:140`](../packages/core/tools/src/typ
 
 SHA-256: `804bab0504fbffa37c39f4ce99304fea7e9595d9f002fcecfeac82caaeaf7616`
 
-Sources: [`packages/context/continuum/src/persistence.ts:697`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:711`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -17218,7 +17381,7 @@ Sources: [`packages/web/web-search-deepseek/src/provider.ts:78`](../packages/web
 
 SHA-256: `105e6c32ee0f9aedd0ec5cb34714f1559dd80832f3425d162889fd7795f5594f`
 
-Sources: [`packages/context/continuum/src/persistence.ts:561`](../packages/context/continuum/src/persistence.ts) · [`packages/context/continuum/src/persistence.ts:574`](../packages/context/continuum/src/persistence.ts) · [`packages/context/continuum/src/persistence.ts:578`](../packages/context/continuum/src/persistence.ts)
+Sources: [`packages/context/continuum/src/persistence.ts:575`](../packages/context/continuum/src/persistence.ts) · [`packages/context/continuum/src/persistence.ts:588`](../packages/context/continuum/src/persistence.ts) · [`packages/context/continuum/src/persistence.ts:592`](../packages/context/continuum/src/persistence.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -17253,7 +17416,7 @@ Sources: [`packages/session/session-log-deepseek/src/types.ts:81`](../packages/s
 
 SHA-256: `09c4e39433565d24c20ce90f64125f9bde4e8b9680652455f8cf058e47299c6f`
 
-Sources: [`packages/sdk/server/src/server.ts:279`](../packages/sdk/server/src/server.ts)
+Sources: [`packages/sdk/server/src/server.ts:283`](../packages/sdk/server/src/server.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -17647,17 +17810,17 @@ SHA-256: `effbc9557a4a342a10a5d6d263723db0bd26ab018a865912fad2c6ee5496fd92`
 | `time` | required | `number` |
 | `type` | required | `"continuum/history-projection"` |
 
-<a id="persistence-type-sha256-d4c56ac107ceba993dcdfe7b1bbc475c015b24e4debba1f3c8fec345119567a6"></a>
+<a id="persistence-type-sha256-fa261b23dace1530a6a4e7c732bfd0d54f080b99ef73c2f35898163031681a52"></a>
 
 <a id="persistence-type-eventcontinuummemory-admission"></a>
 
 ### `{ type: "continuum/memory-admission" }`
 
-SHA-256: `d4c56ac107ceba993dcdfe7b1bbc475c015b24e4debba1f3c8fec345119567a6`
+SHA-256: `fa261b23dace1530a6a4e7c732bfd0d54f080b99ef73c2f35898163031681a52`
 
 | Property | Presence | Type |
 |---|---|---|
-| `data` | required | [`ContinuumMemoryAdmissionReceipt`](#persistence-type-sha256-e74cf3b0bac0431f87dcb1edad38eb11d6cfd012a099b5be9b43152bf56d1a10) |
+| `data` | required | [`ContinuumMemoryAdmissionReceipt`](#persistence-type-sha256-6f945c7493a06a1e2d6a1a74ec9a7a2763657bc102265b3e229d7afcf0cc898e) |
 | `ignorable` | optional | `true` |
 | `seq` | required | `number` |
 | `time` | required | `number` |
@@ -17679,33 +17842,33 @@ SHA-256: `9eee829dcefab670816662d26caf5cdbd72030c8857a37439418124a6fb022f4`
 | `time` | required | `number` |
 | `type` | required | `"continuum/memory-budgeted"` |
 
-<a id="persistence-type-sha256-5d5f00d8934a742f06e5417646bd0876e256c8a99dd34d4df60b793ccb2a0a91"></a>
+<a id="persistence-type-sha256-bd95871cb05b8701a15adb949d45e626f5026ff95226ddecfe06f1be94708ad0"></a>
 
 <a id="persistence-type-eventcontinuummemory-decision"></a>
 
 ### `{ type: "continuum/memory-decision" }`
 
-SHA-256: `5d5f00d8934a742f06e5417646bd0876e256c8a99dd34d4df60b793ccb2a0a91`
+SHA-256: `bd95871cb05b8701a15adb949d45e626f5026ff95226ddecfe06f1be94708ad0`
 
 | Property | Presence | Type |
 |---|---|---|
-| `data` | required | [`ContinuumMemoryDecisionReceipt`](#persistence-type-sha256-aca18eb0124860c43b8b4a103c6bb2ba589488140a8caeb53331ac34852ca52c) |
+| `data` | required | [`ContinuumMemoryDecisionReceipt`](#persistence-type-sha256-0b9ff5dad226ae7ff0979cf00e7445547d77b5ac9e81d207f1788480e1c82dc3) |
 | `ignorable` | optional | `true` |
 | `seq` | required | `number` |
 | `time` | required | `number` |
 | `type` | required | `"continuum/memory-decision"` |
 
-<a id="persistence-type-sha256-8d13957d44bf5fe029187cc8dcd7d2136b485a368ecc0491f2de6636faa0608d"></a>
+<a id="persistence-type-sha256-df6814bce0d1bd31bde334d70c10252754dcaf20d6358aafe2d274e2926bbce1"></a>
 
 <a id="persistence-type-eventcontinuummemory-index"></a>
 
 ### `{ type: "continuum/memory-index" }`
 
-SHA-256: `8d13957d44bf5fe029187cc8dcd7d2136b485a368ecc0491f2de6636faa0608d`
+SHA-256: `df6814bce0d1bd31bde334d70c10252754dcaf20d6358aafe2d274e2926bbce1`
 
 | Property | Presence | Type |
 |---|---|---|
-| `data` | required | [`MemoryIndexEventData`](#persistence-type-sha256-7b3825fea66164b55b65ecccbb9d3dbcb6d20e3011442f5758eebbde652e6edb) |
+| `data` | required | [`MemoryIndexEventData`](#persistence-type-sha256-3188be919836a773be4897471dea54277f383fec4aab3551a901213c49fee45d) |
 | `ignorable` | optional | `true` |
 | `seq` | required | `number` |
 | `time` | required | `number` |

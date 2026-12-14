@@ -12,6 +12,55 @@ import AutoEvalMonitorBackend from '../src/index.ts'
 import { persistRunIntent } from '../src/intent.ts'
 import type { MonitorEnvelope } from '../src/outbox.ts'
 
+it('queues every record when a burst exceeds the handoff slots instead of failing the run', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-native-monitor-handoff-'))
+  const ctx = new Context()
+  const storage = new JsonStorageBackend(root)
+  const sent: (readonly MonitorEnvelope[])[] = []
+  const writers: SessionHandle[] = []
+  try {
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(AutoEvalMonitorBackend, {
+      kv: storage.kv, limits: { maxBytes: 65536, batchItems: 2 }, pendingHandoffs: 2,
+      send: async (batch) => {
+        sent.push(batch)
+        return { status: 'accepted', durable: true, count: batch.length }
+      },
+    })
+    const backend = ctx.sessionTelemetry
+    if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('the native monitor did not mount')
+    await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
+    const session = ctx.sessions.create(SessionId('burst-root'))
+    writers.push(await ctx.sessionPersistence.create(session.header))
+    await backend.begin(session, { runId: 'run-burst', triggerKind: 'manual', traceUserId: 'qa-group' })
+
+    // One burst larger than the two handoff slots: every record must still be
+    // accepted. The budget bounds how many writes are in flight, not how many
+    // records a scan may hand over.
+    for (let turn = 1; turn <= 5; turn += 1) {
+      session.append('turn/start', { turn })
+      session.append('turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    await backend.finish('run-burst', 'succeeded')
+
+    // Every record reached the durable queue. `status().pending` counts queued
+    // events waiting for delivery, not write slots, so it stays non-zero until
+    // the automatic delivery pass runs; the phase is what proves the run was
+    // not failed by the burst.
+    const status = backend.status('run-burst')
+    expect(status?.phase).not.toBe('degraded')
+    const signal = new AbortController().signal
+    for (let pass = 0; pass < 20; pass += 1) {
+      if (!await backend.deliverNext('run-burst', signal)) break
+    }
+    expect(sent.flat().length).toBeGreaterThanOrEqual(10)
+  } finally {
+    for (const writer of writers) await writer.close().catch(() => {})
+    await storage.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 it('uses native Session capture only for the assigned root run and retries a stable batch', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-native-monitor-backend-'))
   const ctx = new Context()

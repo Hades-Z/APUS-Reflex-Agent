@@ -45,12 +45,26 @@ export interface MemorySourceEvent {
   readonly event: SessionEvent
 }
 
+/** Identity of the definition used to classify one memory revision. */
+export interface MemoryTaxonomyIdentity {
+  /** Taxonomy content version. */
+  readonly version: string
+  /** SHA-256 of the classification definition. */
+  readonly sha256: string
+}
+
 /** One L1 index entry: Reflex tags and a pointer to the original Session event, never the event text. */
 export interface MemoryIndexEntry {
   readonly id: MemoryId
   readonly scope: string
   /** Tags Reflex assigned; empty when the event was kept without a Reflex judgement. */
   readonly tags: readonly string[]
+  /** Revision judged; historical entries refer to the initial revision. */
+  readonly revision?: number
+  /** Present only when classification completed against this definition. */
+  readonly taxonomy?: MemoryTaxonomyIdentity
+  /** Sequence of the settled classification receipt in the owning Session, if provided. */
+  readonly judgementSeq?: SessionSeq
   /** The Session event whose text the entry indexes. */
   readonly source: MemorySourceRef
 }
@@ -1031,6 +1045,7 @@ export async function readMemorySourceEvents(
  * @param store - empty or partially rebuilt record store.
  * @param tags - receives each index entry's tags by record ID, when supplied.
  * @param sessionId - identifies the native log containing the replayed record events.
+ * @param classifications - receives the L1 entries for current active record revisions, in event order.
  * @returns the supplied store after applying every Continuum transition.
  * @throws when an index entry's source is not a human message with text in this stream, or a repeated record create
  *   event does not repeat its record exactly.
@@ -1040,6 +1055,7 @@ export function foldMemoryRecordEvents(
   store: MemoryRecordStore,
   tags?: Map<MemoryId, readonly string[]>,
   sessionId?: SessionId,
+  classifications?: (entry: MemoryIndexEntry) => void,
 ): MemoryRecordStore {
   const locate = (record: MemoryRecord, seq: SessionSeq): void => {
     if (sessionId !== undefined && !recordPositions.has(record)) {
@@ -1047,15 +1063,16 @@ export function foldMemoryRecordEvents(
     }
   }
   let bySeq: Map<number, SessionEvent> | undefined
+  const entries: MemoryIndexEntry[] = []
   for (const event of events) {
     if (event.type === 'continuum/memory-index') {
       const { entry } = event.data
-      tags?.set(entry.id, entry.tags)
+      if (tags !== undefined || classifications !== undefined) entries.push(entry)
       // Every live write appends the record event first and its index second;
       // an older log wrote the index first or alone. Replay accepts either:
       // the record event restores the content, and an index whose record
       // already exists only contributes its tags.
-      if (store.get(entry.id) !== undefined) continue
+      if (store.get(entry.id) !== undefined || entry.revision !== undefined) continue
       bySeq ??= new Map(events.map(candidate => [Number(candidate.seq), candidate]))
       const source = bySeq.get(Number(entry.source.eventSeq))
       const content = source === undefined ? '' : memorySourceText(source)
@@ -1091,6 +1108,13 @@ export function foldMemoryRecordEvents(
     if (previous === undefined) throw new Error(`memory ${record.id} deactivation predecessor is missing`)
     const restored = store.deactivate(record.id, previous.revision)
     assertRestoredRecord(restored, record)
+  }
+  for (const entry of entries) {
+    const record = store.get(entry.id)
+    if (record?.status !== 'active' || record.revision !== (entry.revision ?? 1) || record.scope !== entry.scope
+      || !record.sourceRefs.some(source => source.sessionId === entry.source.sessionId && source.eventSeq === entry.source.eventSeq)) continue
+    tags?.set(entry.id, entry.tags)
+    classifications?.(entry)
   }
   return store
 }

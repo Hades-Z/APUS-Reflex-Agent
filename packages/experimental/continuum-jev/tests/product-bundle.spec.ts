@@ -119,7 +119,7 @@ async function fixture(edition: 'full' | 'lite', existing: boolean | string = fa
       .flatMap(patch => patch.insert ?? [])
       .filter(entry => entry.id === 'continuum-jev' || entry.id === 'continuum-memory')
       .map(entry => ({ ...entry, name: entry.id === 'continuum-jev' ? 'cordis:selector' : 'cordis:memory' }))
-  const open = async () => {
+  const open = async (additionalPlugins: Record<string, unknown> = {}) => {
     const profile: ProfileContext = { name: 'test', startedBundles: ['test-bundle', packageName], dir, patchPath: join(dir, 'cordis.patch.yml'), installAnchor: join(home, 'package.json'), cwd: home, home,
       overlays: [...loadOverlayPatches('test', editionPath), ...deploymentEntries.length > 0 ? [{ insert: deploymentEntries }] : []], telemetryDisabledEnv: undefined }
     const patches = readProfilePatches('test', profile)
@@ -129,7 +129,7 @@ async function fixture(edition: 'full' | 'lite', existing: boolean | string = fa
       Object.assign(ctx.loader.builtins, { editor: ConfigEditor, settings: Settings, projection: SessionProjectionRegistry,
         llm: LlmRuntime, sessions: SessionStore, persistence: JsonlSessionPersistence, prompt: SystemPrompt, tools: ToolRuntime,
         agents: AgentRegistry, loop: AgentLoop, jev: Jev, memory: ProductContinuumMemory,
-        selector: ContinuumJevPlugin, query: ReadOnlyQuery, office: { apply() {} } })
+        selector: ContinuumJevPlugin, query: ReadOnlyQuery, office: { apply() {} }, ...additionalPlugins })
     })
     contexts.push(ctx)
     const adapter = new MockAdapter(Array.from({ length: 8 }, () => textResponse('ack')))
@@ -293,6 +293,69 @@ it('recalls a lexical hit through the product rank defaults without requesting t
   const settled = decisions.flatMap(event => event.data.evaluation?.routing === undefined ? [] : [event.data.evaluation.routing.request])
   // Sixteen or fewer lexical hits never trigger tag routing, which is what keeps this path lexical + rank.
   expect(settled).toEqual([])
+  const userSettlements = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-admission'
+    && event.data.userMessage === true && event.data.phase === 'settled')
+  expect(userSettlements).toHaveLength(2)
+  const indexEntries = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-index')
+  for (const settlement of userSettlements) {
+    if (settlement.type !== 'continuum/memory-admission') throw new Error('missing admission receipt')
+    expect(settlement.data).toMatchObject({ reason: 'judged', taxonomy: { version: 'library-top-level-1' } })
+    expect(indexEntries).toContainEqual(expect.objectContaining({ data: expect.objectContaining({
+      entry: expect.objectContaining({ id: settlement.data.candidateIds[0], revision: 1, judgementSeq: settlement.seq }),
+    }) }))
+  }
+  expect(decide).toHaveBeenCalled()
+})
+
+const rankingPython = process.env.APUS_CONTINUUM_TEST_PYTHON
+it.skipIf(rankingPython === undefined)('recalls a same-version category hit outside the legacy lexical pool', async () => {
+  const { default: ContinuumNormalization } = await import('@deepseek-ai/dsh-continuum-normalization')
+  const { default: LocalSubprocessRuntime } = await import('@deepseek-ai/dsh-subprocess-local')
+  const h = await fixture('full', 'user-message')
+  const patchFile = join(h.home, 'profiles', 'test', 'cordis.patch.yml')
+  writeFileSync(patchFile, [
+    '- id: continuum-memory\n  config:\n    enabled: true\n    mode: active\n    admission: user-message\n    scopes: [workspace]\n    historyRetainTokens: 1\n    maxExcerptBytes: 64\n    trace: true',
+    `- insert:\n    - id: subprocess-local\n      name: cordis:subprocessLocal\n    - id: continuum-normalization\n      name: cordis:ranker\n      config:\n        python: ${JSON.stringify(rankingPython)}\n        untaggedLimit: 0\n`,
+  ].join('\n'))
+  const { ctx, adapter } = await h.open({ subprocessLocal: LocalSubprocessRuntime, ranker: ContinuumNormalization })
+  const worker = ctx.get('continuumTextRanker')
+  if (worker === undefined) throw new Error('Ranking provider is not mounted')
+  const ranked = vi.spyOn(worker, 'rank')
+  await ctx.settings.mutate('jev', [{ op: 'set', path: ['endpoint'], value: 'http://127.0.0.1:1' }, { op: 'set', path: ['model'], value: 'l1-fixture' }])
+  const decide = vi.spyOn(ctx.jev, 'decide').mockImplementation(async request => ({
+    kind: 'ok', spec: ctx.jev.resolve(request), response: { model: 'l1-fixture', answers: Object.fromEntries(
+      Object.keys(request.questions).map(key => [key, { type: 'noul', noul: key === 'r22' || key.endsWith('t22') || /^m[0-9]+$/u.test(key) ? 0.9 : 0.1 }]),
+    ) },
+  }))
+  const agent = await ctx.agentLoop.create(SessionId('product-l1-recall'), { provider: 'recording', model: 'recording' })
+  agent.followup(user(`${'Historical details. '.repeat(12)}🌏ＴＲＡＩＮ ＳＥＲＶＩＣＥ`))
+  await agent.whenIdle()
+  const original = agent.session.snapshotEvents().find(event => event.type === 'continuum/memory-record')
+  if (original === undefined) throw new Error('Original record was not saved')
+  const { MemoryId } = await import('@deepseek-ai/dsh-continuum')
+  const sourceRefs = original.data.record.sourceRefs
+  ctx.continuumMemory.create(agent, { id: MemoryId('private'), kind: 'fact', scope: 'other', content: 'train service', sourceRefs })
+  const retired = ctx.continuumMemory.create(agent, { id: MemoryId('retired'), kind: 'fact', scope: 'workspace', content: 'train service', sourceRefs })
+  ctx.continuumMemory.deactivate(agent, retired.id, retired.revision)
+  const unmatched = ctx.continuumMemory.create(agent, { id: MemoryId('unclassified'), kind: 'fact', scope: 'workspace', content: 'irrelevant wording', sourceRefs })
+  agent.followup(user('train service'))
+  await agent.whenIdle()
+  const recall = adapter.requests.at(-1)?.messages.find(message => message.source?.kind === 'continuum-memory')
+  const ranking = ranked.mock.results.at(-1)
+  expect(ranking).toBeDefined()
+  await expect(ranking!.value).resolves.toEqual(expect.any(Array))
+  const settled = agent.session.snapshotEvents().findLast(event => event.type === 'continuum/memory-decision' && event.data.evaluation?.phase === 'settled')
+  expect(settled).toMatchObject({ data: { evaluation: {
+    l1Route: { status: 'ranked', rows: [{ recordId: original.data.record.id, revision: 1, matchedTags: ['library:reference'], compensation: false }] },
+    routing: { tags: ['library:reference'] },
+  } } })
+  expect(recall?.source).toMatchObject({ recordIds: [original.data.record.id] })
+  expect(recall?.content.some(block => block.type === 'text' && block.text.includes('ＴＲＡＩＮ ＳＥＲＶＩＣＥ'))).toBe(true)
+  const call = ranked.mock.calls.at(-1)?.[0]
+  expect(call?.corpus.map(record => record.recordId)).toContain(unmatched.id)
+  expect(call?.corpus.map(record => record.recordId)).not.toEqual(expect.arrayContaining(['private', 'retired']))
+  expect(call?.corpus.some(record => record.recordId === 'private' || record.recordId === 'retired')).toBe(false)
+  expect(call?.candidates.map(record => record.recordId)).not.toContain(unmatched.id)
   expect(decide).toHaveBeenCalled()
 })
 

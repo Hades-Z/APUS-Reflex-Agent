@@ -336,6 +336,7 @@
       "@deepseek-ai/dsh-experimental-apus-dsh-jev-plugin": ["./packages/experimental/apus-dsh-jev-plugin/src"],
       "@deepseek-ai/dsh-experimental-continuum-jev": ["./packages/experimental/continuum-jev/src"],
       "@deepseek-ai/dsh-continuum": ["./packages/context/continuum/src"],
+      "@deepseek-ai/dsh-continuum-normalization": ["./packages/context/continuum-normalization/src"],
       "@deepseek-ai/dsh-experimental-agui": ["./packages/experimental/agui/src"],
       "@deepseek-ai/dsh-experimental-inspector": ["./packages/experimental/inspector/src"],
       "@deepseek-ai/dsh-experimental-inspector/client": ["./packages/experimental/inspector/src/client/index.ts"],

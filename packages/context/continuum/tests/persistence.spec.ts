@@ -58,6 +58,26 @@ describe('Continuum L1 index events', () => {
       .toMatchObject({ content: 'The release is Friday.', status: 'active' })
   })
 
+  it('ignores a classification from a different revision, scope, or source', () => {
+    const session = Session.create(SessionId('index-identity'))
+    const source = human(session, 'The release is Friday.')
+    const other = human(session, 'The budget is final.')
+    const id = MemoryId('release')
+    const sourceRef = { sessionId: session.id, eventSeq: source.seq }
+    const writer = new MemoryRecordStore()
+    const record = writer.create({ id, kind: 'fact', scope: 'workspace', content: 'The release is Friday.', sourceRefs: [sourceRef] })
+    appendMemoryRecordEvent(session, 'create', record)
+    const taxonomy = { version: 'fixture', sha256: '1'.repeat(64) }
+    const accepted = { id, scope: 'workspace', tags: ['work'], revision: record.revision, taxonomy, source: sourceRef }
+    appendMemoryIndexEvent(session, accepted)
+    appendMemoryIndexEvent(session, { ...accepted, tags: ['dates'], revision: record.revision + 1 })
+    appendMemoryIndexEvent(session, { ...accepted, tags: ['private'], scope: 'private' })
+    appendMemoryIndexEvent(session, { ...accepted, tags: ['budget'], source: { ...sourceRef, eventSeq: other.seq } })
+    const entries: unknown[] = []
+    foldMemoryRecordEvents(session.snapshotEvents(), new MemoryRecordStore(), undefined, session.id, entry => entries.push(entry))
+    expect(entries).toEqual([accepted])
+  })
+
   it.each(['missing', 'generated'] as const)('refuses an index entry whose source is %s', (kind) => {
     const session = Session.create(SessionId('index-fold-bad'))
     session.append('turn/start', { turn: 1 })

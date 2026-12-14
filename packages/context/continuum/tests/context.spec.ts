@@ -379,7 +379,7 @@ describe('Continuum same-step context consumer', () => {
           const ids = input.candidates.map(candidate => candidate.id)
           return { mode: 'active', selectedIds: ids, baselineIds: ids, outcome: 'jev', evaluation: thresholdEvidence(ids) }
         },
-      }), () => undefined, (_agent, id) => id === 'm4' ? ['people'] : [])
+      }), () => undefined, (_agent, id) => ({ tags: id === 'm4' ? ['people'] : [] }))
     const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Unrelated words only' }] })
     const result = await agentEvents(ctx, {} as Agent).waterfall('agent/pre-step', {
       messages: [user], turn: 1, step: 1, signal: new AbortController().signal,

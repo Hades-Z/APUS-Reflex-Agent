@@ -19,6 +19,9 @@ import ContinuumMemory, { MemoryId } from '@deepseek-ai/dsh-continuum'
 import Jev, { validateJevRequest, type JevRequest } from '@deepseek-ai/dsh-experimental-apus-dsh-jev-plugin'
 import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import ContinuumJev from '../src/index.ts'
+import { bundledTaxonomy, loadTaxonomy } from '../src/taxonomy.ts'
+
+const bundledTaxonomySnapshot = loadTaxonomy(bundledTaxonomy)
 import { expect, it, vi } from 'vitest'
 
 it.each([{}, { selection: 'rank' }, { selection: 'threshold' }] as const)('mounts an active Loader entry with selection %j', async (selection) => {
@@ -52,7 +55,12 @@ it.each([
     ctx = await boot('continuum-selection-facts', configPath, [], (context) => {
       context.loader.builtins.relevance = ContinuumJev
     })
-    expect(ctx.get('continuumMemorySelector')?.runtimeConfiguration?.()).toEqual({ mode, selection, minRelevance })
+    // The profile freezes the bundled taxonomy, so the receipt names the
+    // catalogue that actually scored the candidates.
+    expect(ctx.get('continuumMemorySelector')?.runtimeConfiguration?.()).toEqual({
+      mode, selection, minRelevance,
+      taxonomy: { version: bundledTaxonomySnapshot.version, sha256: bundledTaxonomySnapshot.sha256 },
+    })
     const entry = [...ctx.loader.entries()].find(row => row.options.id === 'continuum-jev')
     await entry?.fiber?.dispose()
     expect(ctx.get('continuumMemorySelector')).toBeUndefined()

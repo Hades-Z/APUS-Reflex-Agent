@@ -66,7 +66,7 @@ Unicode 规范化与乱码修复是两件事：NFKC 处理兼容形式，不能�
 | `regex` 2026.12.10 | 支持 Unicode 文字系统、区块、字符属性和完整 case folding；注册信息显示无运行依赖，当前版本要求 Python ≥3.11。官方许可文件说明新增与修改部分采用 Apache-2.0。 | **采用并锁定版本**，用于识别 CJK 文字系统、字母、数字、附加符号、标点与空白，避免手写不完整的 Unicode 区间表。 |
 | `ftfy` 6.3.1 | 官方目标是修复 mojibake 等已损坏 Unicode，而不是把所有输入都转换成另一种文本；依赖 `wcwidth`，Apache-2.0。 | **仅作为可选 extra**。默认不执行修复，只有 `repairMojibake: true` 时调用。 |
 | `clean-text` 0.7.1 | 提供 Unicode 修复、标点删除、大小写和空白处理等选项；官方说明只有英语和德语获得完整支持，并提供 ASCII 转写及可选 Unidecode 集成。Apache-2.0。 | **不采用为统一入口**。多语言和标识符场景需要保留原文，不能让通用清理规则决定哪些内容被转写或删除；所需子集由本模块明确实现。 |
-| NLTK 3.10.4 | 官方提供 `ngrams`、`bigrams`、`everygrams` 等通用序列接口，但完整包还包含点击命令、任务调度、进度显示等依赖。Apache-2.0。 | **不采用**。连续码点的 unigram/bigram 只需很短的确定性代码，引入完整 NLP 包不能消除自有规则或位置映射。 |
+| NLTK 3.10.4 | 官方提供 `ngrams`、`bigrams`、`everygrams` 等通用序列接口，但完整包还包含点击命令、任务调度、进度显示等依赖。Apache-2.0。 | **不采用**。连续单位的完整滑动窗口只需很短的确定性代码，引入完整 NLP 包不能消除自有规则或位置映射。 |
 | Unidecode 1.4.0 | 提供 Unicode 到 ASCII 的转写，PyPI 标记 GPL。 | **不采用**。整段转写会改变多语言检索表示并可能丢失原文特征，GPL 也不适合作为本模块的默认依赖。 |
 
 最终采用“**标准库＋regex＋可选 ftfy＋自有 N-gram 与位置映射**”的组合。自有代码只负责候选库未直接提供的四件事：标准化流水线、CJK N-gram、原始 UTF-16 区间映射、插件工作进程及 Continuum 接入。
@@ -89,7 +89,7 @@ TypeScript Normalizer Service
 Python 常驻 worker
         ├─ unicodedata.normalize / str.casefold
         ├─ regex 文字系统与标点识别
-        ├─ CJK unigram / bigram
+        ├─ N-gram 分词（CJK 字符与拉丁单词）
         └─ 原始 UTF-16 区间映射
         │
         ▼
@@ -174,7 +174,7 @@ class NormalizedText:
 5. **执行 `casefold()`。** 不再使用简单的 `lower()` 代替完整 Unicode casefold。
 6. **识别文字与分隔符。** 使用 `regex` 的 Unicode 属性提取字母、附加符号和数字；空白与标点形成分隔，但不修改原文。
 7. **生成派生比较形式。** 将分隔符折叠为一个空格得到 `folded_text`，去除分隔符得到 `compact_text`。路径、版本号、账号等标识的原文不变，分隔形式只用于增加粗召机会。
-8. **生成词项和原文映射。** 非 CJK 连续段形成完整词项；CJK 连续段生成 unigram 与重叠 bigram；每个词项关联原始区间。
+8. **生成词项和原文映射。** 向[N-gram 分词模块](ngram-tokenization.md)提供标准化连续段和原文位置；它按启用阶数生成窗口，每个词项关联原始区间。
 
 算法默认不做词干提取、停用词删除、同义词扩展、ASCII 转写或整段翻译。
 
@@ -187,20 +187,20 @@ class NormalizedText:
 | `straße` 与 `STRASSE` | `casefold()` 后均为 `strasse` | 不改写原词 |
 | `hello world`、`hello-world` 与 `helloworld` | 前两者先保留或形成 `hello`、`world` 两个单词，并生成词级 bigram `hello world`；`helloworld` 只有一个单词，不产生词级 bigram。辅助 `compact_text` 可独立为 `helloworld`，但不得作为词级窗口输入 | 命中后按原位置截取连字符、空格或原样文本 |
 | `/exports/q7` | 分隔词项包含 `exports`、`q7`，辅助紧凑形式为 `exportsq7` | 不把路径改写成描述，也不删除原路径 |
-| `今天天气` | 生成 `今/天/天/气` 及 `今天/天天/天气` | CJK 只切派生词项，不修改汉字 |
+| `今天天气` | 例如在 2 阶生成 `今天`、`天天`、`天气`，在 3 阶生成 `今天天`、`天天气` | CJK 只切派生词项，不修改汉字 |
 | `か` 与 `が` | 不假借“去音调”规则把假名浊音删掉 | 是否相关由后续判断处理，不能因错误折叠制造命中 |
 
 ### 4.4 N-gram 的文字单位规则
 
 - 窗口阶数 N 表示计数单位的数量，不是一律表示字符数。CJK 按字符计数，拉丁文字按单词计数；`unit` 与 `order` 必须随词项一起保存。
-- CJK 范围使用 `regex` 的 `Script_Extensions=Han/Hiragana/Katakana/Hangul` 属性，并限定为字母、附加符号和数字。每个 CJK 字符形成 `kind=cjk, order=1, unit=character`；每对相邻字符形成 `kind=cjk, order=2, unit=character`。
+- CJK 范围使用 `regex` 的 `Script_Extensions=Han/Hiragana/Katakana/Hangul` 属性，并限定为字母、附加符号和数字。同一 CJK 连续段内，以字符为单位生成各启用阶数的完整窗口，标记 `kind=cjk`、`unit=character`。
 - 拉丁文字先按 `folded_text` 中保留的空白与标点分隔成单词，再以单词序列生成窗口。二字窗口是 `kind=word, order=2, unit=word`，例如 `hello world` 生成词级 bigram `hello world`，不得生成 `he`、`el`、`ll` 等字母 bigram。
 - `hello-world` 等标点分隔形式可得到相同的两个单词；`helloworld` 只有一个单词，不产生词级二字窗口。`compact_text` 只作独立辅助比较，绝不在词级窗口前删除英文词间空格。
 - 混合文字按 CJK 与拉丁文字 run 分开处理，不跨两种计数单位生成同一个窗口。
-- 查询执行同一算法，粗召按词项取并集并按 `recordId + revision` 去重；`cjk2` 与 `cjk1` 的命中类型及 `order/unit` 留给后续排序区分，不能在粗召阶段把单字未命中当成无关。
+- 查询和记录使用相同算法与阶数配置。每阶只用同阶词项查倒排，按 `recordId + revision` 在本路去重；跨路合并与 BM25 打分由[九路召回方案](多路召回+混合排序优化方案.md)规定。
 - 单条记录和单条查询的词项数必须有配置上限。达到上限时记录未处理区间，不能把前缀说成全文已标准化。
 
-首版不生成 trigram 或更高阶组合，避免在尚未建立准确率和容量基线前扩大索引。
+九路召回首版生成 2 至 8 阶；具体窗口、位置与覆盖规则由[分词方案](ngram-tokenization.md)定义。1 阶不进入九路融合。
 
 ### 4.5 原始 UTF-16 区间映射
 
@@ -278,7 +278,7 @@ TypeScript 服务复用 [`ctx.subprocess.resolveExecutable()`](../../../packages
 | [`recordSearchText()`](../../../packages/context/continuum/src/memory-index.ts#L157-L159) | 不再拼接 `kind/scope/content`；只使用正文的标准化派生表示。kind、scope 留在门禁或元数据索引。 |
 | [`memorySearchTerms()`](../../../packages/context/continuum/src/memory-index.ts#L149-L155) | 不再作为唯一标准化实现；改为接收 Python 返回的词项，或保留为旧格式只读适配并明确其旧语义。 |
 | [`MemoryRecordIndex`](../../../packages/context/continuum/src/memory-index.ts#L31-L147) | 按 `recordId + revision + normalizationVersion` 保存派生词项和原文区间；版本不一致时完整重建，不混合 posting。 |
-| [`scoreRecord()`](../../../packages/context/continuum/src/retrieval.ts#L304-L309) | 使用标准化词项与命中类型，不再对原始 `kind/scope/content` 直接执行 `includes()`。 |
+| [`scoreRecord()`](../../../packages/context/continuum/src/retrieval.ts#L304-L309) | 九路方案按正文窗口各自计算 BM25，保留重复项与每阶统计，不对原始 `kind/scope/content` 直接执行 `includes()`。 |
 | [`prepareContent()`](../../../packages/context/continuum/src/retrieval.ts#L318-L346) | 使用词项携带的原始 UTF-16 区间定位摘录，不再对标准化文本计算原文位置。 |
 | [`installContinuumMemoryControllerContext()`](../../../packages/context/continuum/src/context.ts#L300-L472) | 在查询组成和等待准入后异步取得标准化查询，再执行同步候选生成；Jev 仍接收原始候选摘录。 |
 

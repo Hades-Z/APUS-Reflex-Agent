@@ -2,7 +2,7 @@
 
 ## 概述
 
-本方案在既定 `dsh_continuum_normalization` Python 包中新增独立的 `ngrams.py` 纯函数模块，为 Continuum 提供有边界、有原文位置、可限制数量的 N-gram 生成能力。中文及其他 CJK 文字按字符计窗口，英文及其他拉丁文字按单词计窗口：2-gram 分别是两个相邻字符和两个相邻单词，绝不是两个字母。模块复用[对话内容标准化与 N-gram 词法召回实现方案](conversation-text-normalization.md)中的标准化输入、Unicode 属性识别、JSON-RPC worker 和 `SourceSpan`，不再新建第二套标准化算法、TypeScript 实现或工作进程。
+本方案在既定 `dsh_continuum_normalization` Python 包中新增独立的 `ngrams.py` 纯函数模块，为 Continuum 提供有边界、有原文位置、可限制数量的 N-gram 生成能力。中文及其他 CJK 文字按字符计窗口，英文及其他拉丁文字按单词计窗口：2-gram 分别是两个相邻字符和两个相邻单词，绝不是两个字母。[九路召回方案](多路召回+混合排序优化方案.md)的正文路固定使用 2 至 8 阶，1 阶只可显式用于诊断或其他调用方，不进入九路融合。模块复用[对话内容标准化与 N-gram 词法召回实现方案](conversation-text-normalization.md)中的标准化输入、Unicode 属性识别、JSON-RPC worker 和 `SourceSpan`，不再新建第二套标准化算法、TypeScript 实现或工作进程。
 
 源码复核没有发现可直接导入的公共 N-gram 模块；`Deepseek-Harness-main` 插件市场存在可借鉴的私有 CJK 二字切词规则。行业包调研显示，通用窗口生成、完整文本特征提取和 Continuum 所需的“CJK 边界＋原始 UTF-16 区间＋索引容量控制”不是同一个问题。因此本方案只在现有 Python 包内实现缺失的轻量模块，不为了简单窗口循环再引入一个依赖。
 
@@ -53,7 +53,7 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `src/dsh_continuum_normalization/ngrams.py` | 完整窗口生成、CJK run 的 unigram/bigram、参数校验、原文区间和上限结算。 |
+| `src/dsh_continuum_normalization/ngrams.py` | 完整窗口生成、CJK 字符与拉丁单词窗口、参数校验、原文区间和上限结算。 |
 | `src/dsh_continuum_normalization/models.py` | 增加 `NormalizedRun`、`NormalizedSegment`、`NGram`、`NGramResult`；复用已有 `SourceSpan`。 |
 | `tests/test_ngrams.py` | 窗口、边界、重复字符、位置、容量及多语言正反例。 |
 
@@ -93,9 +93,9 @@ class NGramResult:
 | 函数 | 输入与返回 | 必须保证的行为 |
 | --- | --- | --- |
 | `iter_complete_windows(segments, n)` | 标准化片段序列、正整数 N，返回完整窗口迭代器 | 不填充；不足 N 时为空；不预先复制整份输入。 |
-| `ngrams_for_run(run, orders=(1, 2))` | 一个标准化 run，返回 `NGramResult` | CJK 按相邻字符生成窗口；拉丁文字按相邻单词生成窗口，保留每个原始区间。 |
+| `ngrams_for_run(run, orders)` | 一个标准化 run，返回 `NGramResult` | CJK 按相邻字符生成窗口；拉丁文字按相邻单词生成窗口，保留每个原始区间。 |
 | `word_units_for_run(run)` | 一个拉丁文字 run，返回按分隔符保留顺序的单词单元 | 只负责取得词级计数单位；不把单词拆成字母，也不删除词间分隔信息。 |
-| `validate_ngram_options(orders, limit)` | N 元阶数与总量上限 | 拒绝非整数、0、负数、重复阶数及非正上限；首版只允许 1、2。 |
+| `validate_ngram_options(orders, limit)` | N 元阶数与总量上限 | 仅接受 1 至 8 的整数阶数；拒绝空列表、重复阶数和非正上限。九路配置须恰好启用 2 至 8。 |
 
 `NGramResult.complete` 为 `false` 时，`unexamined` 必须给出未处理区间，不能把前缀说成完整分词结果。
 
@@ -121,24 +121,24 @@ N-gram 模块只接收前序标准化流水线产生的 run，不直接读取原
 ### 4.2 CJK 连续段
 
 - 使用 `regex` 的 `Script_Extensions=Han/Hiragana/Katakana/Hangul` 属性，并限定为字母、附加符号和数字。
-- 一个连续段内，每个字符产生一个 `kind=cjk, order=1, unit=character` 词项；每对相邻字符产生一个 `kind=cjk, order=2, unit=character` 词项。
+- 对每个启用的阶数 N，从同一连续段逐字符滑动，输出 `kind=cjk, order=N, unit=character` 的完整窗口；显式启用 1 阶时才输出单字符词项。
 - bigram 必须重叠：`今天天气` 产生 `今天`、`天天`、`天气`，不是非重叠的 `今天`、`天气` 两组后停止。
-- 不跨标点、空白、Latin 单词或其他非 CJK 分隔生成 bigram。
-- 首版只允许 `orders=(1, 2)`，不生成 trigram，不在首尾添加 `<s>`、`</s>` 或空格占位。
+- 任何阶数的窗口都不跨标点、空白、拉丁文字或其他 CJK 分隔边界。
+- 不在首尾添加 `<s>`、`</s>` 或空格占位；连续段短于当前阶数时，该阶无产物。
 
-例如：
+例如，按九路配置生成的派生词项如下：
 
-| 输入 run | 产生的派生词项 |
+| 输入 | 产生的派生词项 |
 | --- | --- |
-| `今天天气` | `cjk(order=1): 今/天/天/气`；`cjk(order=2): 今天/天天/天气` |
-| `支持Markdown预览` | CJK 段分别产生 `支/持` 与 `支持`、`预/览` 与 `预览`；`Markdown` 作为完整 `word`，不生成跨边界 bigram |
-| `か` | 一个 `cjk(order=1): か`；不虚构 bigram，也不通过删除浊音把它变成另一个字 |
+| `今天天气` | 2 阶：`今天`、`天天`、`天气`；3 阶：`今天天`、`天天气`；4 阶：`今天天气`；5 至 8 阶为空。 |
+| `支持Markdown预览` | CJK 段各有一个 2 阶窗口 `支持`、`预览`；`Markdown` 只有一个单词，不生成 2 至 8 阶词级窗口，也不跨两种文字。 |
+| `か` | 2 至 8 阶为空；显式使用 1 阶时输出原字符，不通过删除浊音制造匹配。 |
 | 空 run | 空结果，不写 posting |
 
 ### 4.3 拉丁文字词级连续段
 
 - 连续的字母、附加符号和数字形成一个单词；标准化先保留词间分隔，再将文本表示为按顺序排列的单词单元。
-- 每个单词产生一个 `kind=word, order=1, unit=word` 词项；每两个相邻单词产生一个 `kind=word, order=2, unit=word` 词项。
+- 对每个启用的阶数 N，从同一词串逐词滑动，输出 `kind=word, order=N, unit=word` 的完整窗口；显式启用 1 阶时才输出单词词项。
 - `hello world from continuum` 的词级 bigram 是 `hello world`、`world from` 和 `from continuum`，绝不能产生 `he`、`el`、`ll` 等字母 bigram。
 - `hello-world` 可按分隔符形成 `hello`、`world` 两个单词；`helloworld` 只有一个单词，不产生词级二字窗口。`compact_text` 只用于独立辅助比较，不得在切词前删除英文词间空格。
 - 混合文字按 CJK 与拉丁文字 run 分开处理，不跨两种计数单位生成窗口。
@@ -148,11 +148,7 @@ N-gram 模块只接收前序标准化流水线产生的 run，不直接读取原
 
 记忆写入、历史恢复和查询都调用同一个 `ngrams_for_run()`。查询和记录使用不同的 `orders` 时，必须显式记录并视为不兼容，不得把不同 N 元规则建立的 posting 混在一起。
 
-同一词项在正文中重复出现时：
-
-- 保留其所有原始位置，供选择命中区间；
-- 候选评分按“记录内唯一词项”计数，不能因一个字或词重复出现就线性放大相关性；
-- posting 的 `recordId` 去重与原始区间列表分开，避免重复字符既增加分数又挤占候选名额。
+重复词项是不同的窗口实例。索引保留真实文档词频和长度，文档频率按记录计一次；查询只在倒排查找时按词项去重，BM25 读取原始序列并按查询词频累加。候选按 `recordId + revision` 去重；保留的原始位置有单独上限，不能拿位置列表长度代替文档词频。
 
 ## 五、原文位置与索引容量
 
@@ -165,7 +161,7 @@ start = 第一个组成片段的 source.start_utf16
 end   = 最后一个组成片段的 source.end_utf16
 ```
 
-例如 `今天天气` 中的 `天天` 有第二、第三个字符两种位置，必须分别保留。摘录时按实际选中的区间回切原文，不能只在标准化字符串上取 `[0, 2)` 后当成所有命中的位置。
+例如 `天天天` 中的 `天天` 出现两次，原文区间分别为 `[0, 2)` 和 `[1, 3)`。在位置预算内分别保存；摘录按实际选中的原文区间回切，不用标准化结果的下标代替。
 
 区间仍需满足前序方案的 `0 <= start <= end <= utf16_length(original)`。没有正文命中时才使用前缀摘录；跨分隔但应命中的情况由 `compact_text` 提供位置，不伪造跨段 N-gram。
 
@@ -173,12 +169,12 @@ end   = 最后一个组成片段的 source.end_utf16
 
 `iter_complete_windows()` 返回迭代器，避免为每个长 run 同时创建所有中间列表。worker 只在返回前有界收集最终词项。
 
-- `orders` 默认 `(1, 2)`，作为明确的插件配置，不隐藏在内部函数里临时改值。
+- 九路召回解析后的 `orders` 为 `(2, 3, 4, 5, 6, 7, 8)`，写入、恢复和查询固定使用同一配置；不由调用方静默删阶或临时改值。
 - `maxNgramsPerText` 限制单条文本最终词项数，达到上限时停止并记录未处理区间。
 - `maxSourceSpansPerTerm` 限制同一词项保留的命中位置数；超出时保留确定性的前若干位置，并记录位置覆盖不完整。
 - `maxBatchItems` 和 `maxPendingBytes` 继续由 worker 适配器统一限制，不能通过一次大批量绕开。
 
-长度为 M 的 run，单一阶数 N 的完整窗口数为 `max(0, M - N + 1)`。首版同时启用 1、2 时，理论词项数随 M 线性增长，但仍必须执行绝对数量上限和覆盖结算，不能只依赖复杂度判断内存安全。
+长度为 M 的 run，单一阶数 N 的完整窗口数为 `max(0, M - N + 1)`。启用 2 至 8 阶时，总窗口数为各阶数量之和；绝对数量上限仍对整条文本生效，报告受影响的阶数和未覆盖区间，不能把因预算未生成的窗口当作已检索无重合。
 
 ## 六、现有链路接入
 
@@ -193,8 +189,8 @@ end   = 最后一个组成片段的 source.end_utf16
 ### 6.2 与 Continuum 索引的关系
 
 - `MemoryRecordIndex` 保存 `recordId + revision + algorithmVersion` 对应的词项 posting 与原始位置，不按数组下标长期绑定身份。
-- `lexical` 候选池使用同一词项规则预筛；`all` 保留零分记录，但也使用新词项计算排序依据。
-- `scoreRecord()` 按记录内唯一词项及 `cjk(order=1)/cjk(order=2)/word` 命中类型处理，重复词项不重复计分。
+- 九路方案的七个正文路各用同阶词项生成候选，同阶无重合不入本路；元数据与 L1 仍独立找候选，不借用旧 `all` 池补入零分记录。
+- 每阶按[主方案的 BM25 规则](多路召回+混合排序优化方案.md#ngram-bm25-rrf)保存词频和长度、独立打分；不复用旧 `scoreRecord()` 的唯一词项计数。
 - `prepareContent()` 使用 `NGram.source` 回切原文，Jev 仍看到原始候选摘录而非 N-gram 拼接文本。
 - 旧索引不直接与新 posting 混用；算法版本变化时全量重建，原 Session 和 MemoryRecord 不变。
 
@@ -211,10 +207,10 @@ end   = 最后一个组成片段的 source.end_utf16
 
 | 类别 | 输入与预期 |
 | --- | --- |
-| 窗口边界 | `n=1` 返回全部单字；`n=2` 返回重叠二字；不足 N 返回空；N 为 0、负数、非整数或重复阶数均拒绝。 |
-| 不填充 | `今天` 只产生真实字符和 `今天`，不出现带 `<s>`、`</s>` 或空格的伪词项。 |
-| 重复字符 | `天天` 的 `cjk(order=1)` 保留两个位置；评分只按唯一词项计数一次。 |
-| 混合文字 | `支持Markdown预览` 在 CJK 与 Latin 边界停止 bigram，`Markdown` 保持完整 `word`。 |
+| 窗口边界 | 逐阶检查 2 至 8 的完整重叠窗口；不足 N 返回空。显式请求 1 阶时返回单字或单词；0、9、负数、非整数、空列表或重复阶数均拒绝。 |
+| 不填充 | 按九路配置，`今天` 只产生 2 阶 `今天`；更高阶为空，不出现带 `<s>`、`</s>` 或空格的伪词项。 |
+| 重复字符 | `天天天` 的 2 阶词项 `天天` 有两个位置，文档词频为 2、文档频率对该记录只计 1 次。 |
+| 混合文字 | `支持Markdown预览` 在 CJK 与拉丁文字边界停止滑窗，`Markdown` 是一个单词，不拆成字母窗口。 |
 | 拉丁词级窗口 | `hello world from continuum` 产生 `hello world`、`world from` 与 `from continuum`；不产生字母 bigram，单词间空格在原文摘录中保留。 |
 | Unicode 前置 | 全角、半角、组合形式先经标准化再切词，模块不重复实现 NFKC 或 casefold。 |
 | 非 BMP 与区间 | 原文含 emoji 或其他 astral 字符时，所有区间仍按原始 UTF-16 代码单元计算并可正确回切。 |
@@ -229,7 +225,7 @@ end   = 最后一个组成片段的 source.end_utf16
 2. 将 `NormalizedRun/NGram` 接入 `normalize.py` 和现有 `NormalizedText.tokens`，保持协议和 worker 进程不变。
 3. 将词项接入 `MemoryRecordIndex`、评分和原文摘录，完成版本结算与全量重建。
 4. 运行 Python 单元测试、TypeScript 结构校验、真实 worker 组合测试和 Continuum keyless Session 快照。
-5. 用多语言样例比较旧新候选集合，再评估是否确有需要开放 trigram 或 more-itertools 作为窗口依赖；没有证据前不扩展。
+5. 用多语言样例比较旧新候选，逐阶核对 2 至 8 的词项、位置、候选和统计量；另验证总数上限不遗漏结算高阶覆盖。
 
 ## 八、官方资料
 
@@ -244,5 +240,5 @@ end   = 最后一个组成片段的 source.end_utf16
 ## Dev Note
 
 - 本方案不引入新的第三方依赖，是因为候选包最多只解决通用窗口生成，不能消除 CJK 分类、原文位置、去重和容量规则。若未来维护者决定采用 `more-itertools.sliding_window`，只能替换 `iter_complete_windows()` 的内部实现，不能改变模块对外语义。
-- 首版固定 `orders=(1, 2)` 是容量与召回范围的初始选择，不代表 trigram 永远无用；开放更高阶数前必须有固定样例和容量数据。
+- 首版支持主方案要求的 2 至 8 阶；样例和容量验收覆盖全部七阶，不把分词配置通过当作召回效果已验证。
 - 本文没有修改前序方案、运行代码、依赖或 Session 数据，也没有安装或执行候选包。实际编码、依赖安装、容器更新与部署仍需分别授权。

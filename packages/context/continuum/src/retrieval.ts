@@ -364,6 +364,25 @@ function excerptRange(content: PreparedContent, maxBytes: number): { start: numb
   return { start: offsets[start] as number, end: offsets[end] as number }
 }
 
+/** Prepare a byte-bounded excerpt for a record ranked outside legacy lexical recall.
+ * @param record - Authorized, active record in the read snapshot.
+ * @param score - Score already assigned by the independent route, not by the legacy tokenizer.
+ * @param maxBytes - Maximum UTF-8 bytes in the excerpt.
+ * @param matchSpan - Original UTF-16 match whose context should anchor the excerpt.
+ * @returns Exact original excerpt, or undefined when no character fits.
+ */
+export function rankedMemoryCandidate(record: MemoryRecord, score: number, maxBytes: number,
+  matchSpan?: { readonly start: number; readonly end: number }): MemoryCandidate | undefined {
+  const prepared = prepareContent(record.content, [])
+  if (matchSpan !== undefined && (matchSpan.start < 0 || matchSpan.end <= matchSpan.start || matchSpan.end > record.content.length)) return undefined
+  const range = excerptRange(matchSpan === undefined ? prepared : {
+    ...prepared, anchor: lowerBound(prepared.offsets, matchSpan.start + 1) - 1, matchEnd: lowerBound(prepared.offsets, matchSpan.end),
+  }, maxBytes)
+  return range === undefined ? undefined : {
+    id: record.id, record, score, excerpt: record.content.slice(range.start, range.end), excerptStart: range.start, excerptEnd: range.end,
+  }
+}
+
 function lowerBound(values: readonly number[], target: number): number {
   let left = 0
   let right = values.length

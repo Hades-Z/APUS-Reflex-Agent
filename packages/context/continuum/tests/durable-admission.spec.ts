@@ -11,6 +11,7 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import Jev from '../../../experimental/apus-dsh-jev-plugin/src/index.ts'
 import ContinuumMemory from '../src/service.ts'
+import { ContinuumL1Index } from '../src/l1.ts'
 import { foldMemoryRecordEvents, readMemorySourceEvents } from '../src/persistence.ts'
 import { MemoryId, MemoryRecordStore } from '../src/records.ts'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -81,6 +82,84 @@ describe('Continuum automatic admission durable profile path', () => {
     const refs = rebuilt.snapshot()[0]?.sourceRefs ?? []
     const sources = await readMemorySourceEvents(reader.ctx.sessionPersistence, refs)
     expect(sources.map(item => item.event.type)).toEqual(['user/message'])
+  })
+
+  it.each([true, false])('keeps user text independently of successful classification (%s)', async (succeeds) => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-continuum-classification-'))
+    roots.push(root)
+    const { ctx, agent, sessionId } = await profile(root, 'user-message')
+    const taxonomy = { version: 'test-1', sha256: '1'.repeat(64) }
+    let judged = 0
+    const admitter = {
+      admit: async () => ({ admitted: [] }),
+      classifyStoredMessage: async (_agent: NonNullable<typeof agent>, candidate: { id: string }) => {
+        judged += 1
+        if (!succeeds) throw new Error('classification unavailable')
+        return { id: candidate.id, tags: ['travel'], taxonomy }
+      },
+    }
+    ctx.provide('continuumMemoryAdmitter', admitter)
+    agent!.followup(user('The train departs every Wednesday.'))
+    await agent!.whenIdle()
+    await ctx.continuumMemory.whenSettled(agent!)
+    expect(judged).toBe(1)
+    expect(await ctx.sessions.flush(agent!.session)).toBe(true)
+    await using handle = await ctx.sessionPersistence.open(sessionId, 'read')
+    const { events } = await handle.read()
+    const record = events.find(event => event.type === 'continuum/memory-record')
+    const index = events.filter(event => event.type === 'continuum/memory-index')
+    expect(record?.data.record.content).toBe('The train departs every Wednesday.')
+    expect(index[0]?.data.entry.tags).toEqual([])
+    if (succeeds) expect(index[1]).toMatchObject({ data: {
+      entry: { id: record?.data.record.id, revision: 1, tags: ['travel'], taxonomy },
+    } })
+    else expect(index).toHaveLength(1)
+    const tags = new Map()
+    foldMemoryRecordEvents(events, new MemoryRecordStore(), tags)
+    expect(tags.get(record?.data.record.id)).toEqual(succeeds ? ['travel'] : [])
+  })
+
+  it('prepares a second taxonomy for authorized stored user text without replacing its prior labels', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-continuum-prepare-l1-'))
+    roots.push(root)
+    const { ctx, agent } = await profile(root, 'user-message')
+    const oldTaxonomy = { version: 'old', sha256: '1'.repeat(64) }
+    const nextTaxonomy = { version: 'next', sha256: '2'.repeat(64) }
+    let calls = 0
+    let fail = true
+    ctx.provide('continuumMemoryAdmitter', {
+      admit: async () => ({ admitted: [] }),
+      classifyStoredMessage: async (_owner, candidate) => ({ id: candidate.id, tags: ['old-tag'], taxonomy: oldTaxonomy }),
+      preparationTaxonomy: () => nextTaxonomy,
+      prepareStoredMessage: async (_owner, candidate) => {
+        calls += 1
+        if (fail) return undefined
+        return { id: candidate.id, tags: ['new-tag'], taxonomy: nextTaxonomy }
+      },
+    })
+    agent!.followup(user('The train departs on Wednesday.'))
+    await agent!.whenIdle()
+    const failed = await ctx.continuumMemory.prepareTaxonomy(agent!, 1, new AbortController().signal)
+    expect(failed).toMatchObject({ eligible: 1, completed: 0, failed: 1 })
+    expect(agent!.session.snapshotEvents().flatMap(event => event.type === 'continuum/memory-index' && event.data.entry.taxonomy !== undefined
+      ? [event.data.entry.tags] : [])).toEqual([['old-tag']])
+    fail = false
+    const first = await ctx.continuumMemory.prepareTaxonomy(agent!, 1, new AbortController().signal)
+    expect(first).toMatchObject({ eligible: 1, completed: 1, missingSource: 0, failed: 0, pending: 0 })
+    const again = await ctx.continuumMemory.prepareTaxonomy(agent!, 1, new AbortController().signal)
+    expect(again).toMatchObject({ alreadyComplete: 1, completed: 0, pending: 0 })
+    expect(calls).toBe(2)
+    const classified = agent!.session.snapshotEvents().filter(event => event.type === 'continuum/memory-index' && event.data.entry.taxonomy !== undefined)
+    expect(classified.map(event => event.data.entry.tags)).toEqual([['old-tag'], ['new-tag']])
+    expect(await ctx.sessions.flush(agent!.session)).toBe(true)
+    await using handle = await ctx.sessionPersistence.open(agent!.session.id, 'read')
+    const { events } = await handle.read()
+    const index = new ContinuumL1Index()
+    foldMemoryRecordEvents(events, new MemoryRecordStore(), undefined, agent!.session.id, entry => index.add(entry))
+    const id = classified[0]!.data.entry.id
+    expect(index.lookup(id, 1, nextTaxonomy)?.tags).toEqual(['new-tag'])
+    expect(index.lookup(id, 1, oldTaxonomy)?.tags).toEqual(['old-tag'])
+    expect(index.ids({ taxonomy: oldTaxonomy, tags: ['new-tag'] }).has(id)).toBe(false)
   })
 
   it('persists service corrections and deactivation and restores their revisions after restart', { timeout: 30_000 }, async () => {

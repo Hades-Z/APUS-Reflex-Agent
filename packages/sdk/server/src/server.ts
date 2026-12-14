@@ -178,6 +178,8 @@ interface ReplayCompaction {
 interface ReplayPressureProgress {
   pressureTokens?: number
   thresholdTokens?: number
+  /** Pressure measured after a successful compaction; absent on other outcomes. */
+  pressureAfterTokens?: number
   pressureOutcome: 'below-threshold' | 'compacted' | 'failed'
   pressureFailure?: 'route-unknown' | 'assessment-failed' | 'no-safe-range' | 'summary-disabled' | 'compaction-failed' | 'still-pressured'
   compactionId?: string
@@ -259,6 +261,8 @@ async function durablePromptContent(ctx: Context, blocks: SessionPromptParams['c
 interface ReplayPressureProgress {
   pressureTokens?: number
   thresholdTokens?: number
+  /** Pressure measured after a successful compaction; absent on other outcomes. */
+  pressureAfterTokens?: number
   pressureOutcome: 'below-threshold' | 'compacted' | 'failed'
   pressureFailure?: 'route-unknown' | 'assessment-failed' | 'no-safe-range' | 'summary-disabled' | 'compaction-failed' | 'still-pressured'
   compactionId?: string
@@ -1211,7 +1215,10 @@ export class HarnessSdkJsonRpcServer {
       if (after === undefined || after.required || !after.routeKnown) {
         return { ...counts, ...bracket, pressureOutcome: 'failed', pressureFailure: 'still-pressured' }
       }
-      return { ...counts, ...bracket, pressureOutcome: 'compacted' }
+      // Report the measurement taken after the replacement. `counts` is the
+      // pre-compaction price, so recording only that makes a working
+      // compaction read as one that left pressure unchanged or higher.
+      return { ...counts, ...bracket, pressureAfterTokens: after.totalTokens, pressureOutcome: 'compacted' }
     } catch (error) {
       signal.throwIfAborted()
       this.ctx.logger.warn('native history replay compaction failed', error)

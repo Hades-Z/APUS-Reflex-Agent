@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
-import type { RequestHistory, Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { RequestHistory, Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 // Type-only import: registers the `goal` Session projection state this reader consults.
 import type {} from '@deepseek-ai/dsh-goal/types'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
-import type { MemoryId, MemoryRecordStore } from './records.ts'
+import type { MemoryId, MemoryRecord, MemoryRecordStore } from './records.ts'
 import {
-  budgetMemoryWorkingSetWithDrops, renderMemoryWorkingSet, retrieveMemoryWorkingSet, retrieveMemoryWorkingSetWithReport,
+  budgetMemoryWorkingSetWithDrops, rankedMemoryCandidate, renderMemoryWorkingSet, retrieveMemoryWorkingSet, retrieveMemoryWorkingSetWithReport,
   type MemoryBudgetOutcome, type MemoryCandidate, type MemoryCandidatePool, type MemoryDroppedRecord,
   type MemoryRetrievalConfig, type MemoryRetrievalOutcome, type MemoryRetrievalReport, type MemoryWorkingSet,
 } from './retrieval.ts'
@@ -17,10 +17,11 @@ import {
   type MemoryQueryFacts, type MemoryQueryMessageFact, type MemoryRecordRefFact,
   type MemoryRecallDecisionEventData, type MemoryRecallDecisionReason,
   type MemoryRecallQuerySource, type MemoryRetrievalFacts, type MemoryRetrievalLimits, type MemorySelectionFacts,
-  type MemorySelectionRecord,
+  type MemoryIndexEntry, type MemorySelectionRecord, type MemoryTaxonomyIdentity,
 } from './persistence.ts'
 import { recordMemoryRecallDecision, recordMemoryRetrieval, type MemoryRetrievalRecorder } from './retrieval-events.ts'
 import type { ContinuumMemoryController, ContinuumMemoryPrincipal } from './policy.ts'
+import type { ContinuumTextRanker, L1QueryCategories, L1RouteEvidence } from './l1.ts'
 
 /** Model-visible source for one bounded Continuum memory snapshot. */
 export interface ContinuumMemorySource {
@@ -75,6 +76,8 @@ export interface ContinuumMemorySelectionCandidate {
   readonly score: number
   /** L1 index tags of the record; empty for untagged records. */
   readonly tags: readonly string[]
+  /** Definition used to classify this exact record revision. */
+  readonly taxonomy?: MemoryTaxonomyIdentity
 }
 
 /** Effective retrieval limits and admission mode a caller applied before selection. */
@@ -111,6 +114,12 @@ export interface ContinuumMemorySelection {
   }
 }
 
+/** Add L1 candidates using the same settled categories as the selector's filter. */
+export type ExpandContinuumL1 = (categories: L1QueryCategories) => Promise<{
+  readonly candidates: readonly ContinuumMemorySelectionCandidate[]
+  readonly evidence: L1RouteEvidence
+}>
+
 /** Optional Jev-backed selector installed by the profile's Reflex plugin. */
 export interface ContinuumMemorySelector {
   /** @returns The configured Jev selection settings, if provided by this selector. */
@@ -118,12 +127,14 @@ export interface ContinuumMemorySelector {
     readonly mode: 'off' | 'shadow' | 'active'
     readonly selection: 'rank' | 'threshold'
     readonly minRelevance: number
+    readonly taxonomy?: MemoryTaxonomyIdentity
   }
   select(
     agent: Agent,
     input: {
       readonly query: string
       readonly candidates: readonly ContinuumMemorySelectionCandidate[]
+      readonly expandL1?: ExpandContinuumL1
       readonly isCurrent: () => boolean
       /** Applied limits and admission mode for the receipt; omitted when the caller does not own them. */
       readonly limits?: ContinuumMemorySelectionLimits
@@ -149,6 +160,10 @@ export interface ContinuumAdmittedMemory {
   readonly id: string
   /** Index tags; empty when the candidate was kept without a Reflex judgement. */
   readonly tags: readonly string[]
+  /** Present only after the provider answered every category for this record. */
+  readonly taxonomy?: MemoryTaxonomyIdentity
+  /** Sequence of the settled judgement in the owning Session. */
+  readonly judgementSeq?: SessionSeq
 }
 
 /** Text one closed step produced, offered to the execution adjudicator. */
@@ -172,6 +187,21 @@ export interface ContinuumMemoryAdmitter {
     },
     signal: AbortSignal,
   ): Promise<ContinuumMemoryAdmission>
+  /**
+   * Classify an already accepted user message. Failure never revokes the record.
+   * @param agent - Agent whose Session owns the memory and judgement.
+   * @param candidate - Source-backed record text and its ID.
+   * @param writeId - Write trigger used to link the judgement to the record.
+   * @param isCurrent - Rejects a stale record or disabled consumer before dispatch and application.
+   * @param signal - Cancellation owned by the admission queue.
+   * @returns The completed classification, including an empty tag result, or undefined when not completed.
+   */
+  classifyStoredMessage?(agent: Agent, candidate: ContinuumAdmissionCandidate, writeId: string, isCurrent: () => boolean,
+    signal: AbortSignal): Promise<ContinuumAdmittedMemory | undefined>
+  /** @returns The pinned target taxonomy for explicit backfill, if configured. */
+  preparationTaxonomy?(): MemoryTaxonomyIdentity | undefined
+  /** Classify historical user text for a different pinned taxonomy; does not activate it. */
+  prepareStoredMessage?: NonNullable<ContinuumMemoryAdmitter['classifyStoredMessage']>
   /**
    * Judge which executed facts one closed step may record, when `executionAdmission` is `verified`. An admitter
    * without this method writes no execution records.
@@ -295,7 +325,8 @@ export function installContinuumMemoryContext(
  * @param selectorOf - Reads the optional Jev selector at request time. Without one, only candidates that share a
  * query term are injected.
  * @param pendingOf - Admissions the read waits for, so records from a just-completed compaction are visible.
- * @param tagsOf - L1 index tags of one record, passed to the selector.
+ * @param tagsOf - L1 tags and classification identity for one record revision, passed to the selector.
+ * @param l1IdsOf - Candidate membership from the tag postings; undefined uses the authorized corpus.
  * @returns idempotent synchronous disposer for the listener.
  */
 export function installContinuumMemoryControllerContext(
@@ -305,7 +336,8 @@ export function installContinuumMemoryControllerContext(
   config: ContinuumMemoryContextConfig,
   selectorOf: () => ContinuumMemorySelector | undefined = () => undefined,
   pendingOf: (agent: Agent) => Promise<void> | undefined = () => undefined,
-  tagsOf: (agent: Agent, id: MemoryId) => readonly string[] = () => [],
+  tagsOf: (agent: Agent, id: MemoryId, revision: number, taxonomy?: MemoryTaxonomyIdentity) => Pick<MemoryIndexEntry, 'tags' | 'taxonomy'> = () => ({ tags: [] }),
+  l1IdsOf: (agent: Agent, categories: L1QueryCategories) => ReadonlySet<MemoryId> | undefined = () => undefined,
 ): () => void {
   let active = true
   const budget = retrievalBudget(config)
@@ -345,11 +377,9 @@ export function installContinuumMemoryControllerContext(
       const retrievalFacts = retrievalSourceFacts(facts, requestedLimits, ticket.principal.scopes, readStartedAt,
         facts.candidatePool !== 'all')
       // A record whose text the request already carries is not injected again; the rest keep their order.
-      const freshness = freshnessFacts(
-        workingSet.candidates,
-        recallComparisonMessages(ctx, agent.session, decision, messages, { turn, step }),
-        Date.now(),
-      )
+      const existingMessages = recallComparisonMessages(ctx, agent.session, decision, messages, { turn, step })
+      const freshness = freshnessFacts(workingSet.candidates, existingMessages, Date.now())
+      const ranker = selector === undefined ? undefined : ctx.get('continuumTextRanker')
       const fresh = freshness.kept
       const alreadyPresentRecords = freshness.facts.alreadyPresentCount
       // “检索事件是否真的写进了日志”决定回执能否省略查询依据。只看 trace 开关，
@@ -365,7 +395,7 @@ export function installContinuumMemoryControllerContext(
         })
       }
       const freshSet = { ...workingSet, candidates: fresh }
-      if (fresh.length === 0) {
+      if (fresh.length === 0 && ranker === undefined) {
         traced({})
         if (alreadyPresentRecords > 0) {
           note.decide('no-query-match', { report, alreadyPresentRecords, retrievalTraced }); return decision
@@ -398,18 +428,31 @@ export function installContinuumMemoryControllerContext(
         })
         return { ...decision, messages: [...decision.messages, message] }
       }
+      const authorizedCorpus = ranker === undefined ? undefined : controller.authorizedCorpus(ticket)
+      const added = new Map<string, MemoryCandidate>()
       const selectorSettings = selector.runtimeConfiguration?.()
+      const taxonomy = selectorSettings?.taxonomy
+      const captured = authorizedCorpus === undefined ? undefined
+        : new Map(authorizedCorpus.map(record => [record.id, tagsOf(agent, record.id, record.revision, taxonomy)]))
+      const forSelector = (candidate: MemoryCandidate): ContinuumMemorySelectionCandidate => ({
+        id: String(candidate.id), label: candidate.record.kind, excerpt: candidate.excerpt, score: candidate.score,
+        ...(captured?.get(candidate.id) ?? tagsOf(agent, candidate.id, candidate.record.revision, taxonomy)),
+      })
+      const expandL1: ExpandContinuumL1 | undefined = ranker === undefined || authorizedCorpus === undefined ? undefined : async (categories) => {
+        const expanded = await rankL1Corpus(ranker, authorizedCorpus, categories, query.text, config,
+          id => captured?.get(id) ?? { tags: [] }, l1IdsOf(agent, categories), signal)
+        if (!isActive() || !controller.isCurrent(ticket)) return { candidates: [], evidence: expanded.evidence }
+        const freshL1 = freshnessFacts(expanded.candidates, existingMessages, Date.now()).kept
+        for (const candidate of freshL1) added.set(String(candidate.id), candidate)
+        return { candidates: freshL1.map(forSelector), evidence: expanded.evidence }
+      }
+      const isCurrent = (): boolean => isActive() && controller.isCurrent(ticket) && selectorOf() === selector
       const selectionStartedAt = Date.now()
       const selection = await selector.select(agent, {
         query: query.text,
-        isCurrent: () => isActive() && controller.isCurrent(ticket),
-        candidates: fresh.map(candidate => ({
-          id: String(candidate.id),
-          label: candidate.record.kind,
-          excerpt: candidate.excerpt,
-          score: candidate.score,
-          tags: tagsOf(agent, candidate.id),
-        })),
+        isCurrent,
+        candidates: fresh.map(forSelector),
+        ...(expandL1 === undefined ? {} : { expandL1 }),
         limits: {
           maxCandidates: config.maxCandidates,
           maxExcerptBytes: config.maxExcerptBytes,
@@ -423,7 +466,7 @@ export function installContinuumMemoryControllerContext(
       signal.throwIfAborted()
       if (!isActive()) { note.decide('consumer-inactive', { report }); return decision }
       if (!controller.isCurrent(ticket)) { note.decide('stale', { report }); return decision }
-      const byId = new Map(fresh.map(candidate => [String(candidate.id), candidate]))
+      const byId = new Map([...added, ...fresh.map(candidate => [String(candidate.id), candidate] as const)])
       const proposedIds = [...new Set(selection.selectedIds)]
       const configuredMode = selectorSettings?.mode ?? (config.requireSelector === true ? controller.state().mode : selection.mode)
       // The mounted selector's own policy decides which settled evidence qualifies: `threshold` keeps scores at or
@@ -450,7 +493,7 @@ export function installContinuumMemoryControllerContext(
         },
       })
       const factsOfSelection = selectionFactsWithSelector(
-        fresh, selection, uniqueIds, missingEvidence, budgeted, selectionStartedAt,
+        [...byId.values()], selection, uniqueIds, missingEvidence, budgeted, selectionStartedAt,
       )
       if (budgeted.workingSet.candidates.length === 0) {
         note.decide('selection-empty', {
@@ -474,6 +517,62 @@ export function installContinuumMemoryControllerContext(
     stop()
   })
   return () => { void dispose() }
+}
+
+async function rankL1Corpus(
+  ranker: ContinuumTextRanker, records: readonly MemoryRecord[], categories: L1QueryCategories,
+  query: string, config: ContinuumMemoryContextConfig,
+  tagsOf: (id: MemoryId) => Pick<MemoryIndexEntry, 'tags' | 'taxonomy'>,
+  posted: ReadonlySet<MemoryId> | undefined, signal: AbortSignal,
+): Promise<{ candidates: readonly MemoryCandidate[]; evidence: L1RouteEvidence }> {
+  const empty = (status: L1RouteEvidence['status'], matched = 0, compensated = 0) => ({
+    candidates: [], evidence: { status, offered: matched + compensated, matched, compensated, rows: [] },
+  })
+  if (categories.tags.length === 0) return empty('empty')
+  const picked = new Set(categories.tags)
+  const poolLimit = config.maxPool ?? config.maxCandidates
+  const matches = new Map<string, { record: MemoryRecord; tags: string[]; compensation: boolean }>()
+  const untagged: MemoryRecord[] = []
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const record = records[index]!
+    const classification = tagsOf(record.id)
+    const comparable = classification.taxonomy?.version === categories.taxonomy.version
+      && classification.taxonomy.sha256 === categories.taxonomy.sha256
+    if (!comparable || classification.tags.length === 0) {
+      if (untagged.length < ranker.untaggedLimit) untagged.push(record)
+      continue
+    }
+    if (posted !== undefined && !posted.has(record.id)) continue
+    const tags = classification.tags.filter(tag => picked.has(tag))
+    if (tags.length !== 0 && matches.size < poolLimit) matches.set(record.id, { record, tags, compensation: false })
+  }
+  const matched = matches.size
+  for (const record of untagged.slice(0, poolLimit - matched)) {
+    matches.set(record.id, { record, tags: [], compensation: true })
+  }
+  const compensated = matches.size - matched
+  if (matches.size === 0) return empty('empty')
+  const key = (record: MemoryRecord) => ({ recordId: String(record.id), revision: record.revision })
+  try {
+    const ranked = await ranker.rank({ query, corpus: records.map(record => ({ ...key(record), content: record.content })),
+      candidates: [...matches.values()].map(({ record }) => key(record)), topK: poolLimit }, signal)
+    signal.throwIfAborted()
+    const candidates: MemoryCandidate[] = []
+    const rows: L1RouteEvidence['rows'][number][] = []
+    const seen = new Set<string>()
+    for (const row of ranked) {
+      const match = matches.get(row.recordId)
+      if (match === undefined || match.record.revision !== row.revision || seen.has(row.recordId)) continue
+      seen.add(row.recordId)
+      rows.push({ ...row, matchedTags: match.tags, compensation: match.compensation })
+      const candidate = rankedMemoryCandidate(match.record, row.fusedScore, config.maxExcerptBytes, row.matchSpan)
+      if (candidate !== undefined) candidates.push(candidate)
+    }
+    return { candidates, evidence: { status: 'ranked', offered: matches.size, matched, compensated, rows } }
+  } catch (error: unknown) {
+    signal.throwIfAborted()
+    return empty('unavailable', matched, compensated)
+  }
 }
 
 /**

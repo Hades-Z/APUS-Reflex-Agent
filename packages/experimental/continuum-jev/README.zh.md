@@ -38,7 +38,15 @@ Full 和 Lite 产品 bundle 默认开启记忆。要关闭记忆，请保存以�
 
 ### 配置 Reflex 判断
 
-bundle 将 Reflex 服务设为 `mode: active`，并使用受控出站策略，仅允许 Provider ID `system-one` 和数据分类 `workspace`。服务单独使用时仍默认 `off` 且采用 `privacyPolicy: { mode: local-only }`；其他组合必须自行选择策略。配置 `mode`、`selection`（active 可用 `rank` 或 `threshold`，其他模式默认 `rank`）、`minRelevance`（默认 0.7，仅 `threshold` 使用）、`routeAbove`（默认 16）、`minRouteProbability`（默认 0.5）、`tags`（默认 8 个 personal agent 标签）、`minTagProbability`（默认 0.5）、`maxQuotedChars`（默认 600，打标问题引用长原话的开头和结尾）、`maxQueryChars`（默认 500）、`timeoutMs`（默认 2000）、`maxRequestBytes`（默认 32768，bundle 设为 65536）、`privacyPolicy` 及 `sessionDataClasses`（默认 null，拒绝出站）。active 只采用带有自身已结算 Jev 分数的候选：`rank` 按相关性顺序保留每条已评分候选，`threshold` 只保留达到 `minRelevance` 的已评分候选；未取得有效判断时不补入记忆。写入时对每条被压缩原话逐个标签提问，概率达到 `minTagProbability` 的标签都会被打上，只有至少有一个标签的原话才进入索引；默认标签为 `people`、`health`、`plans`、`dates`、`money`、`places`、`work` 和 `preferences`。`shadow` 记录两种判断，但索引全部被压缩原话，并按共同词召回。准入使用所解析 Jev provider 声明的执行域：声明为 `local` 的 provider（例如本机 Reflex 引擎）在所有策略下都会被准入，因为状态不离开本机；未声明执行域的 provider 保守归为 network。bundle 只批准现有 `system-one` Provider 和 `workspace` 数据；每次请求仍受凭据、Provider 就绪、持久化准备、网络和响应检查约束。配置 endpoint 或打开记忆开关不会扩大批准范围。移除旧 `minConfidence` 和 `maxSelections`：启动时明确拒绝单选配置，不会静默缩小召回。已有完整组合的部署仍可直接挂载默认 `ContinuumJevPlugin` 服务。
+bundle 将 Reflex 服务设为 `mode: active`，并使用受控出站策略，仅允许 Provider ID `system-one` 和数据分类 `workspace`。服务单独使用时仍默认 `off` 且采用 `privacyPolicy: { mode: local-only }`；其他组合必须自行选择策略。配置 `mode`、`selection`（active 可用 `rank` 或 `threshold`，其他模式默认 `rank`）、`minRelevance`（默认 0.7，仅 `threshold` 使用）、`routeAbove`（默认 16）、`minRouteProbability`（默认 0.5）、`tagsPath`（可选，指定版本化分类文件，不能与内联 `tags` 并用）、`minTagProbability`（默认 0.5）、`maxQuotedChars`（默认 600，打标问题引用长原话的开头和结尾）、`maxQueryChars`（默认 500）、`timeoutMs`（默认 2000）、`maxRequestBytes`（默认 32768，bundle 设为 65536）、`privacyPolicy` 及 `sessionDataClasses`（默认 null，拒绝出站）。active 只采用带有自身已结算 Jev 分数的候选：`rank` 按相关性顺序保留每条已评分候选，`threshold` 只保留达到 `minRelevance` 的已评分候选；未取得有效判断时不补入记忆。写入时对每条被压缩原话逐个标签提问，概率达到 `minTagProbability` 的标签都会被打上，只有至少有一个标签的原话才进入索引。服务默认读取[图书馆分类的 23 个顶层类别](config/l1-memory-tags.json)。对照旧八类时，将 `tagsPath` 指向随包提供的[旧分类文件](config/l1-memory-tags-legacy.json)。`shadow` 记录两种判断，但索引全部被压缩原话，并按共同词召回。准入使用所解析 Jev provider 声明的执行域：声明为 `local` 的 provider（例如本机 Reflex 引擎）在所有策略下都会被准入，因为状态不离开本机；未声明执行域的 provider 保守归为 network。bundle 只批准现有 `system-one` Provider 和 `workspace` 数据；每次请求仍受凭据、Provider 就绪、持久化准备、网络和响应检查约束。配置 endpoint 或打开记忆开关不会扩大批准范围。移除旧 `minConfidence` 和 `maxSelections`：启动时明确拒绝单选配置，不会静默缩小召回。已有完整组合的部署仍可直接挂载默认 `ContinuumJevPlugin` 服务。
+
+准备历史分类时，保留当前 `tagsPath`，将 `prepareTagsPath` 指向新版。受信任的调用方可对已授权 Session 调用 `ctx.continuumMemory.prepareTaxonomy(agent, maxRecords, signal)`。接口只判断能核对原事件的用户原话，不改变查询正在使用的分类。检查缺来源、失败和待处理记录；切换 `tagsPath` 之前先持久保存所属 Session。保留旧文件可回退。两份分类的版本相同而内容不同时，插件拒绝加载。
+
+可选的[任务证据分类](config/l1-memory-tags-task-evidence.json)沿用同一组 23 类，但也对用户原话中的可复用要求、决定、项目事实和客观事实打标。查询路由、执行输出分类和默认分类均不变。
+
+可选的[两层分类](config/l1-memory-tags-interface-children.json)在计算机类下增加通用的界面与流程子类。子类命中后，写入时同时记录其配置父类；父类判低不会跳过子类。界面字段子类可以用有界的控件行摘录代替首尾摘录。返回的 ID 只来自分类配置，不来自输入原文。
+
+启用 `protectLexicalRecall` 后，独立 L1 路不会因为标签不匹配而排除已授权、词法分大于零的候选。类别判断成功但未选中类别时，仅将这些词法命中送入相关性判断。该选项默认关闭，不增加请求或召回预算，不绕过提供方失败，也不会在 active 模式装入未判断的候选。
 
 <a id="understand-the-implementation"></a>
 ## 理解实现
@@ -46,13 +54,13 @@ bundle 将 Reflex 服务设为 `mode: active`，并使用受控出站策略，�
 <details>
 <summary>实现内部细节 — 点击展开</summary>
 
-[产品记忆提供方](src/product-memory.ts) 继承 [Core 记忆实现](../../context/continuum/README.zh.md)，仅调整四个 schema 默认值，不改动 Core 默认值。Loader 组合和 ConfigForms 使用同一份经过校验的提供方配置。[Reflex 服务](src/index.ts) 在一次有界 Jev 请求中对前十六个召回候选评分；每个问题引用输入的前 `maxQueryChars` 个字符和候选摘录。独立 noul 答案估计相关性，不表示事实真伪或已校准准确率。`rank` 稳定排序已评分前缀并保留其余候选；active 的 `rank` 按该顺序采用已评分候选，active 的 `threshold` 仅保留达到 `minRelevance` 的已评分候选。使用 `threshold` 且候选数超过 `routeAbove` 时，先发一次路由请求，逐个标签判断回答当前输入是否需要这类记忆；随后只判断带有选中标签或没有标签的候选，一个标签都没选中时不召回。路由问题使用中文，写出每个标签的 `label` 和 `description`，这是在已部署模型上全部命中目标的措辞；路由请求和选中的标签都记录在判断回执中。在设置中关闭 Reflex 期间，选择和写入都记录 `provider-unavailable`，失败原因为 `reflex-disabled`：`rank` 保持基线顺序，`threshold` 不召回任何内容，写入不建立任何索引，行为与没有 Continuum 时一致；active 召回会记录提供方解析失败，并返回空选。
+[产品记忆提供方](src/product-memory.ts) 继承 [Core 记忆实现](../../context/continuum/README.zh.md)，仅调整四个 schema 默认值，不改动 Core 默认值。Loader 组合和 ConfigForms 使用同一份经过校验的提供方配置。[Reflex 服务](src/index.ts) 在一次有界 Jev 请求中对前十六个召回候选评分；每个问题引用输入的前 `maxQueryChars` 个字符和候选摘录。独立 noul 答案估计相关性，不表示事实真伪或已校准准确率。`rank` 稳定排序已评分前缀并保留其余候选；active 的 `rank` 按该顺序采用已评分候选，active 的 `threshold` 仅保留达到 `minRelevance` 的已评分候选。使用 `threshold` 且候选数超过 `routeAbove` 时，先判断回答当前输入需要哪些类别。选中类别后，只排除带有可比较的非空标签、且没有匹配类别的候选；判断失败或未选中类别时，active 不提供召回。问题包含类别名称和描述；判断回执记录请求和选中的标签。在设置中关闭 Reflex 期间，选择和写入都记录 `provider-unavailable`，失败原因为 `reflex-disabled`：`rank` 保持基线顺序，`threshold` 不召回任何内容，写入不建立任何索引，行为与没有 Continuum 时一致；active 召回会记录提供方解析失败，并返回空选。
 
-只有在 `shadow` 或 `active` 模式且挂载了 Jev 提供方时，服务才提供 `continuumMemoryAdmitter`，并在同一作用域挂载 [`dsh-tool-history-recall`](../../session-query/tool-history-recall/README.zh.md)，因此 admitter 和历史工具同时出现、同时消失。admitter 为 L1 索引挑选并标记被压缩的用户原话：每条原话按每个标签各提一个逐字引用该原话的 Noul 问题，因此一次请求容纳 `floor(16 / 标签数)` 条原话（默认标签下为两条），每批记录为 `continuum/memory-admission`，包含被索引的 ID 及其标签、从零开始的批序号、本批候选数和整次准入的候选总数。off、shadow 模式及任何失败都把整批原话以无标签方式索引；Core 不会因为 Reflex 失败而丢弃被压缩的原话。
+只有在 `shadow` 或 `active` 模式且挂载了 Jev 提供方时，服务才提供 `continuumMemoryAdmitter`，并在同一作用域挂载 [`dsh-tool-history-recall`](../../session-query/tool-history-recall/README.zh.md)，因此 admitter 和历史工具同时出现、同时消失。admitter 为 L1 索引挑选并标记被压缩的用户原话：每条原话按每个标签各提一个逐字引用该原话的 Noul 问题，，每个请求最多 16 问。默认分类给每条原话发送 16 问和 7 问两批请求，全部得到有效回答后才发布标签。每批候选记录为 `continuum/memory-admission`，包含被索引的 ID 及其标签、从零开始的批序号、本批候选数和整次准入的候选总数。off、shadow 模式及任何失败都把整批原话以无标签方式索引；Core 不会因为 Reflex 失败而丢弃被压缩的原话。
 
-两种判断都由 profile 先追加 prepared receipt，flush 所属 Session，再通过持久化后端确认读回的数据完全一致，之后才发送请求。settled receipt 关联 prepared 事件序号，保留完整请求和校验后响应。每条 evaluation 还记录生效的选择策略；调用方提供时，同时记录提供候选时使用的检索上限和准入模式。取消保留 prepared 状态，不伪造成功；缺少持久化能力或屏障 I/O 失败时禁止发送，active 不补入记忆。只有 prepared 在发送前保证持久化；settled 随 Session 常规 flush 保存。历史 version-one receipt 继续可读，回放不会调用 Jev。拥有 Session 的 `selectContinuumMemory` 使用方必须提供持久化 beforeDispatch checkpoint；仅无 Session 消费者可省略该参数并自行记录输入。checkpoint 挂起期间失效的生命周期或卸载的 selector 不能继续发送请求。已发送后卸载不会撤回请求；迟到的排序不再采用，主模型不会采用本次 active 选择。
+两种判断都由 profile 先追加 prepared receipt，flush 所属 Session，再通过持久化后端确认读回的数据完全一致，之后才发送请求。settled receipt 关联 prepared 事件序号，保留完整请求和校验后响应。版本化分类还记录配置摘要及先前成功的批次；未完成的分类不发布标签。每条 evaluation 还记录生效的选择策略；调用方提供时，同时记录提供候选时使用的检索上限和准入模式。取消保留 prepared 状态，不伪造成功；缺少持久化能力或屏障 I/O 失败时禁止发送，active 不补入记忆。只有 prepared 在发送前保证持久化；settled 随 Session 常规 flush 保存。历史 version-one receipt 继续可读，回放不会调用 Jev。拥有 Session 的 `selectContinuumMemory` 使用方必须提供持久化 beforeDispatch checkpoint；仅无 Session 消费者可省略该参数并自行记录输入。checkpoint 挂起期间失效的生命周期或卸载的 selector 不能继续发送请求。已发送后卸载不会撤回请求；迟到的排序不再采用，主模型不会采用本次 active 选择。
 
-恢复执行准入时，插件按写入标识和候选顺序核对已存批次。已结算批次直接复用原标签，不重复发送请求；只有准备记录的批次，也要核对同一请求和持久检查点后才能发出。
+恢复执行准入时，插件按写入标识、候选顺序和分类版本核对已存批次。已结算批次直接复用原标签，不重复发送请求；只有准备记录的批次，也要核对同一请求和持久检查点后才能发出。
 
 </details>
 
@@ -67,7 +75,7 @@ bundle 将 Reflex 服务设为 `mode: active`，并使用受控出站策略，�
 
 #### Token effect
 
-每轮最多发送一次相关性请求，每次压缩按每十六条被压缩原话发送一次写入请求，均以完整 resolved JSON 字节数限制。`rank` 保持候选集合及召回字节数；`threshold` 去掉无关候选，因此无关输入不会增加召回文本。
+每轮最多发送一次相关性请求。使用默认分类时，大候选池路由可额外发送两次请求，每条被压缩原话也需要两次写入判断请求。每次请求均受完整 JSON 字节数限制。`rank` 保持候选集合及召回字节数；`threshold` 去掉无关候选，因此无关输入不会增加召回文本。
 
 #### KV Cache effect
 

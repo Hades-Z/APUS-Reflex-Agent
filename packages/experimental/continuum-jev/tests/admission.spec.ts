@@ -330,7 +330,8 @@ describe('Continuum threshold selection', () => {
 })
 
 describe('Continuum Reflex admitter service', () => {
-  async function mount(mode: ContinuumJevConfig['mode'], options: { jev?: ContinuumJev; persistence?: boolean } = {}) {
+  const legacyIdentity = { version: 'legacy-8', sha256: expect.stringMatching(/^[0-9a-f]{64}$/u) }
+  async function mount(mode: ContinuumJevConfig['mode'], options: { jev?: ContinuumJev; persistence?: boolean; bundledTaxonomy?: boolean } = {}) {
     const ctx = new Context()
     contexts.push(ctx)
     await ctx.plugin(SessionStore)
@@ -347,7 +348,9 @@ describe('Continuum Reflex admitter service', () => {
       ctx.llm.registerAdapter(['recording'], new MockAdapter([]))
     }
     if (options.jev !== undefined) ctx.provide('jev', { isEnabled: () => true, ...options.jev } as never)
-    const fiber = ctx.plugin(ContinuumJevPlugin, { ...config, mode })
+    const fiber = ctx.plugin(ContinuumJevPlugin, { ...config, mode, ...(options.bundledTaxonomy === true ? {} : {
+      tagsPath: new URL('../config/l1-memory-tags-legacy.json', import.meta.url).pathname,
+    }) })
     await fiber
     return { ctx, fiber }
   }
@@ -402,12 +405,44 @@ describe('Continuum Reflex admitter service', () => {
     const candidates = Array.from({ length: 3 }, (_, index) => ({ id: `x:${index}`, content: `message ${index}` }))
     const admission = await ctx.get('continuumMemoryAdmitter')!.admit(agent, { candidates, isCurrent: () => true }, new AbortController().signal)
     expect(provider.calls.map(call => Object.keys(call.questions).length)).toEqual([16, 8])
-    expect(admission.admitted).toEqual([{ id: 'x:0', tags: ['people'] }, { id: 'x:2', tags: ['people'] }])
     const receipts = session.snapshotEvents().flatMap(event => event.type === 'continuum/memory-admission' ? [event] : [])
+    expect(admission.admitted).toEqual([
+      { id: 'x:0', tags: ['people'], taxonomy: legacyIdentity, judgementSeq: receipts[1]?.seq },
+      { id: 'x:2', tags: ['people'], taxonomy: legacyIdentity, judgementSeq: receipts[3]?.seq },
+    ])
     expect(receipts.map(event => event.data.phase)).toEqual(['prepared', 'settled', 'prepared', 'settled'])
     expect(receipts[1]?.data.preparedSeq).toBe(receipts[0]?.seq)
     expect(receipts.map(event => [event.data.batchIndex, event.data.batchSize, event.data.batchTotal]))
       .toEqual([[0, 2, 3], [0, 2, 3], [1, 1, 3], [1, 1, 3]])
+  })
+
+  it('persists both category requests before publishing the bundled taxonomy result', async () => {
+    const provider = fake([0])
+    const decide = vi.fn<ContinuumJev['decide']>(async (request, options) => {
+      const result = await provider.decide(request, options)
+      if (result.kind !== 'ok') return result
+      return { ...result, response: { ...result.response, answers: Object.fromEntries(Object.keys(request.questions).map(key => [
+        key, { type: 'noul' as const, noul: key === 'm0t22' ? 0.95 : 0.05 },
+      ])) } }
+    })
+    const { ctx } = await mount('active', { jev: { ...provider, decide }, persistence: true, bundledTaxonomy: true })
+    const agent = await ctx.agentLoop.create(SessionId('admitter-bundled-taxonomy'), { provider: 'recording', model: 'recording' })
+    const result = await ctx.get('continuumMemoryAdmitter')!.admit(agent, {
+      candidates: [{ id: 'source-1', content: 'A library reference' }], isCurrent: () => true,
+    }, new AbortController().signal)
+    expect(await ctx.sessions.flush(agent.session)).toBe(true)
+    await using handle = await ctx.sessionPersistence.open(agent.session.id, 'read')
+    const { events } = await handle.read()
+    const receipts = events.filter(event => event.type === 'continuum/memory-admission')
+    expect(receipts.map(event => event.data.phase)).toEqual(['prepared', 'prepared', 'settled'])
+    expect(receipts[2]?.data).toMatchObject({
+      taxonomy: { version: 'library-top-level-1', sha256: expect.stringMatching(/^[0-9a-f]{64}$/u) },
+      batches: [{ preparedSeq: receipts[0]?.seq }], preparedSeq: receipts[1]?.seq,
+    })
+    expect(result.admitted).toEqual([{
+      id: 'source-1', tags: ['library:reference'], taxonomy: receipts[2]?.data.taxonomy, judgementSeq: receipts[2]?.seq,
+    }])
+    expect(decide.mock.calls.map(([request]) => Object.keys(request.questions).length)).toEqual([16, 7])
   })
 
   it('admits everything after a durable prepared receipt when the provider then fails', async () => {
@@ -441,14 +476,14 @@ describe('Continuum Reflex admitter service', () => {
     }
     const attempt = admitter.judgeExecution!(agent, input, interrupted.signal)
     if (preparedOnly) await expect(attempt).rejects.toBe(stop)
-    else await expect(attempt).resolves.toEqual([{ id: 'source-1', tags: ['people'] }])
+    else await expect(attempt).resolves.toMatchObject([{ id: 'source-1', tags: ['people'], taxonomy: legacyIdentity, judgementSeq: expect.any(Number) }])
     expect(await ctx.sessions.flush(agent.session)).toBe(true)
     await using handle = await ctx.sessionPersistence.open(agent.session.id, 'read')
     const { events } = await handle.read()
     const prior = events.filter(event => event.type === 'continuum/memory-admission')
     expect(prior.map(event => event.data.phase)).toEqual(preparedOnly ? ['prepared'] : ['prepared', 'settled'])
     await expect(admitter.judgeExecution!(agent, { ...input, recoveryEvents: events }, new AbortController().signal))
-      .resolves.toEqual([{ id: 'source-1', tags: ['people'] }])
+      .resolves.toMatchObject([{ id: 'source-1', tags: ['people'], taxonomy: legacyIdentity, judgementSeq: expect.any(Number) }])
     expect(decide).toHaveBeenCalledTimes(preparedOnly ? 2 : 1)
     const final = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-admission')
     expect(final.map(event => event.data.phase)).toEqual(['prepared', 'settled'])
