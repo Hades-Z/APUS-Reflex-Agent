@@ -6,7 +6,10 @@
 
 import { describe, expect, it } from 'vitest'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
-import { callConfigEquals, isAgentLoopRequest, markAgentLoopRequest } from '../src/call-config.ts'
+import {
+  agentLoopRequestPrefixEnd, callConfigEquals, isAgentLoopRequest, markAgentLoopRequest,
+  recordAgentLoopRequestPrefixEnd,
+} from '../src/call-config.ts'
 import { ReasoningEffortId } from '../src/brand.ts'
 import type { GenerateOptions } from '../src/types.ts'
 
@@ -116,6 +119,35 @@ describe('agent-loop request identity', () => {
       sibling.add(request)
 
       expect(isAgentLoopRequest(request)).toBe(true)
+    } finally {
+      if (previous === undefined) Reflect.deleteProperty(globalThis, key)
+      else Reflect.set(globalThis, key, previous)
+    }
+  })
+})
+
+describe('agent-loop request prefix end', () => {
+  it('records the committed prefix end on the request object', () => {
+    const request: GenerateOptions = { provider: 'mock', model: 'model', messages: [] }
+    const sibling: GenerateOptions = { ...request }
+
+    expect(agentLoopRequestPrefixEnd(request)).toBeUndefined()
+    recordAgentLoopRequestPrefixEnd(request, 20)
+    expect(agentLoopRequestPrefixEnd(request)).toBe(20)
+    expect(agentLoopRequestPrefixEnd(sibling)).toBeUndefined()
+  })
+
+  it('reads a prefix end recorded by another copy of this module in the same realm', () => {
+    const key = Symbol.for('dsh.llm.agent-loop-request-prefix-ends')
+    const previous: unknown = Reflect.get(globalThis, key)
+    try {
+      Reflect.deleteProperty(globalThis, key)
+      const request: GenerateOptions = { provider: 'mock', model: 'model', messages: [] }
+      const table = new WeakMap<GenerateOptions, number>()
+      Reflect.set(globalThis, key, table)
+      table.set(request, 31)
+
+      expect(agentLoopRequestPrefixEnd(request)).toBe(31)
     } finally {
       if (previous === undefined) Reflect.deleteProperty(globalThis, key)
       else Reflect.set(globalThis, key, previous)

@@ -219,6 +219,47 @@ describe('llm/stream dispatch facts', () => {
     await ctx.fiber.dispose()
   })
 
+  it('records the prefix the loop built the request from when middleware appends before delegating', async () => {
+    const adapter = new RecordingAdapter([textResponse('delayed')])
+    const ctx = await makeHarness(adapter)
+    let appendedSeq: SessionSeq | undefined
+    // Registered before the recorder: this async middleware yields before
+    // calling next(), so the recorder observes the waterfall only after a
+    // log-only event has advanced the session log past the request's prefix.
+    ctx.on('llm/stream', async function* (options, next) {
+      if (options.sessionId !== undefined && appendedSeq === undefined) {
+        const session = ctx.sessions.get(options.sessionId)
+        if (session !== undefined) {
+          await Promise.resolve()
+          appendedSeq = session.append('continuum/history-projection', {
+            version: 1, turn: 1, step: 1, retainedMessageIds: [], retainedCount: 0,
+            omittedCount: 0, historyRetainTokens: 1,
+          }).seq
+        }
+      }
+      yield * next()
+    })
+    const dispose = installRequestDispatchRecorder(ctx)
+    try {
+      const agent = await ctx.agentLoop.create(SessionId('dispatch-delayed-prefix'), { provider: 'mock', model: 'mock' })
+      send(agent, 'go')
+      await waitForIdle(ctx, agent)
+
+      const events = sessionEvents(agent.session)
+      const dispatch = events.find(event => event.type === 'llm/dispatch')
+      const settlement = events.find(event => event.type === 'assistant/message')
+      if (dispatch?.type !== 'llm/dispatch' || settlement?.type !== 'assistant/message') {
+        throw new Error('expected one dispatch and its assistant settlement')
+      }
+      expect(appendedSeq).toBeDefined()
+      expect(dispatch.data.prefixEnd).toBe(settlement.data.prefixEnd)
+      expect(Number(dispatch.data.prefixEnd)).toBeLessThan(Number(appendedSeq))
+    } finally {
+      dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('associates each dispatch with its real assistant settlement event', async () => {
     const adapter = new RecordingAdapter([textResponse('settled')])
     const ctx = await makeHarness(adapter)

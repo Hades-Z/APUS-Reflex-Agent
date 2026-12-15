@@ -23,6 +23,7 @@ import {
   createDeveloperMessage,
   errorChain,
   markAgentLoopRequest,
+  recordAgentLoopRequestPrefixEnd,
 } from '@deepseek-ai/dsh-llm'
 import { assertNever, deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type { Scope } from '@deepseek-ai/dsh-scope'
@@ -567,6 +568,7 @@ export class ReactLoopAgent implements Agent {
       // settlement carries it so an audit can prove a request view and the
       // call it explains share one log prefix.
       const requestPrefixEnd = toSessionSeq(Number(this.session.seq) - 1)
+      recordAgentLoopRequestPrefixEnd(request, Number(requestPrefixEnd))
       const live = new AssistantStreamAttempt(
         this.session.id,
         ++this.assistantAttemptCounter,

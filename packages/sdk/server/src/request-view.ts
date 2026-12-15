@@ -1,6 +1,8 @@
 /** Capture the exact Session prefix of an SDK model dispatch and its terminal event. */
 import type { Context } from '@deepseek-ai/cordis'
-import { isAgentLoopRequest, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import {
+  agentLoopRequestPrefixEnd, isAgentLoopRequest, type GenerateOptions, type StreamChunk,
+} from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 
 export { buildRequestView, RequestViewError, RequestViewUnsupportedError } from '@deepseek-ai/dsh-session-query'
@@ -138,9 +140,10 @@ export function installRequestDispatchRecorder(ctx: Context): RequestDispatchRec
       const session = store.get(options.sessionId)
       const position = positions.get(String(options.sessionId))
       if (session === undefined || position === undefined) return next()
-      // The loop appended every request input before building this request and
-      // appended nothing since; the last committed event is its prefix end.
-      const prefixEnd = Number(session.seq) - 1
+      // The loop records the prefix end when it builds the request. Middleware
+      // earlier in this waterfall may have yielded before calling next(), and
+      // log-only events appended in that gap are not part of this request.
+      const prefixEnd = agentLoopRequestPrefixEnd(options) ?? Number(session.seq) - 1
       if (prefixEnd < 0) return next()
       let dispatchSeq: SessionSeq
       try {

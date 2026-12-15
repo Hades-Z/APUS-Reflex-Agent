@@ -12,6 +12,9 @@ import type { ReasoningEffortId } from './brand.ts'
 /** Realm key of the request identities shared by every copy of this module. */
 const AGENT_LOOP_REQUESTS_SYMBOL = 'dsh.llm.agent-loop-requests'
 
+/** Realm key of the request prefix ends shared by every copy of this module. */
+const AGENT_LOOP_REQUEST_PREFIX_ENDS_SYMBOL = 'dsh.llm.agent-loop-request-prefix-ends'
+
 /**
  * Identities of request objects assembled by dsh-agent-loop.
  *
@@ -28,6 +31,21 @@ function agentLoopRequests(): WeakSet<GenerateOptions> {
   const existing: unknown = Reflect.get(globalThis, key)
   if (existing instanceof WeakSet) return existing as WeakSet<GenerateOptions>
   const value = new WeakSet<GenerateOptions>()
+  Reflect.set(globalThis, key, value)
+  return value
+}
+
+/**
+ * Last committed session seq each loop-built request was derived from, keyed
+ * by request identity. The table lives on the realm for the same reason as
+ * {@link agentLoopRequests}: the loop marks the request in one module copy
+ * while a recorder in another copy reads it at the `llm/stream` waterfall.
+ */
+function agentLoopRequestPrefixEnds(): WeakMap<GenerateOptions, number> {
+  const key = Symbol.for(AGENT_LOOP_REQUEST_PREFIX_ENDS_SYMBOL)
+  const existing: unknown = Reflect.get(globalThis, key)
+  if (existing instanceof WeakMap) return existing as WeakMap<GenerateOptions, number>
+  const value = new WeakMap<GenerateOptions, number>()
   Reflect.set(globalThis, key, value)
   return value
 }
@@ -97,4 +115,25 @@ export function markAgentLoopRequest<T extends GenerateOptions>(request: T): T {
  */
 export function isAgentLoopRequest(request: GenerateOptions): boolean {
   return agentLoopRequests().has(request)
+}
+
+/**
+ * Record the last committed session event seq the loop built this request
+ * from. The recorder reads it later at the `llm/stream` waterfall, after
+ * middleware may have yielded and the session log may have advanced with
+ * log-only events that were not part of this request.
+ * @param request - loop-owned request envelope.
+ * @param prefixEnd - last committed session event seq the request derives from.
+ */
+export function recordAgentLoopRequestPrefixEnd(request: GenerateOptions, prefixEnd: number): void {
+  agentLoopRequestPrefixEnds().set(request, prefixEnd)
+}
+
+/**
+ * Read the session event seq a loop-built request is recorded as derived from.
+ * @param request - request envelope observed at the LLM waterfall.
+ * @returns the recorded prefix end, or `undefined` for a request without one.
+ */
+export function agentLoopRequestPrefixEnd(request: GenerateOptions): number | undefined {
+  return agentLoopRequestPrefixEnds().get(request)
 }
