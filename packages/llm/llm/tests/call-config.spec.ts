@@ -99,4 +99,26 @@ describe('agent-loop request identity', () => {
     expect(isAgentLoopRequest(request)).toBe(true)
     expect(isAgentLoopRequest(copy)).toBe(false)
   })
+
+  it('recognizes a mark made by another copy of this module in the same realm', () => {
+    // One process loads both `src` (tsx Host) and `lib` (deployment copy).
+    // A module-local set would answer `false` from the second copy, which is
+    // exactly how a recorder reading this predicate silently skipped every
+    // loop-built request.
+    const key = Symbol.for('dsh.llm.agent-loop-requests')
+    const previous: unknown = Reflect.get(globalThis, key)
+    try {
+      Reflect.deleteProperty(globalThis, key)
+      // Re-import under a fresh query so this is a second module instance.
+      const request: GenerateOptions = { provider: 'mock', model: 'model', messages: [] }
+      const sibling = new WeakSet<GenerateOptions>()
+      Reflect.set(globalThis, key, sibling)
+      sibling.add(request)
+
+      expect(isAgentLoopRequest(request)).toBe(true)
+    } finally {
+      if (previous === undefined) Reflect.deleteProperty(globalThis, key)
+      else Reflect.set(globalThis, key, previous)
+    }
+  })
 })

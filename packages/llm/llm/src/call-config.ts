@@ -9,8 +9,28 @@
 import type { GenerateOptions } from './types.ts'
 import type { ReasoningEffortId } from './brand.ts'
 
-/** Process-local identities of request objects assembled by dsh-agent-loop. */
-const AGENT_LOOP_REQUESTS = new WeakSet<GenerateOptions>()
+/** Realm key of the request identities shared by every copy of this module. */
+const AGENT_LOOP_REQUESTS_SYMBOL = 'dsh.llm.agent-loop-requests'
+
+/**
+ * Identities of request objects assembled by dsh-agent-loop.
+ *
+ * One process can load this module twice: the running Host resolves workspace
+ * imports to `src`, while a plugin shipped as a deployment copy resolves the
+ * same package to `lib`. A module-local `WeakSet` then holds the marks in one
+ * copy and answers the lookup from the other, so every loop-built request
+ * looks like a hand-built one and a recorder reading this predicate skips the
+ * calls it was meant to observe. The table lives on the realm so both copies
+ * agree on the same objects.
+ */
+function agentLoopRequests(): WeakSet<GenerateOptions> {
+  const key = Symbol.for(AGENT_LOOP_REQUESTS_SYMBOL)
+  const existing: unknown = Reflect.get(globalThis, key)
+  if (existing instanceof WeakSet) return existing as WeakSet<GenerateOptions>
+  const value = new WeakSet<GenerateOptions>()
+  Reflect.set(globalThis, key, value)
+  return value
+}
 
 // TODO(call-config-shape): Revisit which fields are epoch-level for cache reuse
 // and where provider-specific request options belong.
@@ -61,18 +81,20 @@ export function callConfigEquals(a: LlmCallConfig, b: LlmCallConfig): boolean {
 /**
  * Mark one exact request object as assembled by dsh-agent-loop.
  * @param request - loop-owned request envelope before LLM dispatch.
- * @returns the same request object marked as created by the process-local agent loop.
+ * @returns the same request object marked as created by the agent loop, whichever copy of this module made it.
  */
 export function markAgentLoopRequest<T extends GenerateOptions>(request: T): T {
-  AGENT_LOOP_REQUESTS.add(request)
+  agentLoopRequests().add(request)
   return request
 }
 
 /**
  * Test whether the exact request object was assembled by dsh-agent-loop.
+ * The answer comes from the realm-wide table, so a copy of this module that
+ * did not receive the mark still recognizes it.
  * @param request - request envelope observed at the LLM waterfall.
  * @returns whether {@link markAgentLoopRequest} recorded this object.
  */
 export function isAgentLoopRequest(request: GenerateOptions): boolean {
-  return AGENT_LOOP_REQUESTS.has(request)
+  return agentLoopRequests().has(request)
 }
