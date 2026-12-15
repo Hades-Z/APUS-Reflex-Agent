@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 // Load the summary event declaration without loading a compaction provider.
 import type {} from '@deepseek-ai/dsh-compaction'
 import { SessionId, SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
-import { buildRequestView } from '@deepseek-ai/dsh-session-query'
+import { buildRequestView, installRequestDispatchRecorder } from '@deepseek-ai/dsh-session-query'
 import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'
 import {
   SessionRunContextRegistry, SessionTelemetryBackend, SessionTelemetryCoordinator,
@@ -14,7 +14,7 @@ import {
 } from '@deepseek-ai/dsh-session-telemetry'
 import type { KvFacet, KvUnit } from '@deepseek-ai/dsh-storage'
 import { DurableMonitorOutbox, type MonitorEnvelope, type MonitorOutboxLimits, type MonitorSourceEnvelope } from './outbox.ts'
-import { persistRunIntent, readRunIntent } from './intent.ts'
+import { persistRunIntent, readRunIntent, type NativeMonitorRunIntent } from './intent.ts'
 
 export { AutoEvalHttpSink, type AutoEvalHttpOptions } from './http.ts'
 
@@ -23,6 +23,8 @@ export interface NativeRunIdentity extends SessionRunContext {
   readonly traceUserId: string
   readonly requestId?: string
   readonly traceUserIdSource?: 'explicit' | 'account-hour' | 'hour-only'
+  /** Append a manual Web turn to its root Session's trace without changing its own delivery identity. */
+  readonly traceScope?: 'session'
   readonly benchmark?: string
   readonly datasetVersion?: string
   readonly datasetSha256?: string
@@ -31,6 +33,8 @@ export interface NativeRunIdentity extends SessionRunContext {
   readonly evaluationId?: string
   readonly caseId?: string
 }
+
+type DeliveryIdentity = NativeRunIdentity & Pick<NativeMonitorRunIntent, 'previousRunId'>
 
 /** Runtime dependencies of the registered Session sender. */
 export interface AutoEvalMonitorOptions {
@@ -79,7 +83,8 @@ interface SummaryDispatch {
 }
 
 interface ActiveRun {
-  readonly identity: NativeRunIdentity
+  readonly identity: DeliveryIdentity
+  deliveryHeld?: true
   readonly root: string
   readonly replay?: true
   readonly firstSeq: number
@@ -154,6 +159,10 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     if (registered === undefined) ctx.provide('sessionRunContext', this.registry)
     ctx.provide('sessionNativeMonitor', this)
     this.coordinator = new SessionTelemetryCoordinator(ctx, this, { includeHistory: true })
+    ctx.effect(() => installRequestDispatchRecorder(ctx, (session) => {
+      const identity = this.registry.of(session)
+      return identity !== undefined && this.runs.get(identity.runId)?.identity.traceScope === 'session'
+    }))
   }
 
   /**
@@ -173,6 +182,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     if (!identity.runId.trim() || !identity.traceUserId.trim()
       || Array.from(identity.traceUserId).length > 256 || /[\u0000-\u001f\u007f]/.test(identity.traceUserId)
       || (identity.evaluationId === undefined) !== (identity.caseId === undefined)
+      || (identity.traceScope !== undefined && (identity.triggerKind !== 'manual' || identity.evaluationId !== undefined || replay))
       || identity.evaluationId?.trim() === '' || identity.caseId?.trim() === '') throw new TypeError('invalid native monitor identity')
     this.owners.add(session)
     this.reservedIds.add(identity.runId)
@@ -180,24 +190,29 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     let outbox: DurableMonitorOutbox | undefined
     let registration: ActiveRun | undefined
     try {
-      const intentSeq = await persistRunIntent(this.host, session, identity)
+      const intent = await persistRunIntent(this.host, session, identity,
+        identity.traceScope === 'session' ? runId => this.hasPriorWebDelivery(String(session.id), runId) : undefined)
+      const registered: DeliveryIdentity = { ...identity,
+        ...(intent.data.previousRunId === undefined ? {} : { previousRunId: intent.data.previousRunId }),
+      }
       unit = await this.openUnit(identity.runId)
       outbox = await DurableMonitorOutbox.open(unit, identity.runId, this.options.limits)
       const root = String(session.id)
-      await outbox.enqueue(this.lifecycle(identity, root, 0, false, 'run/start', {
+      await outbox.enqueue(this.lifecycle(registered, root, 0, false, 'run/start', {
         triggerKind: identity.triggerKind, deployment: this.runtimeDeploymentFacts(session),
       }))
       this.assertOpen()
-      const firstSeq = Number(intentSeq) + 1
+      const firstSeq = Number(intent.seq) + 1
       const preludeCount = Number(session.seq) - firstSeq
       if (preludeCount > this.options.pendingHandoffs) {
         throw new Error('native monitor registration prefix exceeds the handoff limit')
       }
-      const registered = { ...identity }
       const withdraw = this.registry.assign(session, registered)
       const run: ActiveRun = {
         identity: registered, root, ...(replay ? { replay } : {}), firstSeq, childStarts: new Map(), outbox,
-        unit, withdraw: () => { withdraw(); this.owners.delete(session) }, writes: Promise.resolve(), pending: preludeCount, queue: [], draining: false,
+        ...(registered.traceScope === 'session' ? { deliveryHeld: true } : {}),
+        unit, withdraw: () => { withdraw(); this.owners.delete(session) },
+        writes: Promise.resolve(), pending: preludeCount, queue: [], draining: false,
         error: undefined, ended: false,
       }
       registration = run
@@ -221,6 +236,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
           runId: identity.runId, root, binding: { messageId, firstSeq },
         })
       }
+      delete run.deliveryHeld
       this.requestDrain(identity.runId)
     } catch (error: unknown) {
       if (registration !== undefined) {
@@ -236,6 +252,28 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
         await unit?.close()
       }
       throw error
+    }
+  }
+
+  private async hasPriorWebDelivery(root: string, runId: string): Promise<boolean> {
+    const entry = await this.options.deliveryIndex?.getRecord('runs', this.deliveryKey(runId))
+    if (entry !== undefined && entry !== null) {
+      if (typeof entry !== 'object' || !('runId' in entry) || entry.runId !== runId
+        || !('root' in entry) || entry.root !== root || (!('binding' in entry) && !('terminal' in entry))) {
+        throw new Error('native Web monitor delivery checkpoint does not match the prior intent')
+      }
+      return true
+    }
+    const live = this.runs.get(runId)
+    if (live !== undefined) return !live.deliveryHeld && live.root === root
+    // After closure the delivery index drops its binding; the outbox still proves the terminal.
+    // An intent with neither a binding nor a complete or accepted outbox did not register a delivery.
+    const unit = await this.openUnit(runId)
+    try {
+      const outbox = await DurableMonitorOutbox.open(unit, runId, this.options.limits)
+      return outbox.hasFinalEvent() || outbox.status().acceptedThrough > 0
+    } finally {
+      await unit.close()
     }
   }
 
@@ -336,7 +374,8 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       this.owners.add(session)
       const run: ActiveRun = {
         identity: registration, root, replay: true, firstSeq, childStarts: new Map(), outbox, unit: opened,
-        withdraw: () => { detach(); this.owners.delete(session) }, writes: Promise.resolve(), pending: 0, queue: [], draining: false, error: undefined, ended: false,
+        withdraw: () => { detach(); this.owners.delete(session) },
+        writes: Promise.resolve(), pending: 0, queue: [], draining: false, error: undefined, ended: false,
       }
       this.runs.set(identity.runId, run)
       return () => {
@@ -357,6 +396,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     if (previous.triggerKind !== identity.triggerKind || previous.traceUserId !== identity.traceUserId
       || previous.evaluationId !== identity.evaluationId || previous.caseId !== identity.caseId
       || previous.requestId !== identity.requestId || previous.traceUserIdSource !== identity.traceUserIdSource
+      || previous.traceScope !== identity.traceScope
       || previous.benchmark !== identity.benchmark || previous.datasetVersion !== identity.datasetVersion
       || previous.datasetSha256 !== identity.datasetSha256 || previous.runUser !== identity.runUser
       || previous.harness !== identity.harness) {
@@ -467,7 +507,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
   }
 
   private async recoverTerminalDelivery(
-    root: SessionId, identity: NativeRunIdentity, outbox: DurableMonitorOutbox,
+    root: SessionId, identity: DeliveryIdentity, outbox: DurableMonitorOutbox,
   ): Promise<TerminalDelivery | undefined> {
     const runId = identity.runId
     const entry = await this.options.deliveryIndex?.getRecord('runs', this.deliveryKey(runId))
@@ -497,7 +537,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
   }
 
   private async recoverBoundTurn(
-    root: SessionId, identity: NativeRunIdentity, messageId: string, firstSeq: number, queuedThrough: number, outbox: DurableMonitorOutbox,
+    root: SessionId, identity: DeliveryIdentity, messageId: string, firstSeq: number, queuedThrough: number, outbox: DurableMonitorOutbox,
   ): Promise<TerminalDelivery | undefined> {
     const persistence = this.host.get('sessionPersistence')
     if (persistence === undefined) return undefined
@@ -551,7 +591,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
   }
 
   private async enqueueRecoveredRootSuffix(
-    reader: SessionHandle, identity: NativeRunIdentity, firstSeq: number, nextSeq: number, endSeq: SessionSeq, outbox: DurableMonitorOutbox,
+    reader: SessionHandle, identity: DeliveryIdentity, firstSeq: number, nextSeq: number, endSeq: SessionSeq, outbox: DurableMonitorOutbox,
   ): Promise<void> {
     const root = String(reader.header.id)
     for (let offset = nextSeq; offset <= endSeq;) {
@@ -760,7 +800,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
    */
   async deliverNext(runId: string, signal: AbortSignal): Promise<boolean> {
     const run = this.runs.get(runId)
-    if (run === undefined || this.closed) throw new Error('native monitor run is unavailable')
+    if (run === undefined || this.closed || run.deliveryHeld) throw new Error('native monitor run is unavailable')
     await run.writes
     return run.outbox.deliverNext(this.options.send, signal)
   }
@@ -874,7 +914,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
   private requestDrain(runId: string): void {
     const run = this.runs.get(runId)
     const options = this.options.automaticDelivery
-    if (this.closed || options === undefined || run === undefined || run.pump !== undefined || run.autoPaused) return
+    if (this.closed || options === undefined || run === undefined || run.pump !== undefined || run.autoPaused || run.deliveryHeld) return
     run.pump = this.drainAutomatically(run, options).catch((error: unknown) => {
       if (!this.stopping.signal.aborted) {
         run.autoPaused = true
@@ -948,7 +988,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
   }
 
   private async ledgerReport(
-    identity: NativeRunIdentity, root: string, source: string, seq: number, firstSeq: number, type: string, record: SessionTelemetryRecord,
+    identity: DeliveryIdentity, root: string, source: string, seq: number, firstSeq: number, type: string, record: SessionTelemetryRecord,
   ): Promise<MonitorSourceEnvelope> {
     const parent = record.attributes['session.parent_id']
     const envelope = { ...this.envelope(identity, root), source_session_id: source, first_seq: firstSeq,
@@ -1001,12 +1041,14 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     }
   }
 
-  private envelope(identity: NativeRunIdentity, root: string) {
+  private envelope(identity: DeliveryIdentity, root: string) {
     return {
       protocol_version: '2.0', run_id: identity.runId, root_session_id: root,
       trace_user_id: identity.traceUserId, trigger_kind: identity.triggerKind,
       ...(identity.requestId === undefined ? {} : { request_id: identity.requestId }),
       ...(identity.traceUserIdSource === undefined ? {} : { trace_user_id_source: identity.traceUserIdSource }),
+      ...(identity.traceScope === undefined ? {} : { trace_scope: identity.traceScope }),
+      ...(identity.previousRunId === undefined ? {} : { previous_run_id: identity.previousRunId }),
       ...(identity.benchmark === undefined ? {} : { benchmark: identity.benchmark }),
       ...(identity.datasetVersion === undefined ? {} : { dataset_version: identity.datasetVersion }),
       ...(identity.datasetSha256 === undefined ? {} : { dataset_sha256: identity.datasetSha256 }),
@@ -1018,7 +1060,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
   }
 
   private lifecycle(
-    identity: NativeRunIdentity, root: string, seq: number, final: boolean, type: string, data: object, time = Date.now(),
+    identity: DeliveryIdentity, root: string, seq: number, final: boolean, type: string, data: object, time = Date.now(),
   ): MonitorSourceEnvelope {
     return { ...this.envelope(identity, root), source_session_id: `${root}:service`, first_seq: 0, seq, final,
       event: { type, seq, time, data },

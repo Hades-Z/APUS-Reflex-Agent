@@ -9,6 +9,8 @@ import type { NativeRunIdentity } from './index.ts'
 export interface NativeMonitorRunIntent extends NativeRunIdentity {
   readonly version: 1
   readonly rootSessionId: SessionId
+  /** Nearest earlier registered Web delivery; null starts an ordered chain. */
+  readonly previousRunId?: string | null
 }
 
 declare module '@deepseek-ai/dsh-session/types' {
@@ -18,28 +20,54 @@ declare module '@deepseek-ai/dsh-session/types' {
   }
 }
 
+/** Read-back identity retained before the run's source events. */
+export interface PersistedRunIntent {
+  readonly seq: SessionSeq
+  readonly data: NativeMonitorRunIntent
+}
+
 /**
  * Prove the run is new, append its original identity and read it back before capture.
  * @param ctx - host that owns Session persistence and the flush checkpoint.
  * @param session - live root Session whose producer has not delivered this run.
  * @param identity - immutable producer identity.
- * @returns the sequence of the durable intent before its source events.
+ * @param hasDelivery - verify that an earlier Web intent has a durable delivery obligation.
+ * @returns the durable intent before its source events.
  */
-export async function persistRunIntent(ctx: Context, session: Session, identity: NativeRunIdentity): Promise<SessionSeq> {
+export async function persistRunIntent(
+  ctx: Context, session: Session, identity: NativeRunIdentity,
+  hasDelivery?: (runId: string) => Promise<boolean>,
+): Promise<PersistedRunIntent> {
   const persistence = ctx.get('sessionPersistence')
   const end = Number(session.seq)
   if (persistence === undefined || !await ctx.sessions.flush(session)) {
     throw new Error('native monitor run requires Session persistence')
   }
+  const candidates: string[] = []
   {
     await using reader = await persistence.open(session.id, 'read')
     for (let offset = 0; offset < end;) {
       const { events } = await reader.read(SessionSeq(offset), Math.min(256, end - offset))
       if (events.length === 0) throw new Error('native monitor could not verify the existing Session prefix')
-      if (events.some(event => event.type === 'monitor/run-intent' && event.data.runId === identity.runId)) {
-        throw new Error('native monitor run is already durably registered; recover its original intent')
+      for (const event of events) {
+        if (event.type !== 'monitor/run-intent') continue
+        if (event.data.runId === identity.runId) {
+          throw new Error('native monitor run is already durably registered; recover its original intent')
+        }
+        if (identity.traceScope === 'session' && event.seq >= reader.inheritedEventCount
+          && event.data.rootSessionId === session.id && event.data.traceScope === 'session'
+          && event.data.previousRunId !== undefined) candidates.push(event.data.runId)
       }
       offset += events.length
+    }
+  }
+  let previousRunId: string | null = null
+  if (hasDelivery !== undefined) {
+    for (const candidate of candidates.toReversed()) {
+      if (await hasDelivery(candidate)) {
+        previousRunId = candidate
+        break
+      }
     }
   }
   const data: NativeMonitorRunIntent = {
@@ -47,6 +75,7 @@ export async function persistRunIntent(ctx: Context, session: Session, identity:
     triggerKind: identity.triggerKind, traceUserId: identity.traceUserId,
     ...(identity.requestId === undefined ? {} : { requestId: identity.requestId }),
     ...(identity.traceUserIdSource === undefined ? {} : { traceUserIdSource: identity.traceUserIdSource }),
+    ...(identity.traceScope === undefined ? {} : { traceScope: identity.traceScope, previousRunId }),
     ...(identity.benchmark === undefined ? {} : { benchmark: identity.benchmark }),
     ...(identity.datasetVersion === undefined ? {} : { datasetVersion: identity.datasetVersion }),
     ...(identity.datasetSha256 === undefined ? {} : { datasetSha256: identity.datasetSha256 }),
@@ -60,7 +89,7 @@ export async function persistRunIntent(ctx: Context, session: Session, identity:
   await using reader = await persistence.open(session.id, 'read')
   const stored = (await reader.read(intent.seq, 1)).events[0]
   if (!isDeepStrictEqual(stored, intent)) throw new Error('native monitor intent could not be read back')
-  return intent.seq
+  return { seq: intent.seq, data }
 }
 
 /**

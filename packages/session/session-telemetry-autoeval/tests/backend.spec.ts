@@ -216,3 +216,65 @@ it('uses native Session capture only for the assigned root run and retries a sta
     await rm(root, { recursive: true, force: true })
   }
 })
+
+
+it('links two Web turns across an orphan intent and preserves the links on cold resend', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-web-predecessor-'))
+  const sent: MonitorEnvelope[] = []
+  const open = async () => {
+    const ctx = new Context()
+    const storage = new JsonStorageBackend(join(root, 'outbox'))
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
+    const deliveryIndex = await storage.kv.open({ name: 'test_index', version: 1, tables: ['runs'], hasGlobal: false, layout: 'per-record' })
+    await ctx.plugin(AutoEvalMonitorBackend, {
+      kv: storage.kv, deliveryIndex, limits: { maxBytes: 65536, batchItems: 32 }, pendingHandoffs: 32,
+      send: async (batch) => {
+        sent.push(...batch)
+        return { status: 'accepted', durable: true, count: batch.length }
+      },
+    })
+    const backend = ctx.sessionTelemetry
+    if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('the native monitor did not mount')
+    return { ctx, storage, backend }
+  }
+  const id = SessionId('web-session')
+  const identity = (runId: string) => ({ runId, triggerKind: 'manual' as const, traceScope: 'session' as const, traceUserId: 'fixture' })
+  const initial = await open()
+  try {
+    const session = initial.ctx.sessions.create(id)
+    await using _writer = await initial.ctx.sessionPersistence.create(session.header)
+    const turn = async (runId: string, number: number) => {
+      const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'synthetic question' }] })
+      await initial.backend.trackTurn(session, identity(runId), String(message.id))
+      session.append('turn/start', { turn: number })
+      session.append('user/message', message, { surfaceOp: 'append' })
+      session.append('turn/end', { turn: number, reason: { kind: 'completed' } })
+      await vi.waitFor(() => { expect(initial.backend.status(runId)?.pending).toBe(5) })
+    }
+    await turn('web-first', 1)
+    await persistRunIntent(initial.ctx, session, identity('web-orphan'))
+    await turn('web-second', 2)
+    expect(await initial.ctx.sessions.flush(session)).toBe(true)
+  } finally {
+    await initial.ctx.fiber.dispose()
+    await initial.storage.close()
+  }
+  const cold = await open()
+  try {
+    const signal = new AbortController().signal
+    for (const runId of ['web-second', 'web-first']) {
+      await cold.backend.recoverDelivery(id, runId, true)
+      expect(await cold.backend.deliverNext(runId, signal)).toBe(true)
+    }
+    expect(sent.map(event => event.previous_run_id)).toEqual([
+      'web-first', 'web-first', 'web-first', 'web-first', 'web-first', null, null, null, null, null,
+    ])
+    expect(sent.map(event => event.delivery_seq)).toEqual([1, 2, 3, 4, 5, 1, 2, 3, 4, 5])
+    expect(sent.filter(event => event.final).map(event => event.run_id)).toEqual(['web-second', 'web-first'])
+  } finally {
+    await cold.ctx.fiber.dispose()
+    await cold.storage.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})

@@ -123,6 +123,8 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
         } } } }, { delivery_seq: 2, event: { type: 'turn/start' } },
         { delivery_seq: 3, event: { type: 'turn/end' } }, { delivery_seq: 4, event: { type: 'run/end' } },
       ])
+      expect(reports).not.toContainEqual(expect.objectContaining({ trace_scope: expect.anything() }))
+      expect(reports.every(item => typeof item === 'object' && item !== null && !('previous_run_id' in item))).toBe(true)
       expect(queries).toBe(1)
 
       const missingSource = stage === 'before-source-enqueue' || stage === 'before-first-source'
@@ -134,7 +136,7 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
       {
         const pending = ctx.sessions.create(SessionId('restart-root'))
         await using _pendingLog = await ctx.sessionPersistence.create(pending.header)
-        const identity = { runId: 'restart-run', triggerKind: 'manual' as const, traceUserId: 'qa-group' }
+        const identity = { runId: 'restart-run', triggerKind: 'manual' as const, traceUserId: 'qa-group', traceScope: 'session' as const }
         if (boundTurn) {
           const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'fixture' }] })
           await backend.trackTurn(pending, identity, String(message.id))
@@ -209,7 +211,9 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
       await vi.waitFor(() => { expect(recovered?.status('restart-run')).toMatchObject({ phase: 'closed', acceptedThrough: expectedThrough }) })
       expect(ctx.sessions.list()).toEqual([])
       const restartedReports = reports.filter(item => typeof item === 'object' && item !== null && 'run_id' in item && item.run_id === 'restart-run')
-      expect(restartedReports).toMatchObject(Array.from({ length: expectedThrough }, (_, i) => ({ delivery_seq: i + 1 })))
+      expect(restartedReports).toMatchObject(Array.from({ length: expectedThrough }, (_, i) => ({
+        root_session_id: 'restart-root', trace_scope: 'session', previous_run_id: null, delivery_seq: i + 1,
+      })))
       if (boundTurn) expect(restartedReports[2]).toMatchObject({ event: { type: 'user/message', data: { redacted: true } } })
       if (originalTerminal !== undefined) expect(restartedReports.at(-1)).toEqual({ ...originalTerminal, delivery_seq: expectedThrough })
       if (terminalTime !== undefined) expect(restartedReports.at(-1)).toMatchObject({ final: true, event: {

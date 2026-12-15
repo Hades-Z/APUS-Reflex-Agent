@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { Session } from '@deepseek-ai/dsh-session'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
 import Monitor from '@deepseek-ai/dsh-session-telemetry-autoeval'
@@ -154,6 +155,62 @@ it.each(['debug-replay', 'evaluation'] as const)('uses one %s monitor run for hi
     }
   } finally {
     await sdk?.shutdown()
+    await ctx.fiber.dispose()
+    await storage.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+
+it('sends the exact request view for a monitored Web turn without an SDK server', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-monitored-web-'))
+  const ctx = new Context()
+  const storage = new JsonStorageBackend(join(root, 'outbox'))
+  const rows: { event: unknown; request_view?: unknown; final: boolean }[] = []
+  try {
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(Jsonl, { root: join(root, 'sessions'), compression: 'none' })
+    await ctx.plugin(Monitor, {
+      kv: storage.kv, limits: { maxBytes: 65536, batchItems: 32 }, pendingHandoffs: 128,
+      send: async (batch) => {
+        rows.push(...batch)
+        return { status: 'accepted', durable: true, count: batch.length }
+      },
+    })
+    const native = ctx.get('sessionTelemetry')
+    if (!(native instanceof Monitor)) throw new Error('native monitor did not mount')
+    const adapter = new MockAdapter([textResponse('ok')])
+    ctx.llm.registerAdapter(['recording'], adapter)
+    const agent = await ctx.agentLoop.create(SessionId('web-session'), { provider: 'recording', model: 'recording' })
+    const message = createUserMessage({ source: { kind: 'user', entrypoint: 'web' }, content: [{ type: 'text', text: 'fixture question' }] })
+    const recall = createUserMessage({ source: { kind: 'shared-readonly-history' }, content: [{ type: 'text', text: 'fixture recall source 32 and 33' }] })
+    const dispose = ctx.on('agent/pre-step', async (_input, next) => {
+      const decision = await next()
+      return decision.kind === 'enter' ? { ...decision, messages: [...decision.messages, recall] } : decision
+    })
+    try {
+      await native.trackTurn(agent.session, {
+        runId: 'web-run', triggerKind: 'manual', traceScope: 'session', traceUserId: 'qa',
+      }, String(message.id))
+      agent.followup(message)
+      await agent.whenIdle()
+      const signal = new AbortController().signal
+      await vi.waitFor(async () => {
+        await native.deliverNext('web-run', signal)
+        expect(rows.some(row => row.final)).toBe(true)
+      })
+      expect(adapter.requests).toHaveLength(1)
+      const record = rows.find(row => row.request_view !== undefined)
+      expect(record).toMatchObject({ trace_scope: 'session', event: { type: 'llm/dispatch-settled' }, request_view: {
+        sessionId: 'web-session', messages: adapter.requests[0]?.messages,
+        dispatchSeq: expect.any(Number), settlementSeq: expect.any(Number),
+      } })
+      expect(adapter.requests[0]?.messages).toContainEqual(recall)
+    } finally {
+      dispose()
+    }
+  } finally {
     await ctx.fiber.dispose()
     await storage.close()
     await rm(root, { recursive: true, force: true })

@@ -156,25 +156,44 @@ it('reports the baseline as the next route after an automatic turn ends', async 
   expect(h.ctx.sessionProjections.snapshot(h.agent.session).values.modelSelection).toEqual({ mode: 'auto', lastUsed: selected, next: baseline, automatic: false })
 })
 
-it('registers one manual monitor run before the web prompt and lets its real turn settle it', async () => {
+it.each([
+  { userId: 'alice', traceUserId: 'alice-2026121406', traceUserIdSource: 'account-hour' },
+  { userId: null, traceUserId: '2026121406', traceUserIdSource: 'hour-only' },
+  { userId: 'invalid\u0000account', traceUserId: '2026121406', traceUserIdSource: 'hour-only' },
+])('keeps the original $traceUserIdSource trace identity when a Web request is retried', async ({
+  userId, traceUserId, traceUserIdSource,
+}) => {
   const h = await harness()
   h.ctx.provide('attachments', { admitPromptContent: async (content: UserMessage['content']) => content } as never)
   h.ctx.provide('fileUploads', { bindPrompt: () => ({ commit() {}, [Symbol.dispose]() {} }) } as never)
-  const registered: { runId: string; triggerKind: string }[] = []
-  h.ctx.provide('sessionNativeMonitor', {
-    async trackTurn(_session: unknown, identity: { runId: string; triggerKind: string }, messageId: string) {
-      registered.push({ runId: identity.runId, triggerKind: identity.triggerKind })
-      expect(identity.runId).toBe(messageId)
-    },
+  const getPlatformSession = vi.fn().mockResolvedValue({ userId })
+  h.ctx.provide('deepseekAccount', { getPlatformSession })
+  const trackTurn = vi.fn(async (_session: Session, identity: { runId: string }, messageId: string) => {
+    expect(identity.runId).toBe(messageId)
+    expect(h.adapter.requests).toHaveLength(0)
   })
+  h.ctx.provide('sessionNativeMonitor', { trackTurn })
   const command = new SessionCommandController(h.ctx, h.agents, '/workspace', h.routing)
   h.routing.register({ route: async () => selected })
-  await command.prompt({ sessionId: h.agent.id, requestId: h.request.requestId,
-    content: [{ type: 'text', text: 'web input' }], mode: 'queue' })
-  await h.agent.whenIdle()
-  expect(registered).toHaveLength(1)
-  expect(registered[0]).toMatchObject({ triggerKind: 'manual' })
-  expect(h.adapter.requests[0]?.model).toBe('specialist')
+  const request = { sessionId: h.agent.id, requestId: h.request.requestId,
+    content: [{ type: 'text', text: 'web input' }], mode: 'queue' } as const
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    vi.setSystemTime(new Date('2026-12-14T14:35:00+08:00'))
+    const accepted = await command.prompt(request)
+    await h.agent.whenIdle()
+    vi.setSystemTime(new Date('2026-12-14T07:01:00Z'))
+    getPlatformSession.mockResolvedValue({ userId: 'different-account' })
+    expect(await command.prompt(request)).toEqual(accepted)
+    expect(getPlatformSession).toHaveBeenCalledTimes(1)
+    expect(trackTurn).toHaveBeenCalledExactlyOnceWith(h.agent.session, {
+      runId: expect.any(String), triggerKind: 'manual', requestId: h.request.requestId,
+      traceScope: 'session', traceUserId, traceUserIdSource,
+    }, expect.any(String))
+    expect(h.adapter.requests.map(request => request.model)).toEqual(['specialist'])
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('does not enqueue a web prompt when monitor registration fails', async () => {
@@ -211,7 +230,7 @@ it('routes through the actual prompt command and serializes later manual selecti
   expect(h.adapter.requests[0]?.model).toBe('specialist')
   expect(h.agents.selectionFor(h.agent).current.model).toBe('manual')
   const input = h.agent.session.snapshotEvents().find(event => event.type === 'user/message')
-  expect(input?.data).toMatchObject({ content: [{ type: 'text', text: 'actual input' }], source: { rpcId: h.request.requestId } })
+  expect(input?.data).toMatchObject({ content: [{ type: 'text', text: 'actual input' }], source: { rpcId: h.request.requestId, entrypoint: 'web' } })
 })
 
 it('provider removal during a tool batch keeps the admitted route for its remaining steps', async () => {

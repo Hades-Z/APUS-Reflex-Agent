@@ -148,6 +148,29 @@ describe('llm/stream dispatch facts', () => {
     }
   })
 
+  it('records each request once when two consumers listen, and keeps the remaining consumer active', async () => {
+    const adapter = new RecordingAdapter([textResponse('one'), textResponse('two')])
+    const ctx = await makeHarness(adapter)
+    const first = installRequestDispatchRecorder(ctx)
+    const second = installRequestDispatchRecorder(ctx, session => String(session.id) === 'dispatch-shared')
+    try {
+      const agent = await ctx.agentLoop.create(SessionId('dispatch-shared'), { provider: 'mock', model: 'mock' })
+      send(agent, 'first')
+      await waitForIdle(ctx, agent)
+      await second.whenSettled(agent.session.id)
+      expect(sessionEvents(agent.session).filter(event => event.type === 'llm/dispatch-settled')).toHaveLength(1)
+      first()
+      send(agent, 'second')
+      await waitForIdle(ctx, agent)
+      await second.whenSettled(agent.session.id)
+      expect(sessionEvents(agent.session).filter(event => event.type === 'llm/dispatch-settled')).toHaveLength(2)
+    } finally {
+      second()
+      first()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('does not change the model request it observes', async () => {
     const adapter = new RecordingAdapter([textResponse('observed')])
     const ctx = await makeHarness(adapter)

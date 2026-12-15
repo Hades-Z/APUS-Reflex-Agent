@@ -5,6 +5,8 @@ import type { KvUnit } from '@deepseek-ai/dsh-storage'
 /** Existing AutoEval source identity and JSON event fields. */
 export interface MonitorSourceEnvelope extends Readonly<Record<string, unknown>> {
   readonly run_id: string
+  readonly trace_scope?: 'session'
+  readonly previous_run_id?: string | null
   readonly source_session_id: string
   readonly seq: number
   readonly first_seq: number
