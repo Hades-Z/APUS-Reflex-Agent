@@ -4,11 +4,12 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type MessageSource } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
 import Monitor from '@deepseek-ai/dsh-session-telemetry-autoeval'
+import type { MonitorEnvelope } from '../../session/session-telemetry-autoeval/src/outbox.ts'
 import { expect, it, vi } from 'vitest'
 import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import { HarnessSdkJsonRpcServer } from '../src/index.ts'
@@ -166,7 +167,7 @@ it('sends the exact request view for a monitored Web turn without an SDK server'
   const root = await mkdtemp(join(tmpdir(), 'dsh-monitored-web-'))
   const ctx = new Context()
   const storage = new JsonStorageBackend(join(root, 'outbox'))
-  const rows: { event: unknown; request_view?: unknown; final: boolean }[] = []
+  const rows: MonitorEnvelope[] = []
   try {
     await mountAgentLoopTestDependencies(ctx)
     await ctx.plugin(AgentLoop, { agents: [] })
@@ -184,7 +185,7 @@ it('sends the exact request view for a monitored Web turn without an SDK server'
     ctx.llm.registerAdapter(['recording'], adapter)
     const agent = await ctx.agentLoop.create(SessionId('web-session'), { provider: 'recording', model: 'recording' })
     const message = createUserMessage({ source: { kind: 'user', entrypoint: 'web' }, content: [{ type: 'text', text: 'fixture question' }] })
-    const recall = createUserMessage({ source: { kind: 'shared-readonly-history' }, content: [{ type: 'text', text: 'fixture recall source 32 and 33' }] })
+    const recall = createUserMessage({ source: { kind: 'shared-readonly-history' } as MessageSource, content: [{ type: 'text', text: 'fixture recall source 32 and 33' }] })
     const dispose = ctx.on('agent/pre-step', async (_input, next) => {
       const decision = await next()
       return decision.kind === 'enter' ? { ...decision, messages: [...decision.messages, recall] } : decision
