@@ -53,6 +53,7 @@ import type {
 import { parseDebugHistoryReplayResult, SDK_NATIVE_REPLAY_PRESSURE_CAPABILITY, SDK_REQUEST_VIEW_CAPABILITY, SDK_SESSION_MONITOR_CAPABILITY, SDK_SESSION_RELEASE_CAPABILITY } from '@deepseek-ai/dsh-sdk-protocol'
 import { canonicalHeader, headerEquals, openReplayTurn, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { EpochHeader, Session, SessionEvent, SessionMessageProjection } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-user-approval'
 import {
   buildRequestView,
   installRequestDispatchRecorder,
@@ -340,6 +341,13 @@ export interface HarnessSdkJsonRpcServerOptions {
    * is refused instead of flattened.
    */
   requestViewProjections?: readonly SessionMessageProjection[]
+  /**
+   * Approval override written into every Session this server creates or
+   * resumes, before any turn can ask. Unattended backends set `'never'` so a
+   * widening request is rejected immediately instead of waiting on a human
+   * answerer; unset keeps the composition default (`'ask'`).
+   */
+  approvalPolicy?: 'ask' | 'never'
   /**
    * Upper bound, in milliseconds, on waiting for one Agent's queued facts to
    * settle and its Session log to flush. A barrier that exceeds it fails
@@ -2191,6 +2199,9 @@ export class HarnessSdkJsonRpcServer {
         ...this.maxTokens === undefined ? {} : { maxTokens: this.maxTokens },
       },
     })
+    if (this.options.approvalPolicy !== undefined) {
+      handle.agent.session.append('approval/policy', { policy: this.options.approvalPolicy })
+    }
     const rec: SessionRecord = { handle, cwd, agentPreset }
     this.sessions.set(sessionId, rec)
     return rec
@@ -2247,6 +2258,9 @@ export class HarnessSdkJsonRpcServer {
         ...this.maxTokens === undefined ? {} : { maxTokens: this.maxTokens },
       },
     })
+    if (this.options.approvalPolicy !== undefined) {
+      handle.agent.session.append('approval/policy', { policy: this.options.approvalPolicy })
+    }
     sample?.('agent_create_end')
     try {
       // Constructor seeds do not emit session/event. Republish their durable

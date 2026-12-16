@@ -40,6 +40,12 @@ export interface JsonRpcConfig {
   debugHistoryMaxBytes?: number
   /** Maximum concurrent replays; additional callers wait. Default 4. */
   debugHistoryMaxConcurrent?: number
+  /**
+   * Approval override applied to every Session this server creates or resumes.
+   * Unattended backends set `'never'` so sandbox widening is rejected instead
+   * of waiting on a human answerer; unset keeps the composition default.
+   */
+  approvalPolicy?: 'ask' | 'never'
   /** Transport input override; production uses `process.stdin`. */
   input?: Readable
   /** Transport output override; production uses `process.stdout`. */
@@ -55,6 +61,7 @@ export const Config: Schema<JsonRpcConfig> = Schema.object({
   debugHistoryMaxMessages: Schema.number().step(1).min(1).default(100000),
   debugHistoryMaxBytes: Schema.number().step(1).min(1).default(64 * 1024 * 1024),
   debugHistoryMaxConcurrent: Schema.number().step(1).min(1).default(4),
+  approvalPolicy: Schema.union(['ask', 'never'] as const),
 })
 
 /**
@@ -91,6 +98,7 @@ export function apply(ctx: Context, config: JsonRpcConfig): void {
     debugHistoryMaxMessages: resolvedConfig.debugHistoryMaxMessages,
     debugHistoryMaxBytes: resolvedConfig.debugHistoryMaxBytes,
     debugHistoryMaxConcurrent: resolvedConfig.debugHistoryMaxConcurrent,
+    ...config.approvalPolicy === undefined ? {} : { approvalPolicy: config.approvalPolicy },
   })
 
   // Share one exit task so racing shutdown requests cannot dispose the root or
