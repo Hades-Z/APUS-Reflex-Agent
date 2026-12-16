@@ -17,6 +17,8 @@ import { HarnessSdkJsonRpcServer } from './server.ts'
 
 export * from './server.ts'
 export * from './history.ts'
+export * from './embedded-listener.ts'
+export * from './embedded-ownership.ts'
 
 export const name = 'sdk-jsonrpc-server'
 // Only the agent factory is required; initialize reads the optional LLM seam with ctx.get().

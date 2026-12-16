@@ -109,6 +109,62 @@ async function settleSubagent(
 }
 
 describe('HarnessSdkJsonRpcServer', () => {
+  it('enforces the host session scope before embedded SDK reads or changes another session', async () => {
+    const ctx = new Context()
+    const ownsRoot = (id: string): boolean => id === 'owned-root'
+    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport(), {
+      sessionScope: { ownsRoot, canRead: async id => ownsRoot(id) || id === 'owned-child' },
+      debugHistoryReplay: true,
+    })
+    Object.assign(server, { initialized: true })
+    const contentBlocks = [{ type: 'text' as const, text: 'question' }]
+    const historyMessages = [{ role: 'user' as const, content: 'history' }]
+    try {
+      await expect(server.prompt({ sessionId: 'web-root', contentBlocks })).rejects.toThrow(/outside SDK scope/)
+      await expect(server.replayHistory({ sessionId: 'web-root', replayId: 'replay', historyMessages })).rejects.toThrow(/outside SDK scope/)
+      await expect(server.release({ sessionId: 'owned-child', force: true })).rejects.toThrow(/outside SDK scope/)
+      await expect(server.cancel({ sessionId: 'web-root' })).rejects.toThrow(/outside SDK scope/)
+      await expect(server.requestView({ sessionId: 'web-root', dispatchSeq: 1 })).rejects.toThrow(/outside SDK scope/)
+      await expect(server.dispatches({ sessionId: 'web-root' })).rejects.toThrow(/outside SDK scope/)
+      await expect(server.handleRequest('session/monitor-status', { sessionId: 'web-root', runId: 'u' })).rejects.toThrow(/outside SDK scope/)
+      await expect(server.release({ sessionId: 'owned-root' })).resolves.toMatchObject({ released: true })
+    } finally {
+      await server.shutdown()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('only sends embedded SDK events and statuses from registered roots and their live descendants', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(AgentRegistry)
+    const transport = new FakeTransport()
+    const server = new HarnessSdkJsonRpcServer(ctx, transport, {
+      sessionScope: { ownsRoot: id => id === 'owned-root', canRead: async () => false },
+    })
+    try {
+      const owned = ctx.sessions.create(SessionId('owned-root'))
+      const web = ctx.sessions.create(SessionId('web-root'))
+      const ownedChild = ctx.sessions.create(SessionId('owned-child'), { meta: { parentSession: owned.id } })
+      const webChild = ctx.sessions.create(SessionId('web-child'), { meta: { parentSession: web.id } })
+      for (const session of [owned, web, ownedChild, webChild]) {
+        const agent = ({ id: session.id, session } satisfies Pick<Agent, 'id' | 'session'>) as Agent
+        ctx.emit('agent/status', { agent, status: 'running' })
+        session.append('user/message', createUserMessage({
+          content: [{ type: 'text', text: String(session.id) }], source: { kind: 'user' },
+        }), { surfaceOp: 'append' })
+      }
+      const idsFor = (method: string, field: string): unknown[] => transport.notifications
+        .filter(notification => notification.method === method)
+        .map(notification => notification.params?.[field])
+      expect(idsFor('subagent.started', 'childSessionId')).toEqual(['owned-child'])
+      expect(idsFor('session.status', 'sessionId')).toEqual(['owned-root', 'owned-child'])
+      expect(idsFor('session.event', 'sessionId')).toEqual(['owned-root', 'owned-child'])
+    } finally {
+      await server.shutdown()
+      await ctx.fiber.dispose()
+    }
+  })
   it('binds a requested preset before the first prompt and freezes it for the session', async () => {
     const agents = new Map<string, Agent>()
     const followups = new Map<string, number>()
@@ -462,7 +518,12 @@ describe('HarnessSdkJsonRpcServer', () => {
       expect(body.messages[0]?.role).toBe('user')
       expect(body.messages.at(-1)?.role).toBe('user')
       expect(llmServer.headers[0]?.['x-api-key']).toBe('test-key')
-      expect(transport.notifications.some(n => n.method === 'session.event')).toBe(true)
+      expect(transport.notifications).toContainEqual(expect.objectContaining({
+        method: 'session.event',
+        params: expect.objectContaining({ event: expect.objectContaining({
+          type: 'user/message', data: expect.objectContaining({ source: { kind: 'user', entrypoint: 'sdk' } }),
+        }) }),
+      }))
       await vi.waitFor(() => {
         expect(transport.notifications.findLast(n => n.method === 'session.status')).toEqual({
           method: 'session.status',

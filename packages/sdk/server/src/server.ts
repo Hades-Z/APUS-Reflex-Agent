@@ -317,8 +317,18 @@ declare module '@deepseek-ai/dsh-session/types' {
   }
 }
 
-/** Deployment-specific status mapping for SDK turn and subagent outcomes. */
+/** Host-owned authority for an SDK embedded in a runtime serving other callers. */
+export interface EmbeddedSdkSessionScope {
+  /** Whether a root Session ID is reserved for this SDK owner. */
+  ownsRoot(sessionId: string): boolean
+  /** Whether the ID belongs to this owner, including durable descendants. */
+  canRead(sessionId: SessionId): Promise<boolean>
+}
+
+/** Deployment-specific status mapping and optional scope for an embedded SDK. */
 export interface HarnessSdkJsonRpcServerOptions {
+  /** Limit Session operations and notifications to this deployment-owned scope. */
+  sessionScope?: EmbeddedSdkSessionScope
   /** Report max-token termination as an accepted result instead of an infrastructure error. */
   maxTokensAsSuccess?: boolean
   /**
@@ -568,6 +578,7 @@ export class HarnessSdkJsonRpcServer {
       this.dispatchRecorder = installRequestDispatchRecorder(ctx)
     }
     this.disposers.push(ctx.on('session/event', (session, event) => {
+      if (!this.canSendSession(session)) return
       const sessionId = String(session.id)
       const payload: SessionEventNotification = {
         sessionId, event,
@@ -576,6 +587,7 @@ export class HarnessSdkJsonRpcServer {
       this.transport.notify('session.event', payload)
     }))
     this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
+      if (!this.canSendSession(agent.session)) return
       const sessionId = String(agent.session.id)
       const epoch = this.bumpStatusEpoch(sessionId)
       // A settled idle is claimed only when some fact source can still be
@@ -597,15 +609,17 @@ export class HarnessSdkJsonRpcServer {
     }))
     this.disposers.push(ctx.on('session/created', (session) => {
       const parentSession = session.header.parentSession
-      if (parentSession === undefined) return
+      if (parentSession === undefined || !this.canSendSession(session)) return
       const payload: SubagentStartedNotification = {
         parentSessionId: String(parentSession),
         childSessionId: String(session.id),
       }
       this.transport.notify('subagent.started', payload)
     }))
+    const canSendSession = (session: Session): boolean => this.canSendSession(session)
     this.disposers.push(ctx.on('subagent/end', function (this: Scoped<SubagentRuntime>, info: SubagentRunEndInfo) {
       const parent = subagentParentOf(this)
+      if (!canSendSession(parent.session)) return
       // This protocol reports only in-process child sessions. The service
       // snapshots the provider name and local flag through child disposal;
       // matching ids or parent lineage alone never establishes locality.
@@ -623,6 +637,32 @@ export class HarnessSdkJsonRpcServer {
       }
       transport.notify('subagent.finished', payload)
     }))
+  }
+
+  private assertOwnedRoot(sessionId: string): void {
+    if (this.options.sessionScope !== undefined && !this.options.sessionScope.ownsRoot(sessionId)) {
+      throw new Error('Session is outside SDK scope')
+    }
+  }
+
+  private async assertReadableSession(sessionId: SessionId): Promise<void> {
+    if (this.options.sessionScope !== undefined && !await this.options.sessionScope.canRead(sessionId)) {
+      throw new Error('Session is outside SDK scope')
+    }
+  }
+
+  private canSendSession(session: Session): boolean {
+    const scope = this.options.sessionScope
+    if (scope === undefined) return true
+    const visited = new Set<SessionId>()
+    let current: Session | undefined = session
+    while (current !== undefined && !visited.has(current.id)) {
+      visited.add(current.id)
+      const parent: SessionId | undefined = current.header.parentSession
+      if (parent === undefined) return current.header.origin !== 'subagent' && scope.ownsRoot(String(current.id))
+      current = this.ctx.get('sessions')?.get(parent)
+    }
+    return false
   }
 
   /**
@@ -646,7 +686,9 @@ export class HarnessSdkJsonRpcServer {
       ? undefined
       : ReasoningEffortId(params.reasoningEffort)
     if (!this.hasAdapterFor(provider)) {
-      if (provider !== 'deepseek-official') throw new Error(`no adapter registered for provider "${provider}"`)
+      if (this.options.sessionScope !== undefined || provider !== 'deepseek-official') {
+        throw new Error(`no adapter registered for provider "${provider}"`)
+      }
       this.llmFiber = await this.ctx.plugin(LlmDeepSeek)
     }
     // Adapter presence was read from this service above; a successful fallback mount also requires it.
@@ -768,6 +810,7 @@ export class HarnessSdkJsonRpcServer {
    */
   async dispatches(params: SessionDispatchesParams): Promise<SessionDispatchesResult> {
     if (!this.initialized) throw new Error('SDK server is not initialized')
+    if (this.options.sessionScope !== undefined) await this.assertReadableSession(SessionId(params.sessionId))
     this.assertRequestViews()
     const sessionId = SessionId(params.sessionId)
     let events: readonly SessionEvent[]
@@ -805,6 +848,7 @@ export class HarnessSdkJsonRpcServer {
    */
   async requestView(params: SessionRequestViewParams): Promise<SessionRequestViewResult> {
     if (!this.initialized) throw new Error('SDK server is not initialized')
+    if (this.options.sessionScope !== undefined) await this.assertReadableSession(SessionId(params.sessionId))
     this.assertRequestViews()
     const projections = this.options.requestViewProjections
     try {
@@ -931,6 +975,7 @@ export class HarnessSdkJsonRpcServer {
    */
   async replayHistory(params: DebugHistoryReplayParams): Promise<DebugHistoryReplayResult> {
     if (!this.initialized) throw new Error('SDK server is not initialized')
+    this.assertOwnedRoot(params.sessionId)
     if (this.shuttingDown) throw new Error('SDK server is shutting down')
     if (this.options.debugHistoryReplay !== true) throw new Error('debug history replay is disabled')
     if (!params.replayId) throw new TypeError('debug history replay requires replayId')
@@ -1053,6 +1098,7 @@ export class HarnessSdkJsonRpcServer {
 
   private async openNativeHistory(params: NativeHistoryParams): Promise<{ sessionId: string }> {
     if (!this.initialized) throw new Error('SDK server is not initialized')
+    this.assertOwnedRoot(params.sessionId)
     if (!this.canOpenNativeHistory()) throw new Error('native history import requires a native profile')
     this.assertHistoryInput(params, NATIVE_HISTORY_FIELDS)
     if (params.historyMessages.length === 0) throw new TypeError('native history import requires at least one message')
@@ -1487,6 +1533,7 @@ export class HarnessSdkJsonRpcServer {
    */
   async prompt(params: SessionPromptParams): Promise<SessionPromptResult> {
     if (!this.initialized) throw new Error('SDK server is not initialized')
+    this.assertOwnedRoot(params.sessionId)
     if ('historyMessages' in params) {
       throw new TypeError('session/prompt accepts only current input; use debug/session/replay-history for historyMessages')
     }
@@ -1545,7 +1592,7 @@ export class HarnessSdkJsonRpcServer {
     }
     const message = createUserMessage({
       content,
-      source: { kind: 'user' },
+      source: { kind: 'user', entrypoint: 'sdk' },
     })
     let registered = false
     try {
@@ -1689,6 +1736,7 @@ export class HarnessSdkJsonRpcServer {
    */
   async release(params: SessionReleaseParams): Promise<SessionReleaseResult> {
     if (!this.initialized) throw new Error('SDK server is not initialized')
+    this.assertOwnedRoot(params.sessionId)
     if (this.shuttingDown) throw new Error('SDK server is shutting down')
     const sessionId = params.sessionId
     if (this.releasingSessions.has(sessionId)) {
@@ -1767,6 +1815,7 @@ export class HarnessSdkJsonRpcServer {
    */
   async cancel(params: SessionCancelParams): Promise<SessionCancelResult> {
     if (!this.initialized) throw new Error('SDK server is not initialized')
+    this.assertOwnedRoot(params.sessionId)
     // Advance before replay cancellation waits: a prompt already preparing
     // re-reads this generation before its synchronous delivery and is refused.
     this.cancelGenerations.set(params.sessionId, this.cancelGenerationOf(params.sessionId) + 1)
@@ -2061,6 +2110,7 @@ export class HarnessSdkJsonRpcServer {
     const runId = params?.runId
     if (typeof sessionId !== 'string' || !sessionId.trim()) throw new TypeError('monitor status requires sessionId')
     if (typeof runId !== 'string' || !runId.trim()) throw new TypeError('monitor status requires runId')
+    this.assertOwnedRoot(sessionId)
     const monitor = this.ctx.get('sessionNativeMonitor') as SdkNativeMonitorStatus | undefined
     if (monitor?.statusForSession === undefined) throw new Error('SDK native monitoring status is not mounted')
     const state = monitor.statusForSession(sessionId, runId)

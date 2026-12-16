@@ -77,6 +77,10 @@ With `recordLlmDispatch: true`, every actual loop-built model call appends one l
 
 The view is the LOOP-level request. A provider's mapped HTTP body — system-prompt placement, route transforms, transport metadata — is a separate layer and is not reported here. A prefix that needs a message projection the runtime cannot supply is refused with `code: UNSUPPORTED_PROJECTION`; it is never flattened to an approximation. `requestViewProjections` overrides the projection set used for those rebuilds, defaulting to the session store's registered projections.
 
+The SDK server marks current prompts with `source.entrypoint: sdk` in the native user message. It does not assign that channel to imported history.
+
+A host that constructs `HarnessSdkJsonRpcServer` directly may supply `sessionScope` to limit an embedded SDK. The host authorizes root IDs for writes and monitoring, and authorizes durable descendants for request-view reads. Live notifications follow Session parent links to an authorized root. `listenEmbeddedSdk()` binds one adapter at a time to a private Unix socket, uses the Host's fixed route and workspace, and refuses protocol shutdown. Disconnecting settles the SDK-owned sessions without disposing the Host. The listener is opt-in; the Host must supply the scope records and own teardown.
+
 ### Shutdown and exit
 
 The plugin answers `shutdown`, flushes the response, disposes the root context so SDK-owned agents, subscriptions, and persistence reach quiescence, then exits 0. EOF and signal exits belong to the app bin, which also disposes the root context. Unloading only this plugin stops serving without exiting the process.

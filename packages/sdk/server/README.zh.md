@@ -77,6 +77,10 @@ SDK 当前提问可以通过 `monitorContext` 显式指定普通运行或评测�
 
 该视图是 **loop 级** 请求。提供方映射后的 HTTP 请求体——system 提示位置、路由变换、传输元数据——属于另一层，这里不报告。若某前缀需要运行时无法提供的消息投影，会以 `code: UNSUPPORTED_PROJECTION` 拒绝，绝不会扁平化为近似结果。`requestViewProjections` 可覆盖这些重建所用的投影集合，默认使用会话存储已注册的投影。
 
+SDK 服务端在当前提交的原生用户消息中记录 `source.entrypoint: sdk`，不为导入历史补写该入口。
+
+宿主直接构造 `HarnessSdkJsonRpcServer` 时，可提供 `sessionScope` 限定嵌入式 SDK 的访问范围。宿主授权 SDK 写入及监控指定的根 Session，并授权请求视图读取已持久化的后代 Session。实时通知沿 Session 的父子关系找到获准的根 Session。`listenEmbeddedSdk()` 在私有 Unix 套接字上同一时间只接入一个适配器，使用宿主固定的路由和工作区，并拒绝协议关闭请求。断开连接只收尾 SDK 持有的 Session，不会销毁宿主。宿主需主动启动监听、提供会话归属记录并负责收尾。
+
 ### 关闭与退出
 
 插件应答 `shutdown`，刷新响应并 dispose 根上下文，使 SDK 持有的 agent、订阅与持久化达到完全停稳，然后以 0 退出。EOF 与信号退出归 app bin 负责，后者也会 dispose 根上下文。仅卸载此插件会停止服务，但不会退出进程。
