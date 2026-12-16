@@ -94,7 +94,7 @@ export async function apply(ctx, config) {
       path: sdkPath,
       initialize: { cwd, provider, model },
       reserveRoot: id => ownership.reserveRoot(id),
-      server: { sessionScope: ownership, recordLlmDispatch: true, debugHistoryReplay: true, approvalPolicy: 'never', settlementTimeoutMs: 300000 },
+      server: { sessionScope: ownership, recordLlmDispatch: true, debugHistoryReplay: true, debugHistoryMaxBytes: 201326592, approvalPolicy: 'never', settlementTimeoutMs: 300000 },
     })
     child = spawn(python, ['-m', 'deepseek_harness.service', '--unix-socket', httpPath], {
       cwd,
