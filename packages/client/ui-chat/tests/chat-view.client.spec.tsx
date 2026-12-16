@@ -2112,6 +2112,28 @@ describe('ChatView', () => {
     expect(within(cancelledDisclosure).getByRole('status').textContent).toContain('重试已取消')
   })
 
+  it('labels a model timeout in the turn control and the terminal failure row', () => {
+    const snapshot = chatSnapshotFixture({
+      nodes: [assistant(2, 'working')], turnTimings: new Map([[1, { startTime: 1000 }]]),
+    })
+    const h = makeHarness({ nodes: [user(1, 'try'), turnError(2, 'TIMEOUT')] })
+    const terminal = render(<h.ChatView {...h.props} />)
+    expect(terminal.getByText('模型响应超时')).toBeTruthy()
+    expect(terminal.queryByText('API key is invalid')).toBeNull()
+    terminal.unmount()
+
+    const node = snapshot.nodes.values().find(n => n.kind === 'turn-process')
+    if (node?.kind !== 'turn-process') throw new Error('missing process control')
+    const props = {
+      ...h.props,
+      node: { ...node, data: { ...node.data, timeoutRetry: { retry: 2, maxRetries: 5, started: true } } },
+      turnProcess: { foldable: false, open: true, hasContent: true, setOpen: vi.fn() },
+    }
+    const view = render(<TurnProcessNodeView {...props} />)
+    expect(view.getByRole('status').textContent).toBe('模型响应超时，正在重试（2/5）')
+    expect(view.queryByText('深度思考中')).toBeNull()
+  })
+
   it('renders every terminal failure inline with neutral quota copy and no transient notice', () => {
     const h = makeHarness({ nodes: [
       user(1, 'try'), turnError(2, 'AUTH'), turnError(3), turnError(4, 'QUOTA'), turnError(5, 'ACCOUNT_QUOTA'),
