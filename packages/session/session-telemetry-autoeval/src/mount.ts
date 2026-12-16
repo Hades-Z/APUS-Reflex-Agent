@@ -19,6 +19,8 @@ export interface Config {
   readonly excludedBenchmarks?: string[]
   /** Opt-in maximum UTF-8 bytes of one exact summary request snapshot. */
   readonly summaryRequestBytes?: number
+  /** Maximum on-disk Session bytes opened during automatic startup recovery. */
+  readonly maxStartupRecoverySessionBytes?: number
   readonly maxQueueBytes: number
   readonly maxQueueItems?: number
   readonly batchItems: number
@@ -35,6 +37,7 @@ export const Config: z<Config> = z.object({
   excludedBenchmarks: z.array(z.string().min(1)),
   maxQueueItems: z.number().step(1).min(1).default(8192),
   summaryRequestBytes: z.number().step(1).min(1),
+  maxStartupRecoverySessionBytes: z.number().step(1).min(1),
   batchItems: z.number().step(1).min(1).required(), maxAttempts: z.number().step(1).min(1).required(),
   retryDelayMs: z.number().step(1).min(0).required(), attemptTimeoutMs: z.number().step(1).min(1).required(),
   maxResponseBytes: z.number().step(1).min(1).required(),
@@ -58,6 +61,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     kv: storage.kv, deliveryIndex, send: sink.send, pendingHandoffs: config.pendingHandoffs,
     excludedBenchmarks: config.excludedBenchmarks ?? [],
     ...(config.summaryRequestBytes === undefined ? {} : { summaryRequestBytes: config.summaryRequestBytes }),
+    ...(config.maxStartupRecoverySessionBytes === undefined
+      ? {} : { maxStartupRecoverySessionBytes: config.maxStartupRecoverySessionBytes }),
     limits: { maxBytes: config.maxQueueBytes, maxItems: config.maxQueueItems ?? 8192, batchItems: config.batchItems },
     automaticDelivery: {
       maxAttempts: config.maxAttempts, retryDelayMs: config.retryDelayMs, attemptTimeoutMs: config.attemptTimeoutMs,

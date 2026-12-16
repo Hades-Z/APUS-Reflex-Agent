@@ -27,7 +27,7 @@ it.each(['deploy/evaluation.patch.yml', 'deploy/evaluation-cjoff.patch.yml', 'de
   },
 )
 
-it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue', 'before-first-source'] as const)(
+it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue', 'before-first-source', 'oversized-log'] as const)(
   'mounts an approved native monitor and recovers delivery: %s', async (stage) => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-monitor-loader-'))
     const reports: unknown[] = []
@@ -73,7 +73,7 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
       vi.stubEnv('AUTOEVAL_CALLBACK_TOKEN', 'fixture-token')
       vi.stubEnv('DSH_INSTANCE_ID', 'fixture-runtime')
       vi.stubEnv('DSH_RUNTIME_MANIFEST', '')
-      const load = async (approved: boolean) => {
+      const load = async (approved: boolean, maxStartupRecoverySessionBytes?: number) => {
         await writeFile(configPath, JSON.stringify([
           { id: 'sessions', name: 'cordis:sessions' },
           { id: 'jsonl', name: 'cordis:jsonl', config: { root: join(root, 'sessions'), compression: 'none' } },
@@ -81,6 +81,7 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
             endpoint, approvedEndpoints: [approved ? endpoint : 'http://127.0.0.1:1/v1/events'],
             outboxRoot: join(root, 'outbox'), pendingHandoffs: 8, maxQueueBytes: 32768, batchItems: 8,
             ...(stage === 'queued' ? { summaryRequestBytes: 2048 } : {}),
+            ...(maxStartupRecoverySessionBytes === undefined ? {} : { maxStartupRecoverySessionBytes }),
             maxAttempts: 2, retryDelayMs: 1, attemptTimeoutMs: 2000, maxResponseBytes: 4096,
           } },
         ]))
@@ -192,7 +193,7 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
           } finally {
             stop.mockRestore()
           }
-        } else if (stage === 'queued') {
+        } else if (stage === 'queued' || stage === 'oversized-log') {
           await backend.finish('restart-run', 'succeeded')
         }
         if (missingSource) {
@@ -204,9 +205,27 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
           await vi.waitFor(() => { expect(backend.status('restart-run')?.phase).toBe('degraded') })
         }
       }
+      const recoverySize = stage === 'oversized-log'
+        ? (await ctx.sessionPersistence.stat(SessionId('restart-root')))?.sizeBytes
+        : undefined
       await ctx.fiber.dispose()
       acceptingReports = true
-      ctx = await load(true)
+      if (stage === 'oversized-log') {
+        if (recoverySize === undefined || recoverySize < 2) throw new Error('missing persisted fixture size')
+        const stat = vi.spyOn(JsonlSessionPersistence.prototype, 'stat')
+        const open = vi.spyOn(JsonlSessionPersistence.prototype, 'open')
+        try {
+          ctx = await load(true, recoverySize - 1)
+          await vi.waitFor(() => { expect(stat).toHaveBeenCalledWith(SessionId('restart-root')) })
+          await ctx.fiber.dispose()
+          expect(open).not.toHaveBeenCalledWith(SessionId('restart-root'), 'read')
+          expect(reports).not.toContainEqual(expect.objectContaining({ run_id: 'restart-run' }))
+        } finally {
+          stat.mockRestore()
+          open.mockRestore()
+        }
+      }
+      ctx = await load(true, recoverySize)
       const recovered = ctx.get('sessionNativeMonitor') as AutoEvalMonitorBackend | undefined
       await vi.waitFor(() => { expect(recovered?.status('restart-run')).toMatchObject({ phase: 'closed', acceptedThrough: expectedThrough }) })
       expect(ctx.sessions.list()).toEqual([])

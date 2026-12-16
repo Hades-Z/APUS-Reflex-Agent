@@ -31,6 +31,8 @@ Leave `summaryRequestBytes` unset unless the approved receiver may receive the m
 
 The host can reopen a persisted send queue by its original root Session and run ID. Recovery checks the original intent. If the delivery index already records a terminal outcome and its timestamp but the queue lacks its end event, recovery enqueues that same outcome before resuming delivery. If the index has no terminal checkpoint, recovery checks the original bound message and its durable turn end. For a root-only run with a verified source cursor, it also reads missing root events from the Session and applies the mounted redaction rules before enqueueing them. Recovery stops at the bound turn end. It does not reconstruct missing child streams, cross another run's intent, or use a synthetic repair or fork end as evidence of a business outcome. Recovery does not run the task again. Automatic delivery is opt-in. The host sets the attempt limit, retry delay, and per-attempt timeout. After the limit, the queue retains the batch and pauses automatic sends. When a receipt transport is configured, it queries only after the final batch is durably accepted. A failed closure check leaves the accepted events untouched.
 
+When `maxStartupRecoverySessionBytes` is set, startup recovery checks the on-disk size before opening each Session log. It leaves the queue and index entry intact when the size is unavailable or exceeds the limit, and continues with the other entries. The limit is optional, measures stored bytes rather than decoded bytes, and does not change explicit recovery or delivery for new runs.
+
 -----
 
 <a id="understand-the-implementation"></a>

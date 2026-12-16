@@ -45,6 +45,8 @@ export interface AutoEvalMonitorOptions {
   /** Native-only runs whose records must not enter the external evaluation queue. */
   readonly excludedBenchmarks?: readonly string[]
   readonly summaryRequestBytes?: number
+  /** Maximum on-disk Session bytes opened during automatic startup recovery. */
+  readonly maxStartupRecoverySessionBytes?: number
   readonly automaticDelivery?: {
     readonly maxAttempts: number
     readonly retryDelayMs: number
@@ -902,7 +904,18 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
           throw new Error('native monitor recovery entry does not match its key')
         }
         if (this.reservedIds.has(entry.runId)) continue
-        await this.recoverDelivery(SessionId(entry.root), entry.runId, true)
+        const root = SessionId(entry.root)
+        const maxBytes = this.options.maxStartupRecoverySessionBytes
+        if (maxBytes !== undefined) {
+          const size = (await this.host.get('sessionPersistence')?.stat(root))?.sizeBytes
+          if (this.closed) return
+          if (size === undefined || size > maxBytes) {
+            this.host.logger.warn('native monitor deferred startup delivery recovery for a Session with unavailable or oversized log',
+              entry.runId, size, maxBytes)
+            continue
+          }
+        }
+        await this.recoverDelivery(root, entry.runId, true)
         const run = this.runs.get(entry.runId)
         await run?.pump
         if (run !== undefined && run.pump === undefined && this.runs.get(entry.runId) === run) {
