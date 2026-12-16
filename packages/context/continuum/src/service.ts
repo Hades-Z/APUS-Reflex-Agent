@@ -1500,13 +1500,14 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
               partition: record.scope,
             }
           })
-          if (sources.length === 0) throw new Bm25StoreError('record has no source references', 'source-missing')
+          const [firstSource, ...remainingSources] = sources
+          if (firstSource === undefined) throw new Bm25StoreError('record has no source references', 'source-missing')
           const write: IndexWrite = {
             userPartition, record,
             attribution: {
               writeId: recorded.data.writeId, attemptId: recorded.data.attemptId, origin: recorded.data.origin,
             },
-            sources: sources[0] === undefined ? [] : [sources[0], ...sources.slice(1)],
+            sources: [firstSource, ...remainingSources],
           }
           const contribution = await ranker.indexDocument(record, new AbortController().signal)
           await target.enqueue(write, contribution)

@@ -2,10 +2,11 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import { BudgetError, createRunStore, runBatch, selectCaseAction, assertRunnerConfig, preflightCases, resumeOrCreateAgent, mergePriorEvidence, scoreCompletedCases } from '../tools/hybrid-eval-runner.mjs'
 
-const roots = []
+const roots: string[] = []
 afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true })
 })
@@ -20,7 +21,7 @@ describe('hybrid eval runner', () => {
   it('continues after a failed case and persists each terminal state', async () => {
     const root = await tempRoot()
     const store = createRunStore(join(root, 'run.sqlite'))
-    const seen = []
+    const seen: string[] = []
     const outcomes = await runBatch([
       { caseId: 'a', phase: 'pending' },
       { caseId: 'b', phase: 'pending' },
@@ -68,7 +69,7 @@ describe('hybrid eval runner', () => {
     const outcomes = await runBatch([{ id: 'manifest-case', phase: 'pending' }], {
       create: async entry => ({ phase: 'completed', sessionId: `lme-${entry.caseId}` }),
     }, store)
-    expect(outcomes[0].caseId).toBe('manifest-case')
+    expect(outcomes[0]!.caseId).toBe('manifest-case')
     expect(store.getCase('manifest-case').phase).toBe('completed')
     store.close()
   })
@@ -138,7 +139,7 @@ describe('hybrid eval runner', () => {
       expect(store.getCase('case-a').phase).toBe('scored')
       expect(store.getCase('case-b').phase).toBe('budget-exceeded')
       const saved = JSON.parse(await readFile(join(root, 'pilot10-nonofficial-scores.json'), 'utf8'))
-      expect(saved.map(result => result.case_id)).toEqual(['case-a'])
+      expect(saved.map((result: { case_id: string }) => result.case_id)).toEqual(['case-a'])
     } finally {
       globalThis.fetch = previousFetch
     }
@@ -190,23 +191,23 @@ describe('hybrid eval runner', () => {
   })
 
   it('resumes persisted sessions and creates only when persistence is absent', async () => {
-    const calls = []
+    const calls: [string, string][] = []
     const ctx = {
       agents: {
-        resume: async ({ resumeSessionId }) => {
+        resume: async ({ resumeSessionId }: { resumeSessionId: unknown }) => {
           calls.push(['resume', String(resumeSessionId)])
           return { agent: { id: 'resumed' } }
         },
-        create: async ({ sessionId }) => {
+        create: async ({ sessionId }: { sessionId: unknown }) => {
           calls.push(['create', String(sessionId)])
           return { agent: { id: 'created' } }
         },
       },
       sessionPersistence: {
-        open: async (sessionId) => {
+        open: async (sessionId: string) => {
           const id = String(sessionId)
           calls.push(['open', id])
-          if (id === 'lme-new') throw new SessionPersistenceNotFoundError(sessionId)
+          if (id === 'lme-new') throw new SessionPersistenceNotFoundError(SessionId(id))
           return { close: async () => { calls.push(['close', id]) } }
         },
       },

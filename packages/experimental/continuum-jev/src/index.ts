@@ -1075,7 +1075,8 @@ export async function admitContinuumMemory(
   const keys = input.candidates.flatMap((_candidate, index) => tags.map((_tag, position) => key(index, position)))
   const prepare = beforeDispatch === undefined
     ? undefined
-    : (request, previous) => beforeDispatch(fallback('prepared', 'pending', request, undefined, previous))
+    : (request: JevRequest, previous: readonly TaxonomyBatchReceipt[]) =>
+      beforeDispatch(fallback('prepared', 'pending', request, undefined, previous))
   const batch = await askTaxonomyBatches(
     jev, config, unresolved, keys, input.isCurrent, signal, prepare,
     identity !== undefined && tags.length > MAX_JEV_QUESTIONS,

@@ -28,7 +28,7 @@ import type { SubmitOutcome } from '../src/client/contract/input.ts'
 import { SessionInputShell } from '../src/client/input/facade.ts'
 import { $replaceDetectSpanWithText, $selectDetectSpan } from '../src/client/input/editor/span-map.ts'
 import type {
-  ComposerAttachment, ComposerAttachmentsOwnerProps, DraftFileUploads, InputActivityOwnerProps,
+  ComposerAttachment, ComposerAttachmentsOwnerProps, ComposerBarProps, DraftFileUploads, InputActivityOwnerProps,
 } from '../src/client/contract/slots.ts'
 import type { DraftAttachmentId } from '../src/client/contract/input.ts'
 import { InputBar } from '../src/client/skeleton/InputBar.tsx'
@@ -213,8 +213,8 @@ function bench(over?: BenchOptions) {
     useNotices: bindSnapshotSelector(shell.notices),
     useLexicon: bindSnapshotSelector(shell.lexicon),
     useMenuLauncher: bindSnapshotSelector(menuLauncher),
-    useTerminalBenchVersion: bindSnapshotSelector(createSnapshotStore(over?.terminalBenchVersion)),
-    useTerminalBenchTraceVersions: bindSnapshotSelector(createSnapshotStore(over?.terminalBenchTraceVersions ?? [])),
+    useTerminalBenchVersion: bindSnapshotSelector(createSnapshotStore<string | undefined>(over?.terminalBenchVersion)),
+    useTerminalBenchTraceVersions: bindSnapshotSelector(createSnapshotStore<readonly string[]>(over?.terminalBenchTraceVersions ?? [])) as NonNullable<ComposerBarProps['useTerminalBenchTraceVersions']>,
     ...(over?.terminalBenchTrace === undefined ? {} : { terminalBenchTrace: over.terminalBenchTrace }),
     ...(over?.terminalBench === undefined ? {} : { terminalBench: over.terminalBench }),
     stop,
@@ -315,13 +315,13 @@ describe('TerminalBench composer mode', () => {
       submit, open, status: async () => 'ready',
     } })
     fireEvent.click(view.getByRole('button', { name: 'TerminalBench TB41' }))
-    const query = view.getByRole<HTMLTextAreaElement>('textbox', { name: 'TerminalBench 官方题面' })
+    const query = view.getByRole('textbox', { name: 'TerminalBench 官方题面' })
     fireEvent.change(query, { target: { value: 'Official query' } })
     fireEvent.keyDown(query, { key: 'Enter', shiftKey: true })
     expect(submit).not.toHaveBeenCalled()
     fireEvent.keyDown(query, { key: 'Enter' })
     await view.findByRole('alert')
-    expect(query.value).toBe('Official query')
+    expect((query as HTMLTextAreaElement).value).toBe('Official query')
     fireEvent.click(view.getByRole('button', { name: '返回聊天' }))
     expect(shell.snapshot.draft).toBe('Unsent chat')
     fireEvent.click(view.getByRole('button', { name: 'TerminalBench TB41' }))

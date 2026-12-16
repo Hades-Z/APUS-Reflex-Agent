@@ -229,6 +229,9 @@ it('keeps explicit Web mode and admission overrides', async () => {
 it('loads evaluation Continuum defaults through the product Loader', async () => {
   vi.stubEnv('JEV_ENDPOINT', 'http://127.0.0.1:1')
   vi.stubEnv('JEV_MODEL', 'evaluation-fixture')
+  vi.stubEnv('CONTINUUM_MEMORY_USER_PARTITION', 'product-evaluation-fixture')
+  vi.stubEnv('CONTINUUM_MEMORY_INDEX_PATH', join(tmpdir(), `continuum-eval-${process.pid}-${Date.now()}.sqlite`))
+  vi.stubEnv('CONTINUUM_MEMORY_TAGS_PATH', fileURLToPath(new URL('../config/l1-memory-tags-interface-children.json', import.meta.url)))
   onTestFinished(() => { vi.unstubAllEnvs() })
   const h = await fixture('lite', false, true, false, true)
   const { ctx } = await h.open()
@@ -238,7 +241,7 @@ it('loads evaluation Continuum defaults through the product Loader', async () =>
     mode: 'active',
     admission: 'user-message',
     executionAdmission: 'verified',
-    candidatePool: 'lexical',
+    candidatePool: 'hybrid',
     maxPool: 200,
     scopes: ['workspace'],
   })
