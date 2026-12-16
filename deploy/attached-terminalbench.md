@@ -18,6 +18,19 @@
 
 将旧 `DSH_ATTACHED_CAD_ORIGIN` 替换为上表配置。若仍需运行 `TB41 / cad-model`，用同一机制重新生成该题的清单。三项新配置全未设置时禁用附加评测；只设置部分配置时，Python 桥拒绝启动。请求改变版本、题面、模型、任务工作目录、工具执行地址或作业回调地址时，不能进入 Harbor 专用会话。
 
+## 接入其他 Harbor 官方评测
+
+SWE-bench 等官方评测由 AutoEval 提交，不新增 Web 聊天模式。附加式 SDK 通过 [Harbor 评测补丁](attached-harbor-evaluation-sdk.patch) 读取独立的题目准入配置。该补丁针对仍使用 `DSH_ATTACHED_CAD_ORIGIN` 的部署副本，不替换已有 CAD 准入。五个变量全未设置时不启用这项能力；只设置部分变量时，Python 桥拒绝启动。
+
+| 变量 | 用途 |
+| --- | --- |
+| `DSH_ATTACHED_HARBOR_BENCHMARK`、`DSH_ATTACHED_HARBOR_VERSION` | 对应本次正式评测的基准名和数据版本，例如 `swebench` 与流水线实际使用的数据版本。 |
+| `DSH_ATTACHED_HARBOR_CWD` | Harbor 任务环境的工作目录，例如 SWE-bench 的 `/testbed`。 |
+| `DSH_ATTACHED_HARBOR_EXEC_ORIGIN` | 本臂专用流水线的回环地址。将它加入本臂已批准的结果回调地址，并保持原有令牌鉴权。 |
+| `DSH_ATTACHED_HARBOR_CASE_MANIFEST` | 本臂只读清单的绝对路径。清单沿用上文的题号与实际题面摘要格式。 |
+
+[远程工具配置](tb41-cad-web.patch.yml) 仍不修改普通 Web 会话的默认预设。验收时同时核对 Harbor 记录的实际被测地址、官方验证器判决，以及 AutoEval 读回确认的 Score。只看到作业已受理不算完成。
+
 ## 从聊天框运行
 
 在 Web SDK 桥的插件配置中设置 `terminalBench: true`，并在桥的环境文件中加入 `DSH_WEB_TB_HUB_ORIGIN`，指向该臂接收事件和评分的 AutoEval Hub。更新现有两臂时，对已部署桥使用 [Web 接线补丁](attached-terminalbench-web-bridge.patch)，并将 [请求处理模块](terminalbench-web.mjs) 放在同目录；保留现有运行时配置。Web 进程环境与桥的环境文件必须使用相同的流水线地址和令牌。清单内不得有两题共用同样的题面，否则无法仅凭输入判断要跑哪一道。建议同时为专用流水线设置 `PIPELINE_MAX_PENDING_JOBS`，避免堆积长时试验。未启用时，页面不显示 TerminalBench 模式。

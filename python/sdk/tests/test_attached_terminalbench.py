@@ -3,7 +3,6 @@ import json
 
 import pytest
 
-
 ORIGIN = "http://127.0.0.1:19144"
 JOB_ID = "a" * 32
 QUERY = "Run the configured sample."
@@ -106,6 +105,28 @@ def test_no_configuration_disables_special_execution(monkeypatch):
     for env in ("DSH_ATTACHED_TB_VERSION", "DSH_ATTACHED_TB_EXEC_ORIGIN", "DSH_ATTACHED_TB_CASE_MANIFEST"):
         monkeypatch.delenv(env, raising=False)
     assert policy_module().AttachedTerminalBench.from_environment() is None
+
+
+def test_attached_harbor_evaluation_accepts_only_the_configured_swebench_trial(tmp_path, monkeypatch):
+    module = policy_module()
+    assert hasattr(module, "AttachedHarborEvaluation"), "attached SDK cannot approve an official non-TerminalBench trial"
+    manifest = tmp_path / "approved-cases.json"
+    manifest.write_text(json.dumps({"sample": QUERY_SHA}), encoding="utf-8")
+    for field, value in {
+        "BENCHMARK": "swebench", "VERSION": "verified", "CWD": "/testbed",
+        "EXEC_ORIGIN": ORIGIN, "CASE_MANIFEST": str(manifest),
+    }.items():
+        monkeypatch.setenv(f"DSH_ATTACHED_HARBOR_{field}", value)
+    policy = module.AttachedHarborEvaluation.from_environment()
+    payload = request("verified")
+    payload["task"].update(benchmark="swebench", cwd="/testbed")
+    assert policy.allows(**payload)
+
+    for field, value in {"benchmark": "terminalbench", "dataset_version": "other", "cwd": "/app", "llm": {"model": "override"}}.items():
+        assert not policy.allows(**(payload | {"task": payload["task"] | {field: value}}))
+    assert not policy.allows(**(payload | {"instruction": QUERY + " Changed."}))
+    assert not policy.allows(**(payload | {"callback_url": f"{ORIGIN}/jobs/{'b' * 32}/backend-result"}))
+    assert not policy.allows(**(payload | {"exec_endpoint": "http://127.0.0.1:19145"}))
 
 
 def test_manifest_rejects_duplicate_case_ids(tmp_path, monkeypatch):
