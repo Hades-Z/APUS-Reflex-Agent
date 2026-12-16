@@ -3,8 +3,8 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import LlmRuntime, { createUserMessage, LlmError  } from '@deepseek-ai/dsh-llm'
-import type { LlmFailure, ResolvedRetryPolicy } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { createUserMessage, LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { LlmFailure, ResolvedRetryPolicy, StreamChunk } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
@@ -100,6 +100,74 @@ describe('agent/request-error', () => {
     expect(statuses).toEqual(['running', 'idle'])
     expect(agent.session.snapshotEvents().flatMap(event =>
       event.type === 'request/header' ? [event.data.reason] : [])).toEqual(['initial'])
+  })
+
+  it.each(['text-delta', 'reasoning-delta'] as const)(
+    'retains a %s prefix after a timeout without retrying the request', async (type) => {
+      const failure: LlmFailure = { code: 'TIMEOUT', message: 'response stream timed out' }
+      const partial: StreamChunk[] = [
+        { type: 'block-start', index: 0, blockType: type === 'text-delta' ? 'text' : 'reasoning' },
+        { type, index: 0, text: 'partial output' },
+        { type: 'finish', reason: { kind: 'error', failure } },
+      ]
+      const adapter = new MockAdapter([partial, textResponse('must not restart')])
+      const ctx = await harness(adapter)
+      const agent = await ctx.agentLoop.create(SessionId('request-error-partial-timeout'), { provider: 'mock', model: 'mock' })
+      ctx.on('agent/request-error', async () => ({ kind: 'retry' as const }))
+
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+      await agent.whenIdle()
+
+      expect(adapter.requests).toHaveLength(1)
+      const events = agent.session.snapshotEvents()
+      const attempt = events.find(event => event.type === 'assistant/attempt')
+      expect(attempt?.type === 'assistant/attempt' && JSON.stringify(attempt.data.stream)).toContain('partial output')
+      expect(events.some(event => event.type === 'assistant/message')).toBe(false)
+      expect(events.find(event => event.type === 'turn/end')).toMatchObject({
+        data: { reason: { kind: 'error', error: failure } },
+      })
+    },
+  )
+
+  it('does not restart or execute a partial tool call after the stream disconnects', async () => {
+    const failed: StreamChunk[] = [
+      { type: 'block-start', index: 0, blockType: 'tool-call' },
+      { type: 'tool-call-delta', index: 0, id: ToolCallId('unfinished'), name: 'echo', argumentsDelta: '{' },
+      { type: 'finish', reason: { kind: 'error', failure: { code: 'TRANSPORT', message: 'stream disconnected' } } },
+    ]
+    const adapter = new MockAdapter([failed, textResponse('must not restart')])
+    const ctx = await harness(adapter)
+    const agent = await ctx.agentLoop.create(SessionId('request-error-partial-tool'), { provider: 'mock', model: 'mock' })
+    ctx.on('agent/request-error', async () => ({ kind: 'retry' as const }))
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+
+    expect(adapter.requests).toHaveLength(1)
+    const events = agent.session.snapshotEvents()
+    expect(events.some(event => event.type === 'tool/call')).toBe(false)
+    expect(events.find(event => event.type === 'turn/end')).toMatchObject({
+      data: { reason: { kind: 'error', error: { code: 'TRANSPORT' } } },
+    })
+  })
+
+  it('retries a timeout before any output has arrived', async () => {
+    const failed: StreamChunk[] = [
+      { type: 'usage', usage: { inputTokens: 5, outputTokens: 0 } },
+      { type: 'finish', reason: { kind: 'error', failure: { code: 'TIMEOUT', message: 'response stream timed out' } } },
+    ]
+    const adapter = new MockAdapter([failed, textResponse('recovered')])
+    const ctx = await harness(adapter)
+    const agent = await ctx.agentLoop.create(SessionId('request-error-empty-timeout'), { provider: 'mock', model: 'mock' })
+    ctx.on('agent/request-error', async () => ({ kind: 'retry' as const }))
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+
+    expect(adapter.requests).toHaveLength(2)
+    expect(agent.session.snapshotEvents().find(event => event.type === 'turn/end')).toMatchObject({
+      data: { reason: { kind: 'completed' } },
+    })
   })
 
   it('lets cancellation win over a retry action', async () => {

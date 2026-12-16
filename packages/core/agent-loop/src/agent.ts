@@ -644,6 +644,12 @@ export class ReactLoopAgent implements Agent {
               turn, step, stream: live.stream, prefixEnd: requestPrefixEnd,
             }).seq,
           )
+          // A timed-out or broken stream may already have delivered output.
+          // Keep that attempt without restarting generation from the beginning.
+          signal.throwIfAborted()
+          if (live.hasGeneratedOutput && (finish.failure.code === 'TIMEOUT' || finish.failure.code === 'TRANSPORT')) {
+            throw new LlmError(finish.failure.message, finish.failure.code, finish.failure)
+          }
           const action = await this.dispatch.waterfall(
             'agent/request-error', {
               turn,
