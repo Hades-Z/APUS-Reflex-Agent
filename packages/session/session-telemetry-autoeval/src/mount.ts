@@ -16,6 +16,7 @@ export interface Config {
   readonly approvedEndpoints: string[]
   readonly outboxRoot: string
   readonly pendingHandoffs: number
+  readonly excludedBenchmarks?: string[]
   /** Opt-in maximum UTF-8 bytes of one exact summary request snapshot. */
   readonly summaryRequestBytes?: number
   readonly maxQueueBytes: number
@@ -31,6 +32,7 @@ export interface Config {
 export const Config: z<Config> = z.object({
   endpoint: z.string().required(), approvedEndpoints: z.array(z.string()).min(1).required(), outboxRoot: z.string().required(),
   pendingHandoffs: z.number().step(1).min(1).required(), maxQueueBytes: z.number().step(1).min(1).required(),
+  excludedBenchmarks: z.array(z.string().min(1)),
   maxQueueItems: z.number().step(1).min(1).default(8192),
   summaryRequestBytes: z.number().step(1).min(1),
   batchItems: z.number().step(1).min(1).required(), maxAttempts: z.number().step(1).min(1).required(),
@@ -54,6 +56,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const deliveryIndex = await storage.kv.open({ name: 'monitor_delivery_index', version: 1, tables: ['runs'], hasGlobal: false, layout: 'per-record' })
   await ctx.plugin(AutoEvalMonitorBackend, {
     kv: storage.kv, deliveryIndex, send: sink.send, pendingHandoffs: config.pendingHandoffs,
+    excludedBenchmarks: config.excludedBenchmarks ?? [],
     ...(config.summaryRequestBytes === undefined ? {} : { summaryRequestBytes: config.summaryRequestBytes }),
     limits: { maxBytes: config.maxQueueBytes, maxItems: config.maxQueueItems ?? 8192, batchItems: config.batchItems },
     automaticDelivery: {

@@ -42,6 +42,8 @@ export interface AutoEvalMonitorOptions {
   readonly deliveryIndex?: KvUnit
   readonly limits: MonitorOutboxLimits
   readonly pendingHandoffs: number
+  /** Native-only runs whose records must not enter the external evaluation queue. */
+  readonly excludedBenchmarks?: readonly string[]
   readonly summaryRequestBytes?: number
   readonly automaticDelivery?: {
     readonly maxAttempts: number
@@ -134,6 +136,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
   }>()
   private readonly owners = new Set<Session>()
   private readonly reservedIds = new Set<string>()
+  private readonly excludedRuns = new Set<string>()
   private closed = false
   private readonly stopping = new AbortController()
   private recoveryTask: Promise<void> | undefined
@@ -153,6 +156,9 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     const summaryRequestBytes = options.summaryRequestBytes
     if (summaryRequestBytes !== undefined && (!Number.isSafeInteger(summaryRequestBytes) || summaryRequestBytes < 1)) {
       throw new TypeError('summary request capture limit must be a positive integer')
+    }
+    if (options.excludedBenchmarks?.some(value => typeof value !== 'string' || value.trim() === '')) {
+      throw new TypeError('excluded monitor benchmarks must be nonempty strings')
     }
     const registered = ctx.get('sessionRunContext') as SessionRunContextRegistry | undefined
     this.registry = registered ?? new SessionRunContextRegistry()
@@ -175,6 +181,10 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
   }
 
   private async openRun(session: Session, identity: NativeRunIdentity, replay?: true, messageId?: string): Promise<void> {
+    if (identity.benchmark !== undefined && this.options.excludedBenchmarks?.includes(identity.benchmark)) {
+      this.excludedRuns.add(identity.runId)
+      return
+    }
     this.assertOpen()
     if (this.owners.has(session) || this.reservedIds.has(identity.runId) || this.registry.of(session) !== undefined) {
       throw new Error('native monitor run already assigned')
@@ -304,6 +314,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
    */
   async beginReplay(session: Session, identity: NativeRunIdentity): Promise<void> {
     if (!this.runs.has(identity.runId)) await this.openRun(session, identity, true)
+    if (this.excludedRuns.has(identity.runId)) return
     this.unboundRun(session, identity, true)
   }
 
@@ -771,6 +782,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
    * @param status - the producer's terminal business status.
    */
   async finish(runId: string, status: TerminalStatus): Promise<void> {
+    if (this.excludedRuns.has(runId)) return
     const run = this.runs.get(runId)
     if (run === undefined || run.ended) throw new Error('native monitor run is not open')
     // Records accepted before the terminal turn are still this run's history:
@@ -799,6 +811,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
    * @returns whether the sink durably accepted the batch.
    */
   async deliverNext(runId: string, signal: AbortSignal): Promise<boolean> {
+    if (this.excludedRuns.has(runId)) return false
     const run = this.runs.get(runId)
     if (run === undefined || this.closed || run.deliveryHeld) throw new Error('native monitor run is unavailable')
     await run.writes

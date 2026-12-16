@@ -61,6 +61,44 @@ it('queues every record when a burst exceeds the handoff slots instead of failin
   }
 })
 
+it('keeps an excluded free-execution run in native Session storage without an external outbox', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-native-monitor-trace-only-'))
+  const ctx = new Context()
+  const storage = new JsonStorageBackend(root)
+  const sent: (readonly MonitorEnvelope[])[] = []
+  const writers: SessionHandle[] = []
+  try {
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(AutoEvalMonitorBackend, {
+      kv: storage.kv, limits: { maxBytes: 8192, batchItems: 2 }, pendingHandoffs: 8,
+      excludedBenchmarks: ['terminalbench-trace'],
+      send: async batch => { sent.push(batch) },
+    })
+    const backend = ctx.sessionTelemetry
+    if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('the native monitor did not mount')
+    await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
+    const session = ctx.sessions.create(SessionId('trace-root'))
+    writers.push(await ctx.sessionPersistence.create(session.header))
+    await backend.begin(session, {
+      runId: 'trace-run', triggerKind: 'manual', traceUserId: 'qa-group', benchmark: 'terminalbench-trace',
+    })
+    session.append('turn/start', { turn: 1 })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await backend.finish('trace-run', 'succeeded')
+    expect(await backend.deliverNext('trace-run', new AbortController().signal)).toBe(false)
+    expect(backend.status('trace-run')).toBeUndefined()
+    expect(sent).toEqual([])
+    expect(await ctx.sessions.flush(session)).toBe(true)
+    await using reader = await ctx.sessionPersistence.open(session.id, 'read')
+    const { events } = await reader.read()
+    expect(events.map(event => event.type)).toEqual(['turn/start', 'turn/end'])
+  } finally {
+    for (const writer of writers) await writer.close().catch(() => {})
+    await storage.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 it('uses native Session capture only for the assigned root run and retries a stable batch', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-native-monitor-backend-'))
   const ctx = new Context()
