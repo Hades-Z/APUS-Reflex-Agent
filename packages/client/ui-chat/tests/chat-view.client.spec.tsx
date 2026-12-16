@@ -5,7 +5,7 @@ import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { useEffect } from 'react'
+import { useEffect, type ComponentProps } from 'react'
 import type {
   AssistantMessageNode, ChatNode, ChatNodeHookContext, ChatNodeOwnerProps, ChatSnapshot,
   ChatViewSlotProps, CommandNode, CompactionSummaryNode, ContextMessageNode, ConversationNode,
@@ -2122,12 +2122,18 @@ describe('ChatView', () => {
     expect(terminal.queryByText('API key is invalid')).toBeNull()
     terminal.unmount()
 
-    const node = snapshot.nodes.values().find(n => n.kind === 'turn-process')
-    if (node?.kind !== 'turn-process') throw new Error('missing process control')
-    const props = {
+    const node = snapshot.nodes.values().find(
+      (candidate): candidate is ComponentProps<typeof TurnProcessNodeView>['node'] => candidate.kind === 'turn-process',
+    )
+    if (node === undefined) throw new Error('missing process control')
+    const props: ComponentProps<typeof TurnProcessNodeView> = {
       ...h.props,
+      renderMessageImages: () => null,
+      __renders: undefined,
+      useTurnData: (() => { throw new Error('not used by the process view') }) as ComponentProps<typeof TurnProcessNodeView>['useTurnData'],
+      useDisclosure: (() => { throw new Error('not used by the process view') }) as ComponentProps<typeof TurnProcessNodeView>['useDisclosure'],
       node: { ...node, data: { ...node.data, timeoutRetry: { retry: 2, maxRetries: 5, started: true } } },
-      turnProcess: { foldable: false, open: true, hasContent: true, setOpen: vi.fn() },
+      turnProcess: { foldable: false, open: true, hasContent: true, spec: node.data, setOpen: vi.fn() },
     }
     const view = render(<TurnProcessNodeView {...props} />)
     expect(view.getByRole('status').textContent).toBe('模型响应超时，正在重试（2/5）')
