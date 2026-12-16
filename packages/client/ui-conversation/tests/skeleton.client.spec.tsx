@@ -293,8 +293,8 @@ function mount(
           useNotices={bindSnapshotSelector(wiring.notices)}
           useLexicon={bindSnapshotSelector(wiring.lexicon)}
           useMenuLauncher={bindSnapshotSelector(createSnapshotStore<string | null>(null))}
-          useTerminalBenchVersion={(() => undefined) as unknown as InputBarProps['useTerminalBenchVersion']}
-          useTerminalBenchTraceVersions={((selector: (versions: readonly string[]) => readonly string[]) => selector([])) as unknown as NonNullable<InputBarProps['useTerminalBenchTraceVersions']>}
+          useTerminalBenchVersion={bindSnapshotSelector(createSnapshotStore<string | undefined>(undefined))}
+          useTerminalBenchTraceVersions={bindSnapshotSelector(createSnapshotStore<readonly string[]>([]))}
           stop={stop}
           t={t}
           renderSlot={((key: string, seatOwner: object) => {

@@ -398,7 +398,7 @@ export interface ComposerBarInjected {
   terminalBenchTrace?: TerminalBenchTraceClient
   hooks: {
     terminalBenchVersion: ObservableSnapshot<string | undefined>
-    terminalBenchTraceVersions?: ObservableSnapshot<readonly string[]>
+    terminalBenchTraceVersions: ObservableSnapshot<readonly string[]>
     /** Readable sequence while the fixed Stop command is registered. */
     stopShortcut: ObservableSnapshot<readonly string[]>
     /**

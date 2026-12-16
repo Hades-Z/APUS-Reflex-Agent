@@ -175,14 +175,14 @@ export function apply(ctx: Context, config: Config = Config({})): void {
   const terminalBench: TerminalBenchClient = {
     submit: submitTerminalBench,
     status: getTerminalBenchStatus,
-    open: id => { workspaceNavigation.openSession(id) },
+    open: (id) => { workspaceNavigation.openSession(id) },
   }
   ctx.effect(() => {
-    if (typeof window === 'undefined' || !/^https?:$/.test(window.location.protocol)) return
+    if (typeof window === 'undefined' || !/^https?:$/.test(window.location.protocol)) return () => {}
     const controller = new AbortController()
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)])
     void getTerminalBenchVersion(signal).then(
-      version => { if (!signal.aborted) terminalBenchVersion.set(version) },
+      (version) => { if (!signal.aborted) terminalBenchVersion.set(version) },
       (_error: unknown) => {}, // An unreachable optional evaluation service does not affect chat.
     )
     return () => { controller.abort() }
@@ -193,14 +193,14 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     submit: submitTerminalBenchTrace,
     status: getTerminalBenchTraceStatus,
     cancel: cancelTerminalBenchTrace,
-    open: id => { workspaceNavigation.openSession(id) },
+    open: (id) => { workspaceNavigation.openSession(id) },
   }
   ctx.effect(() => {
-    if (typeof window === 'undefined' || !/^https?:$/.test(window.location.protocol)) return
+    if (typeof window === 'undefined' || !/^https?:$/.test(window.location.protocol)) return () => {}
     const controller = new AbortController()
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)])
     void getTerminalBenchTraceVersions(signal).then(
-      versions => { if (!signal.aborted) terminalBenchTraceVersions.set(versions) },
+      (versions) => { if (!signal.aborted) terminalBenchTraceVersions.set(versions) },
       (_error: unknown) => {}, // The optional free-execution service never blocks ordinary chat.
     )
     return () => { controller.abort() }

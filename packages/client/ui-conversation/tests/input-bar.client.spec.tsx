@@ -28,7 +28,7 @@ import type { SubmitOutcome } from '../src/client/contract/input.ts'
 import { SessionInputShell } from '../src/client/input/facade.ts'
 import { $replaceDetectSpanWithText, $selectDetectSpan } from '../src/client/input/editor/span-map.ts'
 import type {
-  ComposerAttachment, ComposerAttachmentsOwnerProps, ComposerBarProps, DraftFileUploads, InputActivityOwnerProps,
+  ComposerAttachment, ComposerAttachmentsOwnerProps, DraftFileUploads, InputActivityOwnerProps,
 } from '../src/client/contract/slots.ts'
 import type { DraftAttachmentId } from '../src/client/contract/input.ts'
 import { InputBar } from '../src/client/skeleton/InputBar.tsx'
@@ -214,7 +214,7 @@ function bench(over?: BenchOptions) {
     useLexicon: bindSnapshotSelector(shell.lexicon),
     useMenuLauncher: bindSnapshotSelector(menuLauncher),
     useTerminalBenchVersion: bindSnapshotSelector(createSnapshotStore<string | undefined>(over?.terminalBenchVersion)),
-    useTerminalBenchTraceVersions: bindSnapshotSelector(createSnapshotStore<readonly string[]>(over?.terminalBenchTraceVersions ?? [])) as NonNullable<ComposerBarProps['useTerminalBenchTraceVersions']>,
+    useTerminalBenchTraceVersions: bindSnapshotSelector(createSnapshotStore<readonly string[]>(over?.terminalBenchTraceVersions ?? [])),
     ...(over?.terminalBenchTrace === undefined ? {} : { terminalBenchTrace: over.terminalBenchTrace }),
     ...(over?.terminalBench === undefined ? {} : { terminalBench: over.terminalBench }),
     stop,
