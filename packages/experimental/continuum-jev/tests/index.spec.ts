@@ -66,7 +66,7 @@ describe('Continuum coverage-preserving relevance', () => {
   it.each([0, 1, 16, 17])('retains all %i candidates with at most one batch', async (count) => {
     const provider = fake(Array.from({ length: count }, (_, index) => index / Math.max(1, count)))
     const candidates = Array.from({ length: count }, (_, index) => ({ ...first, id: MemoryId(`m-${index}`) }))
-    const result = await selectContinuumMemory(provider, config, { ...input, candidates })
+    const result = await selectContinuumMemory(provider, { ...config, routeAbove: 17 }, { ...input, candidates })
     expect(result.selectedIds).toEqual(candidates.map(candidate => candidate.id))
     expect(new Set(result.evaluation.rankedIds)).toEqual(new Set(candidates.map(candidate => candidate.id)))
     expect(provider.calls).toHaveLength(count === 0 ? 0 : 1)

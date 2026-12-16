@@ -3,15 +3,18 @@ import type {} from '@deepseek-ai/cordis-plugin-loader'
 import type {} from '@deepseek-ai/dsh-compaction'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createHash, randomUUID } from 'node:crypto'
-import { SessionSeq, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
+import { readFile, stat } from 'node:fs/promises'
+import { SessionSeq, SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import z from '@deepseek-ai/schemastery'
 import {
-  ContinuumMemoryController, resolveContinuumMemorySwitch, type ContinuumMemorySwitch, type MemoryIndexObservation,
+  ContinuumMemoryController, resolveContinuumMemorySwitch, type ContinuumMemoryReadTicket,
+  type ContinuumMemorySwitch, type MemoryIndexObservation,
 } from './policy.ts'
 import {
-  appendMemoryIndexEvent, appendMemoryRecordEvent, appendMemoryWriteCandidatesEvent, appendMemoryWriteDecision,
-  appendMemoryWriteResultEvent, executionSourceScan, foldMemoryRecordEvents, memorySourceText,
-  type MemoryAttemptResultFact, type MemoryCandidateResultFact, type MemoryWriteCandidateFact,
+  appendMemoryIndexEvent, appendMemoryIndexQueuedEvent, appendMemoryRecordEvent,
+  appendMemoryWriteCandidatesEvent, appendMemoryWriteDecision,
+  appendMemoryWriteResultEvent, executionSourceScan, foldMemoryRecordEvents, memorySourceText, readMemorySourceEvents,
+  type MemoryAttemptResultFact, type MemoryCandidateResultFact, type MemoryIndexEventData, type MemoryWriteCandidateFact,
   type MemoryRecordRefFact, type MemoryTaxonomyIdentity, type MemoryWriteCandidatesEventData, type MemoryWriteDecisionEventData,
   type MemoryWriteExclusionFact,
   type MemoryWriteOrigin, type MemoryWriteResultEventData, type MemoryWriteTriggerRef, type MemoryWriteWindowFact,
@@ -28,8 +31,17 @@ import {
   type ContinuumMemoryContextConfig,
 } from './context.ts'
 import { ContinuumRequestHistory } from './request-history.ts'
-import type { MemoryCandidatePool } from './retrieval.ts'
-import { ContinuumL1Index } from './l1.ts'
+import { rankedMemoryCandidate, type MemoryCandidate, type MemoryCandidatePool } from './retrieval.ts'
+import { buildHybridDraft, completeHybridRecall, toMemoryCandidates } from './recall-routes.ts'
+import type { HybridRecallPlan, HybridRecallRequest, RoutedCandidateDrop, RoutedMemoryCandidate } from './recall-routes.ts'
+import { metadataRequest } from './metadata-routes.ts'
+import { sameService } from './service-identity.ts'
+import { ContinuumL1Index, type ContinuumHybridTextRanker, type ContinuumTextRanker, type L1QueryCategories, type L1RouteEvidence } from './l1.ts'
+import { Bm25StoreError, type Bm25JournalMode } from './bm25-schema.ts'
+import { ContinuumMemoryIndexStore, readBm25AlgorithmVersions, type Bm25Snapshot, type Bm25StoredSource } from './bm25-store.ts'
+import type {
+  DocumentContribution, HybridDraft, HybridRankingLimits, IndexWrite, L1GateEvidence, MemoryTagProjection, RecordKey,
+} from './bm25-types.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -56,6 +68,30 @@ export interface ContinuumConfig extends ContinuumMemoryContextConfig {
   readonly executionAdmission?: ContinuumExecutionAdmissionMode
   readonly candidatePool?: MemoryCandidatePool
   readonly maxPool?: number
+  /** Trusted deployment identity shared by every Session in one BM25 corpus; required by `hybrid`. */
+  readonly userPartition?: string | undefined
+  /** Deployment-owned SQLite file for the derived hybrid index; required by `hybrid`. */
+  readonly indexPath?: string | undefined
+  /** Read-only recovery manifest and its expected digest; both must be supplied together. */
+  readonly recoveryManifestPath?: string | undefined
+  readonly recoveryManifestSha256?: string | undefined
+  /** Independent target file for a verified rebuild; never the current or source file. */
+  readonly recoveryIndexPath?: string | undefined
+  readonly journalMode?: Bm25JournalMode
+  readonly busyTimeoutMs?: number
+  readonly maxWriteBatch?: number
+  readonly maxPendingWrites?: number
+  readonly maxQueryTermsPerStatement?: number
+  readonly queryCacheEntries?: number
+  /** Maximum fused candidates sent to Jev (K1); defaults to 8. */
+  readonly maxRerankCandidates?: number
+  readonly routeAbove?: number
+  readonly rrfK?: number
+  readonly bm25K1?: number
+  readonly bm25B?: number
+  readonly maxPostingRows?: number
+  readonly maxSourceSpansPerTerm?: number
+  readonly protectLexicalRecall?: boolean
   /** Maximum recent-history tokens retained by the active request-history view. */
   readonly historyRetainTokens?: number
   /** Maximum independent replay judgements in flight; record commits remain ordered. */
@@ -89,6 +125,33 @@ interface OpenStep {
   readonly signal: AbortSignal
 }
 
+/** First hybrid recall stage and the exact request that must complete against the same snapshot. */
+export interface ContinuumHybridDraftStage {
+  readonly draft: HybridDraft
+  readonly request: HybridRecallRequest
+  readonly candidates: readonly MemoryCandidate[]
+  readonly activeRecords: number
+  readonly tags: readonly MemoryTagProjection[]
+}
+
+/** Completed nine-route recall ready for the mounted relevance selector. */
+export interface ContinuumHybridCompletion {
+  readonly plan: HybridRecallPlan
+  readonly candidates: readonly RoutedMemoryCandidate[]
+  readonly dropped: readonly RoutedCandidateDrop[]
+  readonly evidence: L1RouteEvidence
+  readonly gateEvidence: L1GateEvidence
+  readonly candidateKeys: readonly RecordKey[]
+  readonly active: boolean
+}
+
+/** Exact record readback, or the reason no authorized revision could be verified. */
+export interface ContinuumRecordResolution {
+  readonly key: RecordKey
+  readonly record?: MemoryRecord
+  readonly unresolved?: 'missing-source' | 'source-unavailable' | 'revision-mismatch'
+}
+
 /** Identifies the historical source range owned by one SDK replay. */
 export interface ReplayAdmissionScope {
   readonly replayId: string
@@ -119,13 +182,33 @@ export const ContinuumConfigFields = {
   admission: z.union([z.const('explicit'), z.const('user-message'), z.const('compaction')]).default('explicit'),
   /** Execution-fact admission; `off` writes no judgement and no record. */
   executionAdmission: z.union([z.const('off'), z.const('verified')]).default('off'),
-  candidatePool: z.union([z.const('lexical'), z.const('all')]).default('lexical'),
+  candidatePool: z.union([z.const('lexical'), z.const('all'), z.const('hybrid')]).default('lexical'),
   /** Refuse recall without the selector required by this deployment. */
   requireSelector: z.boolean().default(false),
   maxCandidates: z.number().step(1).min(1).default(8),
   maxExcerptBytes: z.number().step(1).min(1).default(2048),
   maxTotalBytes: z.number().step(1).min(1).default(8192),
   maxPool: z.number().step(1).min(1).default(8),
+  /** Trusted user mapping and derived-index location; hybrid rejects either omission at service load. */
+  userPartition: z.string().min(1),
+  indexPath: z.string().min(1),
+  recoveryManifestPath: z.union([z.string().min(1), z.const(undefined)]),
+  recoveryManifestSha256: z.union([z.string().pattern(/^[0-9a-f]{64}$/u), z.const(undefined)]),
+  recoveryIndexPath: z.union([z.string().min(1), z.const(undefined)]),
+  journalMode: z.union([z.const('wal'), z.const('delete'), z.const('truncate'), z.const('persist')]).default('wal'),
+  busyTimeoutMs: z.number().step(1).min(0).default(5_000),
+  maxWriteBatch: z.number().step(1).min(1).default(1),
+  maxPendingWrites: z.number().step(1).min(1).default(256),
+  maxQueryTermsPerStatement: z.number().step(1).min(8).default(500),
+  queryCacheEntries: z.number().step(1).min(1).default(256),
+  maxRerankCandidates: z.number().step(1).min(1).max(16).default(8),
+  routeAbove: z.number().step(1).min(0).default(16),
+  rrfK: z.number().step(1).min(0).default(60),
+  bm25K1: z.number().min(0).default(1.2),
+  bm25B: z.number().min(0).max(1).default(0.75),
+  maxPostingRows: z.number().step(1).min(1).default(1_000),
+  maxSourceSpansPerTerm: z.number().step(1).min(1).default(8),
+  protectLexicalRecall: z.boolean().default(false),
   /** Independent token budget for recent history in the active request view. */
   historyRetainTokens: z.number().step(1).min(1).default(8192),
   /** Bounded parallelism for independent replay judgements; commits stay in source order. */
@@ -136,6 +219,23 @@ export const ContinuumConfigFields = {
 
 /** Schemastery validation for {@link ContinuumConfig}. */
 export const ContinuumConfig = z.object(ContinuumConfigFields)
+
+const RecoveryManifestSchema = z.object({
+  schemaVersion: z.const(1),
+  userPartition: z.string().min(1),
+  algorithmVersion: z.string().min(1),
+  unicodeVersion: z.string().min(1),
+  regexVersion: z.string().min(1),
+  sessions: z.array(z.object({
+    sessionId: z.string().min(1),
+    scopes: z.array(z.string().min(1)).min(1),
+    logPath: z.string().min(1),
+    sourceSha256: z.string().pattern(/^[0-9a-f]{64}$/u),
+    throughEventSeq: z.number().step(1).min(0),
+    rootSessionId: z.union([z.string().min(1), z.const(undefined)]),
+    caseId: z.union([z.string().min(1), z.const(undefined)]),
+  })).min(1),
+})
 
 /** Coverage of one bounded historical classification preparation call. */
 export interface ContinuumTaxonomyPreparation {
@@ -165,14 +265,15 @@ export interface ContinuumMemoryService {
    * Settle missing memory admission for recorded history before its current query.
    * @param agent - Agent whose Session contains the recorded turns.
    * @param scope - owner and lower sequence boundary of a resumable replay, if present.
+   * @param write - optional native source writer; live admission is deferred while it appends replay sources.
    * @returns a promise that settles after replay admissions have settled.
    */
-  admitReplayedHistory(agent: Agent, scope?: ReplayAdmissionScope): Promise<void>
+  admitReplayedHistory(agent: Agent, scope?: ReplayAdmissionScope, write?: () => Promise<void>): Promise<void>
   /**
    * Admit and persist one source-backed record in the Agent's Session.
    * @param agent - Agent whose Session receives the record event.
    * @param record - Source-backed record to admit.
-   * @returns The created immutable record.
+   * @returns The created immutable record. Hybrid indexing is queued; use `whenSettled()` to await its terminal outcome.
    */
   create(agent: Agent, record: NewMemoryRecord): MemoryRecord
   /**
@@ -193,11 +294,31 @@ export interface ContinuumMemoryService {
    */
   deactivate(agent: Agent, id: MemoryId, expectedRevision: number): MemoryRecord
   /**
-   * Wait for this Agent's queued admissions, without a cross-Session barrier.
+   * Wait for this Agent's queued admissions and hybrid index writes, without a cross-Session barrier.
    * @param agent - Agent whose queue to drain.
    * @returns a promise that settles when the Agent's current admissions have settled.
    */
   whenSettled(agent: Agent): Promise<void>
+  /**
+   * Resolve exact hybrid record revisions from their durable source Sessions.
+   * @param agent - requesting Agent whose configured user and scopes authorize the read.
+   * @param keys - at most `maxPool` record identities selected by the current query.
+   * @param signal - cancellation for source Session reads.
+   * @returns one result per input key; unresolved results never substitute another revision.
+   */
+  resolveRecordKeys(agent: Agent, keys: readonly RecordKey[], signal: AbortSignal): Promise<readonly ContinuumRecordResolution[]>
+  /** Build the metadata and seven-window draft from one pinned SQLite snapshot. */
+  beginHybridRecall(agent: Agent, ticket: ContinuumMemoryReadTicket, query: string, turn: number, step: number,
+    signal: AbortSignal): Promise<ContinuumHybridDraftStage | undefined>
+  /** Complete the same draft with settled L1 categories, gate, fuse and project exact excerpts. */
+  completeHybridRecall(agent: Agent, stage: ContinuumHybridDraftStage, categories: L1QueryCategories | undefined,
+    signal: AbortSignal): Promise<ContinuumHybridCompletion>
+  /** Persist bounded hybrid route facts without extending the V5 Session events. */
+  recordHybridRecall(agent: Agent, input: {
+    readonly recallId: string
+    readonly snapshotVersion: number
+    readonly payloadJson: string
+  }): Promise<void>
   /** Prepare a secondary classification without activating it or changing the source record.
    * @param agent - Agent whose Session owns the records and classifications.
    * @param maxRecords - Maximum original messages to judge in this call.
@@ -205,6 +326,92 @@ export interface ContinuumMemoryService {
    * @returns Coverage of current in-scope records, including missing source or incomplete classifications.
    */
   prepareTaxonomy(agent: Agent, maxRecords: number, signal: AbortSignal): Promise<ContinuumTaxonomyPreparation>
+}
+
+/** Validate cross-field hybrid obligations that the field schemas cannot express independently. */
+function assertHybridConfiguration(config: ContinuumConfig | ContinuumResolvedConfig): void {
+  if (config.candidatePool !== 'hybrid') return
+  if (config.userPartition === undefined || config.userPartition.length === 0 || config.userPartition.trim() !== config.userPartition) {
+    throw new TypeError('candidatePool hybrid requires a nonblank, trimmed userPartition from the deployment')
+  }
+  if (config.indexPath === undefined || config.indexPath.length === 0 || config.indexPath.trim() !== config.indexPath) {
+    throw new TypeError('candidatePool hybrid requires a nonblank, trimmed indexPath from the deployment')
+  }
+  const recoveryFields = [config.recoveryManifestPath, config.recoveryManifestSha256, config.recoveryIndexPath]
+  if (recoveryFields.some(value => value !== undefined) && recoveryFields.some(value => value === undefined)) {
+    throw new TypeError('recoveryManifestPath, recoveryManifestSha256 and recoveryIndexPath must be configured together')
+  }
+  if (config.recoveryIndexPath !== undefined && config.recoveryIndexPath === config.indexPath) {
+    throw new TypeError('recoveryIndexPath must name an independent file, not the current index')
+  }
+  const k1 = config.maxRerankCandidates ?? 8
+  if (!Number.isSafeInteger(k1) || k1 < 1 || k1 > 16) throw new RangeError('maxRerankCandidates must be between 1 and 16')
+  if (config.maxCandidates > k1) throw new RangeError('maxCandidates must not exceed maxRerankCandidates')
+  const maxPool = config.maxPool ?? config.maxCandidates
+  if (k1 > maxPool) throw new RangeError('maxRerankCandidates must not exceed maxPool')
+  if (config.bm25K1 !== undefined && config.bm25K1 <= 0) throw new RangeError('bm25K1 must be positive')
+}
+
+/** Whether the optional ranker also implements the three hybrid worker operations. */
+/** Compare a recovered snapshot with direct source traversal, not with the writer's own summary. */
+function expectRecoveredRecords(
+  actual: Bm25Snapshot,
+  documents: ReadonlyMap<string, MemoryRecord>,
+  corpus: ReadonlyMap<string, readonly [number, number]>,
+  postings: ReadonlyMap<string, { readonly tf: number; readonly spans: readonly unknown[] }>,
+): void {
+  const actualDocuments = actual.documents.map(row => JSON.stringify([row.key.recordId, row.key.revision])).sort()
+  const expectedDocuments = [...documents.keys()].sort()
+  if (JSON.stringify(actualDocuments) !== JSON.stringify(expectedDocuments)) {
+    throw new Bm25StoreError('recovered record identities do not match the manifest sources', 'corrupt')
+  }
+  for (const [key, expected] of corpus) {
+    const row = actual.corpus.find(item => `${item.scope}:${item.order}` === key)
+    if (row === undefined || row.documentCount !== expected[0] || row.totalLength !== expected[1]) {
+      throw new Bm25StoreError(`recovered corpus mismatch at ${key}`, 'corrupt')
+    }
+  }
+  for (const row of actual.corpus) {
+    if ((row.documentCount !== 0 || row.totalLength !== 0) && !corpus.has(`${row.scope}:${row.order}`)) {
+      throw new Bm25StoreError('recovered corpus contains an undeclared scope', 'corrupt')
+    }
+  }
+  const actualPostings = new Map(actual.postings.map(row => [JSON.stringify([
+    row.key.recordId, row.key.revision, row.order, row.term,
+  ]), { tf: row.tf, spans: row.spans }]))
+  if (actualPostings.size !== postings.size) throw new Bm25StoreError('recovered posting count differs from source traversal', 'corrupt')
+  for (const [key, expected] of postings) {
+    const actualRow = actualPostings.get(key)
+    if (actualRow === undefined || actualRow.tf !== expected.tf
+      || JSON.stringify(actualRow.spans) !== JSON.stringify(expected.spans)) {
+      throw new Bm25StoreError('recovered posting content differs from source traversal', 'corrupt')
+    }
+  }
+}
+
+function isHybridRanker(ranker: ContinuumTextRanker | undefined): ranker is ContinuumHybridTextRanker {
+  return ranker !== undefined && 'indexDocument' in ranker && typeof ranker.indexDocument === 'function'
+    && 'rankStored' in ranker && typeof ranker.rankStored === 'function' && 'fuse' in ranker && typeof ranker.fuse === 'function'
+}
+
+/** Only original human, model and tool messages may found a hybrid record. */
+function isIndexableSourceEvent(event: SessionEvent): boolean {
+  if (event.type === 'user/message') return event.data.source.kind === 'user'
+  if (event.type === 'assistant/message') return event.data.interrupted !== true && event.data.message.source.kind === 'model'
+  if (event.type === 'tool/result') return event.data.message.source.kind === 'tool'
+  return false
+}
+
+/** Verify derivation references and text without upgrading old availability into a current read claim. */
+function attachmentEvidenceMatches(record: MemoryRecord, events: ReadonlyMap<SessionId, readonly SessionEvent[]>): boolean {
+  for (const evidence of record.attachmentDerivations ?? []) {
+    if (!record.content.includes(evidence.text)) return false
+    const source = events.get(evidence.source.sessionId)?.find(event => event.seq === evidence.source.eventSeq)
+    if (source?.type !== 'user/message') return false
+    const file = source.data.content.find(block => block.type === 'file' && block.attachment.attachmentId === evidence.attachmentId)
+    if (file?.type !== 'file' || file.attachment.bytes !== evidence.bytes) return false
+  }
+  return true
 }
 
 /**
@@ -222,6 +429,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   private readonly agentsBySession = new Map<SessionId, Agent>()
   /** Compaction admissions in flight, chained per Agent in checkpoint order. */
   private readonly admissions = new Map<Agent, { readonly settled: Promise<void>; readonly abort: AbortController }>()
+  /** Derived SQLite stores shared by every Session of one user; values single-flight the open operation. */
+  private readonly hybridStores = new Map<string, Promise<ContinuumMemoryIndexStore>>()
+  private hybridPending = 0
   /** Sequence of the `step/start` that opened each Agent's current step, and the turn signal that opened it. */
   private readonly openSteps = new Map<Agent, {
     readonly seq: number
@@ -233,28 +443,40 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   private readonly disposedAgents = new WeakSet<Agent>()
   /** Cancellation signal of each Agent's current turn, captured at its pre-step. */
   private readonly turnSignals = new WeakMap<Agent, AbortSignal>()
+  /** Sessions whose native debug sources settle through admitReplayedHistory instead of live per-message admission. */
+  private readonly replayAdmissionSessions = new WeakSet<Session>()
 
   constructor(ctx: Context, config: ContinuumConfig | ContinuumResolvedConfig) {
     super(ctx, 'continuumMemory')
     this.config = config
+    assertHybridConfiguration(config)
     if (ctx.get('requestHistory') === undefined) new ContinuumRequestHistory(ctx, this, config)
     ctx.on('loader/volatile-update', () => { this.synchronizeControllers() })
     ctx.on('internal/service', (name) => {
       if (name === 'jev' || name === 'continuumMemoryAdmitter') this.synchronizeControllers()
     })
-    ctx.effect(() => () => {
+    ctx.effect(() => async () => {
+      const pending = [...this.admissions.values()].map(entry => entry.settled)
       for (const { controller } of this.projections.values()) controller.setSwitch({ enabled: false, mode: 'off', reflexMounted: false })
       for (const { abort } of this.admissions.values()) abort.abort()
+      if (this.hybridStores.size > 0) await Promise.allSettled(pending)
+      const opened = await Promise.allSettled([...this.hybridStores.values()])
+      await Promise.all(opened.flatMap(result => result.status === 'fulfilled' ? [result.value.close()] : []))
+      this.hybridStores.clear()
       this.admissions.clear()
       this.projections.clear()
       this.agentsBySession.clear()
       this.openSteps.clear()
     })
     ctx.inject(['agents'], (ctx) => {
-      const principal = { scopes: [...config.scopes] }
+      const principal = {
+        scopes: [...config.scopes],
+        ...(config.userPartition === undefined ? {} : { userPartition: config.userPartition }),
+      }
       const retrievalConfig = {
         maxCandidates: config.maxCandidates, maxExcerptBytes: config.maxExcerptBytes, maxTotalBytes: config.maxTotalBytes,
-        candidatePool: config.candidatePool, maxPool: config.maxPool, admission: config.admission ?? 'explicit',
+        candidatePool: config.candidatePool, maxPool: config.maxPool, maxRerankCandidates: config.maxRerankCandidates,
+        admission: config.admission ?? 'explicit',
         trace: config.trace, requireSelector: config.requireSelector,
       }
       installContinuumMemoryControllerContext(ctx, agent => this.reflexReady() ? this.projectionFor(agent, {
@@ -264,7 +486,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         const entry = this.projections.get(agent)?.tags.lookup(id, revision, taxonomy)
         if (entry === undefined) return { tags: [] }
         return { tags: entry.tags, ...(entry.taxonomy === undefined ? {} : { taxonomy: entry.taxonomy }) }
-      }, (agent, categories) => this.projections.get(agent)?.tags.ids(categories))
+      }, (agent, categories) => this.projections.get(agent)?.tags.ids(categories),
+      () => config.candidatePool === 'hybrid' ? this : undefined)
     })
     ctx.on('agent/created', ({ agent }) => { this.agentsBySession.set(agent.session.id, agent) })
     ctx.on('agent/pre-step', ({ agent, signal }, next) => {
@@ -279,9 +502,11 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       this.admissions.delete(agent)
       this.openSteps.delete(agent)
       this.agentsBySession.delete(agent.session.id)
+      this.replayAdmissionSessions.delete(agent.session)
       this.disposedAgents.add(agent)
     })
     ctx.on('session/event', (session, event) => {
+      if (this.replayAdmissionSessions.has(session)) return
       if (event.type === 'compaction/summary') {
         this.admitCompacted(session, event)
         return
@@ -311,8 +536,16 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     return resolveContinuumMemorySwitch(this.switchConfig())
   }
 
-  /** @returns The effective switch and the admission and history settings used by this plugin. */
-  runtimeConfiguration() {
+  /** Read the switch, admission and history settings currently used by this plugin.
+   * @returns the effective feature switch and the settings a profile consumer can inspect.
+   */
+  runtimeConfiguration(): {
+    enabled: boolean
+    mode: 'off' | 'shadow' | 'active'
+    admission: ContinuumAdmissionMode
+    executionAdmission: ContinuumExecutionAdmissionMode
+    historyRetainTokens: number | null
+  } {
     const { enabled, mode } = this.state()
     return {
       enabled, mode,
@@ -326,10 +559,18 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     return this.projectionFor(agent, this.switchConfig()).controller
   }
 
-  async admitReplayedHistory(agent: Agent, scope?: ReplayAdmissionScope): Promise<void> {
+  async admitReplayedHistory(agent: Agent, scope?: ReplayAdmissionScope, write?: () => Promise<void>): Promise<void> {
     const previous = this.admissions.get(agent)
     const abort = previous?.abort ?? new AbortController()
-    const settled = Promise.resolve(previous?.settled).then(() => this.replayHistory(agent, abort.signal, scope))
+    const settled = Promise.resolve(previous?.settled).then(async () => {
+      if (write !== undefined) this.replayAdmissionSessions.add(agent.session)
+      try {
+        await write?.()
+        await this.replayHistory(agent, abort.signal, scope)
+      } finally {
+        if (write !== undefined) this.replayAdmissionSessions.delete(agent.session)
+      }
+    })
     this.admissions.set(agent, { settled, abort })
     await settled
   }
@@ -350,23 +591,115 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         phase, processed, total, elapsedMs: Math.round(performance.now() - started), heapUsed, heapTotal, external, rss,
       })}\n`)
     }
-    sample?.('user_messages_start', 0, sources.length)
-    let users = 0
-    for (const event of writes.userSources) {
-      const prior = writes.userMessages.get(event.seq)
-      try {
-        if (prior !== undefined && replayWriteComplete(prior, writes.results)) {
-          this.resumeSettledIndexes(agent, prior, writes)
-          continue
-        }
-        this.admitUserMessage(session, event, prior?.writeId ?? replayWriteId(scope, event.seq), writes)
-      } catch (error: unknown) {
-        this.ctx.logger.warn(`continuum replay admission failed: ${String(error)}`)
-      }
-      if (sample !== undefined && ++users % 256 === 0) sample('user_messages_progress', users, sources.length)
+    const userAdmission = this.replayUserMessages(agent, session, sources, signal, sample, writes, scope)
+    const overlap = (this.config.admission ?? 'explicit') === 'user-message' && writes.userSources.length > 0
+      && this.ctx.get('continuumMemoryAdmitter')?.classifyStoredMessage !== undefined
+    if (!overlap) {
+      await userAdmission
+      await this.replayExecutionFacts(agent, sources, signal, sample, writes, scope)
+      return
     }
-    sample?.('user_messages_end', users, sources.length)
-    await this.replayExecutionFacts(agent, sources, signal, sample, writes, scope)
+    const userSettled = Promise.withResolvers<void>()
+    void userAdmission.then(userSettled.resolve, userSettled.reject)
+    await Promise.all([
+      userAdmission,
+      this.replayExecutionFacts(agent, sources, signal, sample, writes, scope, userSettled.promise),
+    ])
+  }
+
+  /** Admit replayed users while independent execution judgements may overlap. */
+  private async replayUserMessages(
+    agent: Agent,
+    session: Session,
+    sources: readonly SessionEvent[],
+    signal: AbortSignal,
+    sample: ((phase: string, processed: number, total: number) => void) | undefined,
+    writes: ReturnType<typeof replayWriteEvidence>,
+    scope?: ReplayAdmissionScope,
+  ): Promise<void> {
+    sample?.('user_messages_start', 0, sources.length)
+    const users = writes.userSources
+    const limit = this.config.historyReplayConcurrency ?? 4
+    for (let offset = 0; offset < users.length; offset += limit) {
+      const pending: { event: SessionEvent<'user/message'>; writeId: string }[] = []
+      for (const event of users.slice(offset, offset + limit)) {
+        const prior = writes.userMessages.get(event.seq)
+        const writeId = prior?.writeId ?? replayWriteId(scope, event.seq) ?? randomUUID()
+        try {
+          if (prior !== undefined && replayWriteComplete(prior, writes.results)) {
+            this.resumeSettledIndexes(agent, prior, writes)
+          } else {
+            this.admitUserMessage(session, event, writeId, writes)
+          }
+          pending.push({ event, writeId })
+        } catch (error: unknown) {
+          this.ctx.logger.warn(`continuum replay admission failed: ${String(error)}`)
+        }
+      }
+      const judged = await Promise.all(pending.map(({ event, writeId }) =>
+        this.judgeReplayedUser(agent, event, writeId, writes, signal)))
+      for (const [index, result] of judged.entries()) {
+        if (result === undefined) continue
+        const item = pending[index]
+        if (item === undefined) continue
+        const { event, writeId } = item
+        this.commitReplayedUserTags(agent, event, writeId, result, writes)
+      }
+      if (sample !== undefined) sample('user_messages_progress', Math.min(offset + limit, users.length), users.length)
+    }
+    sample?.('user_messages_end', users.length, users.length)
+  }
+
+  /** Judge one replayed user without publishing its label before the whole window settles. */
+  private async judgeReplayedUser(
+    agent: Agent,
+    event: SessionEvent<'user/message'>,
+    writeId: string,
+    writes: ReturnType<typeof replayWriteEvidence>,
+    signal: AbortSignal,
+  ): Promise<ContinuumAdmittedMemory | undefined> {
+    const admitter = this.ctx.get('continuumMemoryAdmitter')
+    const classify = admitter?.classifyStoredMessage?.bind(admitter)
+    if (classify === undefined) return undefined
+    const id = createMemoryId(`${String(agent.session.id)}:${String(event.seq)}`)
+    const record = this.storeFor(agent).get(id)
+    if (record === undefined) return undefined
+    const existing = writes.l1.get(id)
+    if (existing?.data.writeId === writeId && existing.data.entry.taxonomy !== undefined) return undefined
+    const isCurrent = (): boolean => !signal.aborted && !this.disposedAgents.has(agent) && this.state().enabled
+      && sameService(this.ctx.get('continuumMemoryAdmitter'), admitter) && this.storeFor(agent).get(id) === record
+    try {
+      const judged = await classify(agent, { id, content: record.content }, writeId, isCurrent, signal)
+      if (!isCurrent() || judged?.id !== id || judged.taxonomy === undefined) return undefined
+      return judged
+    } catch (error: unknown) {
+      if (!signal.aborted) this.ctx.logger.warn(`continuum replay classification failed: ${errorMessage(error)}`)
+      return undefined
+    }
+  }
+
+  /** Commit replayed labels in source order and queue hybrid tags after their records. */
+  private commitReplayedUserTags(
+    agent: Agent,
+    event: SessionEvent<'user/message'>,
+    writeId: string,
+    judged: ContinuumAdmittedMemory,
+    writes: ReturnType<typeof replayWriteEvidence>,
+  ): void {
+    const id = createMemoryId(`${String(agent.session.id)}:${String(event.seq)}`)
+    const record = this.storeFor(agent).get(id)
+    if (record === undefined || judged.id !== id || judged.taxonomy === undefined) return
+    try {
+      const index = appendMemoryIndexEvent(agent.session, {
+        id, scope: record.scope, source: { sessionId: agent.session.id, eventSeq: event.seq },
+        ...indexClassification(record, judged),
+      }, { source: 'user-message', tagSource: 'reflex' }, { writeId, origin: 'user-message' })
+      this.projectionFor(agent, this.switchConfig()).tags.add(index.data.entry)
+      writes.l1.set(id, index)
+      this.queueHybridTagRecovery(agent, index.data)
+    } catch (error: unknown) {
+      this.ctx.logger.warn(`continuum replay label commit failed: ${errorMessage(error)}`)
+    }
   }
 
   private async replayExecutionFacts(
@@ -376,8 +709,12 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     sample: ((phase: string, processed: number, total: number) => void) | undefined,
     writes: ReturnType<typeof replayWriteEvidence>,
     replayScope?: ReplayAdmissionScope,
+    commitAfter?: Promise<void>,
   ): Promise<void> {
-    if ((this.config.executionAdmission ?? 'off') !== 'verified' || !this.state().enabled) return
+    if ((this.config.executionAdmission ?? 'off') !== 'verified' || !this.state().enabled) {
+      await commitAfter
+      return
+    }
     sample?.('execution_scan_start', 0, sources.length)
     const scope = this.config.scopes[0]
     const admitter = this.ctx.get('continuumMemoryAdmitter')
@@ -390,6 +727,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     let committedSteps = 0
     let windowNumber = 0
     let firstStepReadyAt = 0
+    let pendingCommit = commitAfter
     const settleWindow = async (): Promise<void> => {
       let judgementsStarted = 0
       let judgementsRejected = 0
@@ -439,21 +777,25 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           if (++judgedSteps % 256 === 0) sample?.('execution_judges_progress', judgedSteps, scannedSteps)
         }))
       }
-      const commitAt = sample === undefined ? 0 : performance.now()
-      // A later window cannot prepare or judge until this one has committed in source order.
-      for (const step of steps) {
-        await this.admitStepFacts(agent, step.opened, step.stepEndSeq, scope, signal, step)
-        if (++committedSteps % 256 === 0) sample?.('execution_commit_progress', committedSteps, scannedSteps)
-      }
-      if (sample !== undefined) {
-        process.stderr.write(`DSH_HISTORY_DIAG_WINDOW ${JSON.stringify({
-          window: ++windowNumber, steps: steps.length, judgementsStarted, judgementsRejected, judgementsCancelled,
-          preDispatchMs: judgementsStarted === 0 ? 0 : Math.round(dispatchAt - firstStepReadyAt),
-          admitterMs: judgementsStarted === 0 ? 0 : Math.round(commitAt - dispatchAt),
-          commitMs: Math.round(performance.now() - commitAt),
-        })}\n`)
-      }
+      const windowSteps = [...steps]
       steps.length = 0
+      const commit = async (): Promise<void> => {
+        const commitAt = sample === undefined ? 0 : performance.now()
+        for (const step of windowSteps) {
+          await this.admitStepFacts(agent, step.opened, step.stepEndSeq, scope, signal, step)
+          if (++committedSteps % 256 === 0) sample?.('execution_commit_progress', committedSteps, scannedSteps)
+        }
+        if (sample !== undefined) {
+          process.stderr.write(`DSH_HISTORY_DIAG_WINDOW ${JSON.stringify({
+            window: ++windowNumber, steps: windowSteps.length, judgementsStarted, judgementsRejected, judgementsCancelled,
+            preDispatchMs: judgementsStarted === 0 ? 0 : Math.round(dispatchAt - firstStepReadyAt),
+            admitterMs: judgementsStarted === 0 ? 0 : Math.round(commitAt - dispatchAt),
+            commitMs: Math.round(performance.now() - commitAt),
+          })}\n`)
+        }
+      }
+      if (pendingCommit === undefined) await commit()
+      else pendingCommit = pendingCommit.then(commit)
     }
 
     let opened: OpenStep | undefined
@@ -488,6 +830,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       if (steps.length === limit) await settleWindow()
     }
     if (steps.length > 0 && !signal.aborted) await settleWindow()
+    if (pendingCommit !== undefined) await pendingCommit
     sample?.('execution_scan_end', scannedSteps, sources.length)
     sample?.('execution_candidates_end', candidatesPublished, scannedSteps)
     sample?.('execution_judges_end', judgedSteps, scannedSteps)
@@ -504,13 +847,28 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const store = this.storeFor(agent)
     const previous = store.get(id)
     const next = store.supersede(id, expectedRevision, replacement)
-    appendMemoryRecordEvent(agent.session, 'supersede', next, previous)
-    this.controller(agent).supersede(next)
+    if (this.config.candidatePool === 'hybrid') {
+      if (previous === undefined) throw new Error('Continuum supersede lost its exact previous revision')
+      const attribution = { writeId: randomUUID(), attemptId: randomUUID(), origin: 'explicit' as const }
+      appendMemoryRecordEvent(agent.session, 'supersede', next, previous, attribution)
+      this.queueHybridTransition(agent, next, previous, attribution)
+    } else {
+      appendMemoryRecordEvent(agent.session, 'supersede', next, previous)
+      this.controller(agent).supersede(next)
+    }
     return next
   }
 
   deactivate(agent: Agent, id: MemoryId, expectedRevision: number): MemoryRecord {
     const previous = this.storeFor(agent).get(id)
+    if (this.config.candidatePool === 'hybrid') {
+      if (previous === undefined) throw new Error('Continuum deactivate lost its exact previous revision')
+      const next = this.storeFor(agent).deactivate(id, expectedRevision)
+      const attribution = { writeId: randomUUID(), attemptId: randomUUID(), origin: 'explicit' as const }
+      appendMemoryRecordEvent(agent.session, 'deactivate', next, previous, attribution)
+      this.queueHybridTransition(agent, next, previous, attribution)
+      return next
+    }
     const next = this.controller(agent).deactivate(id, expectedRevision)
     appendMemoryRecordEvent(agent.session, 'deactivate', next, previous)
     return next
@@ -518,6 +876,201 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
 
   whenSettled(agent: Agent): Promise<void> {
     return this.admissions.get(agent)?.settled ?? Promise.resolve()
+  }
+
+  /** Resolve selected keys against both SQLite sources and complete durable Session logs. */
+  async resolveRecordKeys(
+    agent: Agent,
+    keys: readonly RecordKey[],
+    signal: AbortSignal,
+  ): Promise<readonly ContinuumRecordResolution[]> {
+    const chunkSize = this.config.maxPool ?? this.config.maxCandidates
+    const keyId = (key: RecordKey): string => JSON.stringify([key.recordId, key.revision])
+    const store = await this.hybridStoreFor()
+    const sources: Bm25StoredSource[] = []
+    for (let offset = 0; offset < keys.length; offset += chunkSize) {
+      // maxPool bounds one route and one read, not the complete nine-route candidate union.
+      sources.push(...await store.readSources(this.config.scopes, keys.slice(offset, offset + chunkSize)))
+    }
+    const events = new Map<SessionId, readonly SessionEvent[]>()
+    const pending: MemorySourceRef[] = []
+    const seenRefs = new Set<string>()
+    for (const source of sources) {
+      const refKey = JSON.stringify([source.sessionId, source.eventSeq])
+      if (seenRefs.has(refKey)) continue
+      seenRefs.add(refKey)
+      const live = source.sessionId === agent.session.id ? agent.session : this.agentsBySession.get(source.sessionId)?.session
+      if (live !== undefined) events.set(source.sessionId, live.snapshotEvents())
+      else pending.push({ sessionId: source.sessionId, eventSeq: source.eventSeq })
+    }
+    const failedSessions = new Set<SessionId>()
+    if (pending.length > 0) {
+      const persistence = this.ctx.get('sessionPersistence')
+      if (persistence === undefined) {
+        for (const ref of pending) failedSessions.add(ref.sessionId)
+      } else {
+        try {
+          await readMemorySourceEvents(persistence, pending, signal, (sessionId, log) => { events.set(sessionId, log) })
+        } catch {
+          for (const ref of pending) failedSessions.add(ref.sessionId)
+        }
+      }
+    }
+    signal.throwIfAborted()
+    const projections = new Map<SessionId, MemoryRecordStore>()
+    for (const [sessionId, log] of events) {
+      try {
+        projections.set(sessionId, foldMemoryRecordEvents(log, new MemoryRecordStore(), undefined, sessionId))
+      } catch {
+        failedSessions.add(sessionId)
+      }
+    }
+    return keys.map((key): ContinuumRecordResolution => {
+      const matchedSources = sources.filter(source => keyId(source.key) === keyId(key))
+      if (matchedSources.length === 0) return { key, unresolved: 'missing-source' }
+      for (const source of matchedSources) {
+        if (failedSessions.has(source.sessionId)) continue
+        const record = projections.get(source.sessionId)?.get(createMemoryId(key.recordId))
+        if (record === undefined || record.revision !== key.revision || record.status !== 'active'
+          || !this.config.scopes.includes(record.scope)) continue
+        const complete = matchedSources.every(source => record.sourceRefs.some(ref =>
+          ref.sessionId === source.sessionId && ref.eventSeq === source.eventSeq))
+        if (complete && attachmentEvidenceMatches(record, events)) return { key, record }
+      }
+      return {
+        key,
+        unresolved: matchedSources.some(source => failedSessions.has(source.sessionId)) ? 'source-unavailable' : 'revision-mismatch',
+      }
+    })
+  }
+
+  /** Build the first hybrid stage without asking the selector to classify twice. */
+  async beginHybridRecall(
+    agent: Agent,
+    ticket: ContinuumMemoryReadTicket,
+    query: string,
+    turn: number,
+    step: number,
+    signal: AbortSignal,
+  ): Promise<ContinuumHybridDraftStage | undefined> {
+    const ranker = this.ctx.get('continuumTextRanker')
+    if (!isHybridRanker(ranker)) throw new Error('Continuum hybrid recall requires a complete hybrid text ranker')
+    const userPartition = ticket.principal.userPartition
+    const indexPath = this.config.indexPath
+    if (userPartition === undefined || indexPath === undefined) throw new Error('Continuum hybrid read has no trusted identity')
+    let store: ContinuumMemoryIndexStore
+    try {
+      store = await this.hybridStoreFor()
+    } catch (error: unknown) {
+      if (error instanceof Bm25StoreError && error.code === 'not-found') return undefined
+      throw error
+    }
+    const snapshot = await store.readQueryState(ticket.principal.scopes)
+    const limits = this.hybridRankingLimits()
+    const rootSessionId = this.rootSessionFor(agent.session)
+    const request: HybridRecallRequest = {
+      selector: {
+        userPartition, algorithmVersion: store.algorithmVersion, indexPath: store.path,
+        scopes: [...ticket.principal.scopes], snapshotVersion: snapshot.snapshotVersion,
+        currentSessionId: agent.session.id,
+        ...(rootSessionId === undefined ? {} : { rootSessionId }),
+      },
+      query,
+      metadata: metadataRequest(query, {
+        now: Date.now(), maxPool: limits.maxPool, currentSessionId: agent.session.id,
+        ...(rootSessionId === undefined ? {} : { rootSessionId }),
+        turn, step,
+      }).groups,
+      limits,
+    }
+    const draft = await buildHybridDraft(ranker, request, signal)
+    const tags = await store.readTags(ticket.principal.scopes, draft.candidateKeys)
+    const resolved = await this.resolveRecordKeys(agent, draft.candidateKeys, signal)
+    const records = new Map<string, MemoryRecord>()
+    for (const item of resolved) if (item.record !== undefined) records.set(hybridRecordKey(item.key), item.record)
+    const candidates = draft.candidateKeys.flatMap((key): MemoryCandidate[] => {
+      const record = records.get(hybridRecordKey(key))
+      if (record === undefined) return []
+      const match = draft.directRoutes.flatMap(route => route.rows)
+        .filter(row => hybridRecordKey(row.key) === hybridRecordKey(key))
+        .sort((left, right) => left.rank - right.rank || right.score - left.score)[0]
+      const candidate = rankedMemoryCandidate(record, match?.score ?? 0, this.config.maxExcerptBytes, match?.sourceSpans[0])
+      return candidate === undefined ? [] : [candidate]
+    })
+    return { draft, request, candidates, activeRecords: snapshot.activeRecords, tags }
+  }
+
+  /** Complete one existing draft and project only the bounded Jev candidate list. */
+  async completeHybridRecall(
+    agent: Agent,
+    stage: ContinuumHybridDraftStage,
+    categories: L1QueryCategories | undefined,
+    signal: AbortSignal,
+  ): Promise<ContinuumHybridCompletion> {
+    const ranker = this.ctx.get('continuumTextRanker')
+    if (!isHybridRanker(ranker)) throw new Error('Continuum hybrid recall requires a complete hybrid text ranker')
+    const store = await this.hybridStoreFor()
+    const tags = await store.readTags(this.config.scopes, stage.draft.candidateKeys, categories === undefined ? undefined : {
+      ...categories, limit: this.config.maxPool ?? this.config.maxCandidates,
+    })
+    const plan = await completeHybridRecall(ranker, stage.draft, {
+      ...stage.request, tags, ...(categories === undefined ? {} : { categories }),
+    }, signal)
+    const resolved = await this.resolveRecordKeys(agent, plan.jevCandidates, signal)
+    const records = new Map<string, MemoryRecord>()
+    for (const item of resolved) if (item.record !== undefined) records.set(hybridRecordKey(item.key), item.record)
+    const projected = toMemoryCandidates(plan, records, { maxExcerptBytes: this.config.maxExcerptBytes })
+    const rows = plan.l1Route.rows.map((row) => {
+      const key = hybridRecordKey(row.key)
+      const projection = stage.tags.find(item => hybridRecordKey(item.key) === key
+        && categories !== undefined && item.taxonomy.version === categories.taxonomy.version
+        && item.taxonomy.sha256 === categories.taxonomy.sha256)
+      const matchedTags = categories === undefined ? [] : projection?.tags.filter(tag => categories.tags.includes(tag)) ?? []
+      const sourceSpan = row.sourceSpans[0]
+      return {
+        recordId: row.key.recordId, revision: row.key.revision, fusedRank: row.rank, fusedScore: row.score,
+        routeContributions: row.routeContributions ?? {}, matchedTags,
+        compensation: categories !== undefined && categories.tags.length > 0 && projection === undefined,
+        ...(sourceSpan === undefined ? {} : { matchSpan: sourceSpan }),
+      }
+    })
+    return {
+      plan,
+      candidates: projected.candidates.map(candidate => ({ ...candidate, snapshotVersion: plan.snapshotVersion })),
+      dropped: projected.dropped,
+      evidence: {
+        status: categories === undefined ? 'unavailable' : rows.length === 0 ? 'empty' : 'ranked',
+        offered: rows.length, matched: rows.filter(row => row.matchedTags.length > 0).length,
+        compensated: rows.filter(row => row.compensation).length, rows,
+      },
+      gateEvidence: plan.gateEvidence, candidateKeys: plan.candidateKeys, active: plan.active,
+    }
+  }
+
+  async recordHybridRecall(agent: Agent, input: {
+    readonly recallId: string
+    readonly snapshotVersion: number
+    readonly payloadJson: string
+  }): Promise<void> {
+    const store = await this.hybridStoreFor()
+    await store.recordRecall({ ...input, sessionId: agent.session.id })
+  }
+
+  private hybridRankingLimits(): HybridRankingLimits {
+    return {
+      maxPool: this.config.maxPool ?? this.config.maxCandidates,
+      maxRerankCandidates: this.config.maxRerankCandidates ?? 8,
+      maxCandidates: this.config.maxCandidates,
+      routeAbove: this.config.routeAbove ?? 16,
+      rrfK: this.config.rrfK ?? 60,
+      bm25K1: this.config.bm25K1 ?? 1.2,
+      bm25B: this.config.bm25B ?? 0.75,
+      maxQueryTermsPerStatement: this.config.maxQueryTermsPerStatement ?? 500,
+      queryCacheEntries: this.config.queryCacheEntries ?? 256,
+      maxPostingRows: this.config.maxPostingRows ?? 1_000,
+      maxSourceSpansPerTerm: this.config.maxSourceSpansPerTerm ?? 8,
+      protectLexicalRecall: this.config.protectLexicalRecall ?? false,
+    }
   }
 
   async prepareTaxonomy(agent: Agent, maxRecords: number, signal: AbortSignal): Promise<ContinuumTaxonomyPreparation> {
@@ -548,7 +1101,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     let attempted = 0
     for (const record of records.toReversed()) {
       signal.throwIfAborted()
-      if (!projection.controller.isCurrent(ticket) || this.ctx.get('continuumMemoryAdmitter') !== admitter) {
+      if (!projection.controller.isCurrent(ticket) || !sameService(this.ctx.get('continuumMemoryAdmitter'), admitter)) {
         throw new Error('Continuum preparation lost its current taxonomy or read authorization')
       }
       const known = projection.tags.lookup(record.id, record.revision, taxonomy)?.taxonomy
@@ -562,16 +1115,20 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       if (attempted >= maxRecords) { result.pending += 1; continue }
       attempted += 1
       const isCurrent = (): boolean => !signal.aborted && projection.controller.isCurrent(ticket)
-        && this.ctx.get('continuumMemoryAdmitter') === admitter && projection.store.get(record.id) === record
+        && sameService(this.ctx.get('continuumMemoryAdmitter'), admitter) && projection.store.get(record.id) === record
       try {
         const writeId = randomUUID()
-        const classified = await admitter.prepareStoredMessage(agent, { id: record.id, content: record.content }, writeId, isCurrent, signal)
+        const classified = await admitter.prepareStoredMessage(
+          agent, { id: record.id, content: record.content }, writeId, isCurrent, signal,
+        )
         signal.throwIfAborted()
         if (!isCurrent() || classified?.id !== record.id || classified.taxonomy?.version !== taxonomy.version
           || classified.taxonomy.sha256 !== taxonomy.sha256) { result.failed += 1; continue }
-        const event = appendMemoryIndexEvent(session, { id: record.id, scope: record.scope, source, ...indexClassification(record, classified) },
-          { source: 'user-message', tagSource: 'reflex' })
+        const event = appendMemoryIndexEvent(session, {
+          id: record.id, scope: record.scope, source, ...indexClassification(record, classified),
+        }, { source: 'user-message', tagSource: 'reflex' })
         projection.tags.add(event.data.entry)
+        await this.projectHybridTags(agent, event.data, signal)
         result.completed += 1
       } catch (error: unknown) {
         signal.throwIfAborted()
@@ -592,7 +1149,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   }
 
   /**
-   * One real create attempt: store mutation, record event, lexical index observation. Each stage keeps its own result
+   * One real create attempt: store mutation, record event, then lexical observation or hybrid queueing. Each stage keeps its own result
    * because they are not atomic — a later failure does not undo an earlier success.
    * @param agent - Agent whose Session receives the record and index events.
    * @param record - proposed record fields from the source-backed caller.
@@ -603,6 +1160,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     agent: Agent,
     record: NewMemoryRecord,
     attribution: { readonly writeId: string; readonly origin: MemoryWriteOrigin; readonly attemptId: string },
+    inlineHybrid = false,
   ): MemoryCreateAttempt {
     const store = this.storeFor(agent)
     const created = store.create(record)
@@ -623,28 +1181,454 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       }
     }
     let observed: MemoryIndexObservation = []
-    let indexStatus: MemoryAttemptResultFact['indexStatus'] = 'observed'
+    let indexStatus: MemoryAttemptResultFact['indexStatus'] = this.config.candidatePool === 'hybrid' ? 'unverifiable' : 'observed'
     let failure: MemoryAttemptResultFact['failure']
+    let completeHybrid: MemoryCreateAttempt['completeHybrid']
     try {
-      observed = this.controller(agent).observe(created, agent.session, attribution)
+      if (this.config.candidatePool !== 'hybrid') {
+        observed = this.controller(agent).observe(created, agent.session, attribution)
+      } else if (inlineHybrid) {
+        const queued = this.beginHybridOperation(agent, created, attribution.writeId)
+        observed = [queued]
+        completeHybrid = async (signal) => {
+          try {
+            const rebuilt = await this.indexHybridCreate(agent, created, attribution, signal)
+            return {
+              created, indexEvents: [queued, rebuilt],
+              attempt: { ...attempt, indexStatus: 'observed' as const },
+            }
+          } catch (error: unknown) {
+            this.ctx.logger.warn(`continuum hybrid index remained unsettled: ${errorMessage(error)}`)
+            return {
+              created, indexEvents: [queued],
+              attempt: { ...attempt, failure: { stage: 'index', message: errorMessage(error) } },
+            }
+          } finally {
+            this.hybridPending = Math.max(0, this.hybridPending - 1)
+          }
+        }
+      } else {
+        observed = [this.queueHybridCreate(agent, created, attribution)]
+      }
     } catch (error: unknown) {
       // The record and its log event already exist; the derived index did not observe this snapshot.
       indexStatus = 'unverifiable'
       failure = { stage: 'index', message: errorMessage(error) }
       this.ctx.logger.warn(`continuum memory index observation failed: ${errorMessage(error)}`)
     }
+    const attempt: MemoryAttemptResultFact = {
+      attemptId: attribution.attemptId, proposedRecordId: String(created.id), origin: attribution.origin,
+      storeStatus: 'created', appendStatus: 'accepted', indexStatus, l1Status: 'unverifiable',
+      recordEventRef: { sessionId: agent.session.id, seq: recordEvent.seq },
+      ...(failure === undefined ? {} : { failure }),
+    }
     return {
       created,
-      attempt: {
-        attemptId: attribution.attemptId, proposedRecordId: String(created.id), origin: attribution.origin,
-        storeStatus: 'created', appendStatus: 'accepted', indexStatus, l1Status: 'unverifiable',
-        recordEventRef: { sessionId: agent.session.id, seq: recordEvent.seq },
-        ...(failure === undefined ? {} : { failure }),
-      },
+      attempt,
       // A cold-start `full` report describes the construction-time snapshot, not this record; it stays in the log
       // but is not attributed to this attempt.
       indexEvents: observed.filter(event => event.type !== 'continuum/memory-index-rebuilt' || event.data.scope !== 'full'),
+      ...(completeHybrid === undefined ? {} : { completeHybrid }),
     }
+  }
+
+  /** Queue one committed record for hybrid indexing without changing the synchronous create API. */
+  private queueHybridCreate(
+    agent: Agent,
+    record: MemoryRecord,
+    attribution: { readonly writeId: string; readonly origin: MemoryWriteOrigin; readonly attemptId: string },
+  ): SessionEvent<'continuum/memory-index-queued'> {
+    return this.queueHybridOperation(agent, record, attribution.writeId,
+      async (signal) => { await this.indexHybridCreate(agent, record, attribution, signal) })
+  }
+
+  /** Queue one atomic retirement-and-successor replacement, or a deactivation. */
+  private queueHybridTransition(
+    agent: Agent,
+    record: MemoryRecord,
+    previous: MemoryRecord,
+    attribution: { readonly writeId: string; readonly origin: MemoryWriteOrigin; readonly attemptId: string },
+  ): SessionEvent<'continuum/memory-index-queued'> {
+    return this.queueHybridOperation(agent, record, attribution.writeId,
+      signal => this.indexHybridTransition(agent, record, previous, attribution, signal))
+  }
+
+  /** Await a same-taxonomy projection inside the admission task that produced it. */
+  private async projectHybridTags(agent: Agent, data: MemoryIndexEventData, signal: AbortSignal): Promise<void> {
+    const entry = data.entry
+    if (this.config.candidatePool !== 'hybrid' || entry.taxonomy === undefined || entry.revision === undefined) return
+    const record = this.storeFor(agent).get(entry.id)
+    if (record === undefined || record.revision !== entry.revision) return
+    appendMemoryIndexQueuedEvent(agent.session, record.id, this.hybridPending + 1, {
+      revision: record.revision, ...(data.writeId === undefined ? {} : { writeId: data.writeId }),
+    })
+    this.hybridPending += 1
+    try {
+      await this.indexHybridTags(agent, record, data, signal)
+    } catch (error: unknown) {
+      if (!signal.aborted) this.ctx.logger.warn(`continuum hybrid tag projection remained unsettled: ${errorMessage(error)}`)
+    } finally {
+      this.hybridPending = Math.max(0, this.hybridPending - 1)
+    }
+  }
+
+  /** Queue historical tags after their record recovery; store dedup makes replay safe for the current SQLite file. */
+  private queueHybridTagRecovery(agent: Agent, data: MemoryIndexEventData): SessionEvent<'continuum/memory-index-queued'> | undefined {
+    const entry = data.entry
+    if (this.config.candidatePool !== 'hybrid' || entry.taxonomy === undefined || entry.revision === undefined) return undefined
+    const record = this.storeFor(agent).get(entry.id)
+    if (record === undefined || record.revision !== entry.revision) return undefined
+    return this.queueHybridOperation(agent, record, data.writeId, signal => this.indexHybridTags(agent, record, data, signal))
+  }
+
+  /** Publish the durable queued edge shared by queued and admission-local hybrid writes. */
+  private beginHybridOperation(agent: Agent, record: MemoryRecord, writeId: string | undefined): SessionEvent<'continuum/memory-index-queued'> {
+    const queued = appendMemoryIndexQueuedEvent(agent.session, record.id, this.hybridPending + 1, {
+      revision: record.revision, ...(writeId === undefined ? {} : { writeId }),
+    })
+    this.hybridPending += 1
+    return queued
+  }
+
+  /** Queue one shared operation and leave a durable queued fact until its rebuilt append succeeds. */
+  private queueHybridOperation(
+    agent: Agent,
+    record: MemoryRecord,
+    writeId: string | undefined,
+    operation: (signal: AbortSignal) => Promise<void>,
+  ): SessionEvent<'continuum/memory-index-queued'> {
+    const queued = this.beginHybridOperation(agent, record, writeId)
+    const previous = this.admissions.get(agent)
+    const abort = previous?.abort ?? new AbortController()
+    const settled = Promise.resolve(previous?.settled)
+      .then(() => operation(abort.signal))
+      .catch((error: unknown) => {
+        if (!abort.signal.aborted) this.ctx.logger.warn(`continuum hybrid index remained unsettled: ${errorMessage(error)}`)
+      })
+      .finally(() => { this.hybridPending = Math.max(0, this.hybridPending - 1) })
+    this.admissions.set(agent, { settled, abort })
+    return queued
+  }
+
+  /** Resolve, tokenize and commit one record before publishing its rebuilt fact. */
+  private async indexHybridCreate(
+    agent: Agent,
+    record: MemoryRecord,
+    attribution: { readonly writeId: string; readonly origin: MemoryWriteOrigin; readonly attemptId: string },
+    signal: AbortSignal,
+  ): Promise<SessionEvent<'continuum/memory-index-rebuilt'>> {
+    const startedAt = Date.now()
+    const write = this.indexWriteFor(agent, record, attribution)
+    const ranker = this.ctx.get('continuumTextRanker')
+    if (!isHybridRanker(ranker)) throw new Error('Continuum hybrid indexing requires a complete hybrid text ranker')
+    signal.throwIfAborted()
+    const contribution = await ranker.indexDocument(record, signal)
+    signal.throwIfAborted()
+    const store = await this.hybridStoreFor(contribution)
+    const committed = await store.enqueue(write, contribution)
+    if (committed.recordId !== record.id || committed.revision !== record.revision) {
+      throw new Error('Continuum hybrid index resolved a different record identity; the Session fact remains unsettled')
+    }
+    const snapshot = await store.readQueryState(this.config.scopes)
+    return agent.session.append('continuum/memory-index-rebuilt', {
+      scope: 'bounded', indexedRecords: snapshot.activeRecords,
+      pendingRecords: Math.max(0, this.hybridPending - 1), consumed: 1,
+      appliedRecords: [{ recordId: record.id, revision: record.revision }],
+      startedAt, endedAt: Date.now(),
+    })
+  }
+
+  /** Retire one exact previous revision before its rebuilt fact is published. */
+  private async indexHybridTransition(
+    agent: Agent,
+    record: MemoryRecord,
+    previous: MemoryRecord,
+    attribution: { readonly writeId: string; readonly origin: MemoryWriteOrigin; readonly attemptId: string },
+    signal: AbortSignal,
+  ): Promise<void> {
+    const startedAt = Date.now()
+    const write = this.indexWriteFor(agent, record, attribution)
+    let contribution: DocumentContribution | undefined
+    if (record.status === 'active') {
+      const ranker = this.ctx.get('continuumTextRanker')
+      if (!isHybridRanker(ranker)) throw new Error('Continuum hybrid transition requires a complete hybrid text ranker')
+      signal.throwIfAborted()
+      contribution = await ranker.indexDocument(record, signal)
+      signal.throwIfAborted()
+    }
+    const store = await this.hybridStoreFor(contribution)
+    const committed = await store.transition(write, contribution, { recordId: previous.id, revision: previous.revision })
+    if (committed.recordId !== record.id || committed.revision !== record.revision) {
+      throw new Error('Continuum hybrid transition resolved a different record identity')
+    }
+    const snapshot = await store.readQueryState(this.config.scopes)
+    agent.session.append('continuum/memory-index-rebuilt', {
+      scope: 'bounded', indexedRecords: snapshot.activeRecords,
+      pendingRecords: Math.max(0, this.hybridPending - 1), consumed: 1,
+      appliedRecords: [{ recordId: record.id, revision: record.revision }],
+      startedAt, endedAt: Date.now(),
+    })
+  }
+
+  /** Persist one settled same-taxonomy projection after the exact record is committed. */
+  private async indexHybridTags(agent: Agent, record: MemoryRecord, data: MemoryIndexEventData, signal: AbortSignal): Promise<void> {
+    const startedAt = Date.now()
+    const entry = data.entry
+    if (entry.taxonomy === undefined || entry.revision === undefined || this.storeFor(agent).get(record.id) !== record) {
+      throw new Error('Continuum hybrid tag projection is stale or incomplete')
+    }
+    const userPartition = this.config.userPartition
+    if (userPartition === undefined) throw new Error('Continuum hybrid identity is not configured')
+    signal.throwIfAborted()
+    const store = await this.hybridStoreFor()
+    await store.applyTags({
+      userPartition, scope: record.scope, key: { recordId: record.id, revision: entry.revision },
+      taxonomy: entry.taxonomy, tags: [...entry.tags], complete: true,
+    })
+    const snapshot = await store.readQueryState(this.config.scopes)
+    agent.session.append('continuum/memory-index-rebuilt', {
+      scope: 'bounded', indexedRecords: snapshot.activeRecords,
+      pendingRecords: Math.max(0, this.hybridPending - 1), consumed: 1,
+      appliedRecords: [{ recordId: record.id, revision: entry.revision }],
+      startedAt, endedAt: Date.now(),
+    })
+  }
+
+  /** Build or reopen an independent recovery target without exposing a partial snapshot. */
+  private async recoverHybridStore(): Promise<ContinuumMemoryIndexStore> {
+    const userPartition = this.config.userPartition as string
+    const manifestPath = this.config.recoveryManifestPath as string
+    const expectedDigest = this.config.recoveryManifestSha256 as string
+    const targetPath = this.config.recoveryIndexPath as string
+    const bytes = await readFile(manifestPath)
+    const manifestDigest = createHash('sha256').update(bytes).digest('hex')
+    if (manifestDigest !== expectedDigest) throw new Bm25StoreError('recovery manifest digest does not match deployment', 'corrupt')
+    const manifest = RecoveryManifestSchema(JSON.parse(bytes.toString('utf8')))
+    if (manifest.userPartition !== userPartition) {
+      throw new Bm25StoreError('recovery manifest belongs to another user', 'version-mismatch')
+    }
+    const target = new ContinuumMemoryIndexStore({
+      userPartition, path: targetPath,
+      algorithm: {
+        algorithmVersion: manifest.algorithmVersion,
+        unicodeVersion: manifest.unicodeVersion,
+        regexVersion: manifest.regexVersion,
+      },
+      ...(this.config.journalMode === undefined ? {} : { journalMode: this.config.journalMode }),
+      ...(this.config.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: this.config.busyTimeoutMs }),
+      ...(this.config.maxPendingWrites === undefined ? {} : { maxPendingWrites: this.config.maxPendingWrites }),
+      ...(this.config.maxQueryTermsPerStatement === undefined ? {} : { maxQueryTermsPerStatement: this.config.maxQueryTermsPerStatement }),
+    })
+    try {
+      for (const entry of manifest.sessions) {
+        const sourceBytes = await readFile(entry.logPath)
+        if (createHash('sha256').update(sourceBytes).digest('hex') !== entry.sourceSha256) {
+          throw new Bm25StoreError(`source digest mismatch for ${entry.sessionId}`, 'source-missing')
+        }
+      }
+      const exists = await stat(targetPath).then(() => true).catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+        throw error
+      })
+      if (exists) {
+        await target.open()
+        if (!await target.recoveryMatches(manifestDigest)) {
+          throw new Bm25StoreError('recovery target was not settled by this manifest', 'corrupt')
+        }
+        await target.recover()
+        return target
+      }
+
+      await target.open()
+      const persistence = this.ctx.get('sessionPersistence')
+      const ranker = this.ctx.get('continuumTextRanker')
+      if (persistence === undefined) throw new Bm25StoreError('recovery requires the Session persistence service', 'source-missing')
+      if (!isHybridRanker(ranker)) throw new Bm25StoreError('recovery requires the hybrid ranker', 'inactive')
+      const expectedDocuments = new Map<string, MemoryRecord>()
+      const expectedCorpus = new Map<string, [number, number]>()
+      const expectedPostings = new Map<string, { tf: number; spans: readonly unknown[] }>()
+      const coverage: Record<string, unknown>[] = []
+      const recoveryLogs = new Map<string, { readonly events: readonly SessionEvent[]; readonly rootSessionId?: string }>()
+      for (const entry of manifest.sessions) {
+        const handle = await persistence.open(SessionId(entry.sessionId), 'read')
+        let log: readonly SessionEvent[]
+        try {
+          log = [...(await handle.read()).events]
+        } finally {
+          await handle.close()
+        }
+        const maxSeq = log.reduce((maximum, event) => Math.max(maximum, Number(event.seq)), 0)
+        if (maxSeq !== entry.throughEventSeq) {
+          throw new Bm25StoreError(`source coverage mismatch for ${entry.sessionId}`, 'source-missing')
+        }
+        recoveryLogs.set(entry.sessionId, {
+          events: log, ...(entry.rootSessionId === undefined ? {} : { rootSessionId: entry.rootSessionId }),
+        })
+      }
+      for (const entry of manifest.sessions) {
+        const log = recoveryLogs.get(entry.sessionId)?.events
+        if (log === undefined) throw new Bm25StoreError(`manifest omits source Session ${entry.sessionId}`, 'source-missing')
+        const folded = foldMemoryRecordEvents(log, new MemoryRecordStore(), undefined, SessionId(entry.sessionId))
+        const records = folded.snapshot().filter(record => record.status === 'active'
+          && entry.scopes.includes(record.scope) && this.config.scopes.includes(record.scope))
+        const recordEvents = log.filter(event => event.type === 'continuum/memory-record')
+        for (const record of records) {
+          const recorded = recordEvents.find(event => event.data.record.id === record.id
+            && event.data.record.revision === record.revision)
+          if (recorded?.type !== 'continuum/memory-record' || recorded.data.attemptId === undefined
+            || recorded.data.writeId === undefined || recorded.data.origin === undefined) {
+            throw new Bm25StoreError(`record ${record.id} lacks its original write identity`, 'source-missing')
+          }
+          const sources = record.sourceRefs.map((ref) => {
+            const source = recoveryLogs.get(ref.sessionId)
+            if (source === undefined) throw new Bm25StoreError('manifest omits a source Session', 'source-missing')
+            const sourceEvent = source.events.find(event => event.seq === ref.eventSeq)
+            if (sourceEvent === undefined || !isIndexableSourceEvent(sourceEvent)) {
+              throw new Bm25StoreError('record source is missing or not indexable', 'source-missing')
+            }
+            let opened: { turn: number; step: number } | undefined
+            for (const event of source.events) {
+              if (event.seq > ref.eventSeq) break
+              if (event.type === 'step/start') opened = { turn: event.data.turn, step: event.data.step }
+              if (event.seq === ref.eventSeq) break
+              if (event.type === 'step/end') opened = undefined
+            }
+            return {
+              ...ref, time: sourceEvent.time,
+              ...(opened === undefined ? {} : { turn: opened.turn, step: opened.step }),
+              ...(source.rootSessionId === undefined ? {} : { rootSessionId: SessionId(source.rootSessionId) }),
+              partition: record.scope,
+            }
+          })
+          if (sources.length === 0) throw new Bm25StoreError('record has no source references', 'source-missing')
+          const write: IndexWrite = {
+            userPartition, record,
+            attribution: {
+              writeId: recorded.data.writeId, attemptId: recorded.data.attemptId, origin: recorded.data.origin,
+            },
+            sources: sources[0] === undefined ? [] : [sources[0], ...sources.slice(1)],
+          }
+          const contribution = await ranker.indexDocument(record, new AbortController().signal)
+          await target.enqueue(write, contribution)
+          const key = JSON.stringify([record.id, record.revision])
+          if (expectedDocuments.has(key)) throw new Bm25StoreError('duplicate recovered record identity', 'corrupt')
+          expectedDocuments.set(key, record)
+          for (const order of [2, 3, 4, 5, 6, 7, 8] as const) {
+            const corpusKey = `${record.scope}:${order}`
+            const current = expectedCorpus.get(corpusKey) ?? [0, 0]
+            expectedCorpus.set(corpusKey, [current[0] + 1, current[1] + contribution.lengths[order]])
+          }
+          for (const posting of contribution.postings) {
+            expectedPostings.set(JSON.stringify([record.id, record.revision, posting.order, posting.term]), {
+              tf: posting.tf, spans: posting.spans,
+            })
+          }
+        }
+        const recordKeys = new Set(records.map(record => record.id))
+        for (const event of log) {
+          if (event.type !== 'continuum/memory-index' || event.data.entry.taxonomy === undefined
+            || event.data.entry.revision === undefined || !recordKeys.has(event.data.entry.id)) continue
+          const record = records.find(item => item.id === event.data.entry.id && item.revision === event.data.entry.revision)
+          if (record === undefined) continue
+          await target.applyTags({
+            userPartition, scope: record.scope,
+            key: { recordId: record.id, revision: record.revision },
+            taxonomy: event.data.entry.taxonomy, tags: [...event.data.entry.tags], complete: true,
+          })
+        }
+        coverage.push({
+          sessionId: entry.sessionId, sourceSha256: entry.sourceSha256,
+          throughEventSeq: entry.throughEventSeq, recordCount: records.length,
+          ...(entry.caseId === undefined ? {} : { caseId: entry.caseId }),
+        })
+      }
+      const scopes = [...new Set(manifest.sessions.flatMap(entry => entry.scopes))]
+      const actual = await target.readSnapshot(scopes)
+      expectRecoveredRecords(actual, expectedDocuments, expectedCorpus, expectedPostings)
+      await target.markRecovery(manifestDigest, JSON.stringify(coverage))
+      return target
+    } catch (error: unknown) {
+      await target.close(0)
+      throw error
+    }
+  }
+
+  /** Open the configured per-user store only after the worker supplies its actual versions. */
+  private async hybridStoreFor(contribution?: DocumentContribution): Promise<ContinuumMemoryIndexStore> {
+    const userPartition = this.config.userPartition
+    const indexPath = this.config.indexPath
+    if (userPartition === undefined || indexPath === undefined) throw new Error('Continuum hybrid identity is not configured')
+    const existing = this.hybridStores.get(userPartition)
+    if (existing !== undefined) return existing
+    const opening = this.config.recoveryManifestPath !== undefined
+      ? this.recoverHybridStore()
+      : (async () => {
+        const algorithm = contribution ?? await readBm25AlgorithmVersions(indexPath, userPartition)
+        const store = new ContinuumMemoryIndexStore({
+          userPartition, path: indexPath, algorithm,
+          ...(this.config.journalMode === undefined ? {} : { journalMode: this.config.journalMode }),
+          ...(this.config.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: this.config.busyTimeoutMs }),
+          ...(this.config.maxPendingWrites === undefined ? {} : { maxPendingWrites: this.config.maxPendingWrites }),
+          ...(this.config.maxQueryTermsPerStatement === undefined
+            ? {} : { maxQueryTermsPerStatement: this.config.maxQueryTermsPerStatement }),
+        })
+        await store.open()
+        return store
+      })()
+    this.hybridStores.set(userPartition, opening)
+    opening.catch(() => {
+      if (this.hybridStores.get(userPartition) === opening) this.hybridStores.delete(userPartition)
+    })
+    return opening
+  }
+
+  /** Resolve every source to a real authorized event before any worker or database call. */
+  private indexWriteFor(
+    agent: Agent,
+    record: MemoryRecord,
+    attribution: { readonly writeId: string; readonly origin: MemoryWriteOrigin; readonly attemptId: string },
+  ): IndexWrite {
+    const userPartition = this.config.userPartition
+    if (userPartition === undefined || !this.config.scopes.includes(record.scope) || record.content.trim().length === 0) {
+      throw new Error('Continuum hybrid record is outside the authorized scopes or has no indexable text')
+    }
+    const sources = record.sourceRefs.map((ref) => {
+      const session = ref.sessionId === agent.session.id ? agent.session : this.agentsBySession.get(ref.sessionId)?.session
+      if (session === undefined) throw new Error('Continuum hybrid source Session is not authorized or open')
+      let opened: { readonly turn: number; readonly step: number } | undefined
+      let found: SessionEvent | undefined
+      let foundOpen = opened
+      for (const event of session.snapshotEvents()) {
+        if (event.seq > ref.eventSeq) break
+        if (event.type === 'step/start') opened = { turn: event.data.turn, step: event.data.step }
+        if (event.seq === ref.eventSeq) { found = event; foundOpen = opened; break }
+        if (event.type === 'step/end') opened = undefined
+      }
+      if (found === undefined || !isIndexableSourceEvent(found)) throw new Error('Continuum hybrid source is missing or not an original message')
+      const rootSessionId = this.rootSessionFor(session)
+      return {
+        sessionId: ref.sessionId, eventSeq: ref.eventSeq, time: found.time,
+        ...(foundOpen === undefined ? {} : { turn: foundOpen.turn, step: foundOpen.step }),
+        ...(rootSessionId === undefined ? {} : { rootSessionId }), partition: record.scope,
+      }
+    })
+    const [first, ...rest] = sources
+    if (first === undefined) throw new Error('Continuum hybrid record has no source references')
+    return { userPartition, record, attribution, sources: [first, ...rest] }
+  }
+
+  /** Follow only a complete live parent chain; an unknown parent is not guessed to be the root. */
+  private rootSessionFor(session: Session): Session['id'] | undefined {
+    let current = session
+    const visited = new Set<SessionId>()
+    while (current.header.parentSession !== undefined) {
+      if (visited.has(current.id)) return undefined
+      visited.add(current.id)
+      const parent = this.agentsBySession.get(current.header.parentSession)?.session
+      if (parent === undefined) return undefined
+      current = parent
+    }
+    return current.id
   }
 
   private storeFor(agent: Agent): MemoryRecordStore {
@@ -662,7 +1646,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const store = foldMemoryRecordEvents(
       agent.session.snapshotEvents(), new MemoryRecordStore(), undefined, agent.session.id, entry => tags.add(entry),
     )
-    const controller = new ContinuumMemoryController(store, switchConfig)
+    const controller = new ContinuumMemoryController(store, switchConfig, {
+      legacyIndex: this.config.candidatePool !== 'hybrid',
+    })
     const projection = { controller, store, tags }
     this.projections.set(agent, projection)
     return projection
@@ -749,7 +1735,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       const attemptId = randomUUID()
       let attempt: MemoryCreateAttempt
       try {
-        attempt = this.createAttempt(agent, { id, kind: 'fact', scope, content: candidate.content, sourceRefs: [source] }, { writeId, origin: 'compaction', attemptId })
+        attempt = this.createAttempt(agent, { id, kind: 'fact', scope, content: candidate.content, sourceRefs: [source] }, { writeId, origin: 'compaction', attemptId }, true)
+        if (attempt.completeHybrid !== undefined) attempt = await attempt.completeHybrid(signal)
       } catch (error: unknown) {
         // Storing one record can fail on its own. Letting it escape would abandon
         // the whole batch after its candidates were already logged, leaving a
@@ -776,6 +1763,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
             { source: 'compaction', tagSource: judged.tagSource }, { writeId, origin: 'compaction', attemptId })
           indexEventRefs.push({ sessionId: session.id, seq: indexEvent.seq, kind: 'l1' })
           projection.tags.add(indexEvent.data.entry)
+          await this.projectHybridTags(agent, indexEvent.data, signal)
           l1Status = 'added'
           candidateResult = { candidateId: candidate.id, status: 'record_accepted', record: recordRefOf(attempt.created), attemptId }
         } catch (error: unknown) {
@@ -1038,7 +2026,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           content: candidate.content,
           // The source is the message that carries the text, so history readback resolves it.
           sourceRefs: [{ sessionId: session.id, eventSeq: SessionSeq(candidate.seq) }],
-        }, { writeId, origin: 'execution', attemptId })
+        }, { writeId, origin: 'execution', attemptId }, true)
+        if (attempt.completeHybrid !== undefined) attempt = await attempt.completeHybrid(signal)
       } catch (error: unknown) {
         this.ctx.logger.warn(`continuum execution record was not written: ${String(error)}`)
         candidateResults.push({ candidateId: candidate.id, status: 'failed', reason: 'store-rejected', attemptId })
@@ -1067,6 +2056,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           }, undefined, { writeId, origin: 'execution', attemptId })
           indexEventRefs.push({ sessionId: session.id, seq: indexEvent.seq, kind: 'l1' })
           projection.tags.add(indexEvent.data.entry)
+          await this.projectHybridTags(agent, indexEvent.data, signal)
           l1Status = 'added'
           candidateResult = { candidateId: candidate.id, status: 'record_accepted', record: recordRefOf(attempt.created), attemptId }
         } catch (error: unknown) {
@@ -1157,6 +2147,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   private resumeSettledIndexes(
     agent: Agent, candidate: MemoryWriteCandidatesEventData, writes: ReturnType<typeof replayWriteEvidence>,
   ): void {
+    if (this.config.candidatePool === 'hybrid' && this.config.recoveryManifestPath === undefined) return
     const result = writes.results.get(candidate.writeId)
     for (const entry of result?.candidateResults ?? []) {
       if (entry.status !== 'record_accepted' || entry.record === undefined) continue
@@ -1164,12 +2155,17 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       const stored = writes.records.get(id)
       if (stored === undefined || stored.data.writeId !== candidate.writeId || stored.data.origin !== candidate.origin
         || stored.data.attemptId === undefined || stored.data.record.revision !== entry.record.revision
-        || writes.applied.has(recordIndexKey(id, entry.record.revision))) continue
+        || (this.config.candidatePool !== 'hybrid' && writes.applied.has(recordIndexKey(id, entry.record.revision)))) continue
       const record = this.projectionFor(agent, this.switchConfig()).store.get(id)
       if (record === undefined || record.revision !== entry.record.revision) continue
-      this.controller(agent).observe(record, agent.session, {
-        writeId: candidate.writeId, origin: candidate.origin, attemptId: stored.data.attemptId,
-      }, writes.queued.has(recordIndexKey(id, record.revision)))
+      const attribution = { writeId: candidate.writeId, origin: candidate.origin, attemptId: stored.data.attemptId }
+      if (this.config.candidatePool === 'hybrid') {
+        this.queueHybridCreate(agent, record, attribution)
+        const l1 = writes.l1.get(id)
+        if (l1?.data.writeId === candidate.writeId) this.queueHybridTagRecovery(agent, l1.data)
+        continue
+      }
+      this.controller(agent).observe(record, agent.session, attribution, writes.queued.has(recordIndexKey(id, record.revision)))
     }
   }
 
@@ -1178,6 +2174,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     agent: Agent, id: MemoryId, writeId: string, origin: 'execution' | 'user-message',
     source: MemorySourceRef, classification: Omit<ContinuumAdmittedMemory, 'id'>, evidence: ReturnType<typeof replayWriteEvidence>,
   ) {
+    if (this.config.candidatePool === 'hybrid' && this.config.recoveryManifestPath === undefined) return undefined
     const stored = evidence.records.get(id)
     if (stored === undefined || stored.data.writeId !== writeId || stored.data.origin !== origin
       || stored.data.attemptId === undefined || !stored.data.record.sourceRefs.some(ref =>
@@ -1193,7 +2190,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const indexes: { sessionId: SessionId; seq: SessionSeq; kind: 'l1' | 'lexical' }[] = []
     if (queued !== undefined) indexes.push(indexRef(session.id, queued))
     if (applied !== undefined) indexes.push(indexRef(session.id, applied))
-    if (queued === undefined || applied === undefined) {
+    if (this.config.candidatePool === 'hybrid') {
+      const recovered = this.queueHybridCreate(agent, value, attribution)
+      indexes.push(indexRef(session.id, recovered))
+    } else if (queued === undefined || applied === undefined) {
       const recovered = this.controller(agent).observe(value, session, attribution, queued !== undefined)
       indexes.push(...recovered.filter(event => event.type !== 'continuum/memory-index-rebuilt' || event.data.scope === 'bounded')
         .map(event => indexRef(session.id, event)))
@@ -1204,11 +2204,13 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       origin === 'user-message' ? { source: 'user-message', tagSource: 'unjudged' } : undefined, attribution,
     )
     this.projectionFor(agent, this.switchConfig()).tags.add(l1.data.entry)
+    const recoveredTags = this.queueHybridTagRecovery(agent, l1.data)
+    if (recoveredTags !== undefined) indexes.push(indexRef(session.id, recoveredTags))
     indexes.push({ sessionId: session.id, seq: l1.seq, kind: 'l1' })
     const record = { sessionId: session.id, seq: stored.seq }
     const attempt: MemoryAttemptResultFact = {
       attemptId, origin, proposedRecordId: id, storeStatus: 'created', appendStatus: 'accepted',
-      indexStatus: 'observed', l1Status: 'added', recordEventRef: record,
+      indexStatus: this.config.candidatePool === 'hybrid' ? 'queued' : 'observed', l1Status: 'added', recordEventRef: record,
     }
     return { record, value, indexes, attempt }
   }
@@ -1325,13 +2327,14 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const record = attempt.created
     classify(agent, async (signal) => {
       const isCurrent = (): boolean => !signal.aborted && !this.disposedAgents.has(agent) && this.state().enabled
-        && this.ctx.get('continuumMemoryAdmitter') === admitter && store.get(id) === record
+        && sameService(this.ctx.get('continuumMemoryAdmitter'), admitter) && store.get(id) === record
       if (!isCurrent()) return
       const judged = await classifyMessage(agent, { id, content: record.content }, writeId, isCurrent, signal)
       if (!isCurrent() || judged?.id !== id || judged.taxonomy === undefined) return
       const index = appendMemoryIndexEvent(session, { id, scope, source: sourceRefs[0], ...indexClassification(record, judged) },
         { source: 'user-message', tagSource: 'reflex' }, { writeId, origin: 'user-message', attemptId })
       this.projectionFor(agent, this.switchConfig()).tags.add(index.data.entry)
+      await this.projectHybridTags(agent, index.data, signal)
     })
   }
 
@@ -1349,6 +2352,10 @@ function indexClassification(record: MemoryRecord, classification: Omit<Continuu
   return { tags: [...classification.tags],
     ...(classification.taxonomy === undefined ? {} : { revision: record.revision, taxonomy: classification.taxonomy }),
     ...(classification.judgementSeq === undefined ? {} : { judgementSeq: classification.judgementSeq }) }
+}
+
+function hybridRecordKey(key: RecordKey): string {
+  return JSON.stringify([key.recordId, key.revision])
 }
 
 function recordIndexKey(id: MemoryId, revision: number): string {
@@ -1407,6 +2414,8 @@ interface MemoryCreateAttempt {
   readonly created: MemoryRecord
   readonly attempt: MemoryAttemptResultFact
   readonly indexEvents: MemoryIndexObservation
+  /** Internal admissions await this exact record commit before applying its tags, without queueing behind themselves. */
+  readonly completeHybrid?: (signal: AbortSignal) => Promise<MemoryCreateAttempt>
 }
 
 /** Message text of an error without assuming its concrete class. */

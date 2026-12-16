@@ -6,9 +6,10 @@ import type { RequestHistory, Session, SessionEvent, SessionSeq } from '@deepsee
 import type {} from '@deepseek-ai/dsh-goal/types'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
-import type { MemoryId, MemoryRecord, MemoryRecordStore } from './records.ts'
+import { MemoryId, type MemoryRecord, type MemoryRecordStore } from './records.ts'
 import {
-  budgetMemoryWorkingSetWithDrops, rankedMemoryCandidate, renderMemoryWorkingSet, retrieveMemoryWorkingSet, retrieveMemoryWorkingSetWithReport,
+  budgetMemoryWorkingSetWithDrops, rankedMemoryCandidate, renderMemoryWorkingSet, retrieveMemoryWorkingSet,
+  retrieveMemoryWorkingSetWithReport,
   type MemoryBudgetOutcome, type MemoryCandidate, type MemoryCandidatePool, type MemoryDroppedRecord,
   type MemoryRetrievalConfig, type MemoryRetrievalOutcome, type MemoryRetrievalReport, type MemoryWorkingSet,
 } from './retrieval.ts'
@@ -22,6 +23,10 @@ import {
 import { recordMemoryRecallDecision, recordMemoryRetrieval, type MemoryRetrievalRecorder } from './retrieval-events.ts'
 import type { ContinuumMemoryController, ContinuumMemoryPrincipal } from './policy.ts'
 import type { ContinuumTextRanker, L1QueryCategories, L1RouteEvidence } from './l1.ts'
+import type { L1GateEvidence, RecordKey } from './bm25-types.ts'
+import type { ContinuumHybridCompletion, ContinuumHybridDraftStage, ContinuumMemoryService } from './service.ts'
+import type { RoutedMemoryCandidate } from './recall-routes.ts'
+import { sameService } from './service-identity.ts'
 
 /** Model-visible source for one bounded Continuum memory snapshot. */
 export interface ContinuumMemorySource {
@@ -53,6 +58,8 @@ export interface ContinuumMemoryContextConfig extends MemoryRetrievalConfig {
    * `maxTotalBytes`. Omitted means `maxCandidates`.
    */
   readonly maxPool?: number | undefined
+  /** Maximum fused candidates sent to Jev; omitted keeps the selector's default K1. */
+  readonly maxRerankCandidates?: number | undefined
   /** Admission mode recorded with selector decisions. Omitted means `explicit`. */
   readonly admission?: 'explicit' | 'user-message' | 'compaction' | undefined
   /**
@@ -88,6 +95,8 @@ export interface ContinuumMemorySelectionLimits {
   readonly candidatePool: MemoryCandidatePool
   /** Candidate pool offered to the selector; equal to `maxCandidates` when unset. */
   readonly maxPool: number
+  /** Maximum fused candidates offered to Jev relevance ranking (K1). */
+  readonly maxRerankCandidates?: number
   readonly admission: 'explicit' | 'user-message' | 'compaction'
 }
 
@@ -104,6 +113,9 @@ export interface ContinuumMemorySelection {
     readonly strategy: string
     readonly phase: string
     readonly policy?: { readonly selection: string; readonly minRelevance: number }
+    readonly l1Route?: L1RouteEvidence
+    readonly routing?: { readonly taxonomy?: MemoryTaxonomyIdentity; readonly tags: readonly string[] }
+    readonly rankedIds?: readonly string[]
     readonly unscoredIds: readonly string[]
     readonly questionBindings?: readonly {
       readonly key: string
@@ -118,6 +130,9 @@ export interface ContinuumMemorySelection {
 export type ExpandContinuumL1 = (categories: L1QueryCategories) => Promise<{
   readonly candidates: readonly ContinuumMemorySelectionCandidate[]
   readonly evidence: L1RouteEvidence
+  readonly gateEvidence?: L1GateEvidence
+  readonly candidateKeys?: readonly RecordKey[]
+  readonly active?: boolean
 }>
 
 /** Optional Jev-backed selector installed by the profile's Reflex plugin. */
@@ -127,6 +142,8 @@ export interface ContinuumMemorySelector {
     readonly mode: 'off' | 'shadow' | 'active'
     readonly selection: 'rank' | 'threshold'
     readonly minRelevance: number
+    readonly maxRerankCandidates?: number
+    readonly maxCandidates?: number
     readonly taxonomy?: MemoryTaxonomyIdentity
   }
   select(
@@ -239,6 +256,9 @@ export type ContinuumMemoryStoreOf = (agent: Agent) => MemoryRecordStore | undef
 /** Resolves the exact scopes visible to one agent request. */
 export type ContinuumMemoryPrincipalOf = (agent: Agent) => ContinuumMemoryPrincipal
 
+/** Two-stage hybrid operations supplied by the profile service. */
+export type ContinuumHybridRecallProvider = Pick<ContinuumMemoryService, 'beginHybridRecall' | 'completeHybridRecall' | 'recordHybridRecall'>
+
 /**
  * Install same-step bounded memory context on the existing pre-step waterfall.
  * Disposing the listener or its context prevents pending reads from injecting recall.
@@ -327,6 +347,7 @@ export function installContinuumMemoryContext(
  * @param pendingOf - Admissions the read waits for, so records from a just-completed compaction are visible.
  * @param tagsOf - L1 tags and classification identity for one record revision, passed to the selector.
  * @param l1IdsOf - Candidate membership from the tag postings; undefined uses the authorized corpus.
+ * @param hybridOf - SQLite-backed two-stage recall provider, required only when candidatePool is `hybrid`.
  * @returns idempotent synchronous disposer for the listener.
  */
 export function installContinuumMemoryControllerContext(
@@ -338,6 +359,7 @@ export function installContinuumMemoryControllerContext(
   pendingOf: (agent: Agent) => Promise<void> | undefined = () => undefined,
   tagsOf: (agent: Agent, id: MemoryId, revision: number, taxonomy?: MemoryTaxonomyIdentity) => Pick<MemoryIndexEntry, 'tags' | 'taxonomy'> = () => ({ tags: [] }),
   l1IdsOf: (agent: Agent, categories: L1QueryCategories) => ReadonlySet<MemoryId> | undefined = () => undefined,
+  hybridOf: (agent: Agent) => ContinuumHybridRecallProvider | undefined = () => undefined,
 ): () => void {
   let active = true
   const budget = retrievalBudget(config)
@@ -363,7 +385,9 @@ export function installContinuumMemoryControllerContext(
       const ticket = controller.beginRead(principalOf(agent))
       if (ticket === undefined) { note.decide('unavailable'); return decision }
       const selector = selectorOf()
-      if (selector === undefined && config.requireSelector === true) {
+      const hybrid = config.candidatePool === 'hybrid' ? hybridOf(agent) : undefined
+      if (config.candidatePool === 'hybrid' && hybrid === undefined) throw new Error('Continuum hybrid recall provider is not mounted')
+      if (selector === undefined && (config.requireSelector === true || config.candidatePool === 'hybrid')) {
         // A deployment that declares both Reflex and Continuum must not silently become lexical-only.
         throw new ContinuumSelectorRequiredError()
       }
@@ -371,10 +395,12 @@ export function installContinuumMemoryControllerContext(
         ...budget, maxCandidates: config.maxPool ?? config.maxCandidates, maxTotalBytes: Number.MAX_SAFE_INTEGER,
       }
       const readStartedAt = Date.now()
-      const outcome = controller.readWithReport(ticket, requestedLimits, query.text)
+      const hybridStage = hybrid === undefined ? undefined : await hybrid.beginHybridRecall(agent, ticket, query.text, turn, step, signal)
+      const outcome = hybrid === undefined ? controller.readWithReport(ticket, requestedLimits, query.text)
+        : hybridDraftOutcome(hybridStage ?? { candidates: [], activeRecords: 0 }, query.text)
       if (outcome === undefined || !controller.isCurrent(ticket)) { note.decide('stale'); return decision }
       const { workingSet, report, facts } = outcome
-      const retrievalFacts = retrievalSourceFacts(facts, requestedLimits, ticket.principal.scopes, readStartedAt,
+      let retrievalFacts = retrievalSourceFacts(facts, requestedLimits, ticket.principal.scopes, readStartedAt,
         facts.candidatePool !== 'all')
       // A record whose text the request already carries is not injected again; the rest keep their order.
       const existingMessages = recallComparisonMessages(ctx, agent.session, decision, messages, { turn, step })
@@ -385,8 +411,46 @@ export function installContinuumMemoryControllerContext(
       // “检索事件是否真的写进了日志”决定回执能否省略查询依据。只看 trace 开关，
       // 会把一次被吞掉的 append 当成已记录，读者从此看不到这次召回的查询全文。
       let retrievalTraced = false
-      const traced = (extra: TracedInjection): void => {
+      // oxlint-disable-next-line prefer-const -- assigned later from the selector callback
+      let selectionForTrace: ContinuumMemorySelection | undefined
+      let excludedRecords: readonly (MemoryRetrievalFacts['excluded'][number] & { readonly revision: number })[] = []
+      const candidateRevisions = new Map<string, number>()
+      const traced = async (extra: TracedInjection): Promise<void> => {
         if (config.trace !== true) return
+        if (hybrid !== undefined) {
+          if (hybridStage !== undefined) {
+            await hybrid.recordHybridRecall(agent, {
+              recallId: note.recallId, snapshotVersion: hybridStage.draft.snapshotVersion,
+              payloadJson: JSON.stringify({
+                version: 1, recallId: note.recallId, retrievalFacts,
+                excludedRecords: [...excludedRecords, ...(extra.injection?.dropped ?? []).flatMap((drop) => {
+                  const revision = candidateRevisions.get(String(drop.id))
+                  return revision === undefined ? [] : [{ recordId: String(drop.id), reason: drop.reason, revision }]
+                })],
+                injectedIds: extra.injection?.workingSet.candidates.map(candidate => String(candidate.id)) ?? [],
+                dropped: extra.injection?.dropped ?? [],
+                selection: selectionForTrace === undefined ? null : {
+                  selectedIds: selectionForTrace.selectedIds, baselineIds: selectionForTrace.baselineIds,
+                  judgedIds: limitedIds,
+                  outcome: selectionForTrace.outcome, rankedIds: selectionForTrace.evaluation?.rankedIds ?? [],
+                  unscoredIds: selectionForTrace.evaluation?.unscoredIds ?? [],
+                  questionBindings: selectionForTrace.evaluation?.questionBindings ?? [],
+                  policy: {
+                    ...selectionForTrace.evaluation?.policy,
+                    maxRerankCandidates: config.maxRerankCandidates,
+                    maxCandidates: config.maxCandidates,
+                  },
+                  l1Route: selectionForTrace.evaluation?.l1Route,
+                  routing: selectionForTrace.evaluation?.routing === undefined ? undefined : {
+                    taxonomy: selectionForTrace.evaluation.routing.taxonomy,
+                    tags: selectionForTrace.evaluation.routing.tags,
+                  },
+                },
+              }),
+            })
+          }
+          return
+        }
         retrievalTraced = recordMemoryRetrieval(retrievalRecorder(ctx, agent), {
           query: query.text, querySource: query.source, limits: retrievalLimits(config),
           selectorMounted: selector !== undefined, report,
@@ -395,8 +459,8 @@ export function installContinuumMemoryControllerContext(
         })
       }
       const freshSet = { ...workingSet, candidates: fresh }
-      if (fresh.length === 0 && ranker === undefined) {
-        traced({})
+      if (fresh.length === 0 && (ranker === undefined || (hybrid !== undefined && hybridStage === undefined))) {
+        await traced({})
         if (alreadyPresentRecords > 0) {
           note.decide('no-query-match', { report, alreadyPresentRecords, retrievalTraced }); return decision
         }
@@ -406,7 +470,7 @@ export function installContinuumMemoryControllerContext(
       }
       if (selector === undefined) {
         const matched = renderMemoryWorkingSet(freshSet.query, fresh.filter(candidate => candidate.score > 0))
-        traced(matched.candidates.length === 0 ? {} : {
+        await traced(matched.candidates.length === 0 ? {} : {
           injection: {
             workingSet: matched,
             dropped: fresh.filter(candidate => candidate.score === 0)
@@ -428,7 +492,7 @@ export function installContinuumMemoryControllerContext(
         })
         return { ...decision, messages: [...decision.messages, message] }
       }
-      const authorizedCorpus = ranker === undefined ? undefined : controller.authorizedCorpus(ticket)
+      const authorizedCorpus = hybridStage !== undefined || ranker === undefined ? undefined : controller.authorizedCorpus(ticket)
       const added = new Map<string, MemoryCandidate>()
       const selectorSettings = selector.runtimeConfiguration?.()
       const taxonomy = selectorSettings?.taxonomy
@@ -438,15 +502,43 @@ export function installContinuumMemoryControllerContext(
         id: String(candidate.id), label: candidate.record.kind, excerpt: candidate.excerpt, score: candidate.score,
         ...(captured?.get(candidate.id) ?? tagsOf(agent, candidate.id, candidate.record.revision, taxonomy)),
       })
-      const expandL1: ExpandContinuumL1 | undefined = ranker === undefined || authorizedCorpus === undefined ? undefined : async (categories) => {
-        const expanded = await rankL1Corpus(ranker, authorizedCorpus, categories, query.text, config,
-          id => captured?.get(id) ?? { tags: [] }, l1IdsOf(agent, categories), signal)
-        if (!isActive() || !controller.isCurrent(ticket)) return { candidates: [], evidence: expanded.evidence }
-        const freshL1 = freshnessFacts(expanded.candidates, existingMessages, Date.now()).kept
-        for (const candidate of freshL1) added.set(String(candidate.id), candidate)
-        return { candidates: freshL1.map(forSelector), evidence: expanded.evidence }
-      }
-      const isCurrent = (): boolean => isActive() && controller.isCurrent(ticket) && selectorOf() === selector
+      const expandL1: ExpandContinuumL1 | undefined = hybridStage !== undefined && hybrid !== undefined
+        ? async (categories) => {
+          const completed = await hybrid.completeHybridRecall(agent, hybridStage, categories, signal)
+          retrievalFacts = hybridCompletionFacts(completed, retrievalFacts, ticket.principal.scopes, query.text)
+          for (const key of completed.candidateKeys) candidateRevisions.set(key.recordId, key.revision)
+          for (const drop of completed.plan.budgetDrops) {
+            if (drop.key !== undefined) candidateRevisions.set(drop.key.recordId, drop.key.revision)
+          }
+          for (const item of completed.plan.unranked) candidateRevisions.set(item.key.recordId, item.key.revision)
+          for (const key of completed.plan.capacityDrops) candidateRevisions.set(key.recordId, key.revision)
+          for (const key of completed.plan.gateEvidence.excludedKeys) candidateRevisions.set(key.recordId, key.revision)
+          excludedRecords = retrievalFacts.excluded.flatMap((entry) => {
+            const revision = candidateRevisions.get(entry.recordId)
+            return revision === undefined ? [] : [{ ...entry, revision }]
+          })
+          if (!isActive() || !controller.isCurrent(ticket)) {
+            return {
+              candidates: [], evidence: completed.evidence, gateEvidence: completed.gateEvidence,
+              candidateKeys: completed.candidateKeys, active: false,
+            }
+          }
+          const freshL1 = freshnessFacts(completed.candidates, existingMessages, Date.now()).kept
+          for (const candidate of freshL1) added.set(String(candidate.id), candidate)
+          return {
+            candidates: freshL1.map(forSelector), evidence: completed.evidence,
+            gateEvidence: completed.gateEvidence, candidateKeys: completed.candidateKeys, active: completed.active,
+          }
+        }
+        : ranker === undefined || authorizedCorpus === undefined ? undefined : async (categories) => {
+          const expanded = await rankL1Corpus(ranker, authorizedCorpus, categories, query.text, config,
+            id => captured?.get(id) ?? { tags: [] }, l1IdsOf(agent, categories), signal)
+          if (!isActive() || !controller.isCurrent(ticket)) return { candidates: [], evidence: expanded.evidence }
+          const freshL1 = freshnessFacts(expanded.candidates, existingMessages, Date.now()).kept
+          for (const candidate of freshL1) added.set(String(candidate.id), candidate)
+          return { candidates: freshL1.map(forSelector), evidence: expanded.evidence }
+        }
+      const isCurrent = (): boolean => isActive() && controller.isCurrent(ticket) && sameService(selectorOf(), selector)
       const selectionStartedAt = Date.now()
       const selection = await selector.select(agent, {
         query: query.text,
@@ -459,10 +551,12 @@ export function installContinuumMemoryControllerContext(
           maxTotalBytes: config.maxTotalBytes,
           candidatePool: config.candidatePool ?? 'lexical',
           maxPool: config.maxPool ?? config.maxCandidates,
+          ...(config.maxRerankCandidates === undefined ? {} : { maxRerankCandidates: config.maxRerankCandidates }),
           admission: config.admission ?? 'explicit',
         },
         recallId: note.recallId,
       }, signal)
+      selectionForTrace = selection
       signal.throwIfAborted()
       if (!isActive()) { note.decide('consumer-inactive', { report }); return decision }
       if (!controller.isCurrent(ticket)) { note.decide('stale', { report }); return decision }
@@ -475,13 +569,18 @@ export function installContinuumMemoryControllerContext(
       const qualifiedIds = configuredMode === 'active' || selection.mode === 'active'
         ? settledSelections(selection) : undefined
       const uniqueIds = qualifiedIds === undefined ? proposedIds : proposedIds.filter(id => qualifiedIds.has(id))
+      const limitedIds = config.candidatePool === 'hybrid' ? uniqueIds.slice(0, config.maxCandidates) : uniqueIds
       const missingEvidence = proposedIds.filter(id => byId.has(id) && qualifiedIds !== undefined && !qualifiedIds.has(id))
-      const candidates = uniqueIds.flatMap((id) => {
+      const candidates = limitedIds.flatMap((id) => {
         const candidate = byId.get(id)
         return candidate === undefined ? [] : [candidate]
       })
-      const budgeted = budgetMemoryWorkingSetWithDrops(freshSet.query, candidates, config.maxTotalBytes)
-      traced({
+      const k2Drops = config.candidatePool === 'hybrid'
+        ? uniqueIds.slice(config.maxCandidates).map(id => ({ id: MemoryId(id), reason: 'jev-k2' as const }))
+        : []
+      const bounded = budgetMemoryWorkingSetWithDrops(freshSet.query, candidates, config.maxTotalBytes)
+      const budgeted = { workingSet: bounded.workingSet, dropped: [...k2Drops, ...bounded.dropped] }
+      await traced({
         injection: {
           workingSet: budgeted.workingSet,
           dropped: budgeted.dropped,
@@ -493,7 +592,7 @@ export function installContinuumMemoryControllerContext(
         },
       })
       const factsOfSelection = selectionFactsWithSelector(
-        [...byId.values()], selection, uniqueIds, missingEvidence, budgeted, selectionStartedAt,
+        [...byId.values()], selection, limitedIds, missingEvidence, budgeted, selectionStartedAt,
       )
       if (budgeted.workingSet.candidates.length === 0) {
         note.decide('selection-empty', {
@@ -534,7 +633,8 @@ async function rankL1Corpus(
   const matches = new Map<string, { record: MemoryRecord; tags: string[]; compensation: boolean }>()
   const untagged: MemoryRecord[] = []
   for (let index = records.length - 1; index >= 0; index -= 1) {
-    const record = records[index]!
+    const record = records[index]
+    if (record === undefined) continue
     const classification = tagsOf(record.id)
     const comparable = classification.taxonomy?.version === categories.taxonomy.version
       && classification.taxonomy.sha256 === categories.taxonomy.sha256
@@ -569,7 +669,7 @@ async function rankL1Corpus(
       if (candidate !== undefined) candidates.push(candidate)
     }
     return { candidates, evidence: { status: 'ranked', offered: matches.size, matched, compensated, rows } }
-  } catch (error: unknown) {
+  } catch (_error: unknown) {
     signal.throwIfAborted()
     return empty('unavailable', matched, compensated)
   }
@@ -800,7 +900,7 @@ function recallNote(
 /** The candidates one selection stage saw, numbered from one in model order. */
 function candidateViews(candidates: readonly MemoryCandidate[]): readonly MemorySelectionEligible[] {
   return candidates.map((candidate, index) => ({
-    record: recordRefOf(candidate.record), inputRank: index + 1,
+    record: candidateRefOf(candidate), inputRank: index + 1,
     excerptStart: candidate.excerptStart, excerptEnd: candidate.excerptEnd, score: candidate.score,
   }))
 }
@@ -819,11 +919,11 @@ function selectionFactsOf(
   return {
     selectionPath,
     eligible: candidateViews(eligible),
-    appliedOrder: applied.candidates.map((candidate, index) => ({ record: recordRefOf(candidate.record), appliedRank: index + 1 })),
+    appliedOrder: applied.candidates.map((candidate, index) => ({ record: candidateRefOf(candidate), appliedRank: index + 1 })),
     duplicateSelections: [],
     invalidSelections: [],
     selected: applied.candidates.map((candidate, index) => ({
-      record: recordRefOf(candidate.record), finalRank: index + 1,
+      record: candidateRefOf(candidate), finalRank: index + 1,
       excerptStart: candidate.excerptStart, excerptEnd: candidate.excerptEnd,
     })),
     excluded: [...excluded],
@@ -920,11 +1020,11 @@ function selectionFactsWithSelector(
       mode: selection.mode, selectedIds: [...selection.selectedIds], baselineIds: [...selection.baselineIds],
       outcome: selection.outcome, ...(selection.failure === undefined ? {} : { failure: selection.failure }),
     },
-    appliedOrder: applied.map((candidate, index) => ({ record: recordRefOf(candidate.record), appliedRank: index + 1 })),
+    appliedOrder: applied.map((candidate, index) => ({ record: candidateRefOf(candidate), appliedRank: index + 1 })),
     duplicateSelections,
     invalidSelections,
     selected: budgeted.workingSet.candidates.map((candidate, index) => ({
-      record: recordRefOf(candidate.record), finalRank: index + 1,
+      record: candidateRefOf(candidate), finalRank: index + 1,
       excerptStart: candidate.excerptStart, excerptEnd: candidate.excerptEnd,
     })),
     excluded,
@@ -954,6 +1054,96 @@ function recordRefOf(record: { readonly id: MemoryId; readonly revision: number 
   return { recordId: String(record.id), revision: record.revision, ...memoryRecordPosition(record) }
 }
 
+/** Add hybrid facts only when the candidate actually carries them; legacy wrappers add nothing. */
+function candidateRefOf(candidate: MemoryCandidate): MemoryRecordRefFact {
+  const routed = candidate as MemoryCandidate & Partial<RoutedMemoryCandidate>
+  return {
+    ...recordRefOf(candidate.record),
+    ...(routed.fusedRank === undefined ? {} : { fusedRank: routed.fusedRank }),
+    ...(routed.fusedScore === undefined ? {} : { fusedScore: routed.fusedScore }),
+    ...(routed.routeContributions === undefined ? {} : { routeContributions: routed.routeContributions }),
+    ...(routed.snapshotVersion === undefined ? {} : { snapshotVersion: routed.snapshotVersion }),
+  }
+}
+
+/** Merge the completed P4 plan into the initial draft facts without re-deriving scores. */
+function hybridCompletionFacts(
+  completed: ContinuumHybridCompletion,
+  base: MemoryRetrievalFacts,
+  scopes: readonly string[],
+  query: string,
+): MemoryRetrievalFacts {
+  const excluded = new Map<string, MemoryRetrievalFacts['excluded'][number]['reason']>()
+  for (const entry of base.excluded) if (!excluded.has(entry.recordId)) excluded.set(entry.recordId, entry.reason)
+  const unrankedReasons = {
+    'no-window-match': 'no-query-match', 'no-fusion-contribution': 'no-fusion-contribution',
+    'budget-excluded': 'route-capacity', unsettled: 'unsettled',
+  } as const
+  for (const entry of completed.plan.unranked) {
+    if (!excluded.has(entry.key.recordId)) excluded.set(entry.key.recordId, unrankedReasons[entry.reason])
+  }
+  const fusedRecordIds = new Set(completed.plan.fusedCases.map(item => item.recordId))
+  for (const entry of completed.plan.budgetDrops) {
+    if (entry.key !== undefined && !fusedRecordIds.has(entry.key.recordId) && !excluded.has(entry.key.recordId)) {
+      excluded.set(entry.key.recordId, 'route-capacity')
+    }
+  }
+  for (const key of completed.plan.gateEvidence.excludedKeys) {
+    if (!excluded.has(key.recordId)) excluded.set(key.recordId, 'l1-gate')
+  }
+  for (const key of completed.plan.capacityDrops) {
+    if (!excluded.has(key.recordId)) excluded.set(key.recordId, 'route-capacity')
+  }
+  for (const drop of completed.dropped) {
+    if (!excluded.has(drop.key.recordId)) excluded.set(drop.key.recordId, drop.reason === 'stale-record' ? 'unsettled' : 'excerpt-budget')
+  }
+  return {
+    ...base,
+    snapshotVersion: completed.plan.snapshotVersion,
+    candidates: completed.candidates.map(candidate => ({
+      record: candidateRefOf(candidate), score: candidate.fusedScore,
+      excerptStart: candidate.excerptStart, excerptEnd: candidate.excerptEnd,
+    })),
+    routes: completed.plan.routes.map(route => ({
+      routeId: route.routeId, method: 'BM25 and reciprocal-rank fusion over one pinned SQLite snapshot', query,
+      scopes: [...scopes], index: 'sqlite_bm25',
+    })),
+    excluded: [...excluded].map(([recordId, reason]) => ({ recordId, reason })),
+    handoff: completed.candidates.map(candidateRefOf),
+    retrievalPolicy: {
+      ...base.retrievalPolicy,
+      orderRule: 'P4 gate and RRF order, followed by settled selector rank and K2',
+    },
+    coverage: completed.plan.unsettled.length === 0 ? base.coverage : {
+      complete: false,
+      missingEvidence: [...base.coverage.missingEvidence, ...completed.plan.unsettled.map(range => range.reason)],
+    },
+  }
+}
+
+/** Present the first hybrid draft through the existing selector pipeline without calling legacy lexical retrieval. */
+function hybridDraftOutcome(stage: Pick<ContinuumHybridDraftStage, 'candidates' | 'activeRecords'>, query: string): MemoryRetrievalOutcome {
+  const participants = stage.candidates.map(candidate => ({
+    record: candidate.record, score: candidate.score, matchedTerms: [],
+  }))
+  const candidates = stage.candidates
+  return {
+    workingSet: { query, candidates, text: '', bytes: 0 },
+    report: {
+      candidatePool: 'hybrid', activeRecords: stage.activeRecords, candidateRecords: candidates.length,
+      terms: [], ranked: participants.map(participant => ({
+        id: participant.record.id, score: participant.score, matchedTerms: [],
+      })),
+      rankedRecords: participants.length, matchedRecords: participants.filter(participant => participant.score > 0).length,
+      dropped: [], droppedRecords: 0, bytes: 0,
+    },
+    facts: {
+      candidatePool: 'hybrid', terms: [], participants, candidates,
+      excluded: [], prefiltered: [], handoff: candidates,
+    },
+  }
+}
+
 /** Complete retrieval facts from one read: participants, survivors, channel and exclusions. */
 function retrievalSourceFacts(
   facts: MemoryRetrievalOutcome['facts'],
@@ -968,11 +1158,11 @@ function retrievalSourceFacts(
       record: recordRefOf(participant.record), score: participant.score, matchedTerms: [...participant.matchedTerms],
     })),
     candidates: facts.candidates.map(candidate => ({
-      record: recordRefOf(candidate.record), score: candidate.score,
+      record: candidateRefOf(candidate), score: candidate.score,
       excerptStart: candidate.excerptStart, excerptEnd: candidate.excerptEnd,
     })),
     // One lexical channel: the current pipeline has no second route, so the list never invents one.
-    routes: [{
+    routes: facts.candidatePool === 'hybrid' ? [] : [{
       routeId: 'lexical',
       method: 'deterministic substring match over kind, scope and content',
       query: facts.candidatePool === 'all' ? 'all active records' : 'query terms from the recall query',
@@ -980,18 +1170,22 @@ function retrievalSourceFacts(
       index: indexUsed ? 'disposable_lexical_index' : 'none',
     }],
     retrievalPolicy: {
-      matchRule: 'a query term substring of the lowercased kind, scope or content counts as one hit',
+      matchRule: facts.candidatePool === 'hybrid'
+        ? 'SQLite-backed metadata and seven-window draft before L1 completion'
+        : 'a query term substring of the lowercased kind, scope or content counts as one hit',
       candidatePool: facts.candidatePool,
       maxCandidates: config.maxCandidates,
       maxExcerptBytes: config.maxExcerptBytes,
       maxTotalBytes: config.maxTotalBytes,
-      orderRule: 'score descending; positive ties by record id; zero-score records newest first',
+      orderRule: facts.candidatePool === 'hybrid'
+        ? 'draft candidate order; P4 RRF and the mounted selector determine final order'
+        : 'score descending; positive ties by record id; zero-score records newest first',
     },
     excluded: [
       ...facts.prefiltered.map(record => ({ recordId: String(record.id), reason: 'index-prefilter' as const })),
       ...facts.excluded.map(entry => ({ recordId: String(entry.id), reason: entry.reason })),
     ],
-    handoff: facts.handoff.map(candidate => recordRefOf(candidate.record)),
+    handoff: facts.handoff.map(candidate => candidateRefOf(candidate)),
     coverage: { complete: true, missingEvidence: [] },
     startedAt, endedAt: Date.now(),
   }
@@ -1061,11 +1255,11 @@ function freshnessFacts(
       : text.find(entry => entry.joined.includes(candidate.record.content))
     if (matched === undefined) {
       kept.push(candidate)
-      keptFacts.push({ record: recordRefOf(candidate.record), inputRank: index + 1, outputRank: kept.length })
+      keptFacts.push({ record: candidateRefOf(candidate), inputRank: index + 1, outputRank: kept.length })
       continue
     }
     excluded.push({
-      record: recordRefOf(candidate.record), inputRank: index + 1,
+      record: candidateRefOf(candidate), inputRank: index + 1,
       reason: 'already_in_pre_step_messages', matchedMessageId: String(matched.message.id),
     })
   }
@@ -1078,7 +1272,7 @@ function freshnessFacts(
       status: 'completed',
       comparisonScope: 'pre_step_messages',
       candidates: candidates.map((candidate, index) => ({
-        record: recordRefOf(candidate.record), inputRank: index + 1,
+        record: candidateRefOf(candidate), inputRank: index + 1,
         excerptStart: candidate.excerptStart, excerptEnd: candidate.excerptEnd,
       })),
       comparisonMessages,

@@ -134,6 +134,10 @@
 
     # Continuum's two halves: the memory service and the Jev bridge that
     # admits and indexes what the service writes.
+    - id: continuum-normalization
+      name: /workspace/packages/context/continuum-normalization/lib/index.js
+      config:
+        python: !!js 'process.env.CONTINUUM_RANKING_PYTHON || "/workspace/.python-venv/bin/python"'
     - id: continuum-memory
       name: /workspace/packages/context/continuum/lib/index.js
       config:
@@ -146,7 +150,11 @@
         # `user-message` is the mode memory benchmarks assume: every committed
         # user message becomes a record the retrieval side can return.
         admission: !!js 'process.env.CONTINUUM_MEMORY_ADMISSION || "user-message"'
-        candidatePool: lexical
+        candidatePool: hybrid
+        userPartition: !!js 'process.env.CONTINUUM_MEMORY_USER_PARTITION?.trim()'
+        indexPath: !!js 'process.env.CONTINUUM_MEMORY_INDEX_PATH?.trim()'
+        maxRerankCandidates: 16
+        maxCandidates: 8
         maxPool: 200
         # The schema default is an empty list, and admission returns early
         # without a scope — nothing is stored even with `user-message` set.
@@ -171,6 +179,8 @@
         # which records the model sees.
         mode: !!js 'process.env.CONTINUUM_JEV_MODE || "active"'
         selection: rank
+        tagsPath: !!js 'process.env.CONTINUUM_MEMORY_TAGS_PATH || "/workspace/packages/experimental/continuum-jev/config/l1-memory-tags-interface-children.json"'
+        protectLexicalRecall: true
         timeoutMs: 180000
         # 请求最多含 16 个候选摘录（每条最多 2048 字节）和重复查询，32 KiB 无法覆盖完整 JSON。
         maxRequestBytes: 131072

@@ -1,7 +1,11 @@
-# Continuum 排序进程
+# Continuum ranking worker
 
-此包用同一套 Python 算法生成查询和正文的 2–8 阶窗口。中文等 CJK 连续段按字符计数，拉丁文字按单词计数，命中区间使用原文 UTF-16 偏移。每个窗口独立计算 BM25，统计以调用方传入的完整授权语料为准，再融合候选的竞赛名次。分数相同的候选共享名次；全路同分时，只有没有出现在其他路的记录从该路得分。
+English | [中文](README.zh.md)
 
-排序进程只处理调用方经标准输入发送的文本，不读取 Session，不授权候选，也不调用模型。`continuum.rank` 接收 `version: 1`、`query`、`corpus`、`candidates` 和 `topK`。语料项含 `recordId`、`revision` 和 `content`，候选只含身份和修订。返回七路名次、融合分及未取得名次的原因。若完整请求超出窗口或帧上限，进程拒绝本次排序，不使用截断后的语料重新估算分数。
+This package uses the same Python algorithm to generate 2- to 8-gram windows for queries and document text. CJK runs such as Chinese count characters, Latin text counts words, and match spans use UTF-16 offsets into the original text. Each window computes BM25 independently, using statistics from the complete authorized corpus supplied by the caller, then fuses the competition ranks of candidates. Candidates with equal scores share a rank; when a route has only tied scores, only records absent from other routes receive contribution from that route.
 
-源码测试位于 [tests](tests/)。本包需要 Python 3.11 或更新版本，使用 [pyproject.toml](pyproject.toml) 声明的分词依赖。排序进程不会把输入文本写到诊断输出。
+The ranking worker handles text sent by the caller over standard input, does not read Sessions, does not authorize candidates, and does not call a model. The legacy `continuum.rank` method accepts `version: 1`, `query`, `corpus`, `candidates`, and `topK`. Corpus items contain `recordId`, `revision`, and `content`; candidates contain only identity and revision. It returns seven route ranks, fused scores, and the reasons records received no rank. If the complete request exceeds the window or frame budget, the worker rejects the ranking instead of re-estimating scores from a truncated corpus.
+
+Hybrid recall uses `continuum.indexDocument` to derive one record's window lengths, postings, and original-text spans; `continuum.rankStored` reads one fixed snapshot of the derived SQLite index named by the caller and returns direct windows, metadata, and optional L1 routes along with unscored and budget evidence; `continuum.fuse` fuses the route results it receives with the same rank rules. These operations use the request's authorized scopes and algorithm version and do not load Session or another corpus into the process.
+
+Source tests are under [tests](tests/). This package requires Python 3.11 or newer and uses the tokenization dependencies declared in [pyproject.toml](pyproject.toml). The ranking worker does not write input text to diagnostics.

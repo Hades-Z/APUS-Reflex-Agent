@@ -3,6 +3,7 @@ import type Jev from '@deepseek-ai/dsh-experimental-apus-dsh-jev-plugin'
 import { MAX_JEV_QUESTIONS, JevConfigurationError, JevDisabledError, JevProtocolError, type JevSpec, type JevOutcome, type JevRequest, type JevResponse } from '@deepseek-ai/dsh-experimental-apus-dsh-jev-plugin'
 import { admitSystem3Routes, type System3PrivacyPolicy, type System3DataClass } from '@deepseek-ai/dsh-experimental-system3-policy'
 import { MemoryId, type ContinuumAdmittedMemory, type ContinuumMemoryAdmission, type ContinuumMemoryAdmitter, type ContinuumMemorySelection, type ContinuumMemorySelector, type ExpandContinuumL1, type L1RouteEvidence } from '@deepseek-ai/dsh-continuum'
+import type { L1GateEvidence, RecordKey } from '@deepseek-ai/dsh-continuum/src/bm25-types.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import * as HistoryRecall from '@deepseek-ai/dsh-tool-history-recall'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
@@ -35,6 +36,18 @@ export interface ContinuumMemoryDecisionPolicy {
   readonly minRouteProbability: number
   /** True when the independent L1 gate preserves positive lexical matches. */
   readonly protectLexicalRecall?: true
+  /**
+   * Candidate count at most sent to Reflex relevance; the protocol limit still caps it at 16.
+   *
+   * Optional because receipts written before K1/K2 selection carry neither count. New evaluations always record it;
+   * a reader must treat its absence as an unknown limit, not as a zero or protocol-limit value.
+   */
+  readonly maxRerankCandidates?: number
+  /**
+   * Candidate count at most selected from scored candidates; threshold selection does not apply it.
+   * Omitted on receipts written before K1/K2 selection.
+   */
+  readonly maxCandidates?: number
 }
 
 /** Retrieval limits and admission mode the caller applied before offering candidates. */
@@ -42,11 +55,29 @@ export interface MemorySelectionLimits {
   readonly maxCandidates: number
   readonly maxExcerptBytes: number
   readonly maxTotalBytes: number
-  readonly candidatePool: 'lexical' | 'all'
+  readonly candidatePool: 'lexical' | 'all' | 'hybrid'
   /** Candidate pool offered to the selector; equal to `maxCandidates` when unset. */
   readonly maxPool: number
+  /** Candidate count at most sent to Reflex relevance; defaults to 8 when omitted and never exceeds the protocol limit. */
+  readonly maxRerankCandidates?: number
   readonly admission: 'explicit' | 'user-message' | 'compaction'
 }
+
+/**
+ * L1 expansion result. A P4 hybrid recall adds the nine-route gate outcome, the routed keys and whether any fused
+ * candidate remains; the selector skips its legacy single-pool filter when they are present.
+ */
+export type ContinuumL1Expansion = Awaited<ReturnType<ExpandContinuumL1>> & {
+  readonly gateEvidence?: HybridGateEvidence
+  readonly candidateKeys?: readonly RecordKey[]
+  readonly active?: boolean
+}
+
+/** L1 gate outcome P4 already computed over the deduplicated nine-route pool. */
+export type HybridGateEvidence = L1GateEvidence
+
+/** Expand L1 categories; a hybrid ranker also reports its gate outcome and routed keys. */
+export type ContinuumL1Expander = (categories: Parameters<ExpandContinuumL1>[0]) => Promise<ContinuumL1Expansion>
 
 /** Candidate supplied by a bounded, authorized local retrieval step. */
 export interface MemorySelectionCandidate {
@@ -65,7 +96,7 @@ export interface MemorySelectionRequest {
   readonly query: string
   readonly candidates: readonly MemorySelectionCandidate[]
   /** Independently find and rank the records with settled query categories. */
-  readonly expandL1?: ExpandContinuumL1
+  readonly expandL1?: ContinuumL1Expander
   /** Synchronous lifecycle check; false prevents dispatch after any awaited checkpoint. */
   readonly isCurrent?: () => boolean
   /** Caller-applied limits and admission mode; recorded in the evaluation when supplied. */
@@ -107,6 +138,13 @@ export interface ContinuumJevConfig {
   readonly prepareTagsPath?: string
   /** Lowest tag probability, from 0 to 1, that assigns a tag; a message with no assigned tag is not indexed. Omitted means 0.5. */
   readonly minTagProbability?: number
+  /**
+   * Candidate count at most sent to Reflex relevance (K1), from 1 to 16.
+   * Omitted means the protocol limit when the caller supplies no limits.
+   */
+  readonly maxRerankCandidates?: number
+  /** Candidate count at most selected from scored candidates (K2), at most K1. Omitted means K1, so every scored candidate is kept. */
+  readonly maxCandidates?: number
   /**
    * UTF-16 code units of a compacted message each tag question quotes; a longer message is quoted as its head and tail
    * around an omission marker. Omitted means 600. The indexed original in L2 is never cut.
@@ -200,6 +238,14 @@ export interface ContinuumMemoryQuestionBinding {
   readonly candidateId: MemoryId
   /** Whether the question was asked during tag routing rather than relevance. */
   readonly stage: 'routing' | 'relevance'
+}
+
+/**
+ * P4 hybrid recall is recognised by its gate evidence: when present the nine-route pool was already deduplicated,
+ * gated and fused, so the selector must not run its legacy single-pool filter again.
+ */
+function hybridRecall(expanded: ContinuumL1Expansion): HybridGateEvidence | undefined {
+  return expanded.gateEvidence
 }
 
 /** One tag-routing judgement: which L1 tags the input needs. */
@@ -477,6 +523,10 @@ class ContinuumJevPlugin extends Service {
       runtimeConfiguration: () => ({
         mode: config.mode, selection: config.selection ?? 'rank', minRelevance: config.minRelevance ?? 0.7,
         ...(selectedTaxonomy === undefined ? {} : { taxonomy: selectedTaxonomy }),
+        ...(config.maxRerankCandidates === undefined && config.maxCandidates === undefined ? {} : {
+          maxRerankCandidates: config.maxRerankCandidates ?? MAX_JEV_QUESTIONS,
+          maxCandidates: config.maxCandidates ?? config.maxRerankCandidates ?? MAX_JEV_QUESTIONS,
+        }),
       }),
       select: async (agent, input, signal): Promise<ContinuumMemorySelection> => {
         const durable = checkpoint(agent, signal)
@@ -603,7 +653,9 @@ export default ContinuumJevPlugin
 
 function admittedFromReceipt(result: ContinuumMemoryAdmissionReceipt, judgementSeq: SessionSeq): ContinuumAdmittedMemory[] {
   const completed = result.reason === 'judged' && result.taxonomy !== undefined ? { taxonomy: result.taxonomy, judgementSeq } : {}
-  return result.admittedIds.map((id, index) => ({ id: String(id), tags: result.admittedTags[index]!, ...completed }))
+  return result.admittedIds.map((id, index) => ({
+    id: String(id), tags: result.admittedTags[index] ?? [], ...completed,
+  }))
 }
 
 /** Result of one guarded Reflex batch: the answers, or why the deterministic result applies. */
@@ -708,7 +760,11 @@ async function askTaxonomyBatches(
   const probabilities: number[] = []
   for (let start = 0; start < keys.length || start === 0; start += MAX_JEV_QUESTIONS) {
     const nextKeys = keys.slice(start, start + MAX_JEV_QUESTIONS)
-    const request = { ...unresolved, questions: Object.fromEntries(nextKeys.map(key => [key, unresolved.questions[key]!])) }
+    const questions = Object.fromEntries(nextKeys.flatMap((key) => {
+      const question = unresolved.questions[key]
+      return question === undefined ? [] : [[key, question]]
+    }))
+    const request = { ...unresolved, questions }
     const batch = await askBatch(jev, config, request, nextKeys, isCurrent, signal,
       prepare === undefined ? undefined : resolved => prepare(resolved, [...previous]), strict)
     const coverage = previous.length === 0 ? {} : { batches: [...previous] }
@@ -747,10 +803,27 @@ export async function selectContinuumMemory(
   const threshold = config.selection === 'threshold'
   const canExpand = input.expandL1 !== undefined && taxonomyIdentity(config) !== undefined
   const protectLexical = canExpand && config.protectLexicalRecall === true
-  const lexicalHits = protectLexical ? new Set(input.candidates.filter(candidate => candidate.score > 0).map(candidate => candidate.id)) : undefined
+  const lexicalHits = protectLexical
+    ? new Set(input.candidates.filter(candidate => candidate.score > 0).map(candidate => candidate.id))
+    : undefined
+  const rerankLimit = input.limits === undefined
+    ? config.maxRerankCandidates ?? MAX_JEV_QUESTIONS : input.limits.maxRerankCandidates ?? 8
+  const selectLimit = input.limits === undefined
+    ? config.maxCandidates ?? rerankLimit : input.limits.maxCandidates
+  if (input.limits !== undefined
+    && (!Number.isSafeInteger(selectLimit) || selectLimit < 1 || selectLimit > rerankLimit
+      || rerankLimit > MAX_JEV_QUESTIONS || rerankLimit > input.limits.maxPool)) {
+    throw new TypeError('maxCandidates and maxRerankCandidates must satisfy 1 <= K2 <= K1 <= 16 and K1 <= maxPool')
+  }
+  if (input.limits === undefined && (config.maxRerankCandidates !== undefined || config.maxCandidates !== undefined)
+    && (!Number.isSafeInteger(rerankLimit) || !Number.isSafeInteger(selectLimit) || selectLimit < 1 || selectLimit > rerankLimit
+      || rerankLimit < 1 || rerankLimit > MAX_JEV_QUESTIONS)) {
+    throw new TypeError('maxCandidates and maxRerankCandidates must satisfy 1 <= K2 <= K1 <= 16')
+  }
   const policy: ContinuumMemoryDecisionPolicy = {
     selection: config.selection ?? 'rank', minRelevance: config.minRelevance ?? 0.7,
     routeAbove: config.routeAbove ?? MAX_JEV_QUESTIONS, minRouteProbability: config.minRouteProbability ?? 0.5,
+    maxRerankCandidates: rerankLimit, maxCandidates: selectLimit,
     ...(protectLexical ? { protectLexicalRecall: true as const } : {}),
   }
   const recorded = {
@@ -780,7 +853,8 @@ export async function selectContinuumMemory(
   const query = quotedQuery(input.query, config.maxQueryChars ?? 500)
   let pool = canExpand ? [...new Map(input.candidates.map(candidate => [candidate.id, candidate])).values()] : input.candidates
   const routeAbove = config.routeAbove ?? MAX_JEV_QUESTIONS
-  const gateApplies = (): boolean => (threshold || canExpand) && pool.length > routeAbove
+  // The gate counts unique candidates regardless of selection mode: a rank pool above the limit is gated too.
+  const gateApplies = (): boolean => pool.length > routeAbove
   if (canExpand || gateApplies()) {
     const tags = questionTags(config)
     const identity = taxonomyIdentity(config)
@@ -792,11 +866,15 @@ export async function selectContinuumMemory(
         type: 'noul' as const, instructions: routeInstructions(query, tag), criteria: { true: '需要参考', false: '不需要' },
       }])),
     }
-    const prepareRoute = beforeDispatch === undefined ? undefined : async (request: JevRequest, previous: readonly TaxonomyBatchReceipt[]): Promise<SessionSeq | undefined> => {
+    const prepareRoute = beforeDispatch === undefined ? undefined : async (
+      request: JevRequest, previous: readonly TaxonomyBatchReceipt[],
+    ): Promise<SessionSeq | undefined> => {
       routing = { request, tags: [], ...recordedTaxonomy, ...(previous.length === 0 ? {} : { batches: previous }) }
       return beforeDispatch(fallback('prepared', 'pending'))
     }
-    const routed = await askTaxonomyBatches(jev, config, routeRequest, keys, input.isCurrent, signal, prepareRoute, active || identity !== undefined)
+    const routed = await askTaxonomyBatches(
+      jev, config, routeRequest, keys, input.isCurrent, signal, prepareRoute, active || identity !== undefined,
+    )
     const batches = routed.batches === undefined ? {} : { batches: routed.batches }
     if (routed.kind === 'fallback') {
       routing = { request: routed.request, tags: [], ...recordedTaxonomy, ...batches }
@@ -808,7 +886,7 @@ export async function selectContinuumMemory(
       if (gate || routed.failure === REFLEX_DISABLED) return fallback(routed.reason, routed.failure, null, routed.preparedSeq)
     } else {
       const minRouteProbability = config.minRouteProbability ?? 0.5
-      const picked = tags.filter((_tag, index) => routed.probabilities[index]! >= minRouteProbability).map(tag => tag.id)
+      const picked = tags.filter((_tag, index) => (routed.probabilities[index] ?? 0) >= minRouteProbability).map(tag => tag.id)
       routing = { request: routed.request, response: routed.response, tags: picked, ...recordedTaxonomy, ...batches }
       if (lexicalHits !== undefined && picked.length === 0) {
         l1Route = { status: 'empty', offered: 0, matched: 0, compensated: 0, rows: [] }
@@ -818,21 +896,45 @@ export async function selectContinuumMemory(
         if (gate) l1Gate = { candidateCount, outcome: 'empty-categories', excludedIds: pool.filter(candidate => !lexicalHits.has(candidate.id)).map(candidate => candidate.id) }
         pool = surviving
       } else {
+        let hybridPooled = false
         if (canExpand && identity !== undefined && input.expandL1 !== undefined) {
           const expanded = await input.expandL1({ taxonomy: identity, tags: picked })
           signal?.throwIfAborted()
           if (input.isCurrent?.() === false) return fallback('invalidated', 'invalidated')
           l1Route = expanded.evidence
-          const merged = new Map<MemoryId, MemorySelectionCandidate>()
-          const routeLimit = input.limits?.maxPool ?? Math.max(input.candidates.length, MAX_JEV_QUESTIONS)
-          for (const candidate of expanded.candidates.slice(0, routeLimit)) {
-            const id = MemoryId(candidate.id)
-            merged.set(id, { ...candidate, id })
+          const hybrid = hybridRecall(expanded)
+          if (hybrid !== undefined) {
+            hybridPooled = true
+            // P4 already deduplicated, gated and fused: the selector must not filter this pool again.
+            pool = expanded.candidates.map(candidate => ({ ...candidate, id: MemoryId(candidate.id) }))
+            const evidence = hybrid
+            if (evidence.triggered) {
+              l1Gate = {
+                candidateCount: Math.max(pool.length, expanded.candidateKeys?.length ?? 0),
+                outcome: evidence.status === 'empty-categories' ? 'empty-categories'
+                  : evidence.status === 'unavailable' ? 'unavailable' : 'filtered',
+                excludedIds: evidence.excludedKeys.map(key => MemoryId(key.recordId)),
+              }
+            }
+            if (expanded.active === false) {
+              return {
+                mode: config.mode, selectedIds: active ? [] : matched, baselineIds: baseline, outcome: 'jev',
+                evaluation: { version: 1, strategy: 'batch-relevance', phase: 'settled', request: null, rankedIds: baseline, unscoredIds: baseline,
+                  reason: 'ranked', ...recorded, routing, ...l1Evidence() },
+              }
+            }
+          } else {
+            const merged = new Map<MemoryId, MemorySelectionCandidate>()
+            const routeLimit = input.limits?.maxPool ?? Math.max(input.candidates.length, MAX_JEV_QUESTIONS)
+            for (const candidate of expanded.candidates.slice(0, routeLimit)) {
+              const id = MemoryId(candidate.id)
+              merged.set(id, { ...candidate, id })
+            }
+            for (const candidate of pool) merged.set(candidate.id, candidate)
+            pool = [...merged.values()]
           }
-          for (const candidate of pool) merged.set(candidate.id, candidate)
-          pool = [...merged.values()]
         }
-        if (gateApplies()) {
+        if (!hybridPooled && gateApplies()) {
           const candidateCount = pool.length
           if (picked.length === 0) {
             if (canExpand) l1Gate = { candidateCount, outcome: 'empty-categories', excludedIds: [] }
@@ -859,7 +961,7 @@ export async function selectContinuumMemory(
     }
   }
   if (pool.length === 0 && canExpand) return fallback('empty')
-  const candidates = pool.slice(0, MAX_JEV_QUESTIONS)
+  const candidates = pool.slice(0, rerankLimit)
   const unresolved: JevRequest = {
     // Measured on the deployed model: listing the question keys raises relevance judgements, while candidate IDs or
     // metadata in the state lower them. Each question quotes the query and its own excerpt.
@@ -887,7 +989,7 @@ export async function selectContinuumMemory(
   const minRelevance = config.minRelevance ?? 0.7
   const selected = threshold
     ? ranked.filter(item => item.relevance >= minRelevance).map(item => item.id)
-    : l1Route === undefined ? rankedIds : ranked.map(item => item.id)
+    : ranked.slice(0, selectLimit).map(item => item.id)
   const preparedSeq = batch.preparedSeq
   return {
     mode: config.mode, selectedIds: config.mode === 'active' ? selected : matched, baselineIds: baseline, outcome: 'jev',
@@ -971,17 +1073,23 @@ export async function admitContinuumMemory(
     }]))),
   }
   const keys = input.candidates.flatMap((_candidate, index) => tags.map((_tag, position) => key(index, position)))
-  const batch = await askTaxonomyBatches(jev, config, unresolved, keys, input.isCurrent, signal, beforeDispatch === undefined
+  const prepare = beforeDispatch === undefined
     ? undefined
-    : (request, previous) => beforeDispatch(fallback('prepared', 'pending', request, undefined, previous)), identity !== undefined && tags.length > MAX_JEV_QUESTIONS)
+    : (request, previous) => beforeDispatch(fallback('prepared', 'pending', request, undefined, previous))
+  const batch = await askTaxonomyBatches(
+    jev, config, unresolved, keys, input.isCurrent, signal, prepare,
+    identity !== undefined && tags.length > MAX_JEV_QUESTIONS,
+  )
   if (batch.kind === 'fallback') return fallback(batch.reason, batch.failure, batch.request, batch.preparedSeq, batch.batches)
   const minTagProbability = config.minTagProbability ?? 0.5
   const judged = input.candidates.map((candidate, index) => {
-    const selected = new Set(tags.filter((_tag, position) => batch.probabilities[index * tags.length + position]! >= minTagProbability)
-      .map(tag => tag.id))
+    const selected = new Set(tags.filter(
+      (_tag, position) => (batch.probabilities[index * tags.length + position] ?? 0) >= minTagProbability,
+    ).map(tag => tag.id))
     if (snapshot !== undefined) {
       for (const id of selected) {
-        if (Object.hasOwn(snapshot.parentIds, id)) selected.add(snapshot.parentIds[id]!)
+        const parentId = snapshot.parentIds[id]
+        if (Object.hasOwn(snapshot.parentIds, id) && parentId !== undefined) selected.add(parentId)
       }
     }
     return { id: candidate.id, tags: tags.flatMap(tag => selected.has(tag.id) ? [tag.id] : []) }
@@ -1149,4 +1257,12 @@ function assertConfig(config: ContinuumJevConfig): void {
     const value = config[name]
     if (value !== undefined && !(value >= 0 && value <= 1)) throw new TypeError(`${name} must be between 0 and 1`)
   }
+  for (const name of ['maxRerankCandidates', 'maxCandidates'] as const) {
+    const value = config[name]
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 1 || value > MAX_JEV_QUESTIONS)) {
+      throw new TypeError(`${name} must be an integer from 1 to ${String(MAX_JEV_QUESTIONS)}`)
+    }
+  }
+  if (config.maxCandidates !== undefined && config.maxRerankCandidates !== undefined
+    && config.maxCandidates > config.maxRerankCandidates) throw new TypeError('maxCandidates must not exceed maxRerankCandidates')
 }

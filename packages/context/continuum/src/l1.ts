@@ -1,6 +1,10 @@
 /** Rank an independent L1 candidate set without treating tags as text relevance. */
+import type {
+  CandidateGroups, DocumentContribution, FusionResult, HybridDraft, HybridRankingLimits,
+  RankedRoute, SnapshotSelector,
+} from './bm25-types.ts'
 import type { MemoryIndexEntry, MemoryTaxonomyIdentity } from './persistence.ts'
-import type { MemoryId } from './records.ts'
+import type { MemoryId, MemoryRecord } from './records.ts'
 
 /** Exact record revision offered to the local ranking worker. */
 export interface L1RecordKey {
@@ -39,6 +43,55 @@ export interface ContinuumTextRanker {
 export interface L1RouteRecord extends L1RankedRecord {
   readonly matchedTags: readonly string[]
   readonly compensation: boolean
+}
+
+/**
+ * Hybrid provider operations on top of the legacy L1 ranking.
+ *
+ * Each provider request belongs to one authorized snapshot. `rankStored` returns the
+ * seven window routes and the metadata route; the caller supplies settled L1
+ * categories in a later `rankStored` call against the same `snapshotVersion`.
+ */
+export interface ContinuumHybridTextRanker extends ContinuumTextRanker {
+  /**
+   * Derive one record's seven-window contribution without persisting it.
+   * @param record - exact record revision whose `content` is the only indexed text.
+   * @param signal - cancellation for the indexing operation.
+   * @returns lengths, postings, spans and any unexamined source range.
+   */
+  indexDocument(record: MemoryRecord, signal: AbortSignal): Promise<DocumentContribution>
+
+  /**
+   * Rank the seven windows and metadata route from one fixed snapshot.
+   * @param selector - authorized corpus, algorithm version and pinned snapshot.
+   * @param query - the current recall query.
+   * @param candidateGroups - metadata conditions and, on completion, the settled L1 categories.
+   * @param limits - route capacity and fusion settings.
+   * @param signal - cancellation for the ranking operation.
+   * @returns the draft with direct routes, metadata route and bookkeeping.
+   */
+  rankStored(
+    selector: SnapshotSelector,
+    query: string,
+    candidateGroups: CandidateGroups,
+    limits: HybridRankingLimits,
+    signal: AbortSignal,
+  ): Promise<HybridDraft>
+
+  /**
+   * Fuse already ordered routes with the worker's competition-rank rules.
+   * @param selector - the same authorized snapshot the routes were ranked against.
+   * @param routes - the routes actually entering fusion.
+   * @param limits - RRF and route-weight settings.
+   * @param signal - cancellation for the fusion operation.
+   * @returns fused cases and the records without an effective contribution.
+   */
+  fuse(
+    selector: SnapshotSelector,
+    routes: readonly RankedRoute[],
+    limits: HybridRankingLimits,
+    signal: AbortSignal,
+  ): Promise<FusionResult>
 }
 
 /** L1 candidate expansion evidence retained alongside the query classification. */

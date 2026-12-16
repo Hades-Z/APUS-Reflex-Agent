@@ -1,0 +1,11 @@
+# Continuum 排序进程
+
+[English](README.md) | 中文
+
+此包用同一套 Python 算法生成查询和正文的 2–8 阶窗口。中文等 CJK 连续段按字符计数，拉丁文字按单词计数，命中区间使用原文 UTF-16 偏移。每个窗口独立计算 BM25，统计以调用方传入的完整授权语料为准，再融合候选的竞赛名次。分数相同的候选共享名次；全路同分时，只有没有出现在其他路的记录从该路得分。
+
+排序进程通过标准输入接收请求，不读取 Session 日志，不授权候选，也不调用模型。旧 `continuum.rank` 方法接收 `version: 1`、`query`、`corpus`、`candidates` 和 `topK`。语料项含 `recordId`、`revision` 和 `content`，候选只含身份和修订。返回七路名次、融合分及未取得名次的原因。若完整请求超出窗口或帧上限，进程拒绝本次排序，不使用截断后的语料重新估算分数。
+
+hybrid 召回使用 `continuum.indexDocument` 推导单条记录的窗口长度、posting 和原文区间；`continuum.rankStored` 读取调用方指定的派生 SQLite 索引的一份固定快照，返回直接窗口、元数据和可选 L1 路，以及未评分和预算证据；`continuum.fuse` 按同一套名次规则融合传入的各路结果。这些操作使用请求中的授权 scope 和算法版本，不把 Session 或另一份语料加载进进程。
+
+源码测试位于 [tests](tests/)。本包需要 Python 3.11 或更新版本，使用 [pyproject.toml](pyproject.toml) 声明的分词依赖。排序进程不会把输入文本写到诊断输出。

@@ -1,0 +1,81 @@
+import { afterEach, describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import ContinuumMemory, { ContinuumConfig } from '../src/service.ts'
+import { MemoryRecordStore } from '../src/records.ts'
+import { retrieveMemoryWorkingSet } from '../src/retrieval.ts'
+
+type Config = Parameters<typeof ContinuumConfig>[0]
+
+const contexts: Context[] = []
+afterEach(async () => {
+  await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose()))
+})
+
+const legacy: Config = {
+  enabled: false, mode: 'off', scopes: ['workspace'], candidatePool: 'lexical',
+  maxCandidates: 8, maxPool: 8, maxExcerptBytes: 2048, maxTotalBytes: 8192,
+}
+const hybrid: Config = {
+  ...legacy, candidatePool: 'hybrid', userPartition: 'benchmark-longmemeval', indexPath: '/tmp/continuum-hybrid.sqlite',
+  maxPool: 16, maxRerankCandidates: 16,
+}
+
+function mount(config: Config): ContinuumMemory {
+  const ctx = new Context()
+  contexts.push(ctx)
+  return new ContinuumMemory(ctx, ContinuumConfig(config))
+}
+
+describe('hybrid Continuum configuration', () => {
+  it('keeps lexical defaults and supplies bounded hybrid defaults without inventing an identity', () => {
+    const resolved = ContinuumConfig(legacy)
+    expect(resolved).toMatchObject({
+      candidatePool: 'lexical', maxRerankCandidates: 8, journalMode: 'wal', busyTimeoutMs: 5_000,
+      maxWriteBatch: 1, maxPendingWrites: 256, maxQueryTermsPerStatement: 500, queryCacheEntries: 256,
+      routeAbove: 16, rrfK: 60, bm25K1: 1.2, bm25B: 0.75, maxPostingRows: 1_000,
+      maxSourceSpansPerTerm: 8, protectLexicalRecall: false,
+    })
+    expect(resolved.userPartition).toBeUndefined()
+    expect(resolved.indexPath).toBeUndefined()
+    expect(() => mount(legacy)).not.toThrow()
+  })
+
+  it('loads a hybrid configuration with an explicit deployment identity and K1/K2', () => {
+    const resolved = ContinuumConfig(hybrid)
+    expect(resolved).toMatchObject({
+      candidatePool: 'hybrid', userPartition: 'benchmark-longmemeval', indexPath: '/tmp/continuum-hybrid.sqlite',
+      maxRerankCandidates: 16, maxCandidates: 8, maxPool: 16,
+    })
+    expect(() => mount(hybrid)).not.toThrow()
+  })
+
+  it('refuses hybrid without a trusted user partition or index path', () => {
+    const { userPartition: expectedPartition, ...missingUser } = hybrid
+    expect(expectedPartition).toBe('benchmark-longmemeval')
+    expect(() => mount(missingUser)).toThrow('userPartition')
+    expect(() => mount({ ...hybrid, indexPath: ' ' })).toThrow('indexPath')
+  })
+
+  it('refuses incompatible K1/K2 values at configuration time', () => {
+    expect(() => mount({ ...hybrid, maxCandidates: 9, maxRerankCandidates: 8 })).toThrow('maxCandidates')
+    expect(() => mount({ ...hybrid, maxPool: 8, maxRerankCandidates: 16 })).toThrow('maxPool')
+    expect(() => ContinuumConfig({ ...hybrid, maxRerankCandidates: 17 })).toThrow()
+  })
+
+  it('refuses incomplete recovery settings or an in-place recovery target', () => {
+    expect(() => mount({ ...hybrid, recoveryManifestPath: '/tmp/recovery.json' })).toThrow('configured together')
+    expect(() => mount({
+      ...hybrid, recoveryManifestPath: '/tmp/recovery.json', recoveryManifestSha256: 'a'.repeat(64),
+    })).toThrow('configured together')
+    expect(() => mount({
+      ...hybrid, recoveryManifestPath: '/tmp/recovery.json', recoveryManifestSha256: 'a'.repeat(64),
+      recoveryIndexPath: hybrid.indexPath,
+    })).toThrow('independent file')
+  })
+
+  it('does not silently treat hybrid as the legacy lexical retrieval path', () => {
+    expect(() => retrieveMemoryWorkingSet(new MemoryRecordStore(), {
+      maxCandidates: 8, maxExcerptBytes: 2048, maxTotalBytes: 8192, candidatePool: 'hybrid',
+    }, 'query')).toThrow('candidatePool')
+  })
+})

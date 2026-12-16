@@ -12,6 +12,7 @@ export interface MemoryRetrievalConfig {
   /**
    * `lexical` offers only records that share a term with the query. `all` also offers the remaining active records,
    * newest first after every lexical hit, for a selector that judges relevance without shared terms. Omitted means `lexical`.
+   * `hybrid` belongs to the SQLite-backed recall pipeline and is rejected by this legacy implementation.
    */
   readonly candidatePool?: MemoryCandidatePool | undefined
   /** Optional disposable inverted index; the record store remains authoritative. */
@@ -19,7 +20,7 @@ export interface MemoryRetrievalConfig {
 }
 
 /** Which active records retrieval may offer as candidates. */
-export type MemoryCandidatePool = 'lexical' | 'all'
+export type MemoryCandidatePool = 'lexical' | 'all' | 'hybrid'
 
 /** One deterministic candidate produced from an active record. */
 export interface MemoryCandidate {
@@ -53,7 +54,7 @@ export interface MemoryRankedRecord {
 }
 
 /** Why one active record did not reach the model. */
-export type MemoryDropReason = 'candidate-limit' | 'byte-budget' | 'excerpt-budget' | 'no-query-match'
+export type MemoryDropReason = 'candidate-limit' | 'byte-budget' | 'excerpt-budget' | 'no-query-match' | 'jev-k2'
 
 /** One active record excluded by a candidate count, byte limit, or the lexical pool's zero-score filter. */
 export interface MemoryDroppedRecord {
@@ -374,7 +375,8 @@ function excerptRange(content: PreparedContent, maxBytes: number): { start: numb
 export function rankedMemoryCandidate(record: MemoryRecord, score: number, maxBytes: number,
   matchSpan?: { readonly start: number; readonly end: number }): MemoryCandidate | undefined {
   const prepared = prepareContent(record.content, [])
-  if (matchSpan !== undefined && (matchSpan.start < 0 || matchSpan.end <= matchSpan.start || matchSpan.end > record.content.length)) return undefined
+  if (matchSpan !== undefined && (matchSpan.start < 0 || matchSpan.end <= matchSpan.start
+    || matchSpan.end > record.content.length)) return undefined
   const range = excerptRange(matchSpan === undefined ? prepared : {
     ...prepared, anchor: lowerBound(prepared.offsets, matchSpan.start + 1) - 1, matchEnd: lowerBound(prepared.offsets, matchSpan.end),
   }, maxBytes)

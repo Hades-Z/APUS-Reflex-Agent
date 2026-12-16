@@ -1,18 +1,21 @@
 """Serve bounded Continuum ranking requests on a private JSON-RPC stream."""
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import json
+from math import isfinite
 import sys
 from typing import BinaryIO
 from unicodedata import unidata_version
 
 import regex
 
-from .ngrams import ngrams
-from .ranking import Gram, RecordKey, Ranking, rank_documents
+from .ngrams import document_windows, ngrams
+from .ranking import ORDERS, Gram, RecordKey, Ranking, fuse_routes, rank_documents
+from .sqlite_reader import SqliteSnapshotReader
 
 PROTOCOL_VERSION = 1
+ALGORITHM_VERSION = 'bm25-rrf-v1'
 
 
 def _object(value: object) -> dict:
@@ -71,6 +74,106 @@ def _rank_payload(params: Mapping, max_grams: int) -> dict:
     return {**result, 'fusedCases': fused, 'version': PROTOCOL_VERSION}
 
 
+def _windows(value: object, max_grams: int, max_source_spans: int | None) -> dict:
+    record = _object(value)
+    key = _record_key(record)
+    windows = document_windows(_text(record.get('content')), max_grams=max_grams, max_source_spans=max_source_spans)
+    lengths = {str(order): windows.lengths[order] for order in ORDERS}
+    postings = [{'order': order, 'term': text, 'tf': frequency,
+                 'spans': [{'start': start, 'end': end} for start, end in spans]}
+                for (order, text), (frequency, spans) in sorted(windows.postings.items())]
+    return {'recordId': key[0], 'revision': key[1], 'lengths': lengths, 'postings': postings,
+            'complete': windows.complete,
+            'unexamined': [{'start': start, 'end': end, 'reason': reason} for start, end, reason in windows.unexamined]}
+
+
+def _index_payload(params: Mapping, max_grams: int, max_source_spans: int | None) -> dict:
+    contribution = _windows(params, max_grams, max_source_spans)
+    return {'algorithmVersion': ALGORITHM_VERSION, 'unicodeVersion': unidata_version,
+            'regexVersion': regex.__version__, **contribution}
+
+
+def _query_grams(params: Mapping, max_grams: int) -> list[Gram]:
+    if 'queryNgrams' in params:
+        grams = params['queryNgrams']
+        if not isinstance(grams, list):
+            raise ValueError('Expected queryNgrams as an array')
+        return [Gram(int(gram['order']), gram['kind'], _text(gram['text']), int(gram['start']), int(gram['end']))
+                for gram in map(_object, grams)]
+    return ngrams(_text(params.get('query')), max_grams=max_grams)
+
+
+def _selector(value: object, query: Sequence[Gram]) -> dict:
+    selector = _object(value)
+    scopes = selector.get('scopes')
+    if not isinstance(scopes, list) or not scopes or any(not isinstance(scope, str) or not scope for scope in scopes):
+        raise ValueError('Expected a nonempty array of authorized scopes')
+    return {
+        'userPartition': _text(selector.get('userPartition')),
+        'algorithmVersion': selector.get('algorithmVersion'),
+        'indexPath': _text(selector.get('indexPath')),
+        'scopes': scopes,
+        'snapshotVersion': selector.get('snapshotVersion'),
+        'queryNgrams': query,
+        'recallNgrams': list({(gram.order, gram.text): gram for gram in query}.values()),
+    }
+
+
+def _limits(value: object) -> dict:
+    limits = _object(value)
+    for name in ('maxPool', 'rrfK', 'bm25K1', 'bm25B', 'maxQueryTermsPerStatement', 'queryCacheEntries',
+                 'maxPostingRows', 'maxSourceSpansPerTerm'):
+        if name not in limits:
+            raise ValueError(f'Missing ranking limit {name}')
+    if int(limits['maxPool']) < 1 or int(limits['rrfK']) < 0:
+        raise ValueError('Expected a positive maxPool and nonnegative rrfK')
+    return limits
+
+
+def _rank_stored_payload(params: Mapping, max_grams: int) -> dict:
+    selector = _selector(params.get('selector'), _query_grams(params, max_grams))
+    limits = _limits(params.get('limits'))
+    reader = SqliteSnapshotReader(selector['indexPath'],
+                                 max_variables=int(limits['maxQueryTermsPerStatement']),
+                                 cache_entries=int(limits['queryCacheEntries']),
+                                 max_posting_rows=int(limits['maxPostingRows']))
+    return {'version': PROTOCOL_VERSION,
+            **reader.draft(selector, selector['queryNgrams'], _object(params.get('candidateGroups')), limits)}
+
+
+def _fuse_payload(params: Mapping) -> dict:
+    selector = _object(params.get('selector'))
+    routes = params.get('routes')
+    if not isinstance(routes, list):
+        raise ValueError('Expected routes as an array of ranked routes')
+    scores: dict[str, dict[RecordKey, float]] = {}
+    for entry in routes:
+        route = _object(entry)
+        route_id = _text(route.get('routeId'))
+        rows = route.get('rows')
+        if not isinstance(rows, list):
+            raise ValueError('Expected each route to carry a rows array')
+        scores[route_id] = {}
+        for item in map(_object, rows):
+            score = item.get('score')
+            if not isinstance(score, (int, float)) or isinstance(score, bool) or not isfinite(score) or score <= 0:
+                raise ValueError('Every routed row requires a positive finite score')
+            scores[route_id][_record_key(_object(item.get('key')))] = float(score)
+    limits = _limits(params.get('limits')) if params.get('limits') is not None else {}
+    capped = int(limits.get('maxRerankCandidates', 0)) or None
+    fused = fuse_routes(scores, max_items=capped, k=int(limits.get('rrfK', 60)))
+    kept = {(row['recordId'], row['revision']) for row in fused}
+    return {'version': PROTOCOL_VERSION,
+            'fusedCases': [{'recordId': row['recordId'], 'revision': row['revision'], 'fusedRank': row['fusedRank'],
+                            'fusedScore': row['fusedScore'],
+                            'routeContributions': {str(route): value for route, value in row['routeContributions'].items()}}
+                           for row in fused],
+            'unranked': [{'key': {'recordId': key[0], 'revision': key[1]},
+                          'reason': 'budget-excluded' if capped and len(kept) >= capped and key not in kept
+                          else 'no-fusion-contribution'}
+                         for key in sorted({key for route in scores.values() for key in route} - kept)]}
+
+
 def serve(source: BinaryIO, output: BinaryIO, *, max_frame_bytes: int, max_grams: int) -> None:
     """Process one complete request at a time; reject over-budget input or output."""
     def send(frame: dict) -> None:
@@ -90,9 +193,16 @@ def serve(source: BinaryIO, output: BinaryIO, *, max_frame_bytes: int, max_grams
             if params.get('version') != PROTOCOL_VERSION:
                 raise ValueError('Unsupported Continuum ranking protocol version')
             if message.get('method') == 'continuum.normalizerInfo':
-                result: dict = {'version': PROTOCOL_VERSION, 'unicodeVersion': unidata_version, 'regexVersion': regex.__version__}
+                result: dict = {'version': PROTOCOL_VERSION, 'unicodeVersion': unidata_version,
+                                'regexVersion': regex.__version__, 'algorithmVersion': ALGORITHM_VERSION}
             elif message.get('method') == 'continuum.rank':
                 result = _rank_payload(params, max_grams)
+            elif message.get('method') == 'continuum.indexDocument':
+                result = _index_payload(params, max_grams, params.get('maxSourceSpans'))
+            elif message.get('method') == 'continuum.rankStored':
+                result = _rank_stored_payload(params, max_grams)
+            elif message.get('method') == 'continuum.fuse':
+                result = _fuse_payload(params)
             else:
                 send({**envelope, 'error': {'code': -32601, 'message': 'Unknown Continuum method'}})
                 continue

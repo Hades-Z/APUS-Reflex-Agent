@@ -3,7 +3,8 @@ import type { Session, SessionEvent, SessionId, SessionSeq } from '@deepseek-ai/
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { MemoryId, MemoryRecord, MemoryRecordStore, MemorySourceRef, MemoryStatus, NewMemoryRecord } from './records.ts'
-import type { MemoryDroppedRecord } from './retrieval.ts'
+import type { MemoryCandidatePool, MemoryDroppedRecord } from './retrieval.ts'
+import type { RouteId } from './bm25-types.ts'
 import type { MemoryIndexRebuildResult } from './memory-index.ts'
 
 /** Durable operation written to the existing Session event log. */
@@ -114,7 +115,7 @@ export interface MemoryRetrievalEventData {
   readonly queryTruncated: boolean
   /** Exact scopes the read was authorized for; absent when the caller owns no scopes. */
   readonly scopes?: readonly string[]
-  readonly candidatePool: 'lexical' | 'all'
+  readonly candidatePool: MemoryCandidatePool
   readonly limits: MemoryRetrievalLimits
   /** Active records in the authorized projection. */
   readonly activeRecords: number
@@ -192,6 +193,12 @@ export interface MemoryRecordRefFact {
   readonly revision: number
   readonly recordSessionId?: string
   readonly recordEventSeq?: number
+  /** Hybrid fused position and score; absent for legacy candidates and route-only rows. */
+  readonly fusedRank?: number
+  readonly fusedScore?: number
+  readonly routeContributions?: Readonly<Partial<Record<RouteId, number>>>
+  /** SQLite snapshot from which these hybrid facts were derived. */
+  readonly snapshotVersion?: number
 }
 
 const recordPositions = new WeakMap<object, { recordSessionId: SessionId; recordEventSeq: SessionSeq }>()
@@ -221,17 +228,17 @@ export interface MemoryParticipantFact {
 
 /** One retrieval channel that actually ran. */
 export interface MemoryRetrievalRouteFact {
-  readonly routeId: 'lexical'
+  readonly routeId: 'lexical' | RouteId
   readonly method: string
   readonly query: string
   readonly scopes?: readonly string[]
-  readonly index: 'disposable_lexical_index' | 'none'
+  readonly index: 'disposable_lexical_index' | 'sqlite_bm25' | 'none'
 }
 
 /** The matching, pool, limit and ordering rules this read actually applied. */
 export interface MemoryRetrievalPolicyFact {
   readonly matchRule: string
-  readonly candidatePool: 'lexical' | 'all'
+  readonly candidatePool: MemoryCandidatePool
   readonly maxCandidates: number
   readonly maxExcerptBytes: number
   readonly maxTotalBytes: number
@@ -241,6 +248,7 @@ export interface MemoryRetrievalPolicyFact {
 /** Retrieval facts: complete participants, surviving candidates, channels and exclusions. */
 export interface MemoryRetrievalFacts {
   readonly status: 'completed'
+  readonly snapshotVersion?: number
   readonly participants: readonly MemoryParticipantFact[]
   readonly candidates: readonly MemoryRetrievalCandidateFact[]
   readonly routes: readonly MemoryRetrievalRouteFact[]
@@ -253,7 +261,9 @@ export interface MemoryRetrievalFacts {
 }
 
 /** Why one record did not survive a stage; the runtime drop reasons plus the index prefilter. */
-export type MemoryDropReasonFact = 'candidate-limit' | 'byte-budget' | 'excerpt-budget' | 'no-query-match' | 'index-prefilter'
+export type MemoryDropReasonFact =
+  | 'candidate-limit' | 'byte-budget' | 'excerpt-budget' | 'no-query-match' | 'index-prefilter'
+  | 'route-capacity' | 'l1-gate' | 'no-fusion-contribution' | 'jev-k2' | 'unsettled'
 
 /** One compared candidate, identified by version and the pre-step message that contains it. */
 export interface MemoryFilterCandidateFact {
@@ -570,7 +580,8 @@ export interface MemoryAttemptResultFact {
   readonly origin: MemoryWriteOrigin
   readonly storeStatus: 'created' | 'rejected' | 'unknown'
   readonly appendStatus: 'accepted' | 'rejected' | 'unverifiable'
-  readonly indexStatus: 'observed' | 'not_attempted' | 'unverifiable'
+  /** `observed` is a settled lexical projection; `queued` awaits the hybrid SQLite rebuilt fact. */
+  readonly indexStatus: 'observed' | 'queued' | 'not_attempted' | 'unverifiable'
   readonly l1Status: 'added' | 'not_applicable' | 'failed' | 'unverifiable'
   readonly recordEventRef?: { readonly sessionId: SessionId; readonly seq: SessionSeq }
   readonly failure?: { readonly stage: 'store' | 'append' | 'index'; readonly code?: string; readonly message?: string }
@@ -689,7 +700,7 @@ declare module '@deepseek-ai/dsh-session/types' {
   }
 }
 
-/** Event payload for one rebuild of the derived lexical index. */
+/** Event payload for one rebuild of a derived memory index. */
 export interface MemoryIndexRebuiltEventData {
   /**
    * `full` rebuilds from the whole authoritative projection; `bounded` rebuilds
@@ -1004,6 +1015,7 @@ export interface MemoryWriteAttribution {
  * @param persistence - mounted Session persistence service.
  * @param refs - source references declared by admitted records.
  * @param signal - cancellation propagated to backend reads.
+ * @param observe - optional synchronous reader of each complete event stream while its Session is open.
  * @returns events in the same order as the supplied references.
  * @throws when a referenced Session or event sequence is absent.
  */
@@ -1011,6 +1023,7 @@ export async function readMemorySourceEvents(
   persistence: SessionPersistence,
   refs: readonly MemorySourceRef[],
   signal?: AbortSignal,
+  observe?: (sessionId: SessionId, events: readonly SessionEvent[]) => void,
 ): Promise<readonly MemorySourceEvent[]> {
   const bySession = new Map<SessionId, readonly typeof refs[number][]>()
   for (const ref of refs) bySession.set(ref.sessionId, [...bySession.get(ref.sessionId) ?? [], ref])
@@ -1020,6 +1033,7 @@ export async function readMemorySourceEvents(
     const handle = await persistence.open(sessionId, 'read', signal === undefined ? undefined : { signal })
     try {
       const { events } = await handle.read(undefined, undefined, signal === undefined ? undefined : { signal })
+      observe?.(sessionId, events)
       for (const ref of sessionRefs) {
         const event = events.find(candidate => candidate.seq === ref.eventSeq)
         if (event === undefined) throw new Error(`memory source event ${sessionId}:${ref.eventSeq} was not found`)
@@ -1112,7 +1126,8 @@ export function foldMemoryRecordEvents(
   for (const entry of entries) {
     const record = store.get(entry.id)
     if (record?.status !== 'active' || record.revision !== (entry.revision ?? 1) || record.scope !== entry.scope
-      || !record.sourceRefs.some(source => source.sessionId === entry.source.sessionId && source.eventSeq === entry.source.eventSeq)) continue
+      || !record.sourceRefs.some(source => source.sessionId === entry.source.sessionId
+        && source.eventSeq === entry.source.eventSeq)) continue
     tags?.set(entry.id, entry.tags)
     classifications?.(entry)
   }

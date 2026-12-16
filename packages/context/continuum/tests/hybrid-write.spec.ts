@@ -1,0 +1,920 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Context, Service } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import AgentRegistry, { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
+import SessionStore, { SessionId, SessionLogOffset, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import ToolRuntime from '@deepseek-ai/dsh-tools'
+import { mkdtemp, readdir, rm, readFile, writeFile, copyFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import { thresholdEvidence } from './threshold-evidence.ts'
+import Jev from '../../../experimental/apus-dsh-jev-plugin/src/index.ts'
+import ContinuumMemory from '../src/service.ts'
+import { MemoryId, type MemoryAttachmentDerivation, type MemorySourceRef } from '../src/records.ts'
+import { MemoryRecordIndex } from '../src/memory-index.ts'
+import { ContinuumMemoryIndexStore } from '../src/bm25-store.ts'
+import type {
+  CandidateGroups, DocumentContribution, FusionResult, HybridDraft, L1GateEvidence, SnapshotSelector,
+} from '../src/bm25-types.ts'
+import type { ContinuumHybridTextRanker, L1RankedRecord } from '../src/l1.ts'
+import type {
+  ContinuumAdmittedMemory, ContinuumAdmissionCandidate, ContinuumMemoryAdmission, ContinuumMemoryAdmitter,
+  ContinuumMemorySelection, ContinuumMemorySelector,
+} from '../src/context.ts'
+
+const ALGORITHM = { algorithmVersion: 'bm25-rrf-v1', unicodeVersion: '15.1.0', regexVersion: '2026.12.2' }
+const contribution: DocumentContribution = {
+  ...ALGORITHM, lengths: { 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1 },
+  postings: [{ order: 2, term: 'red green', tf: 1, spans: [{ start: 0, end: 9 }] }],
+  complete: true, unexamined: [],
+}
+
+class TestRanker extends Service implements ContinuumHybridTextRanker {
+  readonly untaggedLimit = 0
+  constructor(ctx: Context, private readonly gate: Promise<void>, private readonly fail: boolean) {
+    super(ctx, 'continuumTextRanker')
+  }
+  async rank(): Promise<readonly L1RankedRecord[]> { return [] }
+  async indexDocument(): Promise<DocumentContribution> {
+    await this.gate
+    if (this.fail) throw new Error('tokenization failed')
+    if (this.incompleteNext) {
+      this.incompleteNext = false
+      return { ...contribution, ...this.algorithm, complete: false, unexamined: [{ start: 1, end: 9, reason: 'max-grams' }] }
+    }
+    return { ...contribution, ...this.algorithm }
+  }
+  async rankStored(selector: SnapshotSelector, _query: string, groups: CandidateGroups): Promise<HybridDraft> {
+    this.storedCalls.push({ selector, groups })
+    if (this.empty) {
+      return {
+        snapshotVersion: selector.snapshotVersion ?? 1,
+        directRoutes: (['2', '3', '4', '5', '6', '7', '8'] as const).map(routeId => ({ routeId, rows: [] })),
+        metadataRoute: { routeId: 'metadata', rows: [] },
+        ...(groups.l1 === undefined ? {} : { l1Route: { routeId: 'l1' as const, rows: [] } }),
+        candidateKeys: [], unranked: [], budgetDrops: this.budgetDrops, unsettled: [],
+      }
+    }
+    const rows = [
+      {
+        key: { recordId: 'record-a', revision: 1 }, score: 2, rank: 1,
+        matchedTerms: ['red green'], sourceSpans: [{ start: 0, end: 9 }],
+      },
+      {
+        key: { recordId: 'record-b', revision: 1 }, score: 1, rank: 2,
+        matchedTerms: ['red green'], sourceSpans: [{ start: 0, end: 9 }],
+      },
+    ]
+    return {
+      snapshotVersion: selector.snapshotVersion ?? 1,
+      directRoutes: (['2', '3', '4', '5', '6', '7', '8'] as const).map(routeId => ({
+        routeId, rows: routeId === '2' ? rows : [],
+      })),
+      metadataRoute: { routeId: 'metadata', rows },
+      ...(groups.l1 === undefined ? {} : { l1Route: { routeId: 'l1' as const,
+        rows: rows.map(row => ({ ...row, routeContributions: { l1: 1 / 61 } })) } }),
+      candidateKeys: [{ recordId: 'record-a', revision: 1 }, { recordId: 'record-b', revision: 1 }],
+      unranked: [], budgetDrops: this.budgetDrops, unsettled: [],
+    }
+  }
+  readonly storedCalls: { readonly selector: SnapshotSelector; readonly groups: CandidateGroups }[] = []
+  budgetDrops: HybridDraft['budgetDrops'] = []
+  fuseCalls = 0
+  empty = false
+  incompleteNext = false
+  algorithm = ALGORITHM
+  async fuse(): Promise<FusionResult> {
+    this.fuseCalls += 1
+    if (this.empty) return { fusedCases: [], unranked: [] }
+    return {
+      fusedCases: [{
+        recordId: 'record-a', revision: 1, fusedRank: 1, fusedScore: 0.75,
+        routeContributions: { 2: 0.75 }, matchSpan: { start: 0, end: 9 },
+      }, {
+        recordId: 'record-b', revision: 1, fusedRank: 2, fusedScore: 0.5,
+        routeContributions: { 2: 0.5 }, matchSpan: { start: 0, end: 9 },
+      }],
+      unranked: [],
+    }
+  }
+}
+
+class TestAdmitter extends Service implements ContinuumMemoryAdmitter {
+  executionCalls = 0
+  constructor(ctx: Context) { super(ctx, 'continuumMemoryAdmitter') }
+  async admit(): Promise<ContinuumMemoryAdmission> { return { admitted: [] } }
+  async classifyStoredMessage(_agent: Agent, candidate: ContinuumAdmissionCandidate): Promise<ContinuumAdmittedMemory> {
+    return { id: candidate.id, tags: ['preference'], taxonomy: { version: 'taxonomy-1', sha256: 'a'.repeat(64) } }
+  }
+  async judgeExecution(
+    _agent: Agent, input: { readonly candidates: readonly ContinuumAdmissionCandidate[] },
+  ): Promise<ContinuumAdmittedMemory[]> {
+    this.executionCalls += 1
+    return input.candidates.map(candidate => ({ id: candidate.id, tags: ['preference'], taxonomy: { version: 'taxonomy-1', sha256: 'a'.repeat(64) } }))
+  }
+}
+
+class TestSelector extends Service implements ContinuumMemorySelector {
+  constructor(ctx: Context) { super(ctx, 'continuumMemorySelector') }
+  calls = 0
+  scoredBatches = 0
+  beforeReturn: (() => void) | undefined
+  gateEvidence: L1GateEvidence | undefined
+  receivedK1: number | undefined
+  runtimeConfiguration() {
+    return {
+      mode: 'active' as const, selection: 'rank' as const, minRelevance: 0,
+      taxonomy: { version: 'taxonomy-1', sha256: 'a'.repeat(64) },
+    }
+  }
+  async select(_agent: Agent, input: Parameters<ContinuumMemorySelector['select']>[1]): Promise<ContinuumMemorySelection> {
+    this.calls += 1
+    this.receivedK1 = input.limits?.maxRerankCandidates
+    const expanded = await input.expandL1?.({ taxonomy: this.runtimeConfiguration().taxonomy, tags: ['preference'] })
+    this.gateEvidence = expanded?.gateEvidence
+    const ids = (expanded?.candidates ?? input.candidates).map(candidate => candidate.id)
+    if (ids.length > 0) this.scoredBatches += 1
+    this.beforeReturn?.()
+    const evidence = thresholdEvidence(ids)
+    return {
+      mode: 'active', selectedIds: ids, baselineIds: ids, outcome: 'jev',
+      evaluation: { ...evidence, rankedIds: ids, policy: { selection: 'rank', minRelevance: 0 } },
+    }
+  }
+}
+
+const contexts: Context[] = []
+const readers: ContinuumMemoryIndexStore[] = []
+const roots: string[] = []
+afterEach(async () => {
+  await Promise.all(readers.splice(0).map(store => store.close(50)))
+  await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose()))
+  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+  vi.restoreAllMocks()
+})
+
+async function harness(
+  gate: Promise<void>, fail = false, admission: 'explicit' | 'user-message' = 'explicit', withTags = false,
+  reopen?: {
+    readonly indexPath?: string
+    readonly persistenceRoot?: string
+    readonly sessionId: string
+    readonly seed?: readonly SessionEvent[]
+    readonly limits?: {
+      readonly maxCandidates: number
+      readonly maxPool: number
+      readonly maxRerankCandidates: number
+    }
+    readonly algorithm?: typeof ALGORITHM
+    readonly executionAdmission?: 'verified'
+    readonly recovery?: {
+      readonly manifestPath: string
+      readonly manifestSha256: string
+      readonly indexPath: string
+    }
+  },
+) {
+  const root = reopen?.indexPath !== undefined && reopen.persistenceRoot !== undefined
+    ? undefined : await mkdtemp(join(tmpdir(), 'dsh-continuum-hybrid-write-'))
+  if (root !== undefined) roots.push(root)
+  const indexPath = reopen?.indexPath ?? join(root as string, 'index.sqlite')
+  const persistenceRoot = reopen?.persistenceRoot ?? join(root as string, 'sessions')
+  const ctx = new Context()
+  contexts.push(ctx)
+  await ctx.plugin(LlmRuntime)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(JsonlSessionPersistence, { root: persistenceRoot, compression: 'none' })
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(SystemPrompt, { personaPrefix: '', personaSuffix: '', includeHarnessIdentity: false, includeRuntimeContext: false })
+  await ctx.plugin(ToolRuntime)
+  await ctx.plugin(AgentRegistry)
+  await ctx.plugin(AgentLoop, { agents: [] })
+  ctx.llm.registerAdapter(['recording'], new MockAdapter([textResponse('unused')]))
+  await ctx.plugin(Jev, { endpoint: 'http://127.0.0.1:1', model: 'jev-test' })
+  const ranker = new TestRanker(ctx, gate, fail)
+  ranker.algorithm = reopen?.algorithm ?? ALGORITHM
+  if (withTags) await ctx.plugin(TestAdmitter)
+  let selector!: TestSelector
+  await ctx.plugin({ name: 'test-selector', apply: (ctx) => { selector = new TestSelector(ctx) } })
+  await ctx.plugin(ContinuumMemory, {
+    enabled: true, mode: 'active', admission, executionAdmission: reopen?.executionAdmission ?? 'off', scopes: ['workspace'],
+    candidatePool: 'hybrid', userPartition: 'user-a', indexPath,
+    maxCandidates: reopen?.limits?.maxCandidates ?? 8,
+    maxPool: reopen?.limits?.maxPool ?? 16,
+    maxRerankCandidates: reopen?.limits?.maxRerankCandidates ?? 8,
+    maxExcerptBytes: 2048, maxTotalBytes: 8192, trace: true,
+    ...(reopen?.recovery === undefined ? {} : {
+      recoveryManifestPath: reopen.recovery.manifestPath,
+      recoveryManifestSha256: reopen.recovery.manifestSha256,
+      recoveryIndexPath: reopen.recovery.indexPath,
+    }),
+  })
+  const sessionId = SessionId(reopen?.sessionId ?? 'hybrid-write')
+  const agent = reopen?.seed === undefined
+    ? await ctx.agentLoop.create(sessionId, { provider: 'recording', model: 'recording' })
+    : (await ctx.agents.create({
+      sessionId, agentOptions: { provider: 'recording', model: 'recording' }, seed: reopen.seed,
+      meta: { isSeeded: true }, inheritedEventCount: SessionLogOffset(reopen.seed.length),
+    })).agent
+  return { ctx, agent, service: ctx.continuumMemory, indexPath, persistenceRoot, ranker, selector }
+}
+
+async function readSnapshot(path: string, algorithm = ALGORITHM) {
+  const reader = new ContinuumMemoryIndexStore({ userPartition: 'user-a', algorithm, path })
+  readers.push(reader)
+  await reader.open()
+  return reader.readSnapshot(['workspace'])
+}
+
+function sourceMessage(agent: Awaited<ReturnType<typeof harness>>['agent']) {
+  return agent.session.append('user/message', createUserMessage({
+    source: { kind: 'user' }, content: [{ type: 'text', text: 'red green' }],
+  }), { surfaceOp: 'append' })
+}
+
+const attachmentId = brandString<MemoryAttachmentDerivation['attachmentId']>(`sha256:${'a'.repeat(64)}`)
+
+function fileSource(agent: Awaited<ReturnType<typeof harness>>['agent']) {
+  return agent.session.append('user/message', createUserMessage({
+    source: { kind: 'user' }, content: [{ type: 'file', attachment: { attachmentId, name: 'data.json', bytes: 3 } }],
+  }), { surfaceOp: 'append' })
+}
+
+function derivation(
+  source: MemorySourceRef,
+  status: MemoryAttachmentDerivation['verification']['status'],
+  bytes = 3,
+  text = 'item settled',
+): MemoryAttachmentDerivation {
+  return {
+    source, attachmentId, mediaType: 'application/json', bytes, sha256: 'a'.repeat(64), text,
+    producer: { tool: 'json-reader', version: '1' }, generatedAt: 10,
+    verification: { status, checkedAt: 9 },
+  }
+}
+
+describe('hybrid create indexing', () => {
+  it('does not cold-build the legacy lexical map and preserves the read user identity', async () => {
+    const rebuild = vi.spyOn(MemoryRecordIndex.prototype, 'rebuild')
+    const h = await harness(Promise.resolve())
+    const source = sourceMessage(h.agent)
+    h.service.create(h.agent, {
+      id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content: 'red green',
+      sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }],
+    })
+    await h.service.whenSettled(h.agent)
+    expect(rebuild).not.toHaveBeenCalled()
+    const ticket = h.service.controller(h.agent).beginRead({ userPartition: 'user-a', scopes: ['workspace'] })
+    expect(ticket?.principal.userPartition).toBe('user-a')
+  })
+
+  it('reopens the existing SQLite snapshot instead of restarting its version', async () => {
+    const first = await harness(Promise.resolve())
+    const firstSource = sourceMessage(first.agent)
+    first.service.create(first.agent, {
+      id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content: 'red green',
+      sourceRefs: [{ sessionId: first.agent.session.id, eventSeq: firstSource.seq }],
+    })
+    await first.service.whenSettled(first.agent)
+    await first.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(first.ctx), 1)
+
+    const second = await harness(Promise.resolve(), false, 'explicit', false, {
+      indexPath: first.indexPath, sessionId: 'hybrid-write-reopened',
+    })
+    const secondSource = sourceMessage(second.agent)
+    second.service.create(second.agent, {
+      id: MemoryId('record-b'), kind: 'fact', scope: 'workspace', content: 'blue green',
+      sourceRefs: [{ sessionId: second.agent.session.id, eventSeq: secondSource.seq }],
+    })
+    await second.service.whenSettled(second.agent)
+    const snapshot = await readSnapshot(first.indexPath)
+    expect(snapshot.snapshotVersion).toBe(2)
+    expect(snapshot.documents.map(document => document.key.recordId).sort()).toEqual(['record-a', 'record-b'])
+  })
+
+  it('resolves a record from a closed source Session without substituting another revision', async () => {
+    const first = await harness(Promise.resolve())
+    const source = sourceMessage(first.agent)
+    const created = first.service.create(first.agent, {
+      id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content: 'red green',
+      sourceRefs: [{ sessionId: first.agent.session.id, eventSeq: source.seq }],
+    })
+    await first.service.whenSettled(first.agent)
+    expect(await first.ctx.sessions.flush(first.agent.session)).toBe(true)
+    await first.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(first.ctx), 1)
+
+    const second = await harness(Promise.resolve(), false, 'explicit', false, {
+      indexPath: first.indexPath, persistenceRoot: first.persistenceRoot, sessionId: 'hybrid-write-reader',
+    })
+    const [resolved, missing] = await second.service.resolveRecordKeys(second.agent, [
+      { recordId: created.id, revision: 1 }, { recordId: created.id, revision: 99 },
+    ], new AbortController().signal)
+    expect(resolved?.record?.content).toBe('red green')
+    expect(resolved?.record?.sourceRefs).toEqual(created.sourceRefs)
+    expect(missing?.record).toBeUndefined()
+    expect(missing?.unresolved).toBeDefined()
+  })
+
+  it('resolves every candidate key in bounded chunks when the union exceeds maxPool', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'hybrid-key-chunks', limits: { maxCandidates: 2, maxPool: 2, maxRerankCandidates: 2 },
+    })
+    const keys = []
+    for (const id of ['record-a', 'record-b', 'record-c']) {
+      const source = sourceMessage(h.agent)
+      h.service.create(h.agent, {
+        id: MemoryId(id), kind: 'fact', scope: 'workspace', content: `content ${id}`,
+        sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }],
+      })
+      keys.push({ recordId: id, revision: 1 })
+    }
+    await h.service.whenSettled(h.agent)
+    const resolved = await h.service.resolveRecordKeys(h.agent, keys, new AbortController().signal)
+    expect(resolved.map(item => item.key.recordId)).toEqual(['record-a', 'record-b', 'record-c'])
+    expect(resolved.every(item => item.record !== undefined)).toBe(true)
+  })
+
+  it('keeps legal derived text but rejects mismatched attachment evidence', async () => {
+    const first = await harness(Promise.resolve())
+    const definitions = [
+      { id: 'missing', status: 'missing' as const, bytes: 3, text: 'item settled' },
+      { id: 'unverified', status: 'unverified' as const, bytes: 3, text: 'item settled' },
+      { id: 'wrong-bytes', status: 'verified' as const, bytes: 4, text: 'item settled' },
+      { id: 'wrong-text', status: 'verified' as const, bytes: 3, text: 'other text' },
+    ]
+    for (const definition of definitions) {
+      const event = fileSource(first.agent)
+      const source = { sessionId: first.agent.session.id, eventSeq: event.seq }
+      first.service.create(first.agent, {
+        id: MemoryId(definition.id), kind: 'fact', scope: 'workspace', content: 'item settled', sourceRefs: [source],
+        attachmentDerivations: [derivation(source, definition.status, definition.bytes, definition.text)],
+      })
+    }
+    await first.service.whenSettled(first.agent)
+    expect(await first.ctx.sessions.flush(first.agent.session)).toBe(true)
+    await first.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(first.ctx), 1)
+
+    const second = await harness(Promise.resolve(), false, 'explicit', false, {
+      indexPath: first.indexPath, persistenceRoot: first.persistenceRoot, sessionId: 'hybrid-attachment-reader',
+    })
+    const resolved = await second.service.resolveRecordKeys(second.agent,
+      definitions.map(definition => ({ recordId: definition.id, revision: 1 })), new AbortController().signal)
+    expect(resolved[0]?.record?.attachmentDerivations?.[0]?.verification.status).toBe('missing')
+    expect(resolved[1]?.record?.attachmentDerivations?.[0]?.verification.status).toBe('unverified')
+    expect(resolved[2]?.record).toBeUndefined()
+    expect(resolved[3]?.record).toBeUndefined()
+  })
+
+  it('replays a missing SQLite index and its settled tags without reclassifying', async () => {
+    const first = await harness(Promise.resolve(), true, 'user-message', true)
+    sourceMessage(first.agent)
+    await Promise.resolve()
+    await first.service.whenSettled(first.agent)
+    const seed = first.agent.session.snapshotEvents()
+    expect(seed.some(event => event.type === 'continuum/memory-index' && event.data.entry.taxonomy !== undefined)).toBe(true)
+    expect(seed.some(event => event.type === 'continuum/memory-index-rebuilt')).toBe(false)
+    await first.ctx.sessions.flush(first.agent.session)
+    await first.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(first.ctx), 1)
+
+    const files = await readdir(first.persistenceRoot, { recursive: true })
+    const logName = files.find(name => name.endsWith('.jsonl'))
+    if (logName === undefined) throw new Error('source Session log was not persisted')
+    const logPath = join(first.persistenceRoot, logName)
+    const algorithm = { ...ALGORITHM, algorithmVersion: 'bm25-rrf-v2' }
+    const manifestPath = join(first.persistenceRoot, 'recovery.json')
+    const targetPath = join(first.persistenceRoot, 'recovered.sqlite')
+    const manifest = {
+      schemaVersion: 1, userPartition: 'user-a', ...algorithm,
+      sessions: [{
+        sessionId: 'hybrid-write', scopes: ['workspace'], logPath,
+        sourceSha256: createHash('sha256').update(await readFile(logPath)).digest('hex'),
+        throughEventSeq: Math.max(...seed.map(event => Number(event.seq))),
+      }],
+    }
+    await writeFile(manifestPath, JSON.stringify(manifest))
+    const manifestSha256 = createHash('sha256').update(await readFile(manifestPath)).digest('hex')
+    const classify = vi.spyOn(TestAdmitter.prototype, 'classifyStoredMessage')
+    const second = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'hybrid-recovery-read', seed, indexPath: first.indexPath, persistenceRoot: first.persistenceRoot,
+      algorithm, recovery: { manifestPath, manifestSha256, indexPath: targetPath },
+    })
+    const recoveredTicket = second.service.controller(second.agent).beginRead({ userPartition: 'user-a', scopes: ['workspace'] })
+    if (recoveredTicket === undefined) throw new Error('missing recovery read ticket')
+    const stage = await second.service.beginHybridRecall(second.agent, recoveredTicket, 'red green', 1, 1, new AbortController().signal)
+    expect(stage?.request.selector.indexPath).toBe(targetPath)
+    await second.service.whenSettled(second.agent)
+    expect(classify).not.toHaveBeenCalled()
+    const snapshot = await readSnapshot(targetPath, algorithm)
+    expect(snapshot.documents.map(document => document.key.recordId)).toEqual(['hybrid-write:0'])
+    const db = new DatabaseSync(targetPath)
+    const tags = db.prepare('SELECT taxonomy_version, tags_json, complete FROM bm25_tags').get() as
+      { taxonomy_version: string; tags_json: string; complete: number } | undefined
+    db.close()
+    expect(tags).toEqual({ taxonomy_version: 'taxonomy-1', tags_json: '["preference"]', complete: 1 })
+
+    const reopened = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'hybrid-recovery-reopen', seed, indexPath: first.indexPath, persistenceRoot: first.persistenceRoot,
+      algorithm, recovery: { manifestPath, manifestSha256, indexPath: targetPath },
+    })
+    const reopenedTicket = reopened.service.controller(reopened.agent).beginRead({ userPartition: 'user-a', scopes: ['workspace'] })
+    if (reopenedTicket === undefined) throw new Error('missing reopened read ticket')
+    const reopenedStage = await reopened.service.beginHybridRecall(
+      reopened.agent, reopenedTicket, 'red green', 1, 1, new AbortController().signal)
+    expect(reopenedStage?.request.selector.indexPath).toBe(targetPath)
+
+    const third = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'hybrid-no-manifest', seed, indexPath: first.indexPath, persistenceRoot: first.persistenceRoot,
+    })
+    const noManifestTicket = third.service.controller(third.agent).beginRead({ userPartition: 'user-a', scopes: ['workspace'] })
+    if (noManifestTicket === undefined) throw new Error('missing no-manifest read ticket')
+    const noManifest = await third.service.beginHybridRecall(
+      third.agent, noManifestTicket, 'red green', 1, 1, new AbortController().signal)
+    expect(noManifest).toBeUndefined()
+
+    const partialPath = join(first.persistenceRoot, 'partial.json')
+    const partialTarget = join(first.persistenceRoot, 'partial.sqlite')
+    await writeFile(partialPath, JSON.stringify({
+      ...manifest, sessions: [{ ...manifest.sessions[0]!, throughEventSeq: Math.max(...seed.map(event => Number(event.seq))) - 1 }],
+    }))
+    const partial = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'hybrid-partial', seed, indexPath: first.indexPath, persistenceRoot: first.persistenceRoot, algorithm,
+      recovery: {
+        manifestPath: partialPath, indexPath: partialTarget,
+        manifestSha256: createHash('sha256').update(await readFile(partialPath)).digest('hex'),
+      },
+    })
+    const ticket = partial.service.controller(partial.agent).beginRead({ userPartition: 'user-a', scopes: ['workspace'] })
+    if (ticket === undefined) throw new Error('missing recovery read ticket')
+    await expect(partial.service.beginHybridRecall(partial.agent, ticket, 'red green', 1, 1, new AbortController().signal))
+      .rejects.toMatchObject({ code: 'source-missing' })
+
+    const wrongDigest = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'hybrid-wrong-digest', seed, indexPath: first.indexPath, persistenceRoot: first.persistenceRoot, algorithm,
+      recovery: {
+        manifestPath, manifestSha256: '0'.repeat(64), indexPath: join(first.persistenceRoot, 'wrong-digest.sqlite'),
+      },
+    })
+    const wrongTicket = wrongDigest.service.controller(wrongDigest.agent).beginRead({ userPartition: 'user-a', scopes: ['workspace'] })
+    if (wrongTicket === undefined) throw new Error('missing wrong-digest read ticket')
+    await expect(wrongDigest.service.beginHybridRecall(
+      wrongDigest.agent, wrongTicket, 'red green', 1, 1, new AbortController().signal))
+      .rejects.toMatchObject({ code: 'corrupt' })
+
+    await writeFile(logPath, `${await readFile(logPath, 'utf8')}\n`)
+    const staleSource = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'hybrid-stale-source', seed, indexPath: first.indexPath, persistenceRoot: first.persistenceRoot,
+      algorithm, recovery: { manifestPath, manifestSha256, indexPath: targetPath },
+    })
+    const staleTicket = staleSource.service.controller(staleSource.agent).beginRead({ userPartition: 'user-a', scopes: ['workspace'] })
+    if (staleTicket === undefined) throw new Error('missing stale-source read ticket')
+    await expect(staleSource.service.beginHybridRecall(
+      staleSource.agent, staleTicket, 'red green', 1, 1, new AbortController().signal))
+      .rejects.toMatchObject({ code: 'source-missing' })
+  })
+
+  it('recovers a record whose source refs span sessions', async () => {
+    const first = await harness(Promise.resolve(), true, 'explicit')
+    const primarySource = sourceMessage(first.agent)
+    const secondary = await first.ctx.agentLoop.create(SessionId('hybrid-secondary-source'), {
+      provider: 'recording', model: 'recording',
+    })
+    const secondarySource = sourceMessage(secondary)
+    first.service.create(first.agent, {
+      id: MemoryId('cross-source-record'), kind: 'fact', scope: 'workspace', content: 'red green',
+      sourceRefs: [
+        { sessionId: first.agent.session.id, eventSeq: primarySource.seq },
+        { sessionId: secondary.session.id, eventSeq: secondarySource.seq },
+      ],
+    })
+    await first.service.whenSettled(first.agent)
+    const primarySeed = first.agent.session.snapshotEvents()
+    const secondarySeed = secondary.session.snapshotEvents()
+    await first.ctx.sessions.flush(first.agent.session)
+    await first.ctx.sessions.flush(secondary.session)
+    await first.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(first.ctx), 1)
+
+    const persistedLog = async (sessionId: SessionId) => {
+      const files = await readdir(first.persistenceRoot, { recursive: true })
+      for (const name of files.filter(file => file.endsWith('.jsonl'))) {
+        const path = join(first.persistenceRoot, name)
+        const bytes = await readFile(path)
+        const header = JSON.parse(bytes.toString('utf8').split('\n')[0]!) as { id?: string }
+        if (header.id === sessionId) return { path, bytes }
+      }
+      throw new Error(`source Session ${sessionId} was not persisted`)
+    }
+    const primaryLog = await persistedLog(first.agent.session.id)
+    const secondaryLog = await persistedLog(secondary.session.id)
+    const algorithm = { ...ALGORITHM, algorithmVersion: 'bm25-rrf-v2' }
+    const manifestPath = join(first.persistenceRoot, 'cross-source-recovery.json')
+    const targetPath = join(first.persistenceRoot, 'cross-source-recovered.sqlite')
+    const manifest = {
+      schemaVersion: 1, userPartition: 'user-a', ...algorithm,
+      sessions: [
+        {
+          sessionId: first.agent.session.id, scopes: ['workspace'], logPath: primaryLog.path,
+          sourceSha256: createHash('sha256').update(primaryLog.bytes).digest('hex'),
+          throughEventSeq: Math.max(...primarySeed.map(event => Number(event.seq))),
+        },
+        {
+          sessionId: secondary.session.id, scopes: ['workspace'], logPath: secondaryLog.path,
+          sourceSha256: createHash('sha256').update(secondaryLog.bytes).digest('hex'),
+          throughEventSeq: Math.max(...secondarySeed.map(event => Number(event.seq))),
+        },
+      ],
+    }
+    await writeFile(manifestPath, JSON.stringify(manifest))
+    const second = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'hybrid-cross-source-read', seed: primarySeed,
+      indexPath: first.indexPath, persistenceRoot: first.persistenceRoot, algorithm,
+      recovery: {
+        manifestPath, manifestSha256: createHash('sha256').update(await readFile(manifestPath)).digest('hex'),
+        indexPath: targetPath,
+      },
+    })
+    const ticket = second.service.controller(second.agent).beginRead({ userPartition: 'user-a', scopes: ['workspace'] })
+    if (ticket === undefined) throw new Error('missing cross-source recovery ticket')
+    const stage = await second.service.beginHybridRecall(
+      second.agent, ticket, 'red green', 1, 1, new AbortController().signal)
+    expect(stage?.request.selector.indexPath).toBe(targetPath)
+    const snapshot = await readSnapshot(targetPath, algorithm)
+    expect(snapshot.documents.map(document => document.key.recordId)).toEqual(['cross-source-record'])
+    expect(new Set(snapshot.sources.map(source => String(source.sessionId)))).toEqual(
+      new Set([String(first.agent.session.id), String(secondary.session.id)]))
+  })
+
+  it('builds and completes one hybrid recall against the same snapshot', async () => {
+    const h = await harness(Promise.resolve())
+    const source = sourceMessage(h.agent)
+    h.service.create(h.agent, {
+      id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content: 'red green',
+      sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }],
+    })
+    await h.service.whenSettled(h.agent)
+    const ticket = h.service.controller(h.agent).beginRead({ userPartition: 'user-a', scopes: ['workspace'] })
+    if (ticket === undefined) throw new Error('missing read ticket')
+    const stage = await h.service.beginHybridRecall(h.agent, ticket, '当前会话 red green', 1, 1, new AbortController().signal)
+    if (stage === undefined) throw new Error('missing hybrid draft stage')
+    expect(stage.request.selector).toMatchObject({
+      userPartition: 'user-a', indexPath: h.indexPath, snapshotVersion: 1, currentSessionId: h.agent.session.id,
+    })
+    expect(stage.request.metadata).toContainEqual({ sessionId: h.agent.session.id })
+    expect(stage.candidates[0]?.record.content).toBe('red green')
+    expect(h.ranker.storedCalls).toHaveLength(1)
+    expect(h.ranker.storedCalls[0]?.groups.l1).toBeUndefined()
+
+    const completed = await h.service.completeHybridRecall(h.agent, stage, {
+      taxonomy: { version: 'taxonomy-1', sha256: 'a'.repeat(64) }, tags: ['preference'],
+    }, new AbortController().signal)
+    expect(h.ranker.storedCalls).toHaveLength(2)
+    expect(h.ranker.storedCalls[1]?.selector.snapshotVersion).toBe(stage.draft.snapshotVersion)
+    expect(h.ranker.storedCalls[1]?.groups.l1?.selectedTagIds).toEqual(['preference'])
+    expect(h.ranker.fuseCalls).toBe(1)
+    expect(completed.candidates[0]?.fusedRank).toBe(1)
+    expect(completed.evidence.status).toBe('ranked')
+    expect(completed.evidence.rows[0]?.routeContributions).toEqual({ l1: 1 / 61 })
+    expect(completed.active).toBe(true)
+  })
+
+  it('keeps all hybrid recall stages off the whole-snapshot read API', async () => {
+    const h = await harness(Promise.resolve())
+    const source = sourceMessage(h.agent)
+    h.service.create(h.agent, {
+      id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content: 'red green',
+      sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }],
+    })
+    await h.service.whenSettled(h.agent)
+    const whole = vi.spyOn(ContinuumMemoryIndexStore.prototype, 'readSnapshot')
+    const ticket = h.service.controller(h.agent).beginRead({ userPartition: 'user-a', scopes: ['workspace'] })
+    if (ticket === undefined) throw new Error('missing read ticket')
+    const stage = await h.service.beginHybridRecall(h.agent, ticket, '当前会话 red green', 1, 1, new AbortController().signal)
+    if (stage === undefined) throw new Error('missing hybrid draft stage')
+    await h.service.resolveRecordKeys(h.agent, stage.draft.candidateKeys, new AbortController().signal)
+    await h.service.completeHybridRecall(h.agent, stage, {
+      taxonomy: { version: 'taxonomy-1', sha256: 'a'.repeat(64) }, tags: ['preference'],
+    }, new AbortController().signal)
+    expect(whole).not.toHaveBeenCalled()
+  })
+
+  it('applies K2 after the hybrid selector without filling from the remaining pool', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'hybrid-prestep', limits: { maxCandidates: 1, maxPool: 16, maxRerankCandidates: 16 },
+    })
+    for (const id of ['record-a', 'record-b']) {
+      const source = sourceMessage(h.agent)
+      h.service.create(h.agent, {
+        id: MemoryId(id), kind: 'fact', scope: 'workspace', content: id === 'record-a' ? 'red green alpha' : 'red green beta',
+        sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }],
+      })
+    }
+    await h.service.whenSettled(h.agent)
+    const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '当前会话 red green' }] })
+    const result = await agentEvents(h.ctx, h.agent).waterfall('agent/pre-step', {
+      messages: [user], turn: 1, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [user] }))
+    expect(result.kind).toBe('enter')
+    if (result.kind !== 'enter') return
+    expect(result.messages).toHaveLength(2)
+    expect(result.messages[1]?.source).toMatchObject({ kind: 'continuum-memory', recordIds: ['record-a'] })
+    expect(h.selector.calls).toBe(1)
+    expect(h.selector.receivedK1).toBe(16)
+    expect(h.selector.gateEvidence?.triggered).toBe(false)
+    expect(h.ranker.storedCalls).toHaveLength(2)
+    expect(h.ranker.fuseCalls).toBe(1)
+    const events = h.agent.session.snapshotEvents()
+    expect(events.find(event => event.type === 'continuum/memory-retrieval')).toBeUndefined()
+    const db = new DatabaseSync(h.indexPath)
+    const traceRow = db.prepare('SELECT payload_json FROM bm25_recall_traces WHERE user_id = ?').get('user-a') as
+      { payload_json: string } | undefined
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    db.close()
+    const trace = JSON.parse(traceRow?.payload_json ?? '{}')
+    expect(trace).toMatchObject({
+      retrievalFacts: {
+        snapshotVersion: 2,
+        routes: [
+          { routeId: 'metadata' }, { routeId: '2' }, { routeId: '3' }, { routeId: '4' },
+          { routeId: '5' }, { routeId: '6' }, { routeId: '7' }, { routeId: '8' }, { routeId: 'l1' },
+        ],
+        candidates: [
+          { record: { recordId: 'record-a', fusedRank: 1, fusedScore: 0.75, snapshotVersion: 2 } },
+          { record: { recordId: 'record-b', fusedRank: 2, fusedScore: 0.5, snapshotVersion: 2 } },
+        ],
+      },
+      injectedIds: ['record-a'],
+      dropped: [{ id: 'record-b', reason: 'jev-k2' }],
+      selection: { selectedIds: ['record-a', 'record-b'], unscoredIds: [] },
+    })
+    expect(trace.excludedRecords).toContainEqual(expect.objectContaining({ recordId: 'record-b', revision: 1 }))
+    const traceOutput = process.env.CONTINUUM_TRACE_TEST_OUTPUT
+    if (traceOutput !== undefined) {
+      const exportedIndexPath = `${traceOutput}.sqlite`
+      await copyFile(h.indexPath, exportedIndexPath)
+      await writeFile(traceOutput, JSON.stringify({
+        userPartition: 'user-a', recallId: trace.recallId, derived: trace, indexPath: exportedIndexPath,
+        events, requestView: { turn: 1, step: 1, messages: result.messages },
+      }))
+    }
+  })
+
+  it('does not mark a final fused candidate as excluded by an internal route capacity drop', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'hybrid-route-capacity', limits: { maxCandidates: 2, maxPool: 16, maxRerankCandidates: 16 },
+    })
+    for (const id of ['record-a', 'record-b']) {
+      const source = sourceMessage(h.agent)
+      h.service.create(h.agent, {
+        id: MemoryId(id), kind: 'fact', scope: 'workspace', content: `red green ${id}`,
+        sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }],
+      })
+    }
+    await h.service.whenSettled(h.agent)
+    h.ranker.budgetDrops = [
+      { routeId: '2', key: { recordId: 'record-a', revision: 1 }, reason: 'route-capacity' },
+      { routeId: '2', key: { recordId: 'record-z', revision: 1 }, reason: 'route-capacity' },
+    ]
+    const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '当前会话 red green' }] })
+    const result = await agentEvents(h.ctx, h.agent).waterfall('agent/pre-step', {
+      messages: [user], turn: 1, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [user] }))
+    expect(result.kind).toBe('enter')
+    const db = new DatabaseSync(h.indexPath)
+    const row = db.prepare('SELECT payload_json FROM bm25_recall_traces WHERE user_id = ?').get('user-a') as
+      { payload_json: string } | undefined
+    db.close()
+    const trace = JSON.parse(row?.payload_json ?? '{}')
+    expect(trace.retrievalFacts.handoff).toContainEqual(expect.objectContaining({ recordId: 'record-a', fusedRank: 1 }))
+    expect(trace.retrievalFacts.excluded.filter((entry: { recordId: string }) => entry.recordId === 'record-a')).toEqual([])
+    expect(trace.excludedRecords).toContainEqual(expect.objectContaining({ recordId: 'record-z', revision: 1 }))
+  })
+
+  it('does not dispatch relevance scoring for an empty hybrid candidate set', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'hybrid-empty', limits: { maxCandidates: 1, maxPool: 2, maxRerankCandidates: 2 },
+    })
+    h.ranker.empty = true
+    const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '当前会话 red green' }] })
+    const result = await agentEvents(h.ctx, h.agent).waterfall('agent/pre-step', {
+      messages: [user], turn: 1, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [user] }))
+    expect(result.kind === 'enter' ? result.messages : []).toEqual([user])
+    expect(h.selector.calls).toBe(0)
+    expect(h.selector.scoredBatches).toBe(0)
+  })
+
+  it('drops a hybrid result when the read generation is invalidated before selection returns', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'hybrid-stale', limits: { maxCandidates: 1, maxPool: 2, maxRerankCandidates: 2 },
+    })
+    const source = sourceMessage(h.agent)
+    h.service.create(h.agent, {
+      id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content: 'red green alpha',
+      sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }],
+    })
+    await h.service.whenSettled(h.agent)
+    h.selector.beforeReturn = () => {
+      h.service.controller(h.agent).setSwitch({ enabled: false, mode: 'off', reflexMounted: true })
+    }
+    const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '当前会话 red green' }] })
+    const result = await agentEvents(h.ctx, h.agent).waterfall('agent/pre-step', {
+      messages: [user], turn: 1, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [user] }))
+    expect(result.kind === 'enter' ? result.messages : []).toEqual([user])
+    expect(h.selector.scoredBatches).toBe(1)
+    expect(h.ranker.fuseCalls).toBe(1)
+  })
+
+  it('settles only after the same record reaches SQLite and records its rebuild', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const h = await harness(gate)
+    const source = sourceMessage(h.agent)
+    const created = h.service.create(h.agent, {
+      id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content: 'red green',
+      sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }],
+    })
+    let settled = false
+    const waiting = h.service.whenSettled(h.agent).then(() => { settled = true })
+    await Promise.resolve()
+    expect(settled).toBe(false)
+    release()
+    await waiting
+
+    const snapshot = await readSnapshot(h.indexPath)
+    expect(snapshot.snapshotVersion).toBe(1)
+    expect(snapshot.documents.map(document => document.key)).toEqual([{ recordId: created.id, revision: 1 }])
+    const rebuilt = h.agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-index-rebuilt')
+    expect(rebuilt.at(-1)).toMatchObject({
+      type: 'continuum/memory-index-rebuilt',
+      data: { scope: 'bounded', pendingRecords: 0, appliedRecords: [{ recordId: created.id, revision: 1 }] },
+    })
+  })
+
+  it('chains automatic user-message admission through the same queue without self-waiting', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const h = await harness(gate, false, 'user-message')
+    sourceMessage(h.agent)
+    await Promise.resolve()
+    let settled = false
+    const waiting = h.service.whenSettled(h.agent).then(() => { settled = true })
+    await Promise.resolve()
+    expect(settled).toBe(false)
+    release()
+    await waiting
+
+    const snapshot = await readSnapshot(h.indexPath)
+    expect(snapshot.snapshotVersion).toBe(1)
+    expect(snapshot.documents).toHaveLength(1)
+    expect(h.agent.session.snapshotEvents().some(event => event.type === 'continuum/memory-record'
+      && event.data.origin === 'user-message' && event.data.record.content === 'red green')).toBe(true)
+  })
+
+  it('supersedes and deactivates exact revisions in the shared SQLite projection', async () => {
+    const h = await harness(Promise.resolve())
+    const source = sourceMessage(h.agent)
+    const sourceRefs = [{ sessionId: h.agent.session.id, eventSeq: source.seq }] as const
+    const original = h.service.create(h.agent, {
+      id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content: 'red green', sourceRefs: [...sourceRefs],
+    })
+    await h.service.whenSettled(h.agent)
+    const transitions = vi.spyOn(ContinuumMemoryIndexStore.prototype, 'transition')
+    const creates = vi.spyOn(ContinuumMemoryIndexStore.prototype, 'enqueue')
+    const successor = h.service.supersede(h.agent, original.id, 1, {
+      id: MemoryId('record-b'), kind: 'fact', scope: 'workspace', content: 'red green', sourceRefs: [...sourceRefs],
+    })
+    await h.service.whenSettled(h.agent)
+    expect(transitions).toHaveBeenCalledTimes(1)
+    expect(transitions.mock.calls[0]?.[0].record).toMatchObject({ id: successor.id, revision: 1, status: 'active' })
+    expect(transitions.mock.calls[0]?.[2]).toEqual({ recordId: original.id, revision: 1 })
+    expect(creates).not.toHaveBeenCalled()
+
+    const afterSupersede = await readSnapshot(h.indexPath)
+    expect(afterSupersede.documents.map(document => document.key)).toEqual([{ recordId: successor.id, revision: 1 }])
+    const db = new DatabaseSync(h.indexPath)
+    const retired = db.prepare('SELECT revision, status FROM bm25_documents WHERE record_id = ? ORDER BY revision').all(original.id)
+    db.close()
+    expect(retired).toEqual([{ revision: 1, status: 'superseded' }, { revision: 2, status: 'superseded' }])
+
+    h.service.deactivate(h.agent, successor.id, 1)
+    await h.service.whenSettled(h.agent)
+    const afterDeactivate = await readSnapshot(h.indexPath)
+    expect(afterDeactivate.documents).toEqual([])
+    expect(afterDeactivate.corpus.filter(row => row.order === 2).map(row => [row.documentCount, row.totalLength])).toEqual([[0, 0]])
+  })
+
+  it('commits an execution record before applying its hybrid tags', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', true, {
+      sessionId: 'hybrid-execution-order', executionAdmission: 'verified',
+    })
+    const warnings = vi.spyOn(h.ctx.logger, 'warn')
+    h.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'run once' }] }))
+    await h.agent.whenIdle()
+    await h.service.whenSettled(h.agent)
+    expect(warnings.mock.calls).toEqual([])
+    expect(h.ctx.get('continuumMemoryAdmitter')).toBeInstanceOf(TestAdmitter)
+    expect((h.ctx.get('continuumMemoryAdmitter') as TestAdmitter).executionCalls).toBe(1)
+
+    const db = new DatabaseSync(h.indexPath)
+    const documents = db.prepare("SELECT record_id FROM bm25_documents WHERE origin = 'execution'").all()
+    const tags = db.prepare('SELECT record_id, taxonomy_version, tags_json, complete FROM bm25_tags').all()
+    db.close()
+    expect(documents).toHaveLength(1)
+    expect(tags).toEqual([expect.objectContaining({
+      record_id: documents[0]!.record_id, taxonomy_version: 'taxonomy-1', tags_json: '["preference"]', complete: 1,
+    })])
+  })
+
+  it('projects settled tags after the hybrid record is committed', async () => {
+    const h = await harness(Promise.resolve(), false, 'user-message', true)
+    expect(h.ctx.get('continuumMemoryAdmitter')).toBeInstanceOf(TestAdmitter)
+    sourceMessage(h.agent)
+    await Promise.resolve()
+    await h.service.whenSettled(h.agent)
+
+    const db = new DatabaseSync(h.indexPath)
+    const row = db.prepare('SELECT taxonomy_version, tags_json, complete FROM bm25_tags').get() as
+      { taxonomy_version: string; tags_json: string; complete: number } | undefined
+    db.close()
+    expect(row).toEqual({ taxonomy_version: 'taxonomy-1', tags_json: '["preference"]', complete: 1 })
+  })
+
+  it.each(['ranker-error', 'missing-source'] as const)('keeps the fact but leaves %s unsettled without a rebuild', async (kind) => {
+    const h = await harness(Promise.resolve(), kind === 'ranker-error')
+    const source = sourceMessage(h.agent)
+    const created = h.service.create(h.agent, {
+      id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content: 'red green',
+      sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: kind === 'missing-source' ? SessionSeq(999) : source.seq }],
+    })
+    await h.service.whenSettled(h.agent)
+
+    const ticket = h.service.controller(h.agent).beginRead({ scopes: ['workspace'] })
+    expect(
+      ticket !== undefined && h.service.controller(h.agent).authorizedCorpus(ticket)?.some(record => record.id === created.id),
+    ).toBe(true)
+    expect(created.status).toBe('active')
+    const snapshot = await readSnapshot(h.indexPath)
+    expect(snapshot.documents).toEqual([])
+    const events = h.agent.session.snapshotEvents()
+    expect(events.some(event => event.type === 'continuum/memory-record' && event.data.record.id === created.id)).toBe(true)
+    expect(events.some(event => event.type === 'continuum/memory-index-queued' && event.data.recordId === created.id)).toBe(true)
+    expect(events.some(event => event.type === 'continuum/memory-index-rebuilt'
+      && event.data.appliedRecords?.some(record => record.recordId === created.id))).toBe(false)
+  })
+
+  it('replays an incomplete record exactly once after reopening its Session', async () => {
+    const first = await harness(Promise.resolve(), false, 'user-message')
+    first.ranker.incompleteNext = true
+    sourceMessage(first.agent)
+    await Promise.resolve()
+    await first.service.whenSettled(first.agent)
+    const seed = first.agent.session.snapshotEvents()
+    expect(seed.some(event => event.type === 'continuum/memory-record')).toBe(true)
+    let db = new DatabaseSync(first.indexPath)
+    let checkpoint = db.prepare('SELECT status, payload_json FROM bm25_checkpoints').get() as
+      { status: string; payload_json: string }
+    expect(checkpoint.status).toBe('failed')
+    expect(JSON.parse(checkpoint.payload_json).unexamined).toEqual([{ start: 1, end: 9, reason: 'max-grams' }])
+    db.close()
+    await first.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(first.ctx), 1)
+
+    const stored = seed.find(event => event.type === 'continuum/memory-record')
+    if (stored?.type !== 'continuum/memory-record' || stored.data.attemptId === undefined
+      || stored.data.writeId === undefined || stored.data.origin === undefined) throw new Error('missing recorded write identity')
+    const replay = new ContinuumMemoryIndexStore({ userPartition: 'user-a', algorithm: ALGORITHM, path: first.indexPath })
+    readers.push(replay)
+    await replay.open()
+    const replaySources = stored.data.record.sourceRefs.map(ref => ({
+      ...ref, time: seed.find(event => event.seq === ref.eventSeq)?.time ?? 0,
+    }))
+    await replay.enqueue({
+      userPartition: 'user-a', record: stored.data.record,
+      attribution: { writeId: stored.data.writeId, attemptId: stored.data.attemptId, origin: stored.data.origin },
+      sources: [replaySources[0]!, ...replaySources.slice(1)],
+    }, contribution)
+    const snapshot = await readSnapshot(first.indexPath)
+    expect(snapshot.snapshotVersion).toBe(1)
+    expect(snapshot.documents).toHaveLength(1)
+    db = new DatabaseSync(first.indexPath)
+    checkpoint = db.prepare('SELECT status, payload_json FROM bm25_checkpoints').get() as
+      { status: string; payload_json: string }
+    const count = db.prepare('SELECT COUNT(*) AS count FROM bm25_documents').get() as { count: number }
+    db.close()
+    expect(checkpoint.status).toBe('committed')
+    expect(count.count).toBe(1)
+  })
+})

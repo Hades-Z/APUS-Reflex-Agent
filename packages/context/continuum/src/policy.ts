@@ -21,6 +21,8 @@ export interface ContinuumMemorySwitch {
 
 /** Explicit read authority for one memory request. Scopes are exact matches. */
 export interface ContinuumMemoryPrincipal {
+  /** Trusted user identity required by hybrid recall; legacy lexical recall does not use it. */
+  readonly userPartition?: string
   readonly scopes: readonly string[]
 }
 
@@ -42,7 +44,7 @@ export function resolveContinuumMemorySwitch(config: ContinuumMemorySwitch): Con
   return { enabled: true, mode: config.mode, reason: 'ready' }
 }
 
-/** Index events one `observe` call appended, so a caller can attribute them to its write trigger. */
+/** Index events attributed to one record write trigger. */
 export type MemoryIndexObservation = readonly SessionEvent<'continuum/memory-index-rebuilt' | 'continuum/memory-index-queued'>[]
 
 /** A read token whose generation prevents a stopped or disabled request from committing. */
@@ -58,7 +60,7 @@ export interface ContinuumMemoryReadTicket {
  */
 export class ContinuumMemoryController {
   private generation = 0
-  private readonly index = new MemoryRecordIndex()
+  private readonly index: MemoryRecordIndex | undefined
   private switchConfig: ContinuumMemorySwitch
 
   /** Counts from the cold-start rebuild, reported once the Session can accept events. */
@@ -66,22 +68,31 @@ export class ContinuumMemoryController {
   /** Records that cold start indexed, and the interval the construction-time rebuild actually ran. */
   private coldStartDetails: MemoryIndexRebuildEventDetails | undefined
 
+  /**
+   * @param store - authoritative Session record projection.
+   * @param config - feature switch and Reflex availability.
+   * @param options - `legacyIndex:false` disables the full in-memory lexical projection used only by legacy recall.
+   */
   constructor(
     private readonly store: MemoryRecordStore,
     config: ContinuumMemorySwitch,
+    options: { readonly legacyIndex?: boolean } = {},
   ) {
-    // A cold start folds the whole record log into the index. The counts are
-    // held here rather than appended: the controller is built while the
-    // projection is still being installed, and appending then would put an
-    // index event ahead of the record event that follows it.
-    const rebuildStartedAt = Date.now()
-    const snapshot = store.snapshot()
-    this.coldStart = this.index.rebuild(snapshot)
-    this.coldStartDetails = {
-      appliedRecords: snapshot.map(record => ({
-        recordId: record.id, revision: record.revision, terms: MemoryRecordIndex.termsOf(record),
-      })),
-      startedAt: rebuildStartedAt, endedAt: Date.now(),
+    this.index = options.legacyIndex === false ? undefined : new MemoryRecordIndex()
+    if (this.index !== undefined) {
+      // A cold start folds the whole record log into the index. The counts are
+      // held here rather than appended: the controller is built while the
+      // projection is still being installed, and appending then would put an
+      // index event ahead of the record event that follows it.
+      const rebuildStartedAt = Date.now()
+      const snapshot = store.snapshot()
+      this.coldStart = this.index.rebuild(snapshot)
+      this.coldStartDetails = {
+        appliedRecords: snapshot.map(record => ({
+          recordId: record.id, revision: record.revision, terms: MemoryRecordIndex.termsOf(record),
+        })),
+        startedAt: rebuildStartedAt, endedAt: Date.now(),
+      }
     }
     this.switchConfig = { ...config }
   }
@@ -112,7 +123,10 @@ export class ContinuumMemoryController {
    */
   beginRead(principal: ContinuumMemoryPrincipal): ContinuumMemoryReadTicket | undefined {
     if (!this.state().enabled) return undefined
-    return { generation: this.generation, principal: { scopes: [...principal.scopes] } }
+    return { generation: this.generation, principal: {
+      scopes: [...principal.scopes],
+      ...(principal.userPartition === undefined ? {} : { userPartition: principal.userPartition }),
+    } }
   }
 
   /** Retrieve only active records in scopes visible to the ticket.
@@ -135,7 +149,9 @@ export class ContinuumMemoryController {
     if (!this.isCurrent(ticket)) return undefined
     const authorized = new Set(ticket.principal.scopes)
     const visible = { snapshot: () => this.store.snapshot().filter(record => authorized.has(record.scope)) }
-    return retrieveMemoryWorkingSetWithReport(visible, { ...config, index: this.index }, query)
+    return retrieveMemoryWorkingSetWithReport(visible, {
+      ...config, ...(this.index === undefined ? {} : { index: this.index }),
+    }, query)
   }
 
   /** Return the full active corpus available to a current read, before any candidate limit.
@@ -194,7 +210,14 @@ export class ContinuumMemoryController {
    * @param alreadyQueued - a prior durable queue event covers this exact record revision.
    * @returns the index events this call appended, for the caller's write result.
    */
-  observe(record: MemoryRecord, session?: Session, attribution?: MemoryWriteAttribution, alreadyQueued = false): MemoryIndexObservation {
+  observe(
+    record: MemoryRecord,
+    session?: Session,
+    attribution?: MemoryWriteAttribution,
+    alreadyQueued: boolean = false,
+  ): MemoryIndexObservation {
+    const index = this.index
+    if (index === undefined) throw new Error('Legacy lexical observation is unavailable without the in-memory index')
     const observed: SessionEvent<'continuum/memory-index-rebuilt' | 'continuum/memory-index-queued'>[] = []
     if (session !== undefined && this.coldStart !== undefined) {
       // The first write is the first moment this Session accepts index events;
@@ -205,15 +228,15 @@ export class ContinuumMemoryController {
       this.coldStart = undefined
       this.coldStartDetails = undefined
     }
-    this.index.enqueue(record)
-    const pending = this.index.pendingCount()
+    index.enqueue(record)
+    const pending = index.pendingCount()
     if (session !== undefined && !alreadyQueued) {
       observed.push(appendMemoryIndexQueuedEvent(session, record.id, pending, {
         revision: record.revision, ...(attribution === undefined ? {} : { writeId: attribution.writeId }),
       }))
     }
     const startedAt = Date.now()
-    const { result, applied } = this.index.rebuildPendingWithApplied(1)
+    const { result, applied } = index.rebuildPendingWithApplied(1)
     if (session !== undefined) {
       observed.push(appendMemoryIndexRebuiltEvent(session, result, 'bounded', 1, {
         appliedRecords: [...applied], startedAt, endedAt: Date.now(),
