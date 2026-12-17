@@ -94,6 +94,35 @@ it('advises once per repeated failure and per failure count, and shows the turn 
   ])
 })
 
+it('treats grep and rg exit 1 as a completed search without matches, including the recorded compound commands', async () => {
+  const commands = [
+    'grep -n "formats" astropy/io/ascii/tests/test_write.py | head -40; grep -rn "formats=" astropy/io/ascii/tests/test_html.py',
+    'git status --short; grep -rn "formats" astropy/io/ascii/html.py astropy/io/ascii/tests/test_html.py',
+    "sed -n '880,950p' astropy/io/ascii/core.py; sed -n '1460,1545p' astropy/io/ascii/core.py; grep -n \"include_names\\|exclude_names\\|formats\" astropy/io/ascii/html.py",
+    'rg -n "formats" astropy/io/ascii/html.py',
+    'grep -R "_set_col_formats" -n astropy/io/ascii && sed -n \'840,940p\' astropy/io/ascii/core.py && grep -n "formats" astropy/io/ascii/html.py',
+    'grep -n "def test.*format\\|formats=" astropy/io/ascii/tests/test_html.py && sed -n \'1,120p\' astropy/io/ascii/tests/test_html.py && grep -n "multidim\\|multicol" astropy/io/ascii/tests/test_html.py',
+  ]
+  const h = await setup([...commands.map((command, index) => bash(`search-${String(index)}`, command)), textResponse('no existing HTML format support')],
+    { failedAttempts: 1, repeatedError: 1, stalledSteps: 9 },
+    Object.fromEntries(commands.map(command => [command, 1])))
+  await h.ask('inspect HTML format support')
+  expect(h.notices()).toEqual([])
+  expect(h.adapter.requests.flatMap(h.advised)).toEqual([])
+})
+
+it('keeps search execution errors and unexecuted conditional searches in the failure count', async () => {
+  const commands = ['grep -n missing unavailable-directory', 'false && grep -n missing notes.txt']
+  const h = await setup([bash('error', commands[0]), textResponse('search failed'), bash('conditional', commands[1]), textResponse('condition failed')],
+    { failedAttempts: 1, stalledSteps: 9 }, Object.fromEntries(commands.map((command, index) => [command, index === 0 ? 2 : 1])))
+  await h.ask('search')
+  await h.ask('search conditionally')
+  expect(h.notices()).toEqual([
+    { version: 1, rule: 'failed-attempts', count: 1, advised: true },
+    { version: 1, rule: 'failed-attempts', count: 1, advised: true },
+  ])
+})
+
 it('counts a command list that exits 0 after a failed command as a failure, as a real model ran it', async () => {
   // Recorded from local acceptance: the model appended an exit-code echo, so the bash tool reported exit 0.
   const command = 'cat /nonexistent/system3-check.txt; echo "[exit code: $?]"'

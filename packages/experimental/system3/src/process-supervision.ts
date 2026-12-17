@@ -72,6 +72,19 @@ declare module '@deepseek-ai/dsh-llm' {
 
 /** A command list or pipeline (`;`, `&&`, `||`, `|`) reports only the exit code of its last command. */
 const COMPOUND = /;|&&|\|/u
+/** A direct or final semicolon-separated grep/rg command; conditional searches may not have executed. */
+const FINAL_SEARCH = /(?:^|;)\s*(?:grep|rg)\b(?:(?!&&|\|\|)[^;])*$/u
+const CONDITIONAL_READ = /^(?:grep|rg|sed)\b[^;]*$/u
+
+/** Recognize a final search, including && chains made solely of searches and source views. */
+function isSearchCommand(command: string): boolean {
+  if (FINAL_SEARCH.test(command)) return true
+  const parts = command.split('&&').map(part => part.trim())
+  const last = parts.at(-1) ?? ''
+  return parts.length > 1
+    && parts.slice(0, -1).every(part => CONDITIONAL_READ.test(part) && !part.includes('||'))
+    && /^(?:grep|rg)\b/u.test(last) && !last.includes('||') && !last.includes(';')
+}
 
 interface TurnState {
   readonly failures: Map<string, number>
@@ -180,7 +193,9 @@ export function installSystem3ProcessSupervision(ctx: Context, config: System3Pr
     const command = commandOf(exec)
     // A command list or pipeline can exit 0 after an earlier command failed, so its output must also show no failure.
     const masked = exit === 0 && COMPOUND.test(command) && failure.test(resultText(result))
-    const failed = result.isError || (exit !== null && exit !== 0) || masked
+    const searchNoMatch = !result.isError && exit === 1 && isSearchCommand(command.trim())
+      && !failure.test(resultText(result))
+    const failed = !searchNoMatch && (result.isError || (exit !== null && exit !== 0) || masked)
     const found: UserMessage[] = []
     const fire = (rule: Exclude<System3ProcessRule, 'delegate-failures'>, count: number, subject?: string): void => {
       const key = `${rule}:${subject ?? ''}`
