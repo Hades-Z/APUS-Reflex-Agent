@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "taxonomyVersion": "library-top-level-interface-children-1",
+  "taxonomyVersion": "library-top-level-interface-children-3",
   "source": {
     "name": "分类法关键词树.zh-CN.json",
     "sha256": "4603bb9335794f6bb7113a15a027f315c0d4e2657fba05eeaccbb0aaf41d9f7b",
@@ -58,10 +58,10 @@
     },
     {
       "id": "library:language",
-      "label": "语言",
+      "label": "符号与表达",
       "description": "languages, linguistics, translation, and language learning",
       "path": [
-        "语言"
+        "符号与表达"
       ]
     },
     {
@@ -74,10 +74,10 @@
     },
     {
       "id": "library:arts",
-      "label": "艺术",
+      "label": "审美与创造",
       "description": "music, visual arts, performance, and design",
       "path": [
-        "艺术"
+        "审美与创造"
       ]
     },
     {

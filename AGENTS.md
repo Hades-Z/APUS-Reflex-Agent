@@ -159,6 +159,12 @@ Real-API tests/demos read `DEEPSEEK_API_KEY`, optional `DEEPSEEK_BASE_URL`, and 
 - TODO markers: `FIXME`/`TODO`/`XXX` by urgency ([semantics](docs/development.md)).
 - Files end with exactly one trailing newline; `git diff --cached --check` (pre-commit) gates it.
 
+**即时决策标签（L1）先审词义，再查泄露。**先用独立于评测轨迹的词典、常用语料或人工审读选词：名称须是对应语言中自然、常用的分类名词，且准确涵盖类别说明；需要换词时，选概念上更概括但不丢关键含义的名词。词库只提供候选，不从评测轨迹提取标签、说明或例句，也不把轨迹正文发给外部词库。禁止为凑零命中改用生僻词、随意扩大或缩小类别、添加`_context`之类无意义后缀、改拼写或词形。
+
+**更改前筛候选，更改后全量复扫。**用[L1原文检查](scripts/verify-l1-label-trajectory-leakage.ts)对照SWE-bench、LongMemEval、LongMemEval-V2和MemBench的授权评测数据，覆盖各分类文件所有层级（含未启用节点）的`id`、`label`、`description`和`path`的每一段。任何字段的完整文本逐字出现即不通过，不截短候选或收窄扫描范围来放行。记录类别、命中字段、位置和替换理由，不改写原数据；确认覆盖所需文件和格式后才报告零命中。
+
+**自然表达和零命中缺一不可。**合适的候选都命中时，列出冲突、证据和待决定事项，先不替换；没有命中的生僻词也不采用。人工审读确认语义和自然度，扫描确认无原文重合，回归测试确认分类能加载、引用一致、原有兼容约定仍生效；三项证据不可互相代替。改动分类时同步版本、引用和断言，不把旧判定回执当作新版本的证据。
+
 ## Defensive patterns
 
 Read [docs/defensive-patterns.md](docs/defensive-patterns.md) before lifecycle, concurrency, subprocess, or teardown work.

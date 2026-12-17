@@ -302,7 +302,7 @@ it('recalls a lexical hit through the product rank defaults without requesting t
   const indexEntries = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-index')
   for (const settlement of userSettlements) {
     if (settlement.type !== 'continuum/memory-admission') throw new Error('missing admission receipt')
-    expect(settlement.data).toMatchObject({ reason: 'judged', taxonomy: { version: 'library-top-level-1' } })
+    expect(settlement.data).toMatchObject({ reason: 'judged', taxonomy: { version: 'library-top-level-2' } })
     expect(indexEntries).toContainEqual(expect.objectContaining({ data: expect.objectContaining({
       entry: expect.objectContaining({ id: settlement.data.candidateIds[0], revision: 1, judgementSeq: settlement.seq }),
     }) }))
