@@ -113,7 +113,7 @@ it('treats grep and rg exit 1 as a completed search without matches, including t
 
 it('keeps search execution errors and unexecuted conditional searches in the failure count', async () => {
   const commands = ['grep -n missing unavailable-directory', 'false && grep -n missing notes.txt']
-  const h = await setup([bash('error', commands[0]), textResponse('search failed'), bash('conditional', commands[1]), textResponse('condition failed')],
+  const h = await setup([bash('error', commands[0]!), textResponse('search failed'), bash('conditional', commands[1]!), textResponse('condition failed')],
     { failedAttempts: 1, stalledSteps: 9 }, Object.fromEntries(commands.map((command, index) => [command, index === 0 ? 2 : 1])))
   await h.ask('search')
   await h.ask('search conditionally')
