@@ -1,7 +1,9 @@
 /** Standard role/content history replay for the native Session surface. */
 import { createHash } from 'node:crypto'
-import { createAssistantMessage, createSystemMessage, createUserMessage, freezeMessage, MessageId } from '@deepseek-ai/dsh-llm'
-import type { SessionHistoryContentBlock } from '@deepseek-ai/dsh-sdk-protocol'
+import { createAssistantMessage, createSystemMessage, createUserMessage, freezeMessage, MessageId, type ContentBlock } from '@deepseek-ai/dsh-llm'
+import type {
+  SessionHistoryContentBlock, SessionHistoryStatementTime, SessionHistoryTimeline, SessionHistoryTimelineSegment,
+} from '@deepseek-ai/dsh-sdk-protocol'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 
@@ -9,6 +11,173 @@ import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 export interface StandardHistoryMessage {
   readonly role: 'user' | 'assistant'
   readonly content: string | readonly SessionHistoryContentBlock[]
+}
+
+/**
+ * Validate optional session ranges and their binding to an unchanged message list.
+ * @param value - untrusted JSON-RPC metadata, or undefined for legacy history.
+ * @param messages - normalized role/content messages used by the existing replay writer.
+ * @returns the canonical timeline with its verified digests, or undefined for legacy history.
+ */
+export function parseHistoryTimeline(
+  value: unknown,
+  messages: readonly StandardHistoryMessage[],
+): SessionHistoryTimeline | undefined {
+  if (value === undefined) return undefined
+  const timeline = validateHistoryTimeline(value)
+  if (timeline.messageCount !== messages.length) throw new TypeError('history timeline belongs to different messages')
+  const actualHistorySha = createHash('sha256').update(canonicalJson(
+    messages.map(({ role, content }) => ({ role, content })),
+  )).digest('hex')
+  if (timeline.historySha256 !== actualHistorySha) {
+    throw new TypeError('history timeline belongs to different messages')
+  }
+  return timeline
+}
+
+/**
+ * Validate one stored timeline against the source messages recovered from a native Session log.
+ * Recovered user and assistant content uses durable text blocks; match either that form or its plain-text source form.
+ * @param value - stored timeline metadata from the replay intent.
+ * @param messages - role/content messages recovered from the persisted replay source events.
+ * @returns the canonical verified timeline.
+ */
+export function parseStoredHistoryTimeline(
+  value: unknown,
+  messages: readonly { role: StandardHistoryMessage['role']; content: readonly ContentBlock[] }[],
+): SessionHistoryTimeline {
+  const timeline = validateHistoryTimeline(value)
+  if (timeline.messageCount !== messages.length) throw new TypeError('history timeline belongs to different messages')
+  const digest = (items: readonly { role: StandardHistoryMessage['role']; content: string | readonly ContentBlock[] }[]) => createHash('sha256').update(canonicalJson(
+    items.map(({ role, content }) => ({ role, content })),
+  )).digest('hex')
+  const textSources = messages.map(({ role, content }) => ({
+    role,
+    content: content.length === 1 && content[0]?.type === 'text' ? content[0].text : content,
+  }))
+  if (timeline.historySha256 !== digest(messages) && timeline.historySha256 !== digest(textSources)) {
+    throw new TypeError('history timeline belongs to different messages')
+  }
+  return timeline
+}
+
+function validateHistoryTimeline(value: unknown): SessionHistoryTimeline {
+  const root = timelineRecord(value, ['version', 'basis', 'source', 'messageCount', 'historySha256', 'segments', 'sha256'])
+  if (root.version !== 1 || root.basis !== 'session' || typeof root.source !== 'string' || root.source.length === 0
+    || !Array.isArray(root.segments)) throw new TypeError('invalid history timeline')
+  const messageCount = timelineInteger(root.messageCount)
+  const historySha256 = timelineText(root.historySha256)
+  if (!/^[0-9a-f]{64}$/.test(historySha256)) throw new TypeError('invalid history timeline digest')
+  const segments: SessionHistoryTimelineSegment[] = []
+  let nextMessage = 0
+  for (const [sessionIndex, input] of root.segments.entries()) {
+    const segment = timelineRecord(input, [
+      'start', 'end', 'sourceSessionIndex', 'rawMessageCount', 'omittedMessageIndices', 'statementTime',
+    ])
+    const start = timelineInteger(segment.start)
+    const end = timelineInteger(segment.end)
+    const rawMessageCount = timelineInteger(segment.rawMessageCount)
+    if (start !== nextMessage || end < start || end > messageCount
+      || segment.sourceSessionIndex !== sessionIndex || !Array.isArray(segment.omittedMessageIndices)) {
+      throw new TypeError('invalid history timeline range')
+    }
+    const omittedMessageIndices = segment.omittedMessageIndices.map(timelineInteger)
+    if (omittedMessageIndices.some((item, index) => {
+      const previous = omittedMessageIndices[index - 1]
+      return item >= rawMessageCount || (previous !== undefined && item <= previous)
+    })
+      || rawMessageCount - omittedMessageIndices.length !== end - start) {
+      throw new TypeError('invalid history timeline source positions')
+    }
+    segments.push({
+      start, end, sourceSessionIndex: sessionIndex, rawMessageCount, omittedMessageIndices,
+      statementTime: parseStatementTime(segment.statementTime),
+    })
+    nextMessage = end
+  }
+  if (nextMessage !== messageCount) throw new TypeError('history timeline does not cover every message')
+  const sha256 = timelineText(root.sha256)
+  const unsigned = {
+    version: 1 as const, basis: 'session' as const, source: root.source, messageCount,
+    historySha256, segments,
+  }
+  if (!/^[0-9a-f]{64}$/.test(sha256)
+    || sha256 !== createHash('sha256').update(canonicalJson(unsigned)).digest('hex')) {
+    throw new TypeError('history timeline digest mismatch')
+  }
+  return { ...unsigned, sha256 }
+}
+
+/** Encode history data for comparisons that must ignore object key order.
+ * @param value - JSON-compatible data to encode.
+ * @returns deterministic JSON text.
+ */
+export function canonicalHistoryJson(value: unknown): string {
+  return canonicalJson(value)
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>
+    return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`
+  }
+  const encoded = JSON.stringify(value)
+  if (encoded === undefined) throw new TypeError('history timeline is not JSON serializable')
+  return encoded
+}
+
+function timelineRecord(value: unknown, keys: readonly string[]): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new TypeError('invalid history timeline')
+  const record = value as Record<string, unknown>
+  if (Object.keys(record).length !== keys.length || keys.some(key => !Object.hasOwn(record, key))) {
+    throw new TypeError('invalid history timeline fields')
+  }
+  return record
+}
+
+function timelineInteger(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new TypeError('invalid history timeline number')
+  return value
+}
+
+function timelineText(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0) throw new TypeError('invalid history timeline text')
+  return value
+}
+
+function parseStatementTime(value: unknown): SessionHistoryStatementTime | null {
+  if (value === null) return null
+  const record = timelineRecord(value, ['raw', 'precision', 'granularity', 'zone', ...(typeof value === 'object' && value !== null && 'value' in value ? ['value'] : [])])
+  const raw = timelineText(record.raw)
+  if (record.granularity !== 'session' || record.zone !== 'unspecified'
+    || (record.precision !== 'minute' && record.precision !== 'day' && record.precision !== 'unknown')) {
+    throw new TypeError('invalid history statement time')
+  }
+  if (record.precision === 'unknown') {
+    if (record.value !== undefined) throw new TypeError('unknown history time cannot have a normalized value')
+    return { raw, precision: 'unknown', granularity: 'session', zone: 'unspecified' }
+  }
+  const normalized = timelineText(record.value)
+  const pattern = record.precision === 'minute' ? /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/ : /^\d{4}-\d{2}-\d{2}$/
+  if (!pattern.test(normalized)) throw new TypeError('invalid normalized history time')
+  const year = Number(normalized.slice(0, 4))
+  const month = Number(normalized.slice(5, 7))
+  const day = Number(normalized.slice(8, 10))
+  const calendar = new Date(Date.UTC(year, month - 1, day))
+  if (calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day
+    || (record.precision === 'minute' && (Number(normalized.slice(11, 13)) > 23 || Number(normalized.slice(14, 16)) > 59))) {
+    throw new TypeError('invalid normalized history time')
+  }
+  const date = normalized.slice(0, 10).replaceAll('-', '/')
+  const rawMatch = /^(\d{4})[/-](\d{2})[/-](\d{2})(?: \([A-Za-z]+\))?(?: (\d{2}):(\d{2}))?$/.exec(raw)
+  if (rawMatch === null || `${rawMatch[1]}/${rawMatch[2]}/${rawMatch[3]}` !== date
+    || (record.precision === 'minute'
+      && (rawMatch[4] !== normalized.slice(11, 13) || rawMatch[5] !== normalized.slice(14, 16)))
+    || (record.precision === 'day' && rawMatch[4] !== undefined)) {
+    throw new TypeError('history statement time disagrees with its precision')
+  }
+  return { value: normalized, raw, precision: record.precision, granularity: 'session', zone: 'unspecified' }
 }
 
 type SourceEntry =
@@ -51,7 +220,7 @@ function* sourceEntries(messages: readonly StandardHistoryMessage[]): Generator<
   }
 }
 
-function historyMessageId(replayId: string, entry: SourceEntry) {
+function historyMessageId(replayId: string, entry: Pick<SourceEntry, 'type' | 'index'>) {
   return MessageId(createHash('sha256').update(JSON.stringify([replayId, entry.type, entry.index])).digest('hex'))
 }
 
@@ -111,6 +280,51 @@ function matchesSource(event: SessionEvent, entry: SourceEntry, replayId: string
   return event.data.turn === entry.turn
 }
 
+/** Map committed replay sources to their original input positions and session time.
+ * @param replayId - identity used by the history writer to generate message IDs.
+ * @param messages - the accepted ordered replay input.
+ * @param timeline - the verified time table bound to those messages.
+ * @returns an observer for source events and a lookup by native event sequence.
+ */
+export function historySourceTimes(replayId: string, messages: readonly StandardHistoryMessage[], timeline: SessionHistoryTimeline) {
+  type Time = {
+    sourceSessionIndex: number
+    messageIndex: number
+    rawMessageIndex: number
+    role: StandardHistoryMessage['role']
+    statementTime: SessionHistoryStatementTime | null
+  }
+  const byId = new Map<string, Time>()
+  const bySeq = new Map<SessionSeq, Time>()
+  for (const segment of timeline.segments) {
+    let messageIndex = segment.start
+    let omitted = 0
+    for (let rawMessageIndex = 0; rawMessageIndex < segment.rawMessageCount; rawMessageIndex++) {
+      if (segment.omittedMessageIndices[omitted] === rawMessageIndex) {
+        omitted++
+        continue
+      }
+      const message = messages[messageIndex]
+      if (message === undefined) throw new TypeError('history timeline source message is missing')
+      const id = historyMessageId(replayId, { type: `${message.role}/message`, index: messageIndex })
+      byId.set(id, {
+        sourceSessionIndex: segment.sourceSessionIndex, messageIndex, rawMessageIndex, role: message.role,
+        statementTime: segment.statementTime,
+      })
+      messageIndex++
+    }
+  }
+  return {
+    observe(event: SessionEvent): void {
+      const id = event.type === 'assistant/message' ? event.data.message.id
+        : event.type === 'user/message' && event.data.source.kind === 'user' ? event.data.id : undefined
+      const time = id === undefined ? undefined : byId.get(id)
+      if (time !== undefined) bySeq.set(event.seq, time)
+    },
+    lookup: (seq: SessionSeq) => bySeq.get(seq),
+  }
+}
+
 /** Append a replay's missing historical source events without delivering messages to an Agent or model. */
 export class HistoryReplayWriter {
   constructor(private readonly replayId: string, private readonly messages: readonly StandardHistoryMessage[]) {}
@@ -142,6 +356,7 @@ export class HistoryReplayWriter {
    * @param settleTurn - optional pressure check for a turn without progress. Receives the persisted turn-end seq for a closed turn;
    * `false` stops replay before recording success.
    * @param captureSource - optional synchronous wrapper for an original source append.
+   * @param admitTurn - admits a newly appended whole turn before its durable progress checkpoint.
    */
   async write(
     session: Session,
@@ -149,7 +364,28 @@ export class HistoryReplayWriter {
     checkpoint: (nextMessageIndex: number, throughSeq: SessionSeq, turn: number) => Promise<void>,
     settleTurn?: (turn: number, nextMessageIndex: number, stepEndSeq: SessionSeq, closedThroughSeq?: SessionSeq) => Promise<boolean>,
     captureSource?: (append: () => SessionEvent) => SessionEvent,
+    admitTurn?: (write: () => Promise<void>) => Promise<void>,
   ): Promise<void> {
+    const publish = (entry: SourceEntry) => {
+      const append = () => appendSource(session, entry, this.replayId)
+      return captureSource === undefined ? append() : captureSource(append)
+    }
+    if (admitTurn !== undefined && events.length === 0 && settleTurn === undefined) {
+      const turn: SourceEntry[] = []
+      for (const entry of sourceEntries(this.messages)) {
+        turn.push(entry)
+        if (entry.type !== 'turn/end') continue
+        let through: SessionSeq | undefined
+        await admitTurn(async () => {
+          for (const source of turn) through = publish(source).seq
+        })
+        if (through === undefined) throw new Error('replay turn was not appended')
+        // The checkpoint drains admission; it must never run inside that same admission.
+        await checkpoint(entry.index, through, entry.turn)
+        turn.length = 0
+      }
+      return
+    }
     let alreadyStored = this.verifyPrefix(events)
     const storedTurnEnds = events.filter(event => event.type === 'turn/end')
     const storedStepEnds = events.filter(event => event.type === 'step/end')
@@ -175,8 +411,7 @@ export class HistoryReplayWriter {
           if (!await settleTurn(entry.turn, entry.index, stepEndSeq, closedThroughSeq)) return
         }
       }
-      const append = () => appendSource(session, entry, this.replayId)
-      const appended = stored ? undefined : captureSource === undefined ? append() : captureSource(append)
+      const appended = stored ? undefined : publish(entry)
       if (entry.type === 'step/end') stepEndSeq = appended?.seq ?? storedStepEnds[closedTurns]?.seq
       if (entry.type !== 'turn/end') continue
       const throughSeq = appended?.seq ?? storedTurnEnds[closedTurns]?.seq

@@ -39,6 +39,7 @@ import type {
   SessionEventNotification,
   SessionHistoryContentBlock,
   SessionHistoryMessage,
+  SessionHistoryTimeline,
   SessionPromptParams,
   SessionPromptResult,
   SessionRequestViewParams,
@@ -61,7 +62,7 @@ import {
   RequestViewUnsupportedError,
   type RequestDispatchRecorder,
 } from './request-view.ts'
-import { buildHistorySeed, HistoryReplayWriter, isReplaySource } from './history.ts'
+import { buildHistorySeed, canonicalHistoryJson, HistoryReplayWriter, historySourceTimes, isReplaySource, parseHistoryTimeline, parseStoredHistoryTimeline } from './history.ts'
 
 /**
  * The one Continuum surface this server needs: the promise that an Agent's
@@ -74,7 +75,10 @@ interface SettledObservations {
 
 /** The Continuum capability used by history admission; no production import is loaded when absent. */
 interface HistoryContinuumMemory {
-  admitReplayedHistory(agent: Agent, scope?: { readonly replayId: string; readonly afterSeq: SessionSeq }): Promise<void>
+  admitReplayedHistory(agent: Agent, scope?: { readonly replayId: string; readonly afterSeq: SessionSeq },
+    write?: () => Promise<void>, signal?: AbortSignal): Promise<void>
+  supportsReplayTurnAdmission?(): boolean
+  bindReplaySourceTimes?(session: Session, lookup: ReturnType<typeof historySourceTimes>['lookup']): () => void
   state?(): { readonly enabled: boolean; readonly mode: string }
   runtimeConfiguration?(): NonNullable<RuntimeConfigurationFacts['memory']>
 }
@@ -297,6 +301,7 @@ declare module '@deepseek-ai/dsh-session/types' {
       fingerprint: string
       messageCount: number
       monitorRunId?: string
+      historyTimeline?: SessionHistoryTimeline
     }
     /** Durable source boundary after the corresponding historical turn settles. Log-only. */
     'debug/history-replay-progress': Partial<ReplayPressureProgress> & {
@@ -429,7 +434,7 @@ function debugHistoryLimits(options: HarnessSdkJsonRpcServerOptions): DebugHisto
   return resolved
 }
 
-const NATIVE_HISTORY_FIELDS = new Set(['sessionId', 'historyMessages', 'cwd', 'agentPreset'])
+const NATIVE_HISTORY_FIELDS = new Set(['sessionId', 'historyMessages', 'historyTimeline', 'cwd', 'agentPreset'])
 const DEBUG_HISTORY_FIELDS = new Set(['replayId', 'monitorContext', ...NATIVE_HISTORY_FIELDS])
 
 /** Validate existing text and durable attachment blocks at the debug wire boundary. */
@@ -509,6 +514,7 @@ function historyImportParams(params: Record<string, unknown> | undefined): Nativ
     return { role, content }
   })
   const cwd = params?.cwd
+  const historyTimeline = parseHistoryTimeline(params?.historyTimeline, historyMessages)
   const agentPreset = params?.agentPreset
   if (cwd !== undefined && typeof cwd !== 'string') throw new TypeError('debug history cwd must be a string')
   if (agentPreset !== undefined && typeof agentPreset !== 'string') {
@@ -516,6 +522,7 @@ function historyImportParams(params: Record<string, unknown> | undefined): Nativ
   }
   return {
     sessionId, historyMessages,
+    ...historyTimeline === undefined ? {} : { historyTimeline },
     ...cwd === undefined ? {} : { cwd },
     ...agentPreset === undefined ? {} : { agentPreset },
   }
@@ -710,6 +717,10 @@ export class HarnessSdkJsonRpcServer {
     this.reasoningEffort = reasoningEffort
     this.maxTokens = params.maxTokens
     this.initialized = true
+    const runtimeFeatures = this.runtimeFeatures()
+    const memory = this.ctx.get('continuumMemory') as HistoryContinuumMemory | undefined
+    const supportsTimeline = this.canOpenNativeHistory() || (this.options.debugHistoryReplay === true
+      && (runtimeFeatures.memory ? memory?.bindReplaySourceTimes !== undefined : this.nativePressureActive()))
     const capabilities = [
       ...(this.canOpenNativeHistory() ? ['native-history/open-v1'] : []),
       ...(this.options.debugHistoryReplay === true && this.nativePressureActive()
@@ -717,8 +728,8 @@ export class HarnessSdkJsonRpcServer {
       ...(this.dispatchRecorder === undefined ? [] : [SDK_REQUEST_VIEW_CAPABILITY]),
       ...(this.canReleaseSessions() ? [SDK_SESSION_RELEASE_CAPABILITY] : []),
       ...(this.nativeMonitorMounted() ? [SDK_SESSION_MONITOR_CAPABILITY] : []),
+      ...(supportsTimeline ? ['history-timeline-v1'] : []),
     ]
-    const runtimeFeatures = this.runtimeFeatures()
     const runtimeConfiguration = this.runtimeConfiguration(runtimeFeatures.decisions)
     const bootFacts = this.ctx.get('runtimeFacts') as BootRuntimeFacts | undefined
     const deploymentFacts: DeploymentFacts | undefined = bootFacts === undefined ? undefined : {
@@ -979,6 +990,7 @@ export class HarnessSdkJsonRpcServer {
     if (this.shuttingDown) throw new Error('SDK server is shutting down')
     if (this.options.debugHistoryReplay !== true) throw new Error('debug history replay is disabled')
     if (!params.replayId) throw new TypeError('debug history replay requires replayId')
+    params = this.normalizeHistoryTimeline(params)
     this.assertHistoryInput(params, DEBUG_HISTORY_FIELDS)
     const monitorContext = parseSdkMonitorContext(params.monitorContext, params.sessionId)
     if (monitorContext?.triggerKind === 'sdk') throw new TypeError('replay monitoring requires debug-replay or evaluation triggerKind')
@@ -987,14 +999,17 @@ export class HarnessSdkJsonRpcServer {
     const target = { provider: this.provider, model: this.model }
     const pressure = this.nativePressureActive()
     const compaction = pressure ? this.ctx.get('compaction') as ReplayCompaction | undefined : undefined
+    const replayInput = {
+      sessionId: params.sessionId,
+      cwd: params.cwd ?? null,
+      agentPreset: params.agentPreset ?? null,
+      historyMessages: params.historyMessages.map(({ role, content }) => ({ role, content })),
+      ...(params.historyTimeline === undefined ? {} : { historyTimeline: params.historyTimeline }),
+      ...(monitorContext === undefined ? {} : { monitorContext }),
+    }
     const identity: ReplayFingerprint = {
-      input: createHash('sha256').update(JSON.stringify({
-        sessionId: params.sessionId,
-        cwd: params.cwd ?? null,
-        agentPreset: params.agentPreset ?? null,
-        historyMessages: params.historyMessages.map(({ role, content }) => ({ role, content })),
-        ...(monitorContext === undefined ? {} : { monitorContext }),
-      })).digest('hex'),
+      input: createHash('sha256').update(params.historyTimeline === undefined
+        ? JSON.stringify(replayInput) : canonicalHistoryJson(replayInput)).digest('hex'),
       configuration: createHash('sha256').update(JSON.stringify({
         ...target, cwd: this.cwd, maxTokens: this.maxTokens, reasoningEffort: this.reasoningEffort,
         memory: this.runtimeFeatures().memory,
@@ -1047,6 +1062,7 @@ export class HarnessSdkJsonRpcServer {
           throw new Error(`session "${params.sessionId}" has multiple durable replay receipts after completion`)
         }
       }
+      this.assertStoredReplayTimeline(events ?? [], params)
       const receipt = parseDebugHistoryReplayResult(saved.data.receipt, params)
       this.replayPromptGates.set(params.sessionId, receipt.canPrompt)
       if (receipt.canPrompt) return receipt
@@ -1073,6 +1089,30 @@ export class HarnessSdkJsonRpcServer {
     }
   }
 
+  private normalizeHistoryTimeline<T extends NativeHistoryParams>(params: T): T {
+    const historyTimeline = parseHistoryTimeline(params.historyTimeline, params.historyMessages)
+    if (historyTimeline === undefined) return params
+    return { ...params, historyTimeline }
+  }
+
+  private assertStoredReplayTimeline(events: readonly SessionEvent[], params: DebugHistoryReplayParams): void {
+    const intents = events.filter(event => event.type === 'debug/history-replay-intent')
+    const intent = intents[0]
+    if (intent?.type !== 'debug/history-replay-intent') {
+      if (params.historyTimeline !== undefined) throw new Error('stored replay is missing its history timeline')
+      return
+    }
+    if (intent.data.historyTimeline === undefined) {
+      if (params.historyTimeline !== undefined) throw new Error('stored replay is missing its history timeline')
+      return
+    }
+    const stored = parseHistoryTimeline(intent.data.historyTimeline, params.historyMessages)
+    if (params.historyTimeline === undefined || stored === undefined
+      || canonicalHistoryJson(stored) !== canonicalHistoryJson(params.historyTimeline)) {
+      throw new Error('stored replay history timeline does not match the accepted timeline')
+    }
+  }
+
   private replaySourceEvents(
     events: readonly SessionEvent[], params: DebugHistoryReplayParams, identity: ReplayFingerprint,
   ): readonly SessionEvent[] {
@@ -1082,8 +1122,14 @@ export class HarnessSdkJsonRpcServer {
       throw new Error(`session "${params.sessionId}" already exists without an owned replay intent; use a new session`)
     }
     const savedVersion: number = intent.data.version
+    const storedTimeline = intent.data.historyTimeline === undefined
+      ? undefined
+      : parseHistoryTimeline(intent.data.historyTimeline, params.historyMessages)
     if (savedVersion !== 1 || intent.data.replayId !== params.replayId
-      || intent.data.messageCount !== params.historyMessages.length) {
+      || intent.data.messageCount !== params.historyMessages.length
+      || (storedTimeline === undefined ? params.historyTimeline !== undefined
+        : params.historyTimeline === undefined
+          || canonicalHistoryJson(storedTimeline) !== canonicalHistoryJson(params.historyTimeline))) {
       throw new Error(`replayId "${params.replayId}" was already used with different history parameters`)
     }
     assertReplayFingerprint(intent.data.fingerprint, identity, params.replayId)
@@ -1100,6 +1146,7 @@ export class HarnessSdkJsonRpcServer {
     if (!this.initialized) throw new Error('SDK server is not initialized')
     this.assertOwnedRoot(params.sessionId)
     if (!this.canOpenNativeHistory()) throw new Error('native history import requires a native profile')
+    params = this.normalizeHistoryTimeline(params)
     this.assertHistoryInput(params, NATIVE_HISTORY_FIELDS)
     if (params.historyMessages.length === 0) throw new TypeError('native history import requires at least one message')
     await this.claimReplaySlot()
@@ -1293,6 +1340,7 @@ export class HarnessSdkJsonRpcServer {
       throw new Error(`session "${params.sessionId}" cannot accept replay during shutdown or release`)
     }
     this.activePrompts.set(params.sessionId, (this.activePrompts.get(params.sessionId) ?? 0) + 1)
+    let releaseSourceTimes: (() => void) | undefined
     try {
       signal.throwIfAborted()
       const attachments = await this.verifyReplayAttachments(params.historyMessages, signal)
@@ -1321,6 +1369,7 @@ export class HarnessSdkJsonRpcServer {
         continueReplay()
         record.handle.agent.session.append('debug/history-replay-intent', {
           version: 1, replayId: params.replayId, fingerprint: digest, messageCount: params.historyMessages.length,
+          ...(params.historyTimeline === undefined ? {} : { historyTimeline: params.historyTimeline }),
           ...(params.monitorContext === undefined ? {} : { monitorRunId: params.monitorContext.runId }),
         }, { ignorable: true })
         this.replayPromptGates.set(params.sessionId, false)
@@ -1355,6 +1404,12 @@ export class HarnessSdkJsonRpcServer {
       const active = state?.enabled === true && state.mode === 'active'
       const compaction = active ? undefined : this.ctx.get('compaction') as ReplayCompaction | undefined
       const agent = record.handle.agent
+      const sourceTimes = active && params.historyTimeline !== undefined
+        ? historySourceTimes(params.replayId, params.historyMessages, params.historyTimeline) : undefined
+      if (sourceTimes !== undefined) {
+        for (const event of sourceEvents) sourceTimes.observe(event)
+        releaseSourceTimes = memory?.bindReplaySourceTimes?.(agent.session, sourceTimes.lookup)
+      }
       if (params.monitorContext !== undefined) {
         await this.replayMonitor().beginReplay(agent.session, params.monitorContext)
         continueReplay()
@@ -1368,7 +1423,18 @@ export class HarnessSdkJsonRpcServer {
       const capture = this.ctx.get('sessionNativeMonitor') as {
         withReplaySource?(session: Session, append: () => SessionEvent): SessionEvent
       } | undefined
-      const captureSource = capture?.withReplaySource?.bind(capture, agent.session)
+      const monitorSource = capture?.withReplaySource?.bind(capture, agent.session)
+      const captureSource = sourceTimes === undefined ? monitorSource : (append: () => SessionEvent) => {
+        const event = monitorSource === undefined ? append() : monitorSource(append)
+        sourceTimes.observe(event)
+        return event
+      }
+      const admitTurn = prefix === undefined && active && memory?.supportsReplayTurnAdmission?.() === true
+        ? async (write: () => Promise<void>) => {
+          continueReplay()
+          const afterSeq = SessionSeq(Number(agent.session.seq) - 1)
+          await memory.admitReplayedHistory(agent, { replayId: params.replayId, afterSeq }, write, signal)
+        } : undefined
       await writer.write(agent.session, sourceEvents, async (nextMessageIndex, throughSeq, closedTurn) => {
         continueReplay()
         await this.drainSettled(agent, params.sessionId)
@@ -1391,7 +1457,7 @@ export class HarnessSdkJsonRpcServer {
         }, { ignorable: true })
         failedAt = { turn, nextMessageIndex, progressSeq: progress.seq }
         return false
-      } : undefined, captureSource)
+      } : undefined, captureSource, admitTurn)
       if (failedAt !== undefined) {
         await this.drainSettled(agent, params.sessionId)
         continueReplay()
@@ -1519,6 +1585,7 @@ export class HarnessSdkJsonRpcServer {
       this.replayPromptGates.set(params.sessionId, accepted.canPrompt)
       return accepted
     } finally {
+      releaseSourceTimes?.()
       const remaining = (this.activePrompts.get(params.sessionId) ?? 1) - 1
       if (remaining > 0) this.activePrompts.set(params.sessionId, remaining)
       else this.activePrompts.delete(params.sessionId)
@@ -1657,6 +1724,12 @@ export class HarnessSdkJsonRpcServer {
         || events.some(event => event.seq > receipt.seq && event.type !== 'session/flushed' && event.type !== 'session/end-seed')) {
         throw new Error('native monitor replay run is not safe to resume before its current prompt')
       }
+      const sources: { role: 'user' | 'assistant'; content: readonly ContentBlock[] }[] = []
+      for (const event of events.slice(Number(intent.seq) + 1, Number(receipt.seq))) {
+        if (event.type === 'user/message' && event.data.source.kind === 'user') sources.push({ role: 'user', content: event.data.content })
+        if (event.type === 'assistant/message') sources.push({ role: 'assistant', content: event.data.message.content })
+      }
+      if (intent.data.historyTimeline !== undefined) parseStoredHistoryTimeline(intent.data.historyTimeline, sources)
       recovered = events
       historyBounds = { after: intent.seq, before: receipt.seq,
         firstSource: events.find(event => event.seq > intent.seq && event.seq < receipt.seq && isReplaySource(event))?.seq ?? receipt.seq,
@@ -1701,6 +1774,14 @@ export class HarnessSdkJsonRpcServer {
         && (intent === undefined ? receipts.length === 1 : receipt.seq > intent.seq && intent.data.replayId === receipt.data.replayId)
         && receipts.slice(0, -1).every(prior => !prior.data.receipt.canPrompt
           && prior.data.replayId === receipt.data.replayId && prior.data.fingerprint === receipt.data.fingerprint)) {
+        const sourceMessages: { role: 'user' | 'assistant'; content: readonly ContentBlock[] }[] = []
+        for (const event of events.slice(intent === undefined ? 0 : Number(intent.seq) + 1, Number(receipt.seq))) {
+          if (event.type === 'user/message' && event.data.source.kind === 'user') sourceMessages.push({ role: 'user', content: event.data.content })
+          if (event.type === 'assistant/message') sourceMessages.push({ role: 'assistant', content: event.data.message.content })
+        }
+        if (intent?.data.historyTimeline !== undefined) {
+          parseStoredHistoryTimeline(intent.data.historyTimeline, sourceMessages)
+        }
         const accepted = parseDebugHistoryReplayResult(receipt.data.receipt, { replayId: receipt.data.replayId, sessionId })
         if (accepted.canPrompt && accepted.sourcePersistence === 'durable'
           && (accepted.indexPersistence === 'durable' || accepted.indexPersistence === 'not-applicable')

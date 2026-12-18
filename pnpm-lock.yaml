@@ -12320,6 +12320,9 @@ importers:
       '@deepseek-ai/dsh-session-format-v4-to-v5':
         specifier: workspace:*
         version: link:../session-format-v4-to-v5
+      '@deepseek-ai/dsh-session-format-v5-to-v6':
+        specifier: workspace:*
+        version: link:../session-format-v5-to-v6
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: workspace:~
@@ -12512,9 +12515,9 @@ importers:
       '@deepseek-ai/dsh-session-format-v3-to-v4':
         specifier: workspace:*
         version: link:../session-format-v3-to-v4
-      '@deepseek-ai/dsh-session-format-v4-to-v5':
+      '@deepseek-ai/dsh-session-format-v5-to-v6':
         specifier: workspace:*
-        version: link:../session-format-v4-to-v5
+        version: link:../session-format-v5-to-v6
       '@deepseek-ai/node-addon-system':
         specifier: workspace:~
         version: link:../../../native/system/packages/entry

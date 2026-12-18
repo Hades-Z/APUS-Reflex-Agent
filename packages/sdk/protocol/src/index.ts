@@ -46,6 +46,9 @@ export type {
   SessionPromptResult,
   SessionHistoryContentBlock,
   SessionHistoryMessage,
+  SessionHistoryStatementTime,
+  SessionHistoryTimeline,
+  SessionHistoryTimelineSegment,
   SubagentFinishedNotification,
   SubagentStartedNotification,
 } from './types.ts'

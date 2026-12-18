@@ -86,7 +86,7 @@ describe('SDK server request views', () => {
     try {
       const off = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
       const initialize = await off.initialize({ cwd: process.cwd(), provider: 'mock', model: 'mock' })
-      expect(initialize.capabilities).toEqual(['native-history/open-v1'])
+      expect(initialize.capabilities).toEqual(['native-history/open-v1', 'history-timeline-v1'])
       await expect(off.handleRequest('session/dispatches', { sessionId: 'x' }))
         .rejects.toThrow(/does not support read-only request views/)
       await off.shutdown()

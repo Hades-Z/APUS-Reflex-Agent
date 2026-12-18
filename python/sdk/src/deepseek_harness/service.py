@@ -281,6 +281,7 @@ class _Run:
     # The replayed history itself, so a restart can resume the same Session and
     # the same replay identity. It is written as a record, not inline.
     replay_record: dict[str, Any] | None = None
+    history_timeline_sha256: str = ""
     # The replay identity the history was first sent under (C1: one case, one
     # replay id). It is reused by recovery instead of generating a new one.
     replay_id: str = ""
@@ -903,6 +904,10 @@ class HarnessService:
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
         self._factory = harness_factory or DeepSeekHarness
+        timeline_mode = os.environ.get("DSH_ENABLE_HISTORY_TIMELINE", "false").strip().lower()
+        if timeline_mode not in {"true", "false"}:
+            raise ValueError("DSH_ENABLE_HISTORY_TIMELINE must be true or false")
+        self._timeline_enabled = timeline_mode == "true"
         if (
             not math.isfinite(config.history_import_timeout_seconds)
             or config.history_import_timeout_seconds <= 0
@@ -1181,6 +1186,7 @@ class HarnessService:
                 "lifecycle": run.lifecycle,
                 "replay_id": run.replay_id,
                 "replay_record": run.replay_record,
+                "history_timeline_sha256": run.history_timeline_sha256,
                 "records": run.records,
                 # Each dispatch's decided view, including an explicit null: a
                 # restart must repeat the decision instead of asking again. The
@@ -1365,6 +1371,7 @@ class HarnessService:
                 lifecycle=data.get("lifecycle", "finished" if data["done"] else "accepted"),
                 replay_id=data.get("replay_id", ""),
                 replay_record=data.get("replay_record"),
+                history_timeline_sha256=data.get("history_timeline_sha256", ""),
             )
             for decision in data.get("request_views") or []:
                 # Older states have no record; the outbox body still carries
@@ -1700,6 +1707,38 @@ class HarnessService:
         with self._lock:
             self._reading_run_bytes -= request_bytes
 
+    @staticmethod
+    def _supports_timeline(harness: Any) -> bool:
+        return "history-timeline-v1" in (getattr(harness, "capabilities", None) or ())
+
+    def timeline_available(self, route: dict[str, str]) -> bool:
+        """Check the deployed route, not just the HTTP service's own configuration."""
+        if not self._timeline_enabled or self._run_store is None or self._shutdown.is_set():
+            return False
+        try:
+            return self._supports_timeline(self._ensure_started(route))
+        except (OSError, RuntimeError, ValueError, TimeoutError):
+            return False
+
+    @staticmethod
+    def _timeline_digest(timeline: Any, history: Any) -> str:
+        if (not history or not isinstance(history, list) or not isinstance(timeline, dict)
+                or type(timeline.get("version")) is not int or timeline["version"] != 1
+                or timeline.get("basis") != "session"
+                or type(timeline.get("messageCount")) is not int or timeline["messageCount"] != len(history)
+                or not isinstance(timeline.get("segments"), list) or not timeline["segments"]):
+            raise ValueError("task.history_timeline must describe nonempty task.history_messages")
+
+        def digest(value: Any) -> str:
+            return hashlib.sha256(json.dumps(
+                value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+            ).encode()).hexdigest()
+
+        expected = digest({k: v for k, v in timeline.items() if k != "sha256"})
+        if timeline.get("sha256") != expected or timeline.get("historySha256") != digest(history):
+            raise ValueError("task.history_timeline digest mismatch")
+        return expected
+
     def start_run(self, task: dict[str, Any], *, request_bytes: int = 0) -> str:
         """Accept an immutable request identity and execute it once in its own Session."""
         instruction = task.get("instruction")
@@ -1731,6 +1770,8 @@ class HarnessService:
             )
         elif not isinstance(instruction, str) or not instruction:
             raise ValueError("task.instruction must be a nonempty string")
+        timeline = task.get("history_timeline")
+        timeline_digest = self._timeline_digest(timeline, history) if "history_timeline" in task else ""
         requested_session = task.get("session_id")
         if requested_session is not None and (
             not isinstance(requested_session, str) or not requested_session
@@ -1807,6 +1848,7 @@ class HarnessService:
             instruction=instruction,
             session_id=requested_session or f"session-{run_id}",
             history_import=bool(history),
+            history_timeline_sha256=timeline_digest,
             route=_route_key(self._config_for(route)),
             callback_url=callback_url,
             request_id=request_id,
@@ -1831,6 +1873,11 @@ class HarnessService:
             release_state="pending" if self._release_sessions_after_run else "not_required",
         )
         session_key = run.route, run.session_id
+        if timeline is not None:
+            with self._lock:
+                known = request_id and request_id in self._request_digests
+            if not known and not self.timeline_available(route):
+                raise ValueError("task.history_timeline requires history-timeline-v1 on this route")
         with self._session_activity:
             deadline = (
                 time.monotonic() + (self._config.request_timeout_seconds or 30)
@@ -1883,6 +1930,8 @@ class HarnessService:
                     return
                 self._record_progress(run, "starting")
                 harness = self._ensure_started(route)
+                if timeline is not None and not self._supports_timeline(harness):
+                    raise RuntimeError("runtime no longer supports history-timeline-v1")
                 # The launched runtime must supply its facts before the trace opens.
                 # Recovery sends the stored metadata rather than repeating this handshake.
                 refreshed = _mounted_deployment_metadata(
@@ -1916,13 +1965,17 @@ class HarnessService:
                     deliver["monitor_context"] = _native_sdk_monitor_context(run)
                 if history is not None:
                     deliver["history_messages"] = history
+                    if timeline is not None:
+                        deliver["history_timeline"] = timeline
                     run.replay_id = run.request_id or run.run_id
                     deliver["replay_id"] = run.replay_id
                     store = self._record_store(run.run_id)
                     if store is not None:
                         try:
                             key = _RecordStore.key("replay", run.run_id)
-                            run.replay_record = store.put(key, history)
+                            run.replay_record = store.put(
+                                key, history if timeline is None else {"history": history, "timeline": timeline},
+                            )
                         except OSError as error:
                             run.delivery_error = (
                                 f"replay record storage failed: {type(error).__name__}"
@@ -2060,12 +2113,19 @@ class HarnessService:
         # continued, under the same Session and replay identity.
         query_only = run.lifecycle == "query-pending"
         history: list[dict[str, Any]] | None = None
+        timeline: dict[str, Any] | None = None
         if not query_only:
             store = self._record_store(run.run_id)
-            history, usable = (
-                store.get(run.replay_record) if store is not None else (None, False)
-            )
-            if not usable or not isinstance(history, list):
+            saved, usable = store.get(run.replay_record) if store is not None else (None, False)
+            if usable and run.history_timeline_sha256 and isinstance(saved, dict) and saved.keys() == {"history", "timeline"}:
+                try:
+                    if self._timeline_digest(saved["timeline"], saved["history"]) == run.history_timeline_sha256:
+                        history, timeline = saved["history"], saved["timeline"]
+                except ValueError:
+                    pass  # A damaged input must not be replayed.
+            elif usable and not run.history_timeline_sha256 and isinstance(saved, list):
+                history = saved
+            if history is None:
                 with self._lock:
                     run.error = "replay record missing or digest mismatch; replay not resumed"
                     run.terminal_status = "failed"
@@ -2091,6 +2151,8 @@ class HarnessService:
         try:
             run.view_source = None
             harness = self._ensure_started(route)
+            if run.history_timeline_sha256 and not self._supports_timeline(harness):
+                raise RuntimeError("cannot resume a timed run without history-timeline-v1")
             run.view_source = harness
             deliver = {
                 "session_id": run.session_id,
@@ -2111,6 +2173,8 @@ class HarnessService:
                 )
             if history is not None:
                 deliver["history_messages"] = history
+                if timeline is not None:
+                    deliver["history_timeline"] = timeline
                 deliver["replay_id"] = run.replay_id or run.request_id or run.run_id
                 deliver["after_history_replay"] = lambda: self._record_query_delivery(run)
             result = harness.run(run.instruction, **deliver)
@@ -3273,9 +3337,10 @@ def _handler(service: HarnessService) -> type[BaseHTTPRequestHandler]:
             if not self._authorized():
                 return
             if self.path == "/v1/capabilities":
+                features = ["history-timeline-v1"] if service.timeline_available({}) else []
                 self._reply(200, {"protocol_version": "2.0", "limits": {
                     "max_run_request_bytes": service._max_run_request_bytes,
-                }})
+                }, "features": features})
                 return
             if self.path.startswith("/v1/runs/"):
                 run_id = self.path.rsplit("/", 1)[-1]

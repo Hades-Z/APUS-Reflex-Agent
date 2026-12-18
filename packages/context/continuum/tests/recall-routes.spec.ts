@@ -8,7 +8,7 @@ import type {
 import type { ContinuumHybridTextRanker, L1QueryCategories } from '../src/l1.ts'
 import {
   applyL1Gate, assertHybridLimits, buildHybridDraft, completeHybridRecall,
-  toMemoryCandidates, type HybridRecallCompletion, type HybridRecallRequest,
+  preferHybridPeer, toMemoryCandidates, type HybridRecallCompletion, type HybridRecallRequest,
 } from '../src/recall-routes.ts'
 
 const sessionId = SessionId('session-a')
@@ -120,6 +120,21 @@ function recordsOf(...items: readonly MemoryRecord[]): ReadonlyMap<string, Memor
 }
 
 describe('recall route orchestration', () => {
+  it('reserves at most one unprotected slot for a linked record in the same fusion snapshot', async () => {
+    const draft = draftWith(route('metadata', row('a', 4), row('b', 2)), directRoutes([row('c', 2), row('d', 1)]))
+    const rank = ranker({ draft, fusion: () => ({ fusedCases: ['a', 'b', 'c', 'd'].map((id, i) => fused(id, 4 - i)), unranked: [] }) })
+    const config = limits({ maxRerankCandidates: 3, maxCandidates: 2, protectLexicalRecall: true })
+    const plan = await completeHybridRecall(rank, draft, completion({ limits: config }), new AbortController().signal)
+    const original = plan.jevCandidates.map(key => key.recordId)
+    expect(original).toEqual(['a', 'b', 'c'])
+    const revised = preferHybridPeer(plan, key('a'), [key('d')], config)
+    expect(revised.jevCandidates.map(key => key.recordId)).toEqual(['a', 'c', 'd'])
+    expect(revised.fusedCases).toEqual(plan.fusedCases)
+    expect(revised.capacityDrops).toEqual([key('b')])
+    for (const peer of [key('d', 2), key('absent'), key('c')]) expect(preferHybridPeer(plan, key('a'), [peer], config)).toBe(plan)
+    expect(preferHybridPeer({ ...plan, active: false }, key('a'), [key('d')], config).jevCandidates).toEqual(plan.jevCandidates)
+  })
+
   it('pins one snapshot version and asks for metadata only in the draft stage', async () => {
     const spy = calls()
     const draft = draftWith(route('metadata', row('a', 3)))

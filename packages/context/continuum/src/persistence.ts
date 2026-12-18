@@ -17,6 +17,7 @@ export interface MemoryRecordPredecessor {
   readonly status: MemoryStatus
   readonly sourceRefs: readonly [MemorySourceRef, ...MemorySourceRef[]]
   readonly attachmentDerivations?: MemoryRecord['attachmentDerivations']
+  readonly sourceTimes?: MemoryRecord['sourceTimes']
 }
 
 /** Event payload for one accepted Continuum record transition. */
@@ -1152,6 +1153,7 @@ function assertEquivalentRecord(actual: MemoryRecord, replayed: MemoryRecord): v
     })
   if (!sameRefs) differing.push('sourceRefs')
   if (!isDeepStrictEqual(actual.attachmentDerivations, replayed.attachmentDerivations)) differing.push('attachmentDerivations')
+  if (!isDeepStrictEqual(actual.sourceTimes, replayed.sourceTimes)) differing.push('sourceTimes')
   if (differing.length > 0) {
     throw new Error(`memory ${replayed.id} record event conflicts with the restored record: ${differing.join(', ')}`)
   }

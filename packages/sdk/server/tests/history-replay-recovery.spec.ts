@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -120,6 +121,49 @@ it('resumes the same persisted history after interruption before the completion 
       expect(historySources(events)).toEqual(beforeRestart)
       expect(events.filter(event => event.type === 'debug/history-replay')).toHaveLength(1)
       expect(events.some(event => event.type === 'tool/call' || event.type === 'tool/result')).toBe(false)
+      expect(adapter.requests).toEqual([])
+    })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('recovers the same time table and refuses another table on disk', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-sdk-replay-timeline-'))
+  const id = SessionId('replay-timeline-restart')
+  const timeline = {
+    version: 1, basis: 'session', source: 'longmemeval_haystack', messageCount: 3,
+    historySha256: 'bcf3efbf57717247fa149360001aee64e7552e9e4a2743244d428e624467e5c3',
+    segments: [{ start: 0, end: 3, sourceSessionIndex: 0, rawMessageCount: 3, omittedMessageIndices: [], statementTime: null }],
+  }
+  const sign = (table: typeof timeline) => ({ ...table, sha256: createHash('sha256').update(JSON.stringify({
+    basis: table.basis, historySha256: table.historySha256, messageCount: table.messageCount,
+    segments: [{ end: 3, omittedMessageIndices: [], rawMessageCount: 3, sourceSessionIndex: 0, start: 0, statementTime: null }],
+    source: table.source, version: table.version,
+  })).digest('hex') })
+  const params = {
+    sessionId: String(id), replayId: 'timeline-after-restart', historyTimeline: sign(timeline),
+    historyMessages: [
+      { role: 'user', content: 'The date is Friday.' },
+      { role: 'assistant', content: 'I noted it.' },
+      { role: 'user', content: 'The place is Paris.' },
+    ],
+  }
+  try {
+    const original = await withRuntime(root, async sdk => sdk.handleRequest('debug/session/replay-history', params))
+    await withRuntime(root, async (sdk, ctx, adapter) => {
+      const before = await persistedEvents(ctx, id)
+      expect(before.find(event => event.type === 'debug/history-replay-intent')?.data).toMatchObject({ historyTimeline: params.historyTimeline })
+      await expect(sdk.handleRequest('debug/session/replay-history', {
+        ...params, historyTimeline: Object.fromEntries(Object.entries(params.historyTimeline).reverse()),
+      })).resolves.toEqual(original)
+      await expect(sdk.handleRequest('debug/session/replay-history', {
+        ...params, historyTimeline: sign({ ...timeline, source: 'different-source' }),
+      })).rejects.toThrow(/different history parameters/)
+      await expect(sdk.handleRequest('debug/session/replay-history', {
+        ...params, historyTimeline: undefined,
+      })).rejects.toThrow(/different history parameters/)
+      expect(await persistedEvents(ctx, id)).toEqual(before)
       expect(adapter.requests).toEqual([])
     })
   } finally {

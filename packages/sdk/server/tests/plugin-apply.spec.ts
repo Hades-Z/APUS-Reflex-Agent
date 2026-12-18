@@ -186,7 +186,7 @@ describe('dsh-sdk-jsonrpc-server plugin apply', () => {
         id: 'init-1',
         result: {
           serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '0.0.1' },
-          capabilities: ['native-history/open-v1'],
+          capabilities: ['native-history/open-v1', 'history-timeline-v1'],
           runtimeFeatures: { memory: false, decisions: false },
         },
       })
@@ -370,7 +370,7 @@ describe('dsh-sdk-jsonrpc-server plugin apply', () => {
     try {
       harness.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { cwd: storageDir, provider: 'deepseek-official', model: 'dsagent-model' } })
       const initialized = await harness.waitForFrame(frame => frame.id === 1, 'initialize response')
-      expect((initialized.result as { capabilities?: string[] }).capabilities).toEqual(['native-history/open-v1', 'request-view/dispatch-v1'])
+      expect((initialized.result as { capabilities?: string[] }).capabilities).toEqual(['native-history/open-v1', 'request-view/dispatch-v1', 'history-timeline-v1'])
 
       harness.send({
         jsonrpc: '2.0',
@@ -434,7 +434,7 @@ describe('dsh-sdk-jsonrpc-server plugin apply', () => {
     try {
       harness.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { cwd: storageDir, provider: 'deepseek-official', model: 'model' } })
       const initialized = await harness.waitForFrame(frame => frame.id === 1, 'initialize response')
-      expect((initialized.result as { capabilities?: string[] }).capabilities).toEqual(['native-history/open-v1'])
+      expect((initialized.result as { capabilities?: string[] }).capabilities).toEqual(['native-history/open-v1', 'history-timeline-v1'])
 
       harness.send({ jsonrpc: '2.0', id: 2, method: 'session/dispatches', params: { sessionId: 'none' } })
       const refused = await harness.waitForFrame(frame => frame.id === 2, 'refusal response')

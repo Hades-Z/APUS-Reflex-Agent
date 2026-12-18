@@ -74,6 +74,25 @@ describe('runtime build manifest', () => {
     expect(() => workspaceRuntimeArtifacts(root)).toThrow(/missing apps\/cli\/lib\/bin\.js/)
   })
 
+  it('covers shipped JavaScript subpaths without admitting undeclared compiler intermediates', () => {
+    const root = fixture()
+    const owner = 'packages/core/session'
+    const types = `${owner}/lib/types/types.js`
+    mkdirSync(join(root, owner, 'lib/types'), { recursive: true })
+    writeFileSync(join(root, owner, 'lib/index.js'), 'main')
+    writeFileSync(join(root, owner, 'package.json'), JSON.stringify({
+      exports: { './types': { default: './lib/types/types.js' } }, files: ['lib/index.js', 'lib/types/**/*.js'],
+    }))
+    writeFileSync(join(root, types), 'public runtime code')
+    writeFileSync(join(root, owner, 'lib/types/types.d.ts'), 'declarations')
+    const files = workspaceRuntimeArtifacts(root)
+    expect(files).toContain(types)
+    expect(files).not.toContain(`${owner}/lib/types/types.d.ts`)
+    writeRuntimeBuildManifest(root, files, source)
+    writeFileSync(join(root, types), 'changed')
+    expect(() => verifyRuntimeBuildManifest(root, [types])).toThrow(/digest/)
+  })
+
   it('writes and checks a targeted delivery through the actual CLI', () => {
     const root = fixture()
     const script = new URL('./runtime-build-manifest.ts', import.meta.url).pathname

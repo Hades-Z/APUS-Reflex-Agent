@@ -2,6 +2,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { rmSync } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import {
@@ -18,9 +19,16 @@ import { captureRuntimeBuildSource, workspaceRuntimeArtifacts, writeRuntimeBuild
 /** Run one package script through the package manager that invoked this build. */
 function runPnpm(args: string[], environment: NodeJS.ProcessEnv): void {
   const invocation = pnpmInvocation(args, environment)
+  // Native bundlers can see every host CPU even when the container has a smaller CPU quota.
+  const workers = String(availableParallelism())
   const result = spawnSync(invocation.command, invocation.args, {
     cwd: resolve(import.meta.dirname, '..'),
-    env: environment,
+    env: {
+      ...environment,
+      ROLLDOWN_WORKER_THREADS: environment.ROLLDOWN_WORKER_THREADS ?? workers,
+      RAYON_NUM_THREADS: environment.RAYON_NUM_THREADS ?? workers,
+      GOMAXPROCS: environment.GOMAXPROCS ?? workers,
+    },
     stdio: 'inherit',
   })
   if (result.error !== undefined) throw result.error

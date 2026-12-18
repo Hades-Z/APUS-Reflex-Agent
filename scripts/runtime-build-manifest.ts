@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { globSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { globSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { digestArtifactFiles } from './artifact-digest.ts'
@@ -74,7 +74,17 @@ export function workspaceRuntimeArtifacts(root: string): readonly string[] {
     const lib = path.indexOf('/lib/')
     if (lib > 0) {
       const manifest = `${path.slice(0, lib)}/package.json`
-      if (statSync(resolve(root, manifest), { throwIfNoEntry: false })?.isFile()) files.add(manifest)
+      if (files.has(manifest) || !statSync(resolve(root, manifest), { throwIfNoEntry: false })?.isFile()) continue
+      files.add(manifest)
+      // Some public subpaths and their relative imports ship as JS under lib/types, beside the declarations.
+      const metadata: unknown = JSON.parse(readFileSync(resolve(root, manifest), 'utf8'))
+      if (metadata !== null && typeof metadata === 'object' && 'files' in metadata
+        && Array.isArray(metadata.files) && metadata.files.includes('lib/types/**/*.js')) {
+        const owner = path.slice(0, lib)
+        for (const shipped of globSync('lib/types/**/*.js', { cwd: resolve(root, owner), exclude: ['**/node_modules/**'] })) {
+          files.add(`${owner}/${shipped.replaceAll('\\', '/')}`)
+        }
+      }
     }
   }
   if (!files.has(WORKSPACE_RUNTIME_ENTRY)) throw new Error(`workspace build is missing ${WORKSPACE_RUNTIME_ENTRY}`)

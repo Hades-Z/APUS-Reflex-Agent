@@ -290,6 +290,7 @@ class DeepSeekHarness:
         before_deliver: Callable[[], None] | None = None,
         exec_endpoint: str | None = None,
         history_messages: list[JsonObject] | None = None,
+        history_timeline: JsonObject | None = None,
         replay_id: str | None = None,
         monitor_context: JsonObject | None = None,
         after_history_replay: Callable[[], None] | None = None,
@@ -305,6 +306,7 @@ class DeepSeekHarness:
         return self.start_session(session_id, cwd=cwd, agent_preset=agent_preset).run(
             input, on_notification=on_notification, before_deliver=before_deliver,
             exec_endpoint=exec_endpoint, history_messages=history_messages, replay_id=replay_id,
+            history_timeline=history_timeline,
             after_history_replay=after_history_replay,
             **({"monitor_context": monitor_context} if monitor_context is not None else {}),
         )
@@ -345,6 +347,7 @@ class Session:
         before_deliver: Callable[[], None] | None = None,
         exec_endpoint: str | None = None,
         history_messages: list[JsonObject] | None = None,
+        history_timeline: JsonObject | None = None,
         replay_id: str | None = None,
         monitor_context: JsonObject | None = None,
         after_history_replay: Callable[[], None] | None = None,
@@ -356,6 +359,8 @@ class Session:
         cannot be added after this session already has history. The debug replay
         receipt must explicitly permit the current query before it is sent.
         """
+        if history_timeline is not None and not history_messages:
+            raise ValueError("history_timeline requires non-empty history_messages")
         content_blocks = normalize_input(input)
         notifications: list[Notification] = []
         events: list[JsonObject] = []
@@ -420,6 +425,7 @@ class Session:
             if history_messages and monitor_context is None and _NATIVE_HISTORY_CAPABILITY in self.harness.capabilities:
                 self.harness.client.open_native_history(
                     self.id, history_messages, cwd=self.cwd, agent_preset=self.agent_preset,
+                    **({"history_timeline": history_timeline} if history_timeline is not None else {}),
                     on_notification=collect,
                 )
             elif history_messages:
@@ -438,6 +444,7 @@ class Session:
                     cwd=self.cwd,
                     agent_preset=self.agent_preset,
                     on_notification=collect,
+                    **({"history_timeline": history_timeline} if history_timeline is not None else {}),
                     **({"monitor_context": monitor_context} if monitor_context is not None else {}),
                 )
                 if not has_native_pressure and replay["historyMode"] != "continuum-active":

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import LlmRuntime, { createAssistantMessage, createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { createAssistantMessage, createSystemMessage, createToolResultMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import SessionStore, { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -195,6 +195,26 @@ describe('Continuum execution admission', () => {
     expect(h.adapter.requests).toEqual([])
   })
 
+  it('bounds an admitted execution record while retaining its conclusion and final verification', async () => {
+    const longFact = `Verified root cause: ${'x'.repeat(3000)}\nVerified result: 11 passed.`
+    const h = await harness({
+      admission: 'explicit', executionAdmission: 'verified',
+      admitter: keepAllExecution(async (_agent, input) => input.candidates.map(candidate => ({ id: candidate.id, tags: ['computing'] }))),
+    })
+    const agent = await seededAgent(h.ctx, 'bounded-execution-record', 'Question.', longFact)
+
+    await h.ctx.continuumMemory.admitReplayedHistory(agent)
+
+    const record = agent.session.snapshotEvents().find(event => event.type === 'continuum/memory-record')
+    expect(record?.type).toBe('continuum/memory-record')
+    if (record?.type !== 'continuum/memory-record') throw new Error('execution record was not written')
+    expect(record.data.record.content).toHaveLength(2048)
+    expect(record.data.record.content.startsWith('Verified root cause:')).toBe(true)
+    expect(record.data.record.content).toContain('…[source excerpt omitted]…')
+    expect(record.data.record.content.endsWith('Verified result: 11 passed.')).toBe(true)
+    expect(record.data.record.sourceRefs).toHaveLength(1)
+  })
+
   it('reads replay sources a bounded number of times and offers each step its own text', async () => {
     const offered: string[] = []
     const h = await harness({
@@ -376,6 +396,37 @@ describe('Continuum execution admission', () => {
     await agent.whenIdle()
     expect(judge).not.toHaveBeenCalled()
     expect(agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-record')).toEqual([])
+  })
+
+  it('does not create a new fact from an identified history readback', async () => {
+    const { ctx } = await harness({
+      executionAdmission: 'verified',
+      admitter: keepAllExecution(async (_agent, { candidates }) => candidates.map(({ id }) => ({ id, tags: ['history'] }))),
+    })
+    const agent = await ctx.agentLoop.create(SessionId('history-readback'), { provider: 'recording', model: 'recording' })
+    const session = agent.session
+    session.append('turn/start', { turn: 1 })
+    session.append('step/start', { turn: 1, step: 1 })
+    const cases = [
+      { name: 'history_read', provenance: true }, { name: 'history_search', provenance: true },
+      { name: 'verify_budget', provenance: true }, { name: 'history_read', provenance: false },
+    ]
+    for (const [index, { name, provenance }] of cases.entries()) {
+      const callId = ToolCallId(`budget-${index}`)
+      const call = session.append('tool/call', { turn: 1, step: 1, name, callId, arguments: '{}' })
+      session.append('tool/result', {
+        turn: 1, step: 1, message: createToolResultMessage({ callId, content: [{ type: 'text', text: 'The budget is 100.' }], isError: false }),
+      }, { surfaceOp: 'append', ...(provenance ? { sourceEventSeqs: [call.seq] } : {}) })
+    }
+    session.append('step/end', { turn: 1, step: 1 })
+    await ctx.continuumMemory.whenSettled(agent)
+    const events = session.snapshotEvents()
+    expect(events.filter(event => event.type === 'tool/result')).toHaveLength(4)
+    const result = events.find(event => event.type === 'continuum/memory-write-result')
+    expect(result?.data.candidateResults.map(({ status, reason }) => [status, reason])).toEqual([
+      ['rejected', 'history-readback'], ['rejected', 'history-readback'], ['record_accepted', undefined], ['record_accepted', undefined],
+    ])
+    expect(events.filter(event => event.type === 'continuum/memory-record')).toHaveLength(2)
   })
 
   it('lets the next pre-step wait for the execution judgement queued by the last step', async () => {

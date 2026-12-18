@@ -3,7 +3,7 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import AgentRegistry, { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SessionId, SessionLogOffset, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -814,6 +814,38 @@ describe('hybrid create indexing', () => {
     const afterDeactivate = await readSnapshot(h.indexPath)
     expect(afterDeactivate.documents).toEqual([])
     expect(afterDeactivate.corpus.filter(row => row.order === 2).map(row => [row.documentCount, row.totalLength])).toEqual([[0, 0]])
+  })
+
+  it('indexes both sources of a fresh replay turn in source order before advancing', async () => {
+    const h = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'hybrid-replay-order', executionAdmission: 'verified',
+    })
+    const { session } = h.agent
+    const boundary = session.append('turn/start', { turn: 1 })
+    await h.service.admitReplayedHistory(h.agent, { replayId: 'ordered', afterSeq: boundary.seq }, async () => {
+      session.append('step/start', { turn: 1, step: 1 })
+      sourceMessage(h.agent)
+      session.append('assistant/message', {
+        turn: 1, step: 1, stream: [], message: createAssistantMessage({
+          content: [{ type: 'text', text: 'red green' }], source: { provider: 'imported-history', model: 'unknown' },
+        }),
+      }, { surfaceOp: 'append' })
+      session.append('step/end', { turn: 1, step: 1 })
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    })
+    await h.service.whenSettled(h.agent)
+    const events = session.snapshotEvents()
+    const records = events.flatMap(e => e.type === 'continuum/memory-record' ? [e.data.record.id] : [])
+    const applied = events.flatMap(e => e.type === 'continuum/memory-index-rebuilt'
+      ? (e.data.appliedRecords ?? []).map(r => r.recordId) : [])
+    expect(records).toHaveLength(2)
+    expect([...new Set(applied)]).toEqual(records)
+    const snapshot = await readSnapshot(h.indexPath)
+    expect(snapshot.documents).toHaveLength(2)
+    const db = new DatabaseSync(h.indexPath, { readOnly: true })
+    try {
+      expect(db.prepare('SELECT record_id FROM bm25_tags WHERE complete = 1').all()).toHaveLength(2)
+    } finally { db.close() }
   })
 
   it('commits an execution record before applying its hybrid tags', async () => {

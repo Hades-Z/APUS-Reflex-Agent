@@ -43,19 +43,50 @@ function estimateRequestWithoutMeter(request: GenerateOptions): number {
 /** Continuum's bounded per-request history without changing the Session log. */
 export class ContinuumRequestHistory extends RequestHistory {
   private readonly meter: TokenMeter | undefined
+  private readonly limits = new WeakMap<Session, { turn: number; step: number; allowed: ReadonlySet<number>; recall?: string }>()
+  private readonly dependencies = new WeakMap<Session, { id: string; required: readonly string[]; turn?: number; step?: number }>()
+
+  /** Restrict this step to the pre-authorized historical source positions.
+   * @param session - actual native Session.
+   * @param turn - request turn.
+   * @param step - request step within the turn.
+   * @param allowed - event positions from the authorized prefix before ranking.
+   * @param recall - only the new, bounded recall can enter the restricted view.
+   */
+  restrictHistory(session: Session, turn: number, step: number, allowed: ReadonlySet<number>, recall?: string): void {
+    this.limits.set(session, { turn, step, allowed, ...(recall === undefined ? {} : { recall }) })
+  }
+
+  /** Require retained, human-authored sources for this recall only.
+   * @param session - native session owning the recall and its evidence.
+   * @param messageId - exact ID of the new recall message.
+   * @param requiredIds - original statements which must survive projection together.
+   * @param position - owning step, if registered from the live recall hook.
+   */
+  guardRecall(session: Session, messageId: string, requiredIds: readonly string[], position?: { turn: number; step: number }): void {
+    this.dependencies.set(session, { id: messageId, required: [...new Set(requiredIds)], ...position })
+  }
 
   constructor(
     ctx: Context,
     private readonly memory: { state(): ContinuumMemorySwitchDecision },
-    private readonly config: { readonly historyRetainTokens?: number },
+    private readonly config: {
+      readonly historyRetainTokens?: number
+      readonly conflict?: { readonly queryMode?: 'off' | 'shadow' | 'active'; readonly writeMode?: 'off' | 'shadow' | 'active' } | undefined
+    },
   ) {
     super(ctx)
     this.meter = ctx.get('tokenMeter')
   }
 
-  override allowsSummaryCompaction(_session: Session): boolean {
+  /** Whether appending a recall displaces the previous one from the model request. */
+  replacesPriorRecall(): boolean {
     const state = this.memory.state()
-    return !state.enabled || state.mode !== 'active'
+    return state.enabled && state.mode === 'active'
+  }
+
+  override allowsSummaryCompaction(_session: Session): boolean {
+    return !this.replacesPriorRecall()
   }
 
   /**
@@ -92,9 +123,16 @@ export class ContinuumRequestHistory extends RequestHistory {
     // Existing Session event-read migration is deferred; this view only reads committed source events.
     // oxlint-disable-next-line typescript/no-deprecated
     const events = session.snapshotEvents()
+    const limit = this.limits.get(session)
+    const restricted = limit?.turn === position.turn && limit.step === position.step ? limit : undefined
+    const permitted = new Set<string>()
     let currentTurnStart = -1
     const mandatory = new Set<string>()
     for (const event of events) {
+      if (restricted?.allowed.has(Number(event.seq))) {
+        if (event.type === 'user/message' && event.data.source.kind === 'user') permitted.add(String(event.data.id))
+        if (event.type === 'assistant/message') permitted.add(String(event.data.message.id))
+      }
       if (event.type === 'turn/start') {
         currentTurnStart = Number(event.seq)
         mandatory.clear()
@@ -119,7 +157,7 @@ export class ContinuumRequestHistory extends RequestHistory {
     if (latestRuntimeContext !== undefined && hasTaskSection(latestRuntimeContext)) {
       mandatory.add(String(latestRuntimeContext.id))
     }
-    if (latestRecall !== undefined) mandatory.add(latestRecall)
+    if (latestRecall !== undefined && (restricted === undefined || restricted.recall === latestRecall)) mandatory.add(latestRecall)
 
     const recent = new Set<string>()
     let remaining = retainTokens
@@ -137,6 +175,7 @@ export class ContinuumRequestHistory extends RequestHistory {
       }
       const group = messages.slice(start, end)
       end = start
+      if (restricted && !group.every(member => permitted.has(String(member.id)))) continue
       if (message.role === 'tool') {
         // Dropping a broken group preserves the order and IDs of every surviving message.
         if (!isCompleteToolGroup(group)) continue
@@ -150,6 +189,15 @@ export class ContinuumRequestHistory extends RequestHistory {
       if (cost > remaining) break
       for (const member of group) recent.add(String(member.id))
       remaining -= cost
+    }
+    const dependency = this.dependencies.get(session)
+    const guarded = this.config.conflict?.queryMode === 'active' || this.config.conflict?.writeMode === 'active'
+    if (guarded && latestRecall !== undefined && (dependency?.id !== latestRecall
+      || dependency.turn !== position.turn || dependency.step !== position.step)) mandatory.delete(latestRecall)
+    if (latestRecall !== undefined && dependency?.id === latestRecall) {
+      const retained = new Set(messages.flatMap(message => message.role === 'user' && message.source.kind === 'user'
+        && (mandatory.has(String(message.id)) || recent.has(String(message.id))) ? [String(message.id)] : []))
+      if (!dependency.required.every(id => retained.has(id))) mandatory.delete(latestRecall)
     }
     const view = messages.filter(message => mandatory.has(String(message.id)) || recent.has(String(message.id)))
     // The route's window is the one this dispatch just recorded; absent means the fit check cannot run.

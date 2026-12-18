@@ -3,13 +3,35 @@ import { Context } from '@deepseek-ai/cordis'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { NewMemoryRecord } from '@deepseek-ai/dsh-continuum'
 import type { Agent, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
-import type { SessionEventNotification } from '@deepseek-ai/dsh-sdk-protocol'
+import type { SessionEventNotification, SessionHistoryTimeline } from '@deepseek-ai/dsh-sdk-protocol'
 import { HarnessSdkJsonRpcServer, type HarnessSdkJsonRpcServerOptions } from '../src/index.ts'
 
 const history = [
   { role: 'user' as const, content: 'My brother is 28.' },
   { role: 'assistant' as const, content: 'I will remember that.' },
 ]
+const historyTimeline: SessionHistoryTimeline = {
+  version: 1,
+  basis: 'session',
+  source: 'longmemeval_haystack',
+  messageCount: 2,
+  historySha256: '19a8698cdc8376d9ba05d292c4f58d55e8b6b41f8fe70fbf948a035a7dfb6e05',
+  segments: [{
+    start: 0,
+    end: 2,
+    sourceSessionIndex: 0,
+    rawMessageCount: 2,
+    omittedMessageIndices: [],
+    statementTime: {
+      value: '2023-05-20T02:21',
+      raw: '2023/05/20 (Sat) 02:21',
+      precision: 'minute',
+      granularity: 'session',
+      zone: 'unspecified',
+    },
+  }],
+  sha256: '2d625794d39f352d88175854de221bf3226118dce025c66463f7b1fedc729728',
+}
 const prompt = [{ type: 'text' as const, text: 'How old is my brother?' }]
 const servers: HarnessSdkJsonRpcServer[] = []
 
@@ -99,6 +121,54 @@ async function replayAndPrompt(server: HarnessSdkJsonRpcServer, sessionId: strin
 }
 
 describe('SDK history admission', () => {
+  it('persists session source time without changing the replayed messages', async () => {
+    const { agents, server } = setup(true)
+    await server.handleRequest('debug/session/replay-history', {
+      replayId: 'replay-timeline', sessionId: 'history-timeline', historyMessages: history, historyTimeline,
+    })
+
+    const events = agents.get('history-timeline')!.session.snapshotEvents()
+    const intent = events.find(event => event.type === 'debug/history-replay-intent')
+    expect(intent?.data).toMatchObject({ historyTimeline })
+    expect(events.filter(event => event.type === 'user/message' || event.type === 'assistant/message')
+      .map(event => event.type === 'user/message' ? event.data.content : event.data.message.content))
+      .toEqual(history.map(message => [{ type: 'text', text: message.content }]))
+  })
+
+  it('rejects an incomplete timeline before creating a session', async () => {
+    const { create, server } = setup(true)
+    await expect(server.handleRequest('debug/session/replay-history', {
+      replayId: 'replay-bad-timeline', sessionId: 'bad-timeline', historyMessages: history,
+      historyTimeline: { ...historyTimeline, segments: [{ ...historyTimeline.segments[0]!, end: 1 }] },
+    })).rejects.toThrow(/history timeline/)
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it('rejects an invalid time table through the direct history entry before creating a session', async () => {
+    const { create, server } = setup(true)
+    await expect(server.replayHistory({
+      replayId: 'replay-direct-invalid', sessionId: 'direct-invalid', historyMessages: history,
+      historyTimeline: { ...historyTimeline, sha256: '0'.repeat(64) },
+    })).rejects.toThrow(/history timeline digest/)
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it('resumes only the identical timeline under the same replay identity', async () => {
+    const { agents, server } = setup(true)
+    const params = {
+      replayId: 'replay-timeline-resume', sessionId: 'history-timeline-resume',
+      historyMessages: history, historyTimeline,
+    }
+    const first = await server.handleRequest('debug/session/replay-history', params)
+    await expect(server.handleRequest('debug/session/replay-history', params)).resolves.toEqual(first)
+    await expect(server.handleRequest('debug/session/replay-history', {
+      ...params, historyTimeline: undefined,
+    })).rejects.toThrow(/different history parameters/)
+    const events = agents.get(params.sessionId)!.session.snapshotEvents()
+    expect(events.filter(event => event.type === 'user/message')).toHaveLength(1)
+    expect(events.filter(event => event.type === 'assistant/message')).toHaveLength(1)
+  })
+
   it('rejects debug history replay unless the deployment explicitly enables it', async () => {
     const { create, server } = setup(true, false)
     await expect(server.handleRequest('debug/session/replay-history', {

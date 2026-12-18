@@ -188,6 +188,34 @@ export async function completeHybridRecall(
   })
 }
 
+/** Reserve one rerank position for a verified peer from this same gated fusion.
+ * @param plan - original result of the nine routes, with versioned contributions.
+ * @param anchor - exact version of the hit that led to the lookup.
+ * @param peers - eligible versions after current authorization and source checks.
+ * @param limits - original candidate limits and lexical protection policy.
+ * @returns unchanged scores and route ranks, with any displaced candidate recorded as a capacity drop.
+ */
+export function preferHybridPeer(
+  plan: HybridRecallPlan, anchor: RecordKey, peers: readonly RecordKey[], limits: HybridRankingLimits,
+): HybridRecallPlan {
+  if (!plan.active || plan.unsettled.length > 0 || !plan.jevCandidates.some(item => keyOf(item) === keyOf(anchor))) return plan
+  const eligible = new Set(peers.map(keyOf))
+  const current = new Set(plan.jevCandidates.map(keyOf))
+  const peer = plan.fusedCases.find(item => eligible.has(keyOf(item)) && !current.has(keyOf(item)))
+  if (!peer || !plan.routeRanks.has(keyOf(peer))) return plan
+  const removable = plan.jevCandidates.findLast((item) => {
+    if (keyOf(item) === keyOf(anchor)) return false
+    const facts = plan.routeRanks.get(keyOf(item))
+    return facts !== undefined && (!limits.protectLexicalRecall || !DIRECT_ROUTES.some(route => facts.routeRanks[route] !== undefined))
+  })
+  if (!removable) return plan
+  const kept = [...plan.jevCandidates.filter(item => item !== removable), peer]
+  if (kept.length > limits.maxRerankCandidates || kept.length > limits.maxPool) return plan
+  const keys = new Set(kept.map(keyOf))
+  return freezePlan({ ...plan, jevCandidates: Object.freeze(kept), capacityDrops: Object.freeze(plan.fusedCases
+    .filter(item => !keys.has(keyOf(item))).map(({ recordId, revision }) => ({ recordId, revision }))) })
+}
+
 interface L1GateInput {
   readonly status: 'settled' | 'empty' | 'unavailable'
   readonly selectedTagIds: readonly string[]

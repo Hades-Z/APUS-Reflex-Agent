@@ -25,7 +25,7 @@ import type { SessionFormatEvent } from '@deepseek-ai/dsh-session-format'
 import type { SessionFormatRecovery, SessionFormatRestore } from '@deepseek-ai/dsh-session-format'
 import { sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
 import { assertV4RowAdmission } from '@deepseek-ai/dsh-session-format-v3-to-v4'
-import { assertV5Relationships } from '@deepseek-ai/dsh-session-format-v4-to-v5'
+import { assertV6Relationships } from '@deepseek-ai/dsh-session-format-v5-to-v6'
 import {
   SessionFormatUnsupportedError,
   sessionFormatVersionRefusal,
@@ -466,7 +466,7 @@ export class SessionLogScanner {
   finish(): SessionLogScan {
     this.finished = true
     const artifact = this.restore.finish()
-    assertV5Relationships(artifact, KNOWN_SESSION_EVENT_TYPES)
+    assertV6Relationships(artifact, KNOWN_SESSION_EVENT_TYPES)
     return {
       meta: this.meta,
       inheritedEventCount: SessionLogOffset(artifact.inheritedEventCount),

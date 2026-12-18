@@ -26,6 +26,18 @@ const history = [
   { role: 'user' as const, content: 'He moved to Paris.' },
 ]
 const query = 'How old is my brother?'
+const archivedTime = {
+  raw: '2023/08/11 (Fri) 00:01', value: '2023-08-11T00:01', precision: 'minute', granularity: 'session', zone: 'unspecified',
+}
+const timeline = {
+  version: 1, basis: 'session', source: 'fixture', messageCount: 3,
+  historySha256: '724bce1f9cc71cc44368a13b0274d3a80db5cb28ac66fabf22a7cbc7765d24da',
+  sha256: '17a27c47929fab2a068a854b42cd359eea0bebd544dfc83fe87385817c8c8894',
+  segments: [
+    { start: 0, end: 2, sourceSessionIndex: 0, rawMessageCount: 3, omittedMessageIndices: [1], statementTime: archivedTime },
+    { start: 2, end: 3, sourceSessionIndex: 1, rawMessageCount: 1, omittedMessageIndices: [], statementTime: null },
+  ],
+}
 
 function textBlocks(value: unknown): string[] {
   if (!Array.isArray(value)) return []
@@ -40,9 +52,13 @@ describe('two-phase history through a real Loader composition', () => {
   it.each([
     { name: 'native history', memoryEnabled: false, indexConfirmed: true, indexPending: false },
     { name: 'indexed Continuum', memoryEnabled: true, indexConfirmed: true, indexPending: false },
+    { name: 'overlapping first replay', memoryEnabled: true, indexConfirmed: true, indexPending: false, parallel: true },
+    { name: 'interrupted source append', memoryEnabled: true, indexConfirmed: true, indexPending: false, interruptAppend: true },
+    { name: 'cancelled first replay', memoryEnabled: true, indexConfirmed: true, indexPending: false, parallel: true, cancelReplay: true },
+    { name: 'one admission slot', memoryEnabled: true, indexConfirmed: true, indexPending: false, parallel: true, slots: 1 },
     { name: 'unconfirmed Continuum index', memoryEnabled: true, indexConfirmed: false, indexPending: false },
     { name: 'pending Continuum index', memoryEnabled: true, indexConfirmed: false, indexPending: true },
-  ])('uses the APUS memory configuration for $name', async ({ memoryEnabled, indexConfirmed, indexPending }) => {
+  ])('uses the APUS memory configuration for $name', async ({ memoryEnabled, indexConfirmed, indexPending, parallel = false, cancelReplay = false, slots = 4, interruptAppend = false }) => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-sdk-history-continuum-'))
     let context: Context | undefined
     let server: HarnessSdkJsonRpcServer | undefined
@@ -70,11 +86,37 @@ describe('two-phase history through a real Loader composition', () => {
           maxExcerptBytes: 200,
           maxTotalBytes: 2048,
           historyRetainTokens: 1,
+          historyReplayConcurrency: slots,
         } },
       ]))
+      const started = Promise.withResolvers<undefined>()
+      const release = Promise.withResolvers<undefined>()
+      const judging = new Set<string>()
+      const aborted = new Set<string>()
+      const overlap = async (kind: string, signal: AbortSignal): Promise<void> => {
+        if (!parallel) return
+        judging.add(kind)
+        started.resolve(undefined)
+        const cancelled = Promise.withResolvers<never>()
+        const abort = () => { aborted.add(kind); cancelled.reject(signal.reason) }
+        signal.addEventListener('abort', abort, { once: true })
+        try {
+          signal.throwIfAborted()
+          await Promise.race([release.promise, cancelled.promise])
+        } finally {
+          signal.removeEventListener('abort', abort)
+        }
+      }
       const judge = vi.fn<NonNullable<ContinuumMemoryAdmitter['judgeExecution']>>(
-        async (_agent, input) => input.candidates.map(candidate => ({ id: candidate.id, tags: ['history'] })),
+        async (_agent, input, signal) => {
+          await overlap('execution', signal)
+          return input.candidates.map(candidate => ({ id: candidate.id, tags: ['history'] }))
+        },
       )
+      const classify: NonNullable<ContinuumMemoryAdmitter['classifyStoredMessage']> = async (_agent, candidate, _writeId, _isCurrent, signal) => {
+        await overlap(candidate.content, signal)
+        return { id: candidate.id, tags: ['history'], taxonomy: { version: 'test', sha256: '1'.repeat(64) } }
+      }
       context = await boot('sdk-history-test', configPath, [], (rootContext) => {
         Object.assign(rootContext.loader.builtins, {
           projection: SessionProjectionRegistry,
@@ -94,6 +136,7 @@ describe('two-phase history through a real Loader composition', () => {
         rootContext.provide('continuumMemoryAdmitter', {
           admit: async () => ({ admitted: [] }),
           judgeExecution: judge,
+          ...(parallel || interruptAppend ? { classifyStoredMessage: classify } : {}),
         } satisfies ContinuumMemoryAdmitter)
         rootContext.provide('sessionQuery', {
           observeSession: async (id: SessionId) => {
@@ -121,6 +164,7 @@ describe('two-phase history through a real Loader composition', () => {
       }, { recordLlmDispatch: true, debugHistoryReplay: memoryEnabled })
       const initialized = await server.initialize({ cwd: root, provider: 'recording', model: 'recording' })
       expect(initialized.capabilities?.includes('native-history/open-v1') ?? false).toBe(!memoryEnabled)
+      expect(initialized.capabilities).toContain('history-timeline-v1')
       const sessionId = SessionId(`history-${memoryEnabled}`)
       let restoreIndex: (() => void) | undefined
       if (indexPending) {
@@ -153,8 +197,50 @@ describe('two-phase history through a real Loader composition', () => {
           replayId: `replay-${memoryEnabled}-${indexConfirmed}`,
           sessionId: String(sessionId),
           historyMessages: history,
+          historyTimeline: timeline,
         }
-        const replay = await server.handleRequest('debug/session/replay-history', replayParams)
+        if (interruptAppend) {
+          const append = Session.prototype.append
+          const interruption = new Error('interrupted before publishing sources')
+          const fault = vi.spyOn(Session.prototype, 'append').mockImplementation(function (this: Session, ...args) {
+            if (this.id === sessionId && args[0] === 'turn/start') throw interruption
+            return append.apply(this, args)
+          })
+          try {
+            await expect(server.handleRequest('debug/session/replay-history', replayParams)).rejects.toBe(interruption)
+          } finally {
+            fault.mockRestore()
+          }
+        }
+        let replaying = server.handleRequest('debug/session/replay-history', replayParams)
+        if (parallel) {
+          await started.promise
+          await new Promise<void>(resolve => setImmediate(resolve))
+          const inFlight = [...judging].sort()
+          const earlyProgress = context.agents.get(sessionId)?.session.snapshotEvents()
+            .filter(event => event.type === 'debug/history-replay-progress')
+          if (cancelReplay) {
+            const rejected = expect(replaying).rejects.toThrow(/cancelled/)
+            try {
+              await expect(server.cancel({ sessionId: String(sessionId) })).resolves.toMatchObject({ cancelled: true })
+              await rejected
+              expect([...aborted].sort()).toEqual(inFlight)
+              expect(context.agents.get(sessionId)?.session.snapshotEvents().filter(event => event.type === 'turn/start')).toHaveLength(1)
+              await expect(server.prompt({ sessionId: String(sessionId), contentBlocks: [{ type: 'text', text: query }] }))
+                .rejects.toThrow(/no durable receipt/)
+            } finally {
+              release.resolve(undefined)
+            }
+            replaying = server.handleRequest('debug/session/replay-history', replayParams)
+          } else {
+            release.resolve(undefined)
+          }
+          await replaying
+          expect(inFlight).toEqual(slots > 1 ? ['My brother is 28.', 'execution'] : ['execution'])
+          expect(earlyProgress).toEqual([])
+          expect(judging.has('He moved to Paris.')).toBe(true)
+        }
+        const replay = await replaying
         expect(replay).toMatchObject({
           replayId: `replay-${memoryEnabled}-${indexConfirmed}`,
           sessionId: String(sessionId),
@@ -186,12 +272,28 @@ describe('two-phase history through a real Loader composition', () => {
           ...replayParams,
           sessionId: conflictingSessionId,
           historyMessages: [{ role: 'user', content: 'Different source text.' }],
+          historyTimeline: undefined,
         })).rejects.toThrow(/different history parameters/)
         expect(context.agents.get(SessionId(conflictingSessionId))).toBeUndefined()
       } else {
         await expect(server.handleRequest('session/open-native-history', {
-          sessionId: String(sessionId), historyMessages: history,
+          sessionId: String(sessionId), historyMessages: history, historyTimeline: timeline,
         })).resolves.toEqual({ sessionId: String(sessionId) })
+      }
+      await using reader = await context.sessionPersistence.open(sessionId, 'read')
+      const persisted = (await reader.read()).events
+      const sources = persisted.filter(event => event.type === 'assistant/message' || (event.type === 'user/message' && event.data.source.kind === 'user'))
+      const written = persisted.flatMap(event => event.type === 'continuum/memory-record' && event.data.operation === 'create' ? [event.data.record] : [])
+      expect(sources).toHaveLength(3)
+      if (memoryEnabled) {
+        expect(written.flatMap(record => record.sourceTimes ?? []).sort((a, b) => a.messageIndex - b.messageIndex)).toEqual([
+          { source: { sessionId, eventSeq: sources[0]!.seq }, sourceSessionIndex: 0, messageIndex: 0, rawMessageIndex: 0, role: 'user', statementTime: archivedTime },
+          { source: { sessionId, eventSeq: sources[1]!.seq }, sourceSessionIndex: 0, messageIndex: 1, rawMessageIndex: 2, role: 'assistant', statementTime: archivedTime },
+          { source: { sessionId, eventSeq: sources[2]!.seq }, sourceSessionIndex: 1, messageIndex: 2, rawMessageIndex: 0, role: 'user', statementTime: null },
+        ])
+      } else {
+        expect(written).toEqual([])
+        expect(persisted.some(event => event.type === 'debug/history-replay-intent')).toBe(false)
       }
       if (!indexConfirmed) {
         const agent = context.agents.get(sessionId)
@@ -284,17 +386,36 @@ describe('two-phase history through a real Loader composition', () => {
         expect(context.continuumMemory.state()).toMatchObject({ enabled: true, mode: 'active' })
         expect(replayCandidates).toHaveLength(2)
         expect(replayResults).toHaveLength(2)
-        expect(replayExecution).toHaveLength(2)
+        if (!cancelReplay) expect(replayExecution).toHaveLength(2)
+        else {
+          // Cancellation and recovery retain separate audit rows for the same step.
+          const records = events.filter(e => e.type === 'continuum/memory-record'
+            && e.data.origin === 'execution' && Number(e.seq) < Number(currentQuery.seq))
+          expect(records).toHaveLength(1)
+          expect(new Set(replayExecution.filter(write => write.candidates.length !== 0).map(write => write.writeId)).size).toBe(1)
+        }
         const assistantSource = events.find(event => event.type === 'assistant/message')
         expect(assistantSource?.type).toBe('assistant/message')
         if (assistantSource?.type !== 'assistant/message') throw new Error('the replayed assistant source is missing')
-        expect(replayExecution.flatMap(write => write.candidates).flatMap(candidate => candidate.sourceRefs)).toEqual([
-          { sessionId: agent.session.id, eventSeq: assistantSource.seq },
-        ])
-        expect(replayExecution.map(write => write.coverage)).toEqual([
-          { sourceWindowComplete: true, candidateListComplete: true, missingEvidence: [] },
-          { sourceWindowComplete: true, candidateListComplete: true, missingEvidence: [] },
-        ])
+        if (!cancelReplay) {
+          expect(replayExecution.flatMap(write => write.candidates).flatMap(candidate => candidate.sourceRefs)).toEqual([
+            { sessionId: agent.session.id, eventSeq: assistantSource.seq },
+          ])
+          expect(replayExecution.map(write => write.coverage)).toEqual([
+            { sourceWindowComplete: true, candidateListComplete: true, missingEvidence: [] },
+            { sourceWindowComplete: true, candidateListComplete: true, missingEvidence: [] },
+          ])
+        } else {
+          const latest = [...new Map(replayExecution.map(write => [write.triggerRef?.eventSeq, write])).values()]
+          expect(latest).toHaveLength(2)
+          expect(latest.flatMap(write => write.candidates).flatMap(candidate => candidate.sourceRefs)).toEqual([
+            { sessionId: agent.session.id, eventSeq: assistantSource.seq },
+          ])
+          expect(latest.map(write => write.coverage)).toEqual([
+            { sourceWindowComplete: true, candidateListComplete: true, missingEvidence: [] },
+            { sourceWindowComplete: true, candidateListComplete: true, missingEvidence: [] },
+          ])
+        }
         expect(replayQueued).toHaveLength(indexConfirmed ? 3 : 0)
         if (indexConfirmed) {
           expect(replayQueued.every(queuedEvent => appliedRecords.some(record =>

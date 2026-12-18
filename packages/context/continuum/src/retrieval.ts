@@ -250,10 +250,12 @@ export function retrieveMemoryWorkingSetWithReport(
  * Render the complete recall or an order-preserving subset of a bounded recall.
  * @param query - original retrieval query.
  * @param candidates - previously budgeted candidates; removing entries preserves the bound.
+ * @param presentation - optional caller-supplied one-line metadata per record ID, rendered before its excerpt.
  * @returns exact model-visible text with its UTF-8 byte count and an immutable candidate list.
  */
-export function renderMemoryWorkingSet(query: string, candidates: readonly MemoryCandidate[]): MemoryWorkingSet {
-  const text = candidates.length === 0 ? '' : heading + candidates.map(renderCandidate).join('\n')
+export function renderMemoryWorkingSet(query: string, candidates: readonly MemoryCandidate[],
+  presentation?: ReadonlyMap<MemoryId, string>): MemoryWorkingSet {
+  const text = candidates.length === 0 ? '' : heading + candidates.map(candidate => renderCandidate(candidate, presentation?.get(candidate.id))).join('\n')
   return Object.freeze({ query, candidates: Object.freeze([...candidates]), text, bytes: utf8Bytes(text) })
 }
 
@@ -270,15 +272,19 @@ export function budgetMemoryWorkingSet(query: string, candidates: readonly Memor
 
 /**
  * Render selected candidates in order within the byte budget and report which ones it excluded.
+ * Optional presentation metadata is added after the original candidate selection, only within leftover bytes;
+ * it never admits or excludes a candidate, and a line that does not fit is omitted whole while later lines may fit.
  * @param query - original retrieval query.
  * @param candidates - selected candidates in recall order; each excerpt is already bounded.
  * @param maxTotalBytes - UTF-8 byte limit including the heading, metadata and separators.
+ * @param presentation - optional caller-supplied one-line metadata per record ID, added when bytes remain.
  * @returns the bounded working set and the candidates the budget excluded.
  */
 export function budgetMemoryWorkingSetWithDrops(
   query: string,
   candidates: readonly MemoryCandidate[],
   maxTotalBytes: number,
+  presentation?: ReadonlyMap<MemoryId, string>,
 ): MemoryBudgetOutcome {
   const kept: MemoryCandidate[] = []
   const dropped: MemoryDroppedRecord[] = []
@@ -292,14 +298,32 @@ export function budgetMemoryWorkingSetWithDrops(
     bytes += added
     kept.push(candidate)
   }
-  return Object.freeze({ workingSet: renderMemoryWorkingSet(query, kept), dropped: Object.freeze(dropped) })
+  const chosen = new Map<MemoryId, string>()
+  if (presentation !== undefined) {
+    let remaining = maxTotalBytes - utf8Bytes(renderMemoryWorkingSet(query, kept).text)
+    for (const candidate of kept) {
+      const line = normalizePresentation(presentation.get(candidate.id))
+      if (line === '' || remaining <= 1) continue
+      const added = utf8Bytes(line) + 1
+      if (added > remaining) continue
+      chosen.set(candidate.id, line)
+      remaining -= added
+    }
+  }
+  return Object.freeze({ workingSet: renderMemoryWorkingSet(query, kept, chosen), dropped: Object.freeze(dropped) })
 }
 
-function renderCandidate(candidate: MemoryCandidate): string {
+function renderCandidate(candidate: MemoryCandidate, presentation?: string): string {
   const before = candidate.excerptStart > 0
   const after = candidate.excerptEnd < candidate.record.content.length
   const omitted = before ? (after ? 'both' : 'before') : (after ? 'after' : 'none')
-  return `[memory:${JSON.stringify(candidate.id)} revision:${candidate.record.revision} sources:${JSON.stringify(candidate.record.sourceRefs)} record-content-utf16:[${candidate.excerptStart},${candidate.excerptEnd}) omitted:${omitted}]\n${candidate.excerpt}`
+  const header = `[memory:${JSON.stringify(candidate.id)} revision:${candidate.record.revision} sources:${JSON.stringify(candidate.record.sourceRefs)} record-content-utf16:[${candidate.excerptStart},${candidate.excerptEnd}) omitted:${omitted}]`
+  const line = normalizePresentation(presentation)
+  return line === '' ? `${header}\n${candidate.excerpt}` : `${header}\n${line}\n${candidate.excerpt}`
+}
+
+function normalizePresentation(value: string | undefined): string {
+  return value === undefined ? '' : value.replace(/[\r\n]+/g, ' ')
 }
 
 function scoreRecord(record: MemoryRecord, terms: readonly string[]): { readonly score: number; readonly matchedTerms: readonly string[] } {

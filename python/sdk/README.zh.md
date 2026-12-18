@@ -75,6 +75,10 @@ with DeepSeekHarness(
 
 新会话需要先前对话时，请在 `history_messages` 中按顺序传入 `role`/`content` 消息，并只把本轮用户内容放入 `input`。历史内容可以是文本，也可以是带有既有持久附件引用的有序文本、图片和文件块。未传 `monitor_context` 且运行时声明 `native-history/open-v1` 时，SDK 使用 `session/open-native-history`。调试重放要求 `debugHistoryReplay: true`；运行时声明 `native-replay-pressure-v1` 或报告 Continuum 记忆处于启用状态时，SDK 使用 `debug/session/replay-history`。如果只凭已启用记忆的报告允许重放，回执还必须确认 `historyMode: continuum-active`。两条路径都在历史就绪后通过独立的 `session/prompt` 提交当前问题；调试重放要求 `canPrompt: true`。重试同一份历史时应传入稳定的 `replay_id`；省略时由 SDK 生成。HTTP 服务使用 `request_id`，缺省时使用 `run_id`。重放不重新生成历史回答或执行历史工具；原生压力压缩可以调用模型生成摘要。后续复用会话时应省略 `history_messages`。
 
+HTTP 服务只在 `DSH_ENABLE_HISTORY_TIMELINE=true`、已配置持久化主目录且 SDK 握手匹配时接收新的带表任务。只有默认路由就绪，`GET /v1/capabilities` 才会声明 `history-timeline-v1`。服务重新检查实际任务路由，能力不符时拒绝，不丢表继续。回退时先停发新的带表任务，再关闭该选项；为已受理任务保留兼容的运行时。
+
+来源提供会话日期时，可在非空 `history_messages` 旁传入 `history_timeline`，不要写入单条消息或当前提问。两种历史 RPC 都接收 `historyTimeline`；旧输入省略该参数。半开区间 `[start, end)` 按实际发送的消息定位，保留空字符串，跳过未发送的发言。会话级日期或分钟不能证明每条消息的精确发送时间、时区或事情生效的时间。重试调试重放时必须沿用原表和原历史。
+
 所选 home 保存 profile、插件与每个 profile 自有的持久资源。完整 `sdk` profile 使用其中的凭据、设置与会话存储；`sdk-minimal` 只使用自己的 JSONL 会话存储。需要隔离这些资源时应使用新的 home；独立工作应使用新的会话 ID。同时复用 harness 与会话 ID 会延续持久对话和会话资源。
 
 对于 APUS Continuum 回放，可调用 `latest_continuum_memory_decision(result.events)` 读取最新的 `continuum/memory-decision` 回执。该投影只在本地回放，不会调用 Jev 或重新检索；日志没有决策时返回 `None`。

@@ -375,6 +375,7 @@ class HarnessClient:
         history_messages: list[JsonObject],
         *,
         replay_id: str,
+        history_timeline: JsonObject | None = None,
         monitor_context: JsonObject | None = None,
         cwd: str | None = None,
         agent_preset: str | None = None,
@@ -400,6 +401,8 @@ class HarnessClient:
             payload["cwd"] = cwd
         if agent_preset is not None:
             payload["agentPreset"] = agent_preset
+        if history_timeline is not None:
+            payload["historyTimeline"] = history_timeline
         if monitor_context is not None:
             payload["monitorContext"] = monitor_context
         response = self._history_request(
@@ -417,6 +420,7 @@ class HarnessClient:
         *,
         cwd: str | None = None,
         agent_preset: str | None = None,
+        history_timeline: JsonObject | None = None,
         on_notification: Callable[[Notification], None] | None = None,
     ) -> None:
         """Load ordered source messages into a new Session without memory admission."""
@@ -425,6 +429,8 @@ class HarnessClient:
             payload["cwd"] = cwd
         if agent_preset is not None:
             payload["agentPreset"] = agent_preset
+        if history_timeline is not None:
+            payload["historyTimeline"] = history_timeline
         response = self._history_request(
             "session/open-native-history", session_id, payload, _NativeHistoryResponse,
             on_notification=on_notification,

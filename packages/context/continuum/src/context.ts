@@ -27,6 +27,25 @@ import type { L1GateEvidence, RecordKey } from './bm25-types.ts'
 import type { ContinuumHybridCompletion, ContinuumHybridDraftStage, ContinuumMemoryService } from './service.ts'
 import type { RoutedMemoryCandidate } from './recall-routes.ts'
 import { sameService } from './service-identity.ts'
+import type { ComparisonInput, ComparisonResult } from './conflict.ts'
+import { historicalRecords, knownThrough } from './conflict-cutoff.ts'
+
+type LinkRecall = (
+  agent: Agent, query: string, selected: readonly MemoryCandidate[], authorized: readonly MemoryRecord[],
+  current: () => boolean, signal: AbortSignal,
+) => Promise<MemoryCandidate | undefined>
+
+/** The caller must confirm the exact rendered recall before using a proposal. */
+export interface RecallProposal {
+  readonly ordered: readonly MemoryCandidate[]
+  readonly notes?: ReadonlyMap<MemoryId, { text: string; requires: string }>
+  readonly confirm: (text: string, requirements: readonly string[]) => Promise<boolean>
+}
+
+type QueryComparison = (
+  agent: Agent, query: string, recallId: string, candidates: readonly MemoryCandidate[],
+  current: () => boolean, signal: AbortSignal, recent: ReadonlyMap<MemoryRecord, string>,
+) => Promise<RecallProposal | undefined>
 
 /** Model-visible source for one bounded Continuum memory snapshot. */
 export interface ContinuumMemorySource {
@@ -73,6 +92,37 @@ export interface ContinuumMemoryContextConfig extends MemoryRetrievalConfig {
    * lexical recall. Omitted means false, which keeps the single-function lexical path.
    */
   readonly requireSelector?: boolean | undefined
+  /** Include verified source dates in the existing recall message without changing candidate selection. */
+  readonly conflict?: {
+    readonly presentation?: boolean
+    readonly queryMode?: 'off' | 'shadow' | 'active'
+    readonly writeMode?: 'off' | 'shadow' | 'active'
+    readonly singleWriter?: boolean
+    readonly calibrationVersion?: string
+    readonly noBelow?: number
+    readonly yesAbove?: number
+    readonly comparisonTimeoutMs?: number
+    readonly maxQueryPairs?: number
+    readonly maxPendingComparisons?: number
+    readonly writeConcurrency?: number
+    readonly isolatedHistory?: boolean
+  } | undefined
+}
+
+function sourcePresentation(candidates: readonly MemoryCandidate[]): ReadonlyMap<MemoryId, string> {
+  const labels = new Map<MemoryId, string>()
+  for (const { id, record } of candidates) {
+    const source = record.sourceTimes?.[0]
+    if (source === undefined || record.sourceRefs.length !== 1 || record.sourceTimes?.length !== 1) continue
+    const role = source.role === 'user' ? 'User statement' : source.role === 'assistant' ? 'Assistant statement' : 'Historical source'
+    const time = source.statementTime
+    const value = time?.value
+    const valid = value !== undefined && (time?.precision === 'day' ? /^\d{4}-\d{2}-\d{2}$/u.test(value)
+      : time?.precision === 'minute' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/u.test(value))
+    if (valid) labels.set(id, `${role}; original session: ${value.replace('T', ' ')} (time zone unknown).`)
+    else if (source.role !== undefined) labels.set(id, `${role}; original session date unknown.`)
+  }
+  return labels
 }
 
 /** Candidate passed to the optional mounted Reflex selector. */
@@ -137,6 +187,8 @@ export type ExpandContinuumL1 = (categories: L1QueryCategories) => Promise<{
 
 /** Optional Jev-backed selector installed by the profile's Reflex plugin. */
 export interface ContinuumMemorySelector {
+  /** Compare authorized source statements independently of ordinary relevance. */
+  compareEvidence?(agent: Agent, input: ComparisonInput, signal: AbortSignal): Promise<ComparisonResult>
   /** @returns The configured Jev selection settings, if provided by this selector. */
   runtimeConfiguration?(): {
     readonly mode: 'off' | 'shadow' | 'active'
@@ -348,6 +400,8 @@ export function installContinuumMemoryContext(
  * @param tagsOf - L1 tags and classification identity for one record revision, passed to the selector.
  * @param l1IdsOf - Candidate membership from the tag postings; undefined uses the authorized corpus.
  * @param hybridOf - SQLite-backed two-stage recall provider, required only when candidatePool is `hybrid`.
+ * @param compareQuery - optional comparison of records already selected and within the recall budget.
+ * @param linkRecall - optional lookup of one previously compared peer that still qualifies for this query.
  * @returns idempotent synchronous disposer for the listener.
  */
 export function installContinuumMemoryControllerContext(
@@ -360,6 +414,8 @@ export function installContinuumMemoryControllerContext(
   tagsOf: (agent: Agent, id: MemoryId, revision: number, taxonomy?: MemoryTaxonomyIdentity) => Pick<MemoryIndexEntry, 'tags' | 'taxonomy'> = () => ({ tags: [] }),
   l1IdsOf: (agent: Agent, categories: L1QueryCategories) => ReadonlySet<MemoryId> | undefined = () => undefined,
   hybridOf: (agent: Agent) => ContinuumHybridRecallProvider | undefined = () => undefined,
+  compareQuery?: QueryComparison,
+  linkRecall?: LinkRecall,
 ): () => void {
   let active = true
   const budget = retrievalBudget(config)
@@ -384,6 +440,33 @@ export function installContinuumMemoryControllerContext(
       if (!isActive()) { note.decide('consumer-inactive'); return decision }
       const ticket = controller.beginRead(principalOf(agent))
       if (ticket === undefined) { note.decide('unavailable'); return decision }
+      const enforce = config.conflict?.queryMode === 'active' || config.conflict?.writeMode === 'active'
+      const cutoff = enforce ? knownThrough(query.text) : undefined
+      const history = ctx.get('requestHistory')
+      const restrict = history !== undefined && 'restrictHistory' in history && typeof history.restrictHistory === 'function'
+        ? history.restrictHistory.bind(history) : undefined
+      const guardCurrent = (id: string, required: readonly string[] = []) => {
+        if (enforce && history !== undefined && 'guardRecall' in history && typeof history.guardRecall === 'function') {
+          history.guardRecall(agent.session, id, required, { turn, step })
+        }
+      }
+      let prefix: readonly MemoryRecord[] | undefined
+      let restrictRecall: ((id?: string) => void) | undefined
+      if (cutoff !== undefined) {
+        // A full hybrid index and unscoped history tools are not a historical snapshot.
+        if (cutoff === null || !config.conflict?.isolatedHistory || config.candidatePool === 'hybrid' || !restrict) {
+          note.decide('step-rejected')
+          return { kind: 'reject', reason: 'A verified isolated history and an explicit cutoff are required.' }
+        }
+        prefix = historicalRecords(controller.authorizedCorpus(ticket) ?? [], agent.session.id, cutoff)
+        if (!prefix.length) {
+          note.decide('step-rejected')
+          return { kind: 'reject', reason: 'No source has a verified time within the requested history.' }
+        }
+        const allowed = new Set(prefix.flatMap(record => record.sourceRefs.map(ref => Number(ref.eventSeq))))
+        restrictRecall = id => restrict(agent.session, turn, step, allowed, id)
+        restrictRecall()
+      }
       const selector = selectorOf()
       const hybrid = config.candidatePool === 'hybrid' ? hybridOf(agent) : undefined
       if (config.candidatePool === 'hybrid' && hybrid === undefined) throw new Error('Continuum hybrid recall provider is not mounted')
@@ -396,15 +479,57 @@ export function installContinuumMemoryControllerContext(
       }
       const readStartedAt = Date.now()
       const hybridStage = hybrid === undefined ? undefined : await hybrid.beginHybridRecall(agent, ticket, query.text, turn, step, signal)
-      const outcome = hybrid === undefined ? controller.readWithReport(ticket, requestedLimits, query.text)
-        : hybridDraftOutcome(hybridStage ?? { candidates: [], activeRecords: 0 }, query.text)
+      const historicalPrefix = prefix
+      const outcome = historicalPrefix !== undefined
+        ? retrieveMemoryWorkingSetWithReport({ snapshot: () => historicalPrefix }, requestedLimits, query.text)
+        : hybrid === undefined ? controller.readWithReport(ticket, requestedLimits, query.text)
+          : hybridDraftOutcome(hybridStage ?? { candidates: [], activeRecords: 0 }, query.text)
       if (outcome === undefined || !controller.isCurrent(ticket)) { note.decide('stale'); return decision }
-      const { workingSet, report, facts } = outcome
+      let { workingSet } = outcome
+      const { report, facts } = outcome
       let retrievalFacts = retrievalSourceFacts(facts, requestedLimits, ticket.principal.scopes, readStartedAt,
         facts.candidatePool !== 'all')
+      if (prefix === undefined && linkRecall !== undefined && hybrid === undefined && workingSet.candidates.length > 0
+        && workingSet.candidates.length < requestedLimits.maxCandidates) {
+        const current = () => isActive() && controller.isCurrent(ticket) && sameService(selectorOf(), selector)
+        const authorized = controller.authorizedCorpus(ticket)
+        const peer = authorized === undefined ? undefined
+          : await linkRecall(agent, query.text, workingSet.candidates, authorized, current, signal)
+        signal.throwIfAborted()
+        if (!current()) { note.decide('stale', { report }); return decision }
+        if (peer !== undefined && !workingSet.candidates.some(candidate => candidate.id === peer.id)) {
+          const checked = budgetMemoryWorkingSetWithDrops(query.text, [...workingSet.candidates, peer], requestedLimits.maxTotalBytes)
+          if (checked.dropped.length === 0) {
+            workingSet = checked.workingSet
+            const record = candidateRefOf(peer)
+            retrievalFacts = {
+              ...retrievalFacts,
+              candidates: [...retrievalFacts.candidates, {
+                record, score: peer.score, excerptStart: peer.excerptStart, excerptEnd: peer.excerptEnd,
+              }],
+              handoff: [...retrievalFacts.handoff, record],
+              excluded: retrievalFacts.excluded.filter(item => item.recordId !== String(peer.id)),
+            }
+          }
+        }
+      }
       // A record whose text the request already carries is not injected again; the rest keep their order.
       const existingMessages = recallComparisonMessages(ctx, agent.session, decision, messages, { turn, step })
-      const freshness = freshnessFacts(workingSet.candidates, existingMessages, Date.now())
+      const recent = new Map<MemoryRecord, string>()
+      const filter = (records: readonly MemoryCandidate[]): FreshnessOutcome => {
+        const result = freshnessFacts(records, existingMessages, Date.now())
+        if (compareQuery !== undefined) {
+          for (const excluded of result.facts.excluded) {
+            const candidate = records[excluded.inputRank - 1]
+            if (candidate !== undefined && candidate.id === excluded.record.recordId
+              && candidate.record.revision === excluded.record.revision && excluded.matchedMessageId !== undefined) {
+              recent.set(candidate.record, excluded.matchedMessageId)
+            }
+          }
+        }
+        return result
+      }
+      const freshness = filter(workingSet.candidates)
       const ranker = selector === undefined ? undefined : ctx.get('continuumTextRanker')
       const fresh = freshness.kept
       const alreadyPresentRecords = freshness.facts.alreadyPresentCount
@@ -469,7 +594,10 @@ export function installContinuumMemoryControllerContext(
         return decision
       }
       if (selector === undefined) {
-        const matched = renderMemoryWorkingSet(freshSet.query, fresh.filter(candidate => candidate.score > 0))
+        const candidates = fresh.filter(candidate => candidate.score > 0)
+        const matched = config.conflict?.presentation === true
+          ? budgetMemoryWorkingSetWithDrops(freshSet.query, candidates, config.maxTotalBytes, sourcePresentation(candidates)).workingSet
+          : renderMemoryWorkingSet(freshSet.query, candidates)
         await traced(matched.candidates.length === 0 ? {} : {
           injection: {
             workingSet: matched,
@@ -486,13 +614,15 @@ export function installContinuumMemoryControllerContext(
           }); return decision
         }
         const message = recallMessage(matched)
+        guardCurrent(String(message.id))
+        restrictRecall?.(String(message.id))
         note.decide('injected', {
           report, injectedRecords: matched.candidates.length, alreadyPresentRecords,
           resultMessageId: String(message.id), selectionFacts: selection, retrievalTraced,
         })
         return { ...decision, messages: [...decision.messages, message] }
       }
-      const authorizedCorpus = hybridStage !== undefined || ranker === undefined ? undefined : controller.authorizedCorpus(ticket)
+      const authorizedCorpus = hybridStage !== undefined || ranker === undefined ? undefined : prefix ?? controller.authorizedCorpus(ticket)
       const added = new Map<string, MemoryCandidate>()
       const selectorSettings = selector.runtimeConfiguration?.()
       const taxonomy = selectorSettings?.taxonomy
@@ -523,7 +653,7 @@ export function installContinuumMemoryControllerContext(
               candidateKeys: completed.candidateKeys, active: false,
             }
           }
-          const freshL1 = freshnessFacts(completed.candidates, existingMessages, Date.now()).kept
+          const freshL1 = filter(completed.candidates).kept
           for (const candidate of freshL1) added.set(String(candidate.id), candidate)
           return {
             candidates: freshL1.map(forSelector), evidence: completed.evidence,
@@ -534,7 +664,7 @@ export function installContinuumMemoryControllerContext(
           const expanded = await rankL1Corpus(ranker, authorizedCorpus, categories, query.text, config,
             id => captured?.get(id) ?? { tags: [] }, l1IdsOf(agent, categories), signal)
           if (!isActive() || !controller.isCurrent(ticket)) return { candidates: [], evidence: expanded.evidence }
-          const freshL1 = freshnessFacts(expanded.candidates, existingMessages, Date.now()).kept
+          const freshL1 = filter(expanded.candidates).kept
           for (const candidate of freshL1) added.set(String(candidate.id), candidate)
           return { candidates: freshL1.map(forSelector), evidence: expanded.evidence }
         }
@@ -578,7 +708,37 @@ export function installContinuumMemoryControllerContext(
       const k2Drops = config.candidatePool === 'hybrid'
         ? uniqueIds.slice(config.maxCandidates).map(id => ({ id: MemoryId(id), reason: 'jev-k2' as const }))
         : []
-      const bounded = budgetMemoryWorkingSetWithDrops(freshSet.query, candidates, config.maxTotalBytes)
+      const presentation = config.conflict?.presentation === true ? sourcePresentation(candidates) : undefined
+      let bounded = budgetMemoryWorkingSetWithDrops(freshSet.query, candidates, config.maxTotalBytes, presentation)
+      let requiredIds: readonly string[] = []
+      if (prefix === undefined && compareQuery !== undefined && bounded.workingSet.candidates.length > 0
+        && bounded.workingSet.candidates.length + recent.size > 1
+        && (config.conflict?.queryMode !== 'active' || qualifiedIds !== undefined)) {
+        const selected = bounded.workingSet.candidates
+        const history = ctx.get('requestHistory')
+        const protect = history !== undefined && 'guardRecall' in history && typeof history.guardRecall === 'function'
+          ? history.guardRecall.bind(history) : undefined
+        const result = await compareQuery(agent, query.text, note.recallId, selected, isCurrent, signal,
+          protect === undefined ? new Map() : recent)
+        signal.throwIfAborted()
+        if (!isCurrent()) { note.decide('stale', { report }); return decision }
+        if (result !== undefined && result.ordered.length === selected.length
+          && new Set(result.ordered).size === selected.length && result.ordered.every(candidate => selected.includes(candidate))) {
+          const labels = new Map(presentation)
+          for (const [id, note] of result.notes ?? []) labels.set(id, [labels.get(id), note.text].filter(Boolean).join(' '))
+          const refined = budgetMemoryWorkingSetWithDrops(freshSet.query, result.ordered, config.maxTotalBytes, labels)
+          const requires = [...result.notes ?? []].flatMap(([id, note]) =>
+            refined.workingSet.text.includes(`\n${labels.get(id)}\n`) ? [note.requires] : [])
+          if (refined.dropped.length === 0 && await result.confirm(refined.workingSet.text, requires)) {
+            signal.throwIfAborted()
+            if (!isCurrent()) { note.decide('stale', { report }); return decision }
+            if (config.conflict?.queryMode === 'active' && (!requires.length || (protect && sameService(history, ctx.get('requestHistory'))))) {
+              bounded = { workingSet: refined.workingSet, dropped: bounded.dropped }
+              requiredIds = requires
+            }
+          }
+        }
+      }
       const budgeted = { workingSet: bounded.workingSet, dropped: [...k2Drops, ...bounded.dropped] }
       await traced({
         injection: {
@@ -599,7 +759,10 @@ export function installContinuumMemoryControllerContext(
           report, alreadyPresentRecords, selectionFacts: factsOfSelection, retrievalTraced,
         }); return decision
       }
+      if (compareQuery !== undefined && !isCurrent()) { note.decide('stale', { report }); return decision }
       const message = recallMessage(budgeted.workingSet)
+      guardCurrent(String(message.id), requiredIds)
+      restrictRecall?.(String(message.id))
       note.decide('injected', {
         report, injectedRecords: budgeted.workingSet.candidates.length, alreadyPresentRecords,
         resultMessageId: String(message.id), selectionFacts: factsOfSelection, retrievalTraced,
@@ -1214,13 +1377,17 @@ function recallComparisonMessages(
   messages: readonly UserMessage[],
   position: { readonly turn: number; readonly step: number },
 ): readonly UserMessage[] {
+  const history = session === undefined ? undefined : ctx.get('requestHistory') as RequestHistory | undefined
+  const replacesRecall = history !== undefined && 'replacesPriorRecall' in history
+    && typeof history.replacesPriorRecall === 'function' && history.replacesPriorRecall() === true
   const visible = new Map<string, UserMessage>()
   const add = (message: UserMessage): void => {
+    // A previous recall cannot prove that its contents will survive the new injection.
+    if (replacesRecall && message.source?.kind === 'continuum-memory') return
     const id = String(message.id)
     if (!visible.has(id)) visible.set(id, message)
   }
   const derived = session?.deriveMessages() ?? []
-  const history = session === undefined ? undefined : ctx.get('requestHistory') as RequestHistory | undefined
   const projected = session === undefined || history === undefined
     ? derived
     : history.project(session, derived, position)
@@ -1298,8 +1465,8 @@ export class ContinuumSelectorRequiredError extends Error {
 }
 
 /** Numeric retrieval budgets only; observation switches must not reach budget validation. */
-function retrievalBudget(config: ContinuumMemoryContextConfig): Omit<ContinuumMemoryContextConfig, 'trace' | 'requireSelector'> {
-  const { trace: _trace, requireSelector: _requireSelector, ...budget } = config
+function retrievalBudget(config: ContinuumMemoryContextConfig): Omit<ContinuumMemoryContextConfig, 'trace' | 'requireSelector' | 'conflict'> {
+  const { trace: _trace, requireSelector: _requireSelector, conflict: _conflict, ...budget } = config
   return budget
 }
 

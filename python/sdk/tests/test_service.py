@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import threading
@@ -35,10 +36,13 @@ class _FakeResult:
 class _FakeHarness:
     """Stands in for ``DeepSeekHarness``; every run blocks until released."""
 
+    capabilities = ["history-timeline-v1"]
+
     def __init__(self) -> None:
         self.started = 0
         self.prompts: list[tuple[str, str]] = []
         self.histories: list[list[dict[str, str]] | None] = []
+        self.history_timelines: list[dict[str, Any] | None] = []
         self.replay_ids: list[str | None] = []
         self.cancelled: list[str] = []
         self.cancel_failure: Exception | None = None
@@ -73,6 +77,7 @@ class _FakeHarness:
         agent_preset=None,
         exec_endpoint=None,
         history_messages=None,
+        history_timeline=None,
         replay_id=None,
         after_history_replay=None,
     ) -> RunResult:
@@ -80,6 +85,7 @@ class _FakeHarness:
         self.requested_preset = agent_preset
         self.requested_exec_endpoint = exec_endpoint
         self.histories.append(history_messages)
+        self.history_timelines.append(history_timeline)
         self.replay_ids.append(replay_id)
         if before_deliver is not None:
             before_deliver()
@@ -151,6 +157,25 @@ def _wait_for(predicate, description: str, timeout: float = 2.0) -> None:
             return
         time.sleep(0.005)
     raise AssertionError(f"timed out waiting for {description}")
+
+
+def _timeline_for(history: list[dict[str, Any]]) -> dict[str, Any]:
+    """A legal session timeline bound to these messages by both digests."""
+    def digest(value: Any) -> str:
+        return hashlib.sha256(
+            json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+    unsigned = {
+        "version": 1, "basis": "session", "source": "fixture",
+        "messageCount": len(history), "historySha256": digest(history),
+        "segments": [{
+            "start": 0, "end": len(history), "sourceSessionIndex": 0,
+            "rawMessageCount": len(history), "omittedMessageIndices": [],
+            "statementTime": None,
+        }],
+    }
+    return {**unsigned, "sha256": digest(unsigned)}
 
 
 def test_start_run_reuses_an_explicit_session_across_steps() -> None:
@@ -5227,11 +5252,39 @@ def test_reported_build_identity_never_substitutes_a_source_checkout(monkeypatch
     assert metadata["buildHash"] == "unverified"
 
 
-def test_start_run_accepts_explicit_history_and_current_user_query() -> None:
-    """A historical user turn is not inferred to be the current query."""
+@pytest.mark.parametrize("enabled,supported", [(True, True), (False, True), (True, False)])
+def test_history_timeline_requires_runtime_support(tmp_path, monkeypatch, enabled, supported):
+    monkeypatch.setenv("DSH_ENABLE_HISTORY_TIMELINE", str(enabled).lower())
     harness = _FakeHarness()
+    harness.capabilities = ["history-timeline-v1"] if supported else []
     harness.gate.set()
-    service = _service(harness)
+    service = HarnessService(DeepSeekHarnessConfig(dsh_home=str(tmp_path)), harness_factory=lambda _: harness)
+    history = [{"role": "user", "content": "Original"}]
+    task = {"request_id": "timed", "history_messages": history, "current_user_query": "Now?", "history_timeline": _timeline_for(history)}
+    try:
+        if enabled and supported:
+            assert service.timeline_available({})
+            run = service.start_run(task)
+            _wait_for(lambda: service.run_state(run)["status"] == "completed", "timed run")
+            assert harness.history_timelines == [task["history_timeline"]]
+        else:
+            with pytest.raises(ValueError, match="history-timeline-v1"):
+                service.start_run(task)
+            assert not service.timeline_available({})
+            assert not service._requests and not harness.prompts
+            if not enabled:
+                assert harness.started == 0
+    finally:
+        service.close()
+
+
+def test_start_run_accepts_explicit_history_and_current_user_query(tmp_path, monkeypatch) -> None:
+    """A historical user turn is not inferred to be the current query."""
+    monkeypatch.setenv("DSH_ENABLE_HISTORY_TIMELINE", "true")
+    harness = _FakeHarness()
+    harness.capabilities = ["history-timeline-v1"]
+    harness.gate.set()
+    service = HarnessService(DeepSeekHarnessConfig(dsh_home=str(tmp_path)), harness_factory=lambda _: harness)
     history = [
         {"role": "user", "content": "My brother is 28."},
         {"role": "assistant", "content": [
@@ -5243,9 +5296,11 @@ def test_start_run_accepts_explicit_history_and_current_user_query() -> None:
         {"role": "user", "content": "Which music service do I use?"},
     ]
     query = "How old is my brother?"
+    timeline = _timeline_for(history)
     try:
         run_id = service.start_run({
             "history_messages": history,
+            "history_timeline": timeline,
             "current_user_query": query,
             "session_id": "case-two-phase",
             "request_id": "request-two-phase",
@@ -5253,6 +5308,7 @@ def test_start_run_accepts_explicit_history_and_current_user_query() -> None:
         _wait_for(lambda: len(harness.prompts) == 1, "the two-phase input to reach the harness")
         assert harness.prompts == [(query, "case-two-phase")]
         assert harness.histories == [history]
+        assert harness.history_timelines == [timeline]
         assert harness.replay_ids == ["request-two-phase"]
         _wait_for(lambda: service.run_state(run_id)["status"] == "completed", "the two-phase run to settle")
     finally:
@@ -5941,8 +5997,15 @@ def test_a_recovered_query_sent_run_is_not_resent(tmp_path) -> None:
         recovered.close()
 
 
-def _replay_pending_state(tmp_path: Path, *, corrupt: bool = False) -> Path:
-    """A run that stopped just before its replay, with its history on record."""
+def _replay_pending_state(
+    tmp_path: Path, *, corrupt: bool = False, table: str = "present",
+) -> Path:
+    """A run that stopped just before its replay, with its history on record.
+
+    ``table`` selects the recorded shape: ``present`` stores the history with
+    its accepted timeline, ``deleted`` stores the history list alone and
+    ``legacy`` records a run accepted before timelines existed.
+    """
     from deepseek_harness.service import _RecordStore
 
     home = tmp_path / "home"
@@ -5952,11 +6015,16 @@ def _replay_pending_state(tmp_path: Path, *, corrupt: bool = False) -> Path:
         {"role": "user", "content": "earlier question"},
         {"role": "assistant", "content": "earlier answer"},
     ]
+    timeline = _timeline_for(history)
     store = _RecordStore(directory)
     key = _RecordStore.key("replay", "resume-run")
-    reference = store.put(key, history)
+    body = {"history": history, "timeline": timeline} if table == "present" else history
+    reference = store.put(key, body)
     if corrupt:
         (directory / "records" / reference["file"]).write_text("[]")
+    timeline_fields = (
+        {"history_timeline_sha256": timeline["sha256"]} if table != "legacy" else {}
+    )
     (directory / "state.json").write_text(json.dumps({
         "protocol_version": "2.0",
         "run_id": "resume-run",
@@ -5994,6 +6062,7 @@ def _replay_pending_state(tmp_path: Path, *, corrupt: bool = False) -> Path:
         "lifecycle": "replay-pending",
         "replay_id": "original-replay",
         "replay_record": reference,
+        **timeline_fields,
     }))
     return home
 
@@ -6026,8 +6095,18 @@ def test_a_replay_pending_run_resumes_its_original_session_and_replay_once(
                 {"role": "assistant", "content": "earlier answer"},
             ]
         ]
+        assert harness.history_timelines == [
+            _timeline_for([
+                {"role": "user", "content": "earlier question"},
+                {"role": "assistant", "content": "earlier answer"},
+            ])
+        ]
         assert harness.replay_ids == ["original-replay"]
         assert service.run_state("resume-run")["run_id"] == "resume-run"
+        saved = json.loads(
+            (home / "evaluation-runs" / "resume-run" / "state.json").read_text()
+        )
+        assert saved["history_timeline_sha256"] == harness.history_timelines[0]["sha256"]
     finally:
         service.close()
 
@@ -6204,8 +6283,12 @@ def test_a_query_pending_run_continues_the_query_without_replaying(tmp_path) -> 
     directory = home / "evaluation-runs" / "query-stage-run"
     directory.mkdir(parents=True)
     history = [{"role": "user", "content": "past turn"}]
+    timeline = _timeline_for(history)
     store = _RecordStore(directory)
-    reference = store.put(_RecordStore.key("replay", "query-stage-run"), history)
+    reference = store.put(
+        _RecordStore.key("replay", "query-stage-run"),
+        {"history": history, "timeline": timeline},
+    )
     (directory / "state.json").write_text(json.dumps({
         "protocol_version": "2.0",
         "run_id": "query-stage-run",
@@ -6243,6 +6326,7 @@ def test_a_query_pending_run_continues_the_query_without_replaying(tmp_path) -> 
         "lifecycle": "query-pending",
         "replay_id": "original-replay",
         "replay_record": reference,
+        "history_timeline_sha256": timeline["sha256"],
     }))
     harness = _FakeHarness()
     harness.gate.set()
@@ -6258,6 +6342,105 @@ def test_a_query_pending_run_continues_the_query_without_replaying(tmp_path) -> 
         )
         assert harness.prompts == [("current question", "original-session")]
         assert harness.histories == [None]
+        assert harness.history_timelines == [None]
         assert service.run_state("query-stage-run")["run_id"] == "query-stage-run"
+        saved = json.loads(
+            (home / "evaluation-runs" / "query-stage-run" / "state.json").read_text()
+        )
+        assert saved["history_timeline_sha256"] == timeline["sha256"]
+    finally:
+        service.close()
+
+
+def test_a_timeline_run_resumes_with_its_original_table_and_legacy_has_no_digest(tmp_path) -> None:
+    """The accepted table is read back from its record and reaches the replay again."""
+    home = _replay_pending_state(tmp_path)
+    harness = _FakeHarness()
+    harness.gate.set()
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(home)),
+        harness_factory=lambda _config: harness,
+    )
+    service._await_recovery(timeout=30.0)
+    try:
+        _wait_for(
+            lambda: service.run_state("resume-run")["status"] == "completed",
+            "the resumed timed run to settle",
+        )
+        assert harness.histories == [[
+            {"role": "user", "content": "earlier question"},
+            {"role": "assistant", "content": "earlier answer"},
+        ]]
+        assert harness.history_timelines == [_timeline_for(harness.histories[0])]
+        saved = json.loads(
+            (home / "evaluation-runs" / "resume-run" / "state.json").read_text()
+        )
+        assert saved["history_timeline_sha256"] == harness.history_timelines[0]["sha256"]
+    finally:
+        service.close()
+
+    legacy_home = _replay_pending_state(tmp_path / "legacy", table="legacy")
+    legacy_harness = _FakeHarness()
+    legacy_harness.gate.set()
+    legacy = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(legacy_home)),
+        harness_factory=lambda _config: legacy_harness,
+    )
+    legacy._await_recovery(timeout=30.0)
+    try:
+        _wait_for(
+            lambda: legacy.run_state("resume-run")["status"] == "completed",
+            "the resumed legacy run to settle",
+        )
+        assert legacy_harness.history_timelines == [None]
+        assert legacy_harness.histories == [[
+            {"role": "user", "content": "earlier question"},
+            {"role": "assistant", "content": "earlier answer"},
+        ]]
+        assert "history_timeline_sha256" not in legacy.run_state("resume-run")
+    finally:
+        legacy.close()
+
+
+def test_a_timeline_run_refuses_recovery_when_its_record_lost_the_table(tmp_path) -> None:
+    """A recorded run with a table digest cannot resume from a downgraded history list."""
+    home = _replay_pending_state(tmp_path, table="deleted")
+    started: list[str] = []
+
+    def record_execution(_config):
+        started.append("started")
+        raise AssertionError("no harness")
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(home)),
+        harness_factory=record_execution,
+    )
+    service._await_recovery(timeout=30.0)
+    try:
+        state = service.run_state("resume-run")
+        assert state["status"] == "failed"
+        assert state["error"] == (
+            "replay record missing or digest mismatch; replay not resumed"
+        )
+        assert started == []
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        {"instruction": "ordinary question", "history_timeline": _timeline_for([{"role": "user", "content": "x"}])},
+        {"instruction": "ordinary question", "history_timeline": {}},
+    ],
+    ids=["table-without-history", "empty-table-without-history"],
+)
+def test_an_ordinary_question_with_a_timeline_is_rejected(task) -> None:
+    harness = _FakeHarness()
+    service = _service(harness)
+    try:
+        with pytest.raises(ValueError, match="history_timeline"):
+            service.start_run(task)
+        assert harness.started == 0
     finally:
         service.close()

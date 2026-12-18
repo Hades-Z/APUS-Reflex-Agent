@@ -148,6 +148,95 @@ describe('Continuum record-before-index fold order', () => {
     expect(store.get(id)).toEqual(created)
   })
 
+  it('replays sourceTimes equal under property order and keeps legacy records without them', () => {
+    const session = Session.create(SessionId('source-times-replay'))
+    session.append('turn/start', { turn: 1 })
+    const source = human(session, 'The meeting moved to 10:15.')
+    const other = human(session, 'No time was stated.')
+    const id = MemoryId('source-times-replay')
+    const sourceTime = {
+      source: { sessionId: session.id, eventSeq: source.seq }, sourceSessionIndex: 0, messageIndex: 1, rawMessageIndex: 2,
+      statementTime: { raw: '10:15', value: '10:15', precision: 'minute' as const, granularity: 'session' as const, zone: 'unspecified' as const },
+    }
+    const writer = new MemoryRecordStore()
+    const created = writer.create({
+      id, kind: 'fact', scope: 'workspace', content: 'The meeting moved to 10:15.',
+      sourceRefs: [{ sessionId: session.id, eventSeq: source.seq }, { sessionId: session.id, eventSeq: other.seq }],
+      sourceTimes: [sourceTime, {
+        source: { sessionId: session.id, eventSeq: other.seq },
+        sourceSessionIndex: 1, messageIndex: 0, rawMessageIndex: 0, statementTime: null,
+      }],
+    })
+    const legacy = writer.create({
+      id: MemoryId('source-times-legacy'), kind: 'fact', scope: 'workspace', content: 'No time was stated.',
+      sourceRefs: [{ sessionId: session.id, eventSeq: other.seq }],
+    })
+    appendMemoryRecordEvent(session, 'create', created)
+    appendMemoryRecordEvent(session, 'create', legacy)
+    const events = session.snapshotEvents()
+    const reordered = {
+      ...created,
+      sourceRefs: created.sourceRefs.map(ref => ({ eventSeq: ref.eventSeq, sessionId: ref.sessionId })),
+      sourceTimes: (created.sourceTimes ?? []).map(entry => ({
+        statementTime: entry.statementTime === null ? null : {
+          zone: entry.statementTime.zone, granularity: entry.statementTime.granularity,
+          precision: entry.statementTime.precision, value: entry.statementTime.value, raw: entry.statementTime.raw,
+        },
+        rawMessageIndex: entry.rawMessageIndex, messageIndex: entry.messageIndex,
+        sourceSessionIndex: entry.sourceSessionIndex, source: { eventSeq: entry.source.eventSeq, sessionId: entry.source.sessionId },
+      })),
+    }
+    const replay = { ...events.at(-2), data: { operation: 'create', record: JSON.parse(JSON.stringify(reordered)) } }
+    const store = foldMemoryRecordEvents([...events, replay as never], new MemoryRecordStore())
+    expect(store.get(id)).toEqual(created)
+    expect(store.get(MemoryId('source-times-legacy'))).toEqual(legacy)
+    expect(store.get(MemoryId('source-times-legacy'))).not.toHaveProperty('sourceTimes')
+    expect(Object.isFrozen(store.get(id)?.sourceTimes)).toBe(true)
+    expect(Object.isFrozen(store.get(id)?.sourceTimes?.[0]?.statementTime)).toBe(true)
+  })
+
+  it('reports a differing sourceTimes field on a duplicate create and restores times through supersede', () => {
+    const session = Session.create(SessionId('source-times-conflict'))
+    session.append('turn/start', { turn: 1 })
+    const source = human(session, 'The meeting moved to 10:15.')
+    const reference = { sessionId: session.id, eventSeq: source.seq }
+    const timeOf = (raw: string) => ({
+      source: { ...reference }, sourceSessionIndex: 0, messageIndex: 1, rawMessageIndex: 2,
+      statementTime: { raw, precision: 'minute' as const, granularity: 'session' as const, zone: 'unspecified' as const },
+    })
+    const writer = new MemoryRecordStore()
+    const first = writer.create({
+      id: MemoryId('source-times-first'), kind: 'fact', scope: 'workspace', content: 'The meeting moved to 10:15.',
+      sourceRefs: [reference], sourceTimes: [timeOf('10:15')],
+    })
+    appendMemoryRecordEvent(session, 'create', first)
+    const conflicting = new MemoryRecordStore().create({
+      id: MemoryId('source-times-first'), kind: 'fact', scope: 'workspace', content: 'The meeting moved to 10:15.',
+      sourceRefs: [reference], sourceTimes: [timeOf('10:30')],
+    })
+    const firstEvent = session.snapshotEvents().at(-1)
+    appendMemoryRecordEvent(session, 'create', conflicting)
+    const conflictingEvent = session.snapshotEvents().at(-1)
+    expect(firstEvent?.type).toBe('continuum/memory-record')
+    expect(conflictingEvent?.type).toBe('continuum/memory-record')
+    if (firstEvent?.type !== 'continuum/memory-record' || conflictingEvent?.type !== 'continuum/memory-record') throw new Error('missing record events')
+    expect(() => foldMemoryRecordEvents([firstEvent, conflictingEvent], new MemoryRecordStore()))
+      .toThrow(/conflicts with the restored record: sourceTimes/)
+    const next = writer.supersede(first.id, 1, {
+      id: MemoryId('source-times-second'), kind: 'fact', scope: 'workspace', content: 'The meeting moved to 10:30.',
+      sourceRefs: [reference], sourceTimes: [timeOf('10:30')],
+    })
+    appendMemoryRecordEvent(session, 'supersede', next, first)
+    const supersedeEvent = session.snapshotEvents().at(-1)
+    expect(supersedeEvent?.type).toBe('continuum/memory-record')
+    if (supersedeEvent?.type !== 'continuum/memory-record') throw new Error('missing supersede event')
+    const restored = foldMemoryRecordEvents([firstEvent, supersedeEvent], new MemoryRecordStore())
+    expect(restored.snapshot()).toEqual(writer.snapshot())
+    expect(restored.get(MemoryId('source-times-first'))?.status).toBe('superseded')
+    expect(restored.get(MemoryId('source-times-second'))?.sourceTimes?.[0]?.statementTime?.raw).toBe('10:30')
+    expect(restored.get(first.id)?.sourceTimes?.[0]?.statementTime?.raw).toBe('10:15')
+  })
+
   it('keeps the first record and names the differing fields when a duplicate create conflicts', () => {
     const session = Session.create(SessionId('record-conflict'))
     session.append('turn/start', { turn: 1 })

@@ -98,6 +98,42 @@ function selection(
 }
 
 describe('dual-function active recall injects only evidenced candidates', () => {
+  it('blocks unverified as-of requests before ranking, including hybrid lookup', async () => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    const session = Session.create(SessionId('no-prefix'))
+    const calls: string[] = []
+    const selector: ContinuumMemorySelector = { select: async () => { calls.push('rank'); return selection([], undefined) } }
+    installContinuumMemoryControllerContext(ctx, controller, () => ({ scopes: ['workspace'] }), {
+      maxCandidates: 1, maxExcerptBytes: 100, maxTotalBytes: 1024, candidatePool: 'all', conflict: { queryMode: 'active' },
+    }, () => selector)
+    const question = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'What was known as of 2023-08-31?' }] })
+    const decision = await agentEvents(ctx, { session } as Agent).waterfall('agent/pre-step', {
+      messages: [question], turn: 1, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [question] }))
+    expect(calls).toEqual([])
+    expect(decision.kind).toBe('reject')
+  })
+
+  it.each([true, false])('requires readback before changing the order of selected records (durable: %s)', async (durable) => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    const session = Session.create(SessionId('compare-confirm'))
+    const selected = ['migration', 'budget']
+    const selector = { select: async () => selection(selected, settled(selected)) }
+    const reads: string[] = []
+    installContinuumMemoryControllerContext(ctx, controller, () => ({ scopes: ['workspace'] }), {
+      maxCandidates: 2, maxExcerptBytes: 100, maxTotalBytes: 1024, candidatePool: 'all', conflict: { queryMode: 'active' },
+    }, () => selector, undefined, undefined, undefined, undefined, async (_agent, _query, _id, candidates) => ({
+      ordered: [...candidates].reverse(),
+      confirm: async (text) => { reads.push(text); return durable },
+    }))
+    const { messages } = await recall(ctx, session)
+    expect(reads).toHaveLength(1)
+    expect(reads[0]!.indexOf('Zebra')).toBeLessThan(reads[0]!.indexOf('Migration'))
+    expect(messages[1]?.source.recordIds).toEqual(durable ? ['budget', 'migration'] : selected)
+  })
+
   it.each(['off', 'shadow'] as const)('does not use a %s receipt from a selector configured as active', async (mode) => {
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())

@@ -11,7 +11,8 @@ import GoalService from '@deepseek-ai/dsh-goal'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import Jev from '../../../experimental/apus-dsh-jev-plugin/src/index.ts'
 import ContinuumMemory from '../src/service.ts'
-import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import { ContinuumRequestHistory } from '../src/request-history.ts'
+import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 
 const contexts: Context[] = []
 afterEach(async () => { await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose())) })
@@ -90,6 +91,42 @@ describe('Continuum request history', () => {
       turn: 2, step: 1,
       retainedMessageIds: projected.map(message => String(message.id)),
     })
+  })
+
+  it('drops the whole dependent recall when its source leaves the final view without resurrecting older recalls', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, { historyRetainTokens: 1 })
+    const session = ctx.sessions.create(SessionId('guarded-history'))
+    appendTurn(session, 1, 'original evidence', 'answer', 'old recall')
+    appendTurn(session, 2, 'current question', 'response', 'dependent recall')
+    const all = session.deriveMessages()
+    const original = all.find(m => m.role === 'user' && m.source.kind === 'user')!
+    const recall = all.findLast(m => m.source?.kind === 'continuum-memory')!
+    history.guardRecall(session, String(recall.id), [String(original.id)])
+    const view = history.project(session, all, { turn: 2, step: 1 })
+    expect(view.some(m => m.source?.kind === 'continuum-memory')).toBe(false)
+    expect(view.some(m => m.id === original.id)).toBe(false)
+    expect(session.snapshotEvents().at(-1)?.data).toMatchObject({ retainedMessageIds: view.map(m => m.id) })
+    const question = all.findLast(m => m.role === 'user' && m.source.kind === 'user')!
+    history.guardRecall(session, String(recall.id), [String(question.id)])
+    expect(history.project(session, all, { turn: 2, step: 1 }).some(m => m.id === recall.id)).toBe(true)
+  })
+
+  it('does not reuse enhanced recall after its original projection binding is lost', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('cold-guard'))
+    appendTurn(session, 1, 'source', 'answer', 'old recall')
+    appendTurn(session, 2, 'new question', 'answer')
+    const config = { historyRetainTokens: 100, conflict: { queryMode: 'active' as const } }
+    const projection = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, config)
+    const messages = session.deriveMessages()
+    const view = projection.project(session, messages, { turn: 2, step: 1 })
+    expect(view.some(m => m.source?.kind === 'continuum-memory')).toBe(false)
+    expect(view.some(m => m.role === 'user' && m.source.kind === 'user')).toBe(true)
   })
 
   it('retains a complete parallel tool group or none of it at the history budget boundary', async () => {
@@ -247,6 +284,55 @@ describe('Continuum request history', () => {
     expect(text).not.toContain('old requirement')
     expect(text).not.toContain('old unrelated input')
   })
+  it('keeps both facts in the final request when a new recall replaces the previous one', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(TokenMeter)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(Jev, { endpoint: 'http://127.0.0.1:1', model: 'jev-test' })
+    ctx.provide('continuumMemoryAdmitter', {
+      admit: async () => ({ admitted: [] }),
+      judgeExecution: async (_agent, input) => input.candidates.map(({ id }) => ({ id, tags: ['history'] })),
+    })
+    await ctx.plugin(ContinuumMemory, {
+      enabled: true, mode: 'active', admission: 'user-message', executionAdmission: 'verified',
+      scopes: ['workspace'], historyRetainTokens: 1,
+    })
+    ctx.tools.register(defineContentToolFixture({
+      name: 'history_search', description: 'Read a previous fact.', parameters: {},
+      async execute() { return [{ type: 'text', text: 'Atlas leaves Friday.' }] },
+    }))
+    const adapter = new MockAdapter([
+      textResponse('noted'), textResponse('noted'), textResponse('noted'),
+      toolCallResponse('history-test', 'history_search', {}), textResponse('noted'), textResponse('noted'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(SessionId('replace-recall'), { provider: 'mock', model: 'mock' })
+    for (const input of ['Atlas leaves Friday.', 'Boreal leaves Tuesday.', 'Atlas', 'Atlas Boreal', 'Boreal Atlas']) {
+      agent.followup(user(input))
+      await agent.whenIdle()
+    }
+    expect(adapter.requests).toHaveLength(6)
+    const events = agent.session.snapshotEvents()
+    expect(events.some(event => event.type === 'continuum/memory-write-result'
+      && event.data.candidateResults.some(row => row.reason === 'history-readback'))).toBe(true)
+    const recalls = adapter.requests.slice(2).map(request => request.messages.filter(m => m.source?.kind === 'continuum-memory'))
+    expect(recalls[0]).toHaveLength(1)
+    expect(JSON.stringify(recalls[0])).toContain('Atlas leaves Friday.')
+    for (const messages of recalls.slice(1)) {
+      expect(messages).toHaveLength(1)
+      const text = JSON.stringify(messages[0]?.content)
+      expect(text.match(/Atlas leaves Friday\./g)).toHaveLength(1)
+      expect(text.match(/Boreal leaves Tuesday\./g)).toHaveLength(1)
+    }
+  })
+
   it('rejects an oversized active request before dispatch while native delivery stays unchanged', async () => {
     async function run(
       enabled: boolean,

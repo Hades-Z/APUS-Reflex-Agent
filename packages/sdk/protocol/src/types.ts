@@ -222,6 +222,41 @@ export interface SessionHistoryMessage {
   content: string | SessionHistoryContentBlock[]
 }
 
+/** Source-session time shared by every sent message in a bounded history range. */
+export interface SessionHistoryStatementTime {
+  /** Normalized local date or minute; absent when the source cannot be interpreted. */
+  value?: string
+  /** Original source text, preserved even when no normalized value is available. */
+  raw: string
+  precision: 'minute' | 'day' | 'unknown'
+  /** The timestamp describes the source session, not each message's exact send time. */
+  granularity: 'session'
+  /** No timezone was supplied; consumers must not interpret the local value as UTC. */
+  zone: 'unspecified'
+}
+
+/** Mapping from a contiguous sent-message range back to its source session. */
+export interface SessionHistoryTimelineSegment {
+  start: number
+  end: number
+  sourceSessionIndex: number
+  rawMessageCount: number
+  omittedMessageIndices: number[]
+  statementTime: SessionHistoryStatementTime | null
+}
+
+/** Optional source-time metadata bound to an otherwise unchanged history message list. */
+export interface SessionHistoryTimeline {
+  version: 1
+  basis: 'session'
+  source: string
+  messageCount: number
+  historySha256: string
+  segments: SessionHistoryTimelineSegment[]
+  /** SHA-256 of canonical JSON for this object without the sha256 member. */
+  sha256: string
+}
+
 /** Parameters for an explicitly enabled debug history replay or its idempotent continuation. */
 export interface DebugHistoryReplayParams {
   /** Opt into a native monitor run that also owns the separate current question. */
@@ -232,6 +267,8 @@ export interface DebugHistoryReplayParams {
   sessionId: string
   /** Ordered user/assistant source text; no model or tool call is replayed. */
   historyMessages: SessionHistoryMessage[]
+  /** Optional source-session ranges; message role, content and order remain authoritative. */
+  historyTimeline?: SessionHistoryTimeline
   /** Session working directory, fixed when the Session is created. */
   cwd?: string
   /** Declared Agent composition to bind before publishing the Session. */

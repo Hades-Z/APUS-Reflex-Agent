@@ -850,6 +850,162 @@ with open(os.environ["CALLS"], "a") as stream:
     ]
 
 
+@pytest.mark.parametrize("native, via_session", [
+    (True, False), (False, False), (True, True), (False, True),
+], ids=["native-harness", "debug-harness", "native-session", "debug-session"])
+def test_run_forwards_history_timeline_only_when_present(
+    tmp_path: Path, native: bool, via_session: bool,
+) -> None:
+    calls = tmp_path / "calls.jsonl"
+    script = tmp_path / "fake_timeline_runtime.py"
+    script.write_text(
+        """
+import json
+import os
+import sys
+
+with open(os.environ["CALLS"], "a") as stream:
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method = msg.get("method")
+        stream.write(json.dumps({"method": method, "params": msg.get("params")}) + "\\n")
+        stream.flush()
+        if method == "initialize":
+            capabilities = (
+                ["native-history/open-v1"] if os.environ["NATIVE"] == "1"
+                else ["native-replay-pressure-v1"]
+            )
+            result = {"serverInfo": {"name": "fake-dsh"}, "capabilities": capabilities}
+        elif method == "session/open-native-history":
+            result = {"sessionId": msg["params"]["sessionId"]}
+        elif method == "debug/session/replay-history":
+            result = {
+                "replayId": msg["params"]["replayId"], "sessionId": msg["params"]["sessionId"],
+                "replayedMessages": 1, "replayedTurns": 1, "admittedRecords": 0,
+                "deduplicatedRecords": 0, "rejectedCandidates": 0, "failedCandidates": 0,
+                "uncoveredSources": 0, "sourcePersistence": "durable",
+                "indexPersistence": "not-applicable", "historyMode": "native", "canPrompt": True,
+            }
+        elif method == "session/prompt":
+            for event in [
+                {"type": "agent/inbox/spliced", "seq": 1, "data": {"inserted": [{"id": "message-current"}]}},
+                {"type": "assistant/message", "seq": 2, "data": {"message": {"content": [{"type": "text", "text": "current response"}]}}},
+                {"type": "turn/end", "seq": 3, "data": {"reason": {"kind": "completed"}}},
+            ]:
+                print(json.dumps({"jsonrpc": "2.0", "method": "session.event", "params": {
+                    "sessionId": msg["params"]["sessionId"], "event": event,
+                }}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "method": "session.status", "params": {
+                "sessionId": msg["params"]["sessionId"], "status": "idle",
+            }}), flush=True)
+            result = {"messageId": "message-current"}
+        elif method == "shutdown":
+            result = {}
+        else:
+            raise AssertionError(method)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+        if method == "shutdown":
+            break
+""".strip()
+    )
+    history = [{"role": "user", "content": "My brother is 28."}]
+    timeline = {
+        "version": 1, "basis": "session", "source": "fixture", "messageCount": 1,
+        "historySha256": "a" * 64,
+        "segments": [{
+            "start": 0, "end": 1, "sourceSessionIndex": 0, "rawMessageCount": 1,
+            "omittedMessageIndices": [],
+            "statementTime": {
+                "value": "2023-08-11T00:01", "raw": "2023/08/11 (Fri) 00:01",
+                "precision": "minute", "granularity": "session", "zone": "unspecified",
+            },
+        }],
+        "sha256": "b" * 64,
+    }
+    with DeepSeekHarness(
+        _launch_args=(sys.executable, str(script)),
+        env={"CALLS": str(calls), "NATIVE": str(int(native))},
+    ) as harness:
+        if via_session:
+            harness.start_session("with-timeline").run(
+                "How old is my brother?", history_messages=history,
+                history_timeline=timeline, replay_id="request-1",
+            )
+            harness.start_session("without-timeline").run(
+                "How old is my brother?", history_messages=history, replay_id="request-2",
+            )
+        else:
+            harness.run(
+                "How old is my brother?", session_id="with-timeline",
+                history_messages=history, history_timeline=timeline, replay_id="request-1",
+            )
+            harness.run(
+                "How old is my brother?", session_id="without-timeline",
+                history_messages=history, replay_id="request-2",
+            )
+    recorded = [json.loads(line) for line in calls.read_text().splitlines()]
+    replay_method = "session/open-native-history" if native else "debug/session/replay-history"
+    replays = [call for call in recorded if call["method"] == replay_method]
+    assert [call["params"]["sessionId"] for call in replays] == ["with-timeline", "without-timeline"]
+    assert replays[0]["params"]["historyMessages"] == history
+    assert replays[0]["params"]["historyTimeline"] == timeline
+    assert "historyTimeline" not in replays[1]["params"]
+    prompt_params = [call["params"] for call in recorded if call["method"] == "session/prompt"]
+    assert len(prompt_params) == 2
+    assert all(
+        "historyTimeline" not in params and "historyMessages" not in params
+        for params in prompt_params
+    )
+
+
+@pytest.mark.parametrize("via_session", [False, True], ids=["harness-run", "session-run"])
+def test_run_rejects_history_timeline_without_history(
+    tmp_path: Path, via_session: bool,
+) -> None:
+    calls = tmp_path / "calls.jsonl"
+    script = tmp_path / "reject_timeline_runtime.py"
+    script.write_text(
+        """
+import json
+import os
+import sys
+
+with open(os.environ["CALLS"], "a") as stream:
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method = msg.get("method")
+        stream.write(json.dumps({"method": method}) + "\\n")
+        stream.flush()
+        if method == "initialize":
+            result = {"serverInfo": {"name": "fake-dsh"}, "capabilities": []}
+        elif method == "shutdown":
+            result = {}
+        else:
+            raise AssertionError(method)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+        if method == "shutdown":
+            break
+""".strip()
+    )
+    timeline = {"version": 1, "basis": "session", "messageCount": 0, "segments": [], "sha256": "b" * 64}
+    with DeepSeekHarness(
+        _launch_args=(sys.executable, str(script)), env={"CALLS": str(calls)},
+    ) as harness:
+        if via_session:
+            session = harness.start_session("main")
+            with pytest.raises(ValueError, match="history_timeline"):
+                session.run("How old is my brother?", history_timeline=timeline)
+            with pytest.raises(ValueError, match="history_timeline"):
+                session.run("How old is my brother?", history_messages=[], history_timeline=timeline)
+        else:
+            with pytest.raises(ValueError, match="history_timeline"):
+                harness.run("How old is my brother?", session_id="main", history_timeline=timeline)
+            with pytest.raises(ValueError, match="history_timeline"):
+                harness.run("How old is my brother?", session_id="main", history_messages=[], history_timeline=timeline)
+    recorded = [json.loads(line)["method"] for line in calls.read_text().splitlines()]
+    assert recorded == ["initialize", "shutdown"]
+
+
 def test_session_run_refuses_replay_when_the_runtime_cannot_compact_history(tmp_path: Path):
     calls = tmp_path / "calls.jsonl"
     script = tmp_path / "fake_debug_only_runtime.py"
