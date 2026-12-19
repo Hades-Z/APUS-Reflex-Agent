@@ -40,7 +40,9 @@ Full 和 Lite 产品 bundle 默认开启记忆。要关闭记忆，请保存以�
 
 bundle 将 Reflex 服务设为 `mode: active`，并使用受控出站策略，仅允许 Provider ID `system-one` 和数据分类 `workspace`。服务单独使用时仍默认 `off` 且采用 `privacyPolicy: { mode: local-only }`；其他组合必须自行选择策略。配置 `mode`、`selection`（active 可用 `rank` 或 `threshold`，其他模式默认 `rank`）、`minRelevance`（默认 0.7，仅 `threshold` 使用）、`routeAbove`（默认 16）、`minRouteProbability`（默认 0.5）、`tagsPath`（可选，指定版本化分类文件，不能与内联 `tags` 并用）、`minTagProbability`（默认 0.5）、`maxQuotedChars`（默认 600，打标问题引用长原话的开头和结尾）、`maxQueryChars`（默认 500）、`timeoutMs`（默认 2000）、`maxRequestBytes`（默认 32768，bundle 设为 65536）、`privacyPolicy` 及 `sessionDataClasses`（默认 null，拒绝出站）。active 只采用带有自身已结算 Jev 分数的候选：`rank` 按相关性顺序保留每条已评分候选，`threshold` 只保留达到 `minRelevance` 的已评分候选；未取得有效判断时不补入记忆。写入时对每条被压缩原话逐个标签提问，概率达到 `minTagProbability` 的标签都会被打上，只有至少有一个标签的原话才进入索引。服务默认读取[图书馆分类的 23 个顶层类别](config/l1-memory-tags.json)。对照旧八类时，将 `tagsPath` 指向随包提供的[旧分类文件](config/l1-memory-tags-legacy.json)。`shadow` 记录两种判断，但索引全部被压缩原话，并按共同词召回。准入使用所解析 Jev provider 声明的执行域：声明为 `local` 的 provider（例如本机 Reflex 引擎）在所有策略下都会被准入，因为状态不离开本机；未声明执行域的 provider 保守归为 network。bundle 只批准现有 `system-one` Provider 和 `workspace` 数据；每次请求仍受凭据、Provider 就绪、持久化准备、网络和响应检查约束。配置 endpoint 或打开记忆开关不会扩大批准范围。移除旧 `minConfidence` 和 `maxSelections`：启动时明确拒绝单选配置，不会静默缩小召回。已有完整组合的部署仍可直接挂载默认 `ContinuumJevPlugin` 服务。
 
-证据比较和相关性评分分别授权。网络提供方必须列入 `comparisonRemoteIds`（默认为空），并通过原有路由与数据分类检查。适配器核对完整请求字节数，并在发送前确认私有准备回执。关闭时不发送比较请求；写入比较不携带未来问题，也不问两条原话分别是否适用于当前问题。
+证据比较和相关性评分分别授权。网络提供方必须列入 `comparisonRemoteIds`（默认为空），并通过原有路由与数据分类检查。每道选择题发送前都要核对字节预算并确认私有准备回执。关闭时不发送比较请求。
+
+`compareContinuumEvidence` 每步发送一道 `choice` 选择题。可比性（`scope`）和关系（`relation`）只使用两段原话、角色及可用的陈述时间，不接收当前问题。证据选用（`use`）接收已核实的关系和问题。回包须匹配模型和题号，并包含有效选项及完整分布。普通准入和相关性判定继续使用 `noul`。校准与复用规则见 [Continuum](../../context/continuum/README.zh.md)。
 
 准备历史分类时，保留当前 `tagsPath`，将 `prepareTagsPath` 指向新版。受信任的调用方可对已授权 Session 调用 `ctx.continuumMemory.prepareTaxonomy(agent, maxRecords, signal)`。接口只判断能核对原事件的用户原话，不改变查询正在使用的分类。检查缺来源、失败和待处理记录；切换 `tagsPath` 之前先持久保存所属 Session。保留旧文件可回退。两份分类的版本相同而内容不同时，插件拒绝加载。
 

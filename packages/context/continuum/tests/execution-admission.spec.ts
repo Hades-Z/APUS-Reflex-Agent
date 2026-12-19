@@ -408,15 +408,15 @@ describe('Continuum execution admission', () => {
     session.append('turn/start', { turn: 1 })
     session.append('step/start', { turn: 1, step: 1 })
     const cases = [
-      { name: 'history_read', provenance: true }, { name: 'history_search', provenance: true },
-      { name: 'verify_budget', provenance: true }, { name: 'history_read', provenance: false },
+      { name: 'history_read', hasCallReference: true }, { name: 'history_search', hasCallReference: true },
+      { name: 'verify_budget', hasCallReference: true }, { name: 'history_read', hasCallReference: false },
     ]
-    for (const [index, { name, provenance }] of cases.entries()) {
+    for (const [index, { name, hasCallReference }] of cases.entries()) {
       const callId = ToolCallId(`budget-${index}`)
       const call = session.append('tool/call', { turn: 1, step: 1, name, callId, arguments: '{}' })
       session.append('tool/result', {
         turn: 1, step: 1, message: createToolResultMessage({ callId, content: [{ type: 'text', text: 'The budget is 100.' }], isError: false }),
-      }, { surfaceOp: 'append', ...(provenance ? { sourceEventSeqs: [call.seq] } : {}) })
+      }, { surfaceOp: 'append', ...(hasCallReference ? { sourceEventSeqs: [call.seq] } : {}) })
     }
     session.append('step/end', { turn: 1, step: 1 })
     await ctx.continuumMemory.whenSettled(agent)

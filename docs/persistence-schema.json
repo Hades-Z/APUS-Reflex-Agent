@@ -42117,7 +42117,7 @@
         "packages/experimental/continuum-jev/src/index.ts#ContinuumMemoryEvaluation"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:191"
+        "packages/experimental/continuum-jev/src/index.ts:193"
       ]
     },
     {
@@ -72857,7 +72857,7 @@
         "packages/context/continuum/src/context.ts#ContinuumMemorySource"
       ],
       "sources": [
-        "packages/context/continuum/src/context.ts:43"
+        "packages/context/continuum/src/context.ts:51"
       ]
     },
     {
@@ -83325,7 +83325,7 @@
         "packages/experimental/continuum-jev/src/index.ts#ContinuumMemoryRouting"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:252"
+        "packages/experimental/continuum-jev/src/index.ts:254"
       ]
     },
     {
@@ -89936,7 +89936,7 @@
         "packages/experimental/continuum-jev/src/index.ts#TaxonomyBatchReceipt"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:861"
+        "packages/experimental/continuum-jev/src/index.ts:880"
       ]
     },
     {
@@ -97521,7 +97521,7 @@
         "packages/experimental/continuum-jev/src/index.ts#ContinuumMemoryAdmissionReceipt"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:330"
+        "packages/experimental/continuum-jev/src/index.ts:333"
       ]
     },
     {
@@ -131342,7 +131342,7 @@
         "packages/experimental/continuum-jev/src/index.ts#ContinuumMemoryDecisionReceipt"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:275"
+        "packages/experimental/continuum-jev/src/index.ts:277"
       ]
     },
     {
@@ -151710,7 +151710,7 @@
       },
       "names": [],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:207"
+        "packages/experimental/continuum-jev/src/index.ts:209"
       ]
     },
     {
@@ -152356,7 +152356,7 @@
         "packages/experimental/continuum-jev/src/index.ts#ContinuumMemoryQuestionBinding"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:234"
+        "packages/experimental/continuum-jev/src/index.ts:236"
       ]
     },
     {

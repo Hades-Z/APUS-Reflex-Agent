@@ -280,22 +280,26 @@ function matchesSource(event: SessionEvent, entry: SourceEntry, replayId: string
   return event.data.turn === entry.turn
 }
 
+type ReplaySourceTime = {
+  sourceSessionIndex: number
+  messageIndex: number
+  rawMessageIndex: number
+  role: StandardHistoryMessage['role']
+  statementTime: SessionHistoryStatementTime | null
+}
+
 /** Map committed replay sources to their original input positions and session time.
  * @param replayId - identity used by the history writer to generate message IDs.
  * @param messages - the accepted ordered replay input.
  * @param timeline - the verified time table bound to those messages.
  * @returns an observer for source events and a lookup by native event sequence.
  */
-export function historySourceTimes(replayId: string, messages: readonly StandardHistoryMessage[], timeline: SessionHistoryTimeline) {
-  type Time = {
-    sourceSessionIndex: number
-    messageIndex: number
-    rawMessageIndex: number
-    role: StandardHistoryMessage['role']
-    statementTime: SessionHistoryStatementTime | null
-  }
-  const byId = new Map<string, Time>()
-  const bySeq = new Map<SessionSeq, Time>()
+export function historySourceTimes(replayId: string, messages: readonly StandardHistoryMessage[], timeline: SessionHistoryTimeline): {
+  observe(event: SessionEvent): void
+  lookup(seq: SessionSeq): ReplaySourceTime | undefined
+} {
+  const byId = new Map<string, ReplaySourceTime>()
+  const bySeq = new Map<SessionSeq, ReplaySourceTime>()
   for (const segment of timeline.segments) {
     let messageIndex = segment.start
     let omitted = 0

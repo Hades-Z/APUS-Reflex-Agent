@@ -79,7 +79,10 @@ export class ContinuumRequestHistory extends RequestHistory {
     this.meter = ctx.get('tokenMeter')
   }
 
-  /** Whether appending a recall displaces the previous one from the model request. */
+  /**
+   * Tell the recall filter whether a new recall would displace the previous one.
+   * @returns True when active memory limits the request to the latest recall.
+   */
   replacesPriorRecall(): boolean {
     const state = this.memory.state()
     return state.enabled && state.mode === 'active'

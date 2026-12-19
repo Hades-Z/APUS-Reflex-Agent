@@ -633,7 +633,7 @@ Source: [`packages/context/continuum/src/persistence.ts:700`](../packages/contex
 'continuum/memory-admission': ContinuumMemoryAdmissionReceipt
 ```
 
-Source: [`packages/experimental/continuum-jev/src/index.ts:378`](../packages/experimental/continuum-jev/src/index.ts)
+Source: [`packages/experimental/continuum-jev/src/index.ts:381`](../packages/experimental/continuum-jev/src/index.ts)
 
 <a id="continuummemory-budgeted--log-only"></a>
 
@@ -655,7 +655,7 @@ Source: [`packages/context/continuum/src/persistence.ts:688`](../packages/contex
 'continuum/memory-decision': ContinuumMemoryDecisionReceipt
 ```
 
-Source: [`packages/experimental/continuum-jev/src/index.ts:292`](../packages/experimental/continuum-jev/src/index.ts)
+Source: [`packages/experimental/continuum-jev/src/index.ts:294`](../packages/experimental/continuum-jev/src/index.ts)
 
 <a id="continuummemory-index--log-only"></a>
 
@@ -7506,7 +7506,7 @@ One of:
 
 SHA-256: `6f945c7493a06a1e2d6a1a74ec9a7a2763657bc102265b3e229d7afcf0cc898e`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:330`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:333`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7564,7 +7564,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:29`](../packages/exp
 
 SHA-256: `a22a1e1da4056ed59813600305c6de3a21a9e67e94a1f5db22307b1dbd650219`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:275`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:277`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7588,7 +7588,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:275`](../packages/ex
 
 SHA-256: `04bba3cde976a2101ebef0abebbfe58a858f0e87a7b1356ca894bf3f2a1becd8`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:191`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:193`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7619,7 +7619,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:191`](../packages/ex
 
 SHA-256: `cfd25744094d2310920781b3300d0a782f90e918740f5f79838e0a013618db24`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:234`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:236`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7645,7 +7645,7 @@ Array of [`ContinuumMemoryQuestionBinding`](#persistence-type-sha256-cfd25744094
 
 SHA-256: `4dcd2c62eaf68317f3767675f88372634e2354fd4851ba7efdf14169470efc5b`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:252`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:254`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7665,7 +7665,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:252`](../packages/ex
 
 SHA-256: `3651a7f1d68099fdb0190e7b83c590f74801cf16a8473b1df6fe6a9b6c12103f`
 
-Sources: [`packages/context/continuum/src/context.ts:43`](../packages/context/continuum/src/context.ts)
+Sources: [`packages/context/continuum/src/context.ts:51`](../packages/context/continuum/src/context.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -12338,7 +12338,7 @@ Array of [`TaskRetirementBasis`](#persistence-type-sha256-d22515c1c96133c182de2a
 
 SHA-256: `619af1c5f22dad8f7c90b5a32c8dc6d41e3136c61dc325ec0c89ffe93edff5ea`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:861`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:880`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -15072,7 +15072,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:506`](../packages/conte
 
 SHA-256: `ce760a1915b58316d4426f69f1b76d8dea9d307c3655604b7e5809dfc78b9c1a`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:207`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:209`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|

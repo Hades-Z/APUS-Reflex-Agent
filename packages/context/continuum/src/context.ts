@@ -38,7 +38,7 @@ type LinkRecall = (
 /** The caller must confirm the exact rendered recall before using a proposal. */
 export interface RecallProposal {
   readonly ordered: readonly MemoryCandidate[]
-  readonly notes?: ReadonlyMap<MemoryId, { text: string; requires: string }>
+  readonly notes?: ReadonlyMap<MemoryId, { text: string; requires?: string }>
   readonly confirm: (text: string, requirements: readonly string[]) => Promise<boolean>
 }
 
@@ -99,6 +99,7 @@ export interface ContinuumMemoryContextConfig extends MemoryRetrievalConfig {
     readonly writeMode?: 'off' | 'shadow' | 'active'
     readonly singleWriter?: boolean
     readonly calibrationVersion?: string
+    readonly minChoiceConfidence?: number
     readonly noBelow?: number
     readonly yesAbove?: number
     readonly comparisonTimeoutMs?: number
@@ -187,6 +188,8 @@ export type ExpandContinuumL1 = (categories: L1QueryCategories) => Promise<{
 
 /** Optional Jev-backed selector installed by the profile's Reflex plugin. */
 export interface ContinuumMemorySelector {
+  /** @returns Stable model and route identity for versioned comparisons, never a credential or URL. */
+  comparisonIdentity?(): string | undefined
   /** Compare authorized source statements independently of ordinary relevance. */
   compareEvidence?(agent: Agent, input: ComparisonInput, signal: AbortSignal): Promise<ComparisonResult>
   /** @returns The configured Jev selection settings, if provided by this selector. */
@@ -728,7 +731,7 @@ export function installContinuumMemoryControllerContext(
           for (const [id, note] of result.notes ?? []) labels.set(id, [labels.get(id), note.text].filter(Boolean).join(' '))
           const refined = budgetMemoryWorkingSetWithDrops(freshSet.query, result.ordered, config.maxTotalBytes, labels)
           const requires = [...result.notes ?? []].flatMap(([id, note]) =>
-            refined.workingSet.text.includes(`\n${labels.get(id)}\n`) ? [note.requires] : [])
+            note.requires !== undefined && refined.workingSet.text.includes(`\n${labels.get(id)}\n`) ? [note.requires] : [])
           if (refined.dropped.length === 0 && await result.confirm(refined.workingSet.text, requires)) {
             signal.throwIfAborted()
             if (!isCurrent()) { note.decide('stale', { report }); return decision }

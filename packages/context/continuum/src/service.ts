@@ -32,10 +32,9 @@ import {
 } from './context.ts'
 import { ContinuumRequestHistory } from './request-history.ts'
 import { rankedMemoryCandidate, retrieveMemoryWorkingSet, type MemoryCandidate, type MemoryCandidatePool } from './retrieval.ts'
-import { compareAndSettle, comparisonStatement, makePairs, type ComparisonStatement } from './conflict.ts'
+import { compareAndSettle, comparisonStatement, makePairs, writeAlternatives, type ComparisonStatement } from './conflict.ts'
 import { ConflictWrites } from './conflict-writes.ts'
 import { openConflictStore, type ConflictStore } from './conflict-store.ts'
-import { resolveForQuestion, resolveRelationship } from './conflict-resolution.ts'
 import { buildHybridDraft, completeHybridRecall, preferHybridPeer, toMemoryCandidates } from './recall-routes.ts'
 import type { HybridRecallPlan, HybridRecallRequest, RoutedCandidateDrop, RoutedMemoryCandidate } from './recall-routes.ts'
 import { metadataRequest } from './metadata-routes.ts'
@@ -59,6 +58,13 @@ export interface ContinuumConfig extends ContinuumMemoryContextConfig {
   readonly enabled: boolean
   readonly mode: 'off' | 'shadow' | 'active'
   readonly scopes: string[]
+  /** Opt in to bounded local alternatives; one write still prepares at most one comparison. */
+  readonly conflict?: ContinuumMemoryContextConfig['conflict'] & {
+    readonly writeFallback?: boolean
+    readonly maxWriteAlternatives?: number
+    readonly minSharedRareTerms?: number
+    readonly maxRareFraction?: number
+  } | undefined
   /**
    * `explicit` admits only caller-created records. `user-message` admits every committed human message.
    * `compaction` indexes the human messages a compaction checkpoint replaces, as selected and tagged by the mounted
@@ -196,13 +202,19 @@ export const ContinuumConfigFields = {
     singleWriter: z.boolean().default(false),
     isolatedHistory: z.boolean().default(false),
     calibrationVersion: z.string().min(1),
+    minChoiceConfidence: z.number().min(0).max(1),
     noBelow: z.number().min(0).max(1),
     yesAbove: z.number().min(0).max(1),
+    writeFallback: z.boolean().default(false),
+    maxWriteAlternatives: z.number().step(1).min(1).max(16).default(2),
+    minSharedRareTerms: z.number().step(1).min(1).default(2),
+    maxRareFraction: z.number().min(0).max(1).default(0.01),
     maxQueryPairs: z.number().step(1).min(1).max(16).default(3),
     maxPendingComparisons: z.number().step(1).min(1).default(32),
     writeConcurrency: z.number().step(1).min(1).default(1),
     comparisonTimeoutMs: z.number().step(1).min(1).max(2 ** 31 - 1).default(1000),
   }).default({ presentation: false, queryMode: 'off', writeMode: 'off', singleWriter: false, isolatedHistory: false, comparisonTimeoutMs: 1000,
+    writeFallback: false, maxWriteAlternatives: 2, minSharedRareTerms: 2, maxRareFraction: 0.01,
     maxQueryPairs: 3, maxPendingComparisons: 32, writeConcurrency: 1 }),
   maxCandidates: z.number().step(1).min(1).default(8),
   maxExcerptBytes: z.number().step(1).min(1).default(2048),
@@ -511,6 +523,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const next = event.data.record
     if (options === undefined || selector?.compareEvidence === undefined || persistence === undefined || backend === undefined) return
     const compare = selector.compareEvidence.bind(selector)
+    const route = selector.comparisonIdentity?.()
     const timeout = options.comparisonTimeoutMs ?? 1000
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 0x7fff_ffff) return
     const signal = AbortSignal.any([ownerSignal, this.comparisonLifetime.signal, AbortSignal.timeout(timeout)])
@@ -518,6 +531,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const current = (prior: MemoryRecord): boolean => {
       const projection = this.projections.get(agent)
       return !signal.aborted && this.state().enabled && sameService(this.ctx.get('continuumMemorySelector'), selector)
+        && selector.comparisonIdentity?.() === route
         && projection?.store.get(next.id)?.revision === next.revision && projection.store.get(next.id)?.status === 'active'
         && projection.store.get(prior.id)?.revision === prior.revision && projection.store.get(prior.id)?.status === 'active'
     }
@@ -526,40 +540,85 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       const ranked = retrieveMemoryWorkingSet({ snapshot: () => snapshot }, {
         maxCandidates: 2, maxExcerptBytes: this.config.maxExcerptBytes, maxTotalBytes: this.config.maxTotalBytes,
       }, next.content)
-      const prior = ranked.candidates.find(item => item.score > 0 && item.record.sourceRefs.length === 1)?.record
-      if (prior === undefined || !current(prior)) return
-      const materials = await (async () => {
+      const first = ranked.candidates.find(item => item.score > 0 && item.record.sourceRefs.length === 1)?.record
+      if (first === undefined || !current(first)) return
+      const pair = await (async () => {
         await using handle = await persistence.open(session.id, 'read', { signal })
         const { events: [durable] } = await handle.read(event.seq, 1, { signal })
         if (durable?.type !== 'continuum/memory-record' || durable.data.record.id !== next.id
           || durable.data.record.revision !== next.revision) return undefined
-        const { events: [left] } = await handle.read(prior.sourceRefs[0].eventSeq, 1, { signal })
-        const { events: [right] } = await handle.read(next.sourceRefs[0].eventSeq, 1, { signal })
-        if (left === undefined || right === undefined) return undefined
-        return [comparisonStatement(prior, left), comparisonStatement(next, right)] as const
+        const { events: [newer] } = await handle.read(next.sourceRefs[0].eventSeq, 1, { signal })
+        const right = newer && comparisonStatement(next, newer)
+        if (!right) return undefined
+        const { events: [older] } = await handle.read(first.sourceRefs[0].eventSeq, 1, { signal })
+        return { older, right }
       })()
-      if (materials?.[0] === undefined || materials[1] === undefined || !current(prior)) return
-      this.comparisonStore ??= openConflictStore(backend)
-      const store = await this.comparisonStore
-      const left = this.conflictRecordIdentity(prior)
-      const right = this.conflictRecordIdentity(next)
-      const result = await compareAndSettle(agent, JSON.stringify([session.id, event.seq, options.calibrationVersion, left, right]), {
-        purpose: 'write', left: materials[0], right: materials[1], isCurrent: () => current(prior),
-      }, store, compare, signal)
-      if (result.kind !== 'answered' || options.writeMode !== 'active' || !current(prior)
-        || options.calibrationVersion === undefined || options.noBelow === undefined || options.yesAbove === undefined
-        || options.noBelow >= options.yesAbove) return
-      const kind = resolveRelationship(result.probabilities, { noBelow: options.noBelow, yesAbove: options.yesAbove })
-      if (kind === 'correction' || kind === 'update' || kind === 'retelling' || kind === 'unresolved') {
-        await store.link(left, right, kind)
+      if (!pair || !pair.older || !current(first)) {
+        this.ctx.logger.debug('Write comparison skipped before preparation: a source was unavailable or stale.')
+        return
       }
+      const { right } = pair
+      const rightId = this.conflictRecordIdentity(next)
+      const readAlternative = async (prior: MemoryRecord) => {
+        await using handle = await persistence.open(session.id, 'read', { signal })
+        return (await handle.read(prior.sourceRefs[0].eventSeq, 1, { signal })).events[0]
+      }
+      const attempt = async (prior: MemoryRecord): Promise<'done' | 'incomplete' | 'budget'> => {
+        if (!current(prior)) return 'done'
+        const source = prior === first ? pair.older : await readAlternative(prior)
+        if (!source || !current(prior)) return 'done'
+        const left = comparisonStatement(prior, source)
+        if (!left) {
+          // Only a verified local execution excerpt can give way to another candidate.
+          if (source.type !== 'assistant/message' || source.seq !== prior.sourceRefs[0].eventSeq
+            || prior.sourceTimes?.some(t => t.role !== undefined && t.role !== 'assistant')
+            || source.data.message.content.some(block => block.type !== 'text')) return 'done'
+          const text = source.data.message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n').trim()
+          return text.length > MAX_EXECUTION_RECORD_CHARS && executionRecordContent(text) === prior.content ? 'incomplete' : 'done'
+        }
+        this.comparisonStore ??= openConflictStore(backend)
+        const store = await this.comparisonStore
+        const leftId = this.conflictRecordIdentity(prior)
+        const identity = JSON.stringify([session.id, event.seq, options.calibrationVersion, leftId, rightId])
+        const result = await compareAndSettle(agent, identity, {
+          purpose: 'write', left, right, isCurrent: () => current(prior), minChoiceConfidence: options.minChoiceConfidence,
+        }, store, compare, signal)
+        if (result.kind === 'unknown') {
+          if (result.beforePrepare && result.reason === 'request-budget' && current(prior)) return 'budget'
+          if (result.reason === 'settlement-unavailable') this.ctx.logger.warn('Could not verify the write comparison receipt.')
+          return 'done'
+        }
+        if (options.writeMode !== 'active' || !current(prior)) return 'done'
+        const kind = result.relation
+        if (kind !== 'independent' && kind !== 'unknown') {
+          try {
+            await store.link(leftId, rightId, kind)
+          } catch (_error: unknown) {
+            this.ctx.logger.warn('Write comparison settled but its relation could not be confirmed.')
+          }
+        }
+        return 'done'
+      }
+      const reason = await attempt(first)
+      if (reason === 'done') return
+      this.ctx.logger.debug(`Primary write comparison skipped before preparation: ${reason}.`)
+      if (!options.writeFallback || !current(first)) return
+      const alternatives = writeAlternatives(next, first, snapshot, {
+        depth: options.maxWriteAlternatives ?? 2, minShared: options.minSharedRareTerms ?? 2, maxFraction: options.maxRareFraction ?? 0.01,
+      })
+      for (const prior of alternatives) {
+        if (!current(first) || await attempt(prior) === 'done') return
+      }
+      this.ctx.logger.debug(`No eligible write comparison after ${reason}; checked ${alternatives.length} alternatives.`)
     } catch (_error: unknown) {
       if (!signal.aborted) this.ctx.logger.warn('Continuum could not verify a write-side memory comparison.')
     }
   }
 
   private conflictRecordIdentity(record: MemoryRecord): string {
-    return JSON.stringify([this.config.conflict?.calibrationVersion, record.id, record.revision, record.sourceRefs])
+    const provider = this.ctx.get('continuumMemorySelector')?.comparisonIdentity?.()
+    return JSON.stringify(['choice-v1', this.config.conflict?.calibrationVersion, record.id, record.revision, record.sourceRefs,
+      record.scope, record.sourceTimes, provider, this.config.conflict?.minChoiceConfidence])
   }
 
   private async relatedRecall(
@@ -612,7 +671,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const pairs = makePairs(query, selected, [...recent.keys()].filter(eligible), options.maxQueryPairs ?? 3)
     if (!pairs.length) return
     const cancel = AbortSignal.any([signal, this.comparisonLifetime.signal, AbortSignal.timeout(options.comparisonTimeoutMs ?? 1000)])
+    const route = selector.comparisonIdentity?.()
     const valid = () => !cancel.aborted && current() && !this.disposedAgents.has(agent)
+      && selector.comparisonIdentity?.() === route
       && sameService(this.ctx.get('continuumMemorySelector'), selector)
     this.comparing.add(session)
     try {
@@ -635,28 +696,33 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       const store = await this.comparisonStore
       const ordered = [...candidates]
       const touched = new Set<MemoryRecord>()
-      const notes = new Map<MemoryId, { text: string; requires: string }>()
-      const decisions: { left: string; right: string; status: string; key?: string }[] = []
+      const notes = new Map<MemoryId, { text: string; requires?: string }>()
+      const decisions: { left: string; right: string; status: string; keys: string[]; relation?: string; reused?: boolean }[] = []
       const name = (record: MemoryRecord) => `${record.id}@${String(record.revision)}`
       for (const [left, right] of pairs) {
         if (!valid()) return
         const a = material.get(left)
         const b = material.get(right)
-        const decision: typeof decisions[number] = { left: name(left), right: name(right), status: 'missing-source' }
+        const decision: typeof decisions[number] = { left: name(left), right: name(right), status: 'missing-source', keys: [] }
         decisions.push(decision)
         if (!a || !b) continue
-        const identity = JSON.stringify([owner, recallId, this.conflictRecordIdentity(left), this.conflictRecordIdentity(right)])
+        const leftId = this.conflictRecordIdentity(left)
+        const rightId = this.conflictRecordIdentity(right)
+        const relation = options.writeMode === 'active' && route !== undefined
+          ? await store.lookupRelation(leftId, rightId) : undefined
+        if (!valid()) return
+        decision.reused = relation !== undefined
+        const identity = JSON.stringify([owner, recallId, leftId, rightId])
         const result = await compareAndSettle(agent, identity, {
-          purpose: 'query', left: a, right: b, question: query, isCurrent: valid,
-        }, store, selector.compareEvidence.bind(selector), cancel, (key) => { decision.key = key })
+          purpose: 'query', left: a, right: b, question: query, relation, isCurrent: valid, minChoiceConfidence: options.minChoiceConfidence,
+        }, store, selector.compareEvidence.bind(selector), cancel, (key) => { decision.keys.push(key) })
         if (!valid()) return
         if (result.kind !== 'answered') { decision.status = result.reason; continue }
-        decision.status = 'observed'
-        if (mode !== 'active' || options.noBelow === undefined || options.yesAbove === undefined) continue
-        const choice = resolveForQuestion(result.probabilities, { noBelow: options.noBelow, yesAbove: options.yesAbove })
-        decision.status = choice.kind
-        if (!choice.preferred || touched.has(left) || touched.has(right)) continue
-        const preferred = choice.preferred === 'left' ? left : right
+        decision.relation = result.relation
+        const use = result.use
+        decision.status = use ?? result.relation
+        if (mode !== 'active' || !use || use === 'unknown' || touched.has(left) || touched.has(right)) continue
+        const preferred = use === 'right' ? right : left
         const other = preferred === left ? right : left
         const first = ordered.findIndex(item => item.record === preferred)
         const second = ordered.findIndex(item => item.record === other)
@@ -665,7 +731,16 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           decision.status = 'incomplete-excerpt'
           continue
         }
-        if (first >= 0 && second >= 0) {
+        if (use === 'both' || use === 'dispute' || use === 'insufficient') {
+          const requires = recent.get(first < 0 ? preferred : other)
+          const target = first < 0 ? other : preferred
+          const detail = use === 'both' ? 'Consider both accounts together for this question.'
+            : use === 'dispute' ? 'These accounts disagree. Preserve the uncertainty rather than asserting a single value.'
+              : 'These accounts alone do not establish the answer. Do not infer missing facts.'
+          const peer = first < 0 ? preferred : other
+          const reference = requires ? 'the related user statement in this conversation' : `memory ${JSON.stringify(peer.id)}`
+          notes.set(target.id, { text: `Regarding this statement and ${reference}: ${detail}`, ...(requires ? { requires } : {}) })
+        } else if (first >= 0 && second >= 0) {
           const preferredCandidate = ordered[first]
           const otherCandidate = ordered[second]
           if (first > second && preferredCandidate !== undefined && otherCandidate !== undefined) {
@@ -725,8 +800,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     assertHybridConfiguration(config)
     const comparison = config.conflict
     if ((comparison?.queryMode === 'active' || comparison?.writeMode === 'active') && (comparison.singleWriter !== true || !comparison.calibrationVersion
-      || comparison.noBelow === undefined || comparison.yesAbove === undefined || comparison.noBelow >= comparison.yesAbove)) {
-      throw new TypeError('active memory comparison requires an isolated writer and calibrated thresholds')
+      || comparison.minChoiceConfidence === undefined || !Number.isFinite(comparison.minChoiceConfidence)
+      || comparison.minChoiceConfidence <= 0 || comparison.minChoiceConfidence > 1)) {
+      throw new TypeError('active memory comparison requires an isolated writer, calibration version and minChoiceConfidence in (0, 1]')
     }
     if (comparison?.singleWriter && (comparison.writeMode === 'shadow' || comparison.writeMode === 'active')) {
       this.conflictWrites = new ConflictWrites(comparison.maxPendingComparisons ?? 32, comparison.writeConcurrency ?? 1,

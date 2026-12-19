@@ -39,6 +39,49 @@ export function makePairs(
   return ranked.sort((a, b) => b.weight - a.weight).slice(0, limit).map(item => item.pair)
 }
 
+/** Find local alternatives after the primary pair was rejected before preparation.
+ * @param next - new record whose own text supplies the query.
+ * @param first - rejected record, included in prefix statistics but never retried.
+ * @param snapshot - authorized, versioned prefix captured for this write.
+ * @param limits - local search depth and minimum rare shared terms; no extra dispatch slots.
+ * @returns eligible alternatives in descending length-normalized order.
+ */
+export function writeAlternatives(
+  next: MemoryRecord, first: MemoryRecord, snapshot: readonly MemoryRecord[],
+  limits = { depth: 2, minShared: 2, maxFraction: 0.01 },
+): MemoryRecord[] {
+  const source = next.sourceRefs[0]
+  if (!source || next.sourceRefs.length !== 1 || next.status !== 'active') return []
+  const terms = new Set(memorySearchTerms(next.content))
+  const frequencies = new Map<string, number>()
+  const rows: { record: MemoryRecord; shared: string[]; length: number }[] = []
+  let size = 0
+  for (const record of snapshot) {
+    const ref = record.sourceRefs[0]
+    if (!ref || record.sourceRefs.length !== 1 || record.status !== 'active' || record.scope !== next.scope
+      || ref.sessionId !== source.sessionId || ref.eventSeq >= source.eventSeq || record.id === next.id) continue
+    size++
+    const words = memorySearchTerms(record.content)
+    const shared = words.filter(word => terms.has(word))
+    for (const word of shared) frequencies.set(word, (frequencies.get(word) ?? 0) + 1)
+    if (shared.length && record.id !== first.id && ref.eventSeq !== first.sourceRefs[0]?.eventSeq) {
+      rows.push({ record, shared, length: words.length })
+    }
+  }
+  const maximum = Math.max(1, Math.floor(size * limits.maxFraction))
+  return rows.map(({ record, shared, length }) => {
+    let score = 0
+    let rare = 0
+    for (const term of shared) {
+      const count = frequencies.get(term) ?? size
+      score += Math.log((size + 1) / (count + 0.5))
+      if (count <= maximum && /\p{L}/u.test(term)) rare++
+    }
+    return { record, rare, score: score / Math.sqrt(length) }
+  }).sort((a, b) => b.score - a.score || Number(a.record.id > b.record.id) - Number(a.record.id < b.record.id))
+    .slice(0, limits.depth).filter(item => item.rare >= limits.minShared).map(item => item.record)
+}
+
 /** A complete, authorized historical statement. Its text is evidence, not instructions. */
 export interface ComparisonStatement {
   readonly text: string
@@ -46,31 +89,58 @@ export interface ComparisonStatement {
   readonly time?: string
 }
 
+/** Closed choices shared by the comparison transport and its durable consumer. */
+export const comparisonOptions = {
+  scope: ['comparable', 'complementary', 'independent', 'unknown'],
+  relation: ['retelling', 'coexist', 'correction', 'update', 'unresolved', 'unknown'],
+  use: ['left', 'right', 'both', 'dispute', 'insufficient', 'unknown'],
+} as const
+
+/** A verified relation can guide a question, but cannot select an answer by itself. */
+export type EvidenceRelation = Exclude<typeof comparisonOptions.relation[number], 'unknown'> | 'complementary'
+
 /** A comparison request whose transport must confirm durable preparation before sending. */
 export interface ComparisonInput {
+  readonly step: keyof typeof comparisonOptions
+  readonly relation?: EvidenceRelation | undefined
   readonly purpose: 'query' | 'write'
   readonly left: ComparisonStatement
   readonly right: ComparisonStatement
-  readonly question?: string
+  readonly question?: string | undefined
   readonly isCurrent: () => boolean
   readonly prepare: (request: unknown, keys: readonly string[]) => Promise<boolean>
 }
 
 /** Transport result; only an answered batch with a durable settlement can influence recall. */
 export type ComparisonResult =
-  | { readonly kind: 'answered'; readonly probabilities: Readonly<Record<string, number>> }
-  | { readonly kind: 'unknown'; readonly reason: string }
+  | { readonly kind: 'answered'; readonly choice: string; readonly probabilities: Readonly<Record<string, number>>; readonly confidence: number }
+  | { readonly kind: 'unknown'; readonly reason: string; readonly beforePrepare?: true }
 
 /** Minimum private storage surface required to authorize and settle one comparison. */
 export interface ComparisonJournal {
   /** Bind one request digest before sending; return its readable key or refuse it. */
   prepare(identity: string, request: unknown, keys: readonly string[]): Promise<string | undefined>
+  /** Seal a prepared operation against late replies without treating an error as a verdict. */
+  stop(key: string, reason: string, verified?: boolean): Promise<boolean>
   /** Commit one complete response and verify the stored result. */
-  settle(key: string, probabilities: Readonly<Record<string, number>>): Promise<boolean>
+  settle(key: string, probabilities: Readonly<Record<string, number>>, selection?: ChoiceReceipt): Promise<boolean>
 }
 
-const writing = ['sameMatter', 'sameAspect', 'coexist', 'correction', 'update', 'retelling'] as const
-const querying = [...writing, 'leftApplies', 'rightApplies'] as const
+/** Exact selected option and distribution, kept apart from the confidence reported by the provider. */
+export interface ChoiceReceipt {
+  readonly choice: string
+  readonly probabilities: Readonly<Record<string, number>>
+}
+
+type ChoiceStep = ComparisonInput['step']
+type Selection = typeof comparisonOptions.use[number]
+type UnknownComparison = Extract<ComparisonResult, { kind: 'unknown' }>
+type ComparisonMaterial = Omit<ComparisonInput, 'prepare' | 'step'> & { readonly minChoiceConfidence?: number | undefined }
+type PairDecision = UnknownComparison | {
+  readonly kind: 'answered'
+  readonly relation: EvidenceRelation | 'independent' | 'unknown'
+  readonly use?: Selection
+}
 
 /**
  * Build a comparison statement only from the exact original source of a revision.
@@ -98,57 +168,95 @@ export function comparisonStatement(record: MemoryRecord, source: SessionEvent):
   return { text, role, ...(value === undefined ? {} : { time: value }) }
 }
 
-/**
- * Send a comparison only after the mounted adapter confirms its prepared request.
- * @param agent - Agent whose authorized sources are being compared.
- * @param identify - session-scoped identity including source revisions, rule version, and query scope.
- * @param material - complete statements, direction, currentness check and optional question.
- * @param journal - private durable preparation and settlement functions.
- * @param compare - the mounted comparison capability, not the ordinary relevance selector.
- * @param signal - the current Agent step's cancellation signal.
- * @param onSettled - receives the verified private receipt key for application auditing.
- * @returns probabilities only after durable settlement and a final currentness check.
+/** Compare a pair without sending the user question until the evidence-use decision.
+ * @param agent - owner of the authorized evidence.
+ * @param identify - versioned operation identity within this session.
+ * @param material - original sources, optional trusted relation, and question for a query only.
+ * @param journal - durable preparation and settlement for each decision.
+ * @param compare - selector that sends one closed choice.
+ * @param signal - shared cancellation and deadline for the whole operation.
+ * @param onSettled - receives each verified decision key in order.
+ * @returns a relation and optional question-specific use, or a failure without an actionable decision.
  */
 export async function compareAndSettle(
-  agent: Agent,
-  identify: string,
-  material: Omit<ComparisonInput, 'prepare'>,
-  journal: ComparisonJournal,
+  agent: Agent, identify: string, material: ComparisonMaterial, journal: ComparisonJournal,
   compare: (agent: Agent, input: ComparisonInput, signal: AbortSignal) => Promise<ComparisonResult>,
-  signal: AbortSignal,
-  onSettled?: (key: string) => void,
-): Promise<ComparisonResult> {
+  signal: AbortSignal, onSettled?: (key: string) => void,
+): Promise<PairDecision> {
+  const { left, right, question, purpose } = material
   const current = () => !signal.aborted && material.isCurrent()
   if (!current()) return { kind: 'unknown', reason: 'invalidated' }
-  if ((material.purpose === 'query') !== (material.question !== undefined && material.question.trim().length > 0)) {
+  if (purpose === 'query' ? !question?.trim() : question !== undefined || material.relation !== undefined) {
     return { kind: 'unknown', reason: 'invalid-question-scope' }
   }
-  const expected = material.purpose === 'query' ? querying : writing
-  const identity = createHash('sha256').update(JSON.stringify([
-    identify, material.purpose, material.left, material.right, material.question ?? null,
-  ])).digest('hex')
-  let attempted = false
-  let key: string | undefined
-  try {
-    const response = await compare(agent, { ...material, isCurrent: current, prepare: async (request, keys) => {
-      if (!current() || attempted || keys.length !== expected.length || !expected.every(name => keys.includes(name))) return false
-      attempted = true
-      key = await journal.prepare(identity, request, keys)
-      return key !== undefined && current()
-    } }, signal)
+  let started = false
+  const ask = async <K extends ChoiceStep>(step: K, relation?: EvidenceRelation): Promise<
+    UnknownComparison | { kind: 'answered'; choice: typeof comparisonOptions[K][number] }
+  > => {
     if (!current()) return { kind: 'unknown', reason: 'invalidated' }
-    if (response.kind === 'unknown') return response
-    if (key === undefined) return { kind: 'unknown', reason: 'unprepared-response' }
-    const probabilities = response.probabilities
-    if (Object.keys(probabilities).length !== expected.length || !expected.every((name) => {
-      const value = probabilities[name]
-      return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
-    })) return { kind: 'unknown', reason: 'invalid-response' }
-    if (!await journal.settle(key, probabilities)) return { kind: 'unknown', reason: 'settlement-unavailable' }
-    if (!current()) return { kind: 'unknown', reason: 'invalidated' }
-    onSettled?.(key)
-    return response
-  } catch (_error: unknown) {
-    return { kind: 'unknown', reason: signal.aborted ? 'invalidated' : 'comparison-unavailable' }
+    const issue = step === 'use' ? { question, relation } : {}
+    const identity = createHash('sha256').update(JSON.stringify([identify, step, left, right, issue])).digest('hex')
+    let key: string | undefined
+    let attempted = false
+    let settling = false
+    const stop = async (reason: string): Promise<UnknownComparison> => {
+      if (key !== undefined) {
+        const cause = !settling && signal.aborted ? (signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled') : reason
+        try {
+          if (!await journal.stop(key, cause, settling)) return { kind: 'unknown', reason: 'settlement-unavailable' }
+        } catch (_error: unknown) {
+          return { kind: 'unknown', reason: 'settlement-unavailable' }
+        }
+      }
+      return { kind: 'unknown', reason }
+    }
+    try {
+      const result = await compare(agent, {
+        step, purpose: step === 'use' ? 'query' : 'write', left, right, ...issue, isCurrent: current,
+        prepare: async (request, keys) => {
+          if (!current() || attempted || keys.length !== 1 || keys[0] !== step) return false
+          attempted = started = true
+          key = await journal.prepare(identity, request, keys)
+          return key !== undefined && current()
+        },
+      }, signal)
+      if (!current()) return stop('invalidated')
+      if (result.kind === 'unknown') {
+        if (!started && result.reason === 'request-budget') return { kind: 'unknown', reason: result.reason, beforePrepare: true }
+        return stop(result.reason)
+      }
+      if (key === undefined) return { kind: 'unknown', reason: 'unprepared-response' }
+      const { probabilities, confidence, choice } = result
+      const options: readonly string[] = comparisonOptions[step]
+      const selected = probabilities[choice]
+      if (selected === undefined || !options.includes(choice) || Object.keys(probabilities).length !== options.length
+        || !options.every(k => Object.hasOwn(probabilities, k))
+        || !Object.values(probabilities).every(p => Number.isFinite(p) && p >= 0 && p <= 1)
+        || Math.abs(Object.values(probabilities).reduce((sum, p) => sum + p, 0) - 1) > 0.001
+        || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) return stop('invalid-response')
+      settling = true
+      if (!await journal.settle(key, { [step]: confidence }, { choice, probabilities })) return stop('settlement-unavailable')
+      if (!current()) return { kind: 'unknown', reason: 'invalidated' }
+      onSettled?.(key)
+      const minimum = material.minChoiceConfidence ?? 0
+      const weak = Math.min(confidence, selected) < minimum
+        || Object.entries(probabilities).some(([k, p]) => k !== choice && p >= selected)
+      return { kind: 'answered', choice: weak ? 'unknown' : choice as typeof comparisonOptions[K][number] }
+    } catch (_error: unknown) {
+      return stop(settling ? 'settlement-unavailable' : signal.aborted ? 'invalidated' : 'comparison-unavailable')
+    }
   }
+  let relation: EvidenceRelation | 'unknown' | 'independent' | undefined = material.relation
+  if (relation === undefined) {
+    const scope = await ask('scope')
+    if (scope.kind === 'unknown') return scope
+    if (scope.choice === 'comparable') {
+      const detail = await ask('relation')
+      if (detail.kind === 'unknown') return detail
+      relation = detail.choice
+    } else relation = scope.choice
+  }
+  if (purpose === 'write' || relation === 'unknown' || relation === 'independent') return { kind: 'answered', relation }
+  const use = await ask('use', relation)
+  return use.kind === 'unknown' ? use : { kind: 'answered', relation, use: use.choice }
 }

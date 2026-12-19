@@ -4,7 +4,7 @@
  */
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import type { ComparisonJournal } from './conflict.ts'
+import { comparisonOptions, type ComparisonJournal, type ChoiceReceipt, type EvidenceRelation } from './conflict.ts'
 
 interface KvUnit {
   getRecord(table: string, key: string): Promise<unknown>
@@ -24,8 +24,8 @@ const RELATION_TABLE = 'relations'
 const ADJACENCY_TABLE = 'adjacency'
 const KEY_RE = /^[a-f0-9]{64}$/
 const HASH_RE = /^[a-f0-9]{64}$/
-const RELATIONS = ['retelling', 'correction', 'update', 'unresolved'] as const
-type Relation = (typeof RELATIONS)[number]
+const RELATIONS = ['retelling', 'coexist', 'correction', 'update', 'unresolved', 'complementary'] as const
+type Relation = EvidenceRelation
 
 /** Stable failures for the private comparison ledger. */
 export class ConflictStoreError extends Error {
@@ -39,7 +39,17 @@ export class ConflictStoreError extends Error {
   }
 }
 
+// A batch failure is not evidence of which individual question failed.
+function stopped(reason: string, expectedCount: number, verified: boolean) {
+  const known = ['timeout', 'cancelled', 'invalidated', 'invalid-response', 'settlement-unavailable',
+    'missing-credential', 'transport', 'http', 'rate-limited', 'provider-error', 'comparison-unavailable']
+  const code = known.includes(reason) ? reason : 'comparison-unavailable'
+  const stage = code === 'settlement-unavailable' ? 'settlement' : code === 'invalid-response' ? 'response' : 'comparison'
+  return { stage, reason: code, expectedCount, completedCount: verified && stage === 'settlement' ? expectedCount : null, failedKey: null }
+}
+
 interface PreparedRecord {
+  readonly stop?: ReturnType<typeof stopped>
   readonly version: 1
   readonly status: 'prepared'
   readonly identity: string
@@ -48,6 +58,7 @@ interface PreparedRecord {
 }
 
 interface SettledRecord {
+  readonly selection?: ChoiceReceipt
   readonly version: 1
   readonly status: 'settled'
   readonly identity: string
@@ -84,7 +95,7 @@ export interface ComparisonApplication {
   readonly mode: 'shadow' | 'active'
   readonly before: readonly string[]
   readonly proposed: readonly string[]
-  readonly decisions?: readonly { left: string; right: string; status: string; key?: string }[]
+  readonly decisions?: readonly { left: string; right: string; status: string; keys: string[]; relation?: string; reused?: boolean }[]
   readonly requiredMessageIds?: readonly string[]
   readonly reason: string
   readonly digest: string
@@ -104,13 +115,19 @@ export interface ConflictStore extends ComparisonJournal {
    * @param relation - Relation kind from left to right.
    * @returns True only when this call newly committed the relation; false when the same relation already exists or is pending.
    */
-  link(left: string, right: string, relation: 'retelling' | 'correction' | 'update' | 'unresolved'): Promise<boolean>
+  link(left: string, right: string, relation: Relation): Promise<boolean>
   /**
    * Read committed relations visible from one memory version.
    * @param owner - Caller-validated serialized identity of the queried memory version.
    * @returns Peers whose primary record is committed and whose reference exists identically on both endpoints.
    */
-  lookupPeers(owner: string): Promise<readonly { readonly peer: string; readonly relation: 'retelling' | 'correction' | 'update' | 'unresolved' }[]>
+  lookupPeers(owner: string): Promise<readonly { readonly peer: string; readonly relation: Relation }[]>
+  /** Return a single committed relation in its original direction, with both endpoint references intact.
+   * @param left - versioned earlier source.
+   * @param right - versioned later source.
+   * @returns no advice for missing, reversed or ambiguous links.
+   */
+  lookupRelation(left: string, right: string): Promise<Relation | undefined>
   /** Close only this unit; the backend stays open. */
   close(): Promise<void>
 }
@@ -170,16 +187,31 @@ function parsePrepared(value: unknown): PreparedRecord | undefined {
   const record = value as Record<string, unknown>
   if (record['version'] !== 1 || record['status'] !== 'prepared') return undefined
   try {
+    const keys = keysOf(record['keys'])
+    const stop = record['stop']
+    if (stop !== undefined && (typeof stop !== 'object' || stop === null || !('reason' in stop)
+      || typeof stop.reason !== 'string' || !('completedCount' in stop)
+      || !isDeepStrictEqual(stop, stopped(stop.reason, keys.length, stop.completedCount === keys.length)))) return undefined
     return {
       version: 1, status: 'prepared',
       identity: digest(record['identity'], 'identity'),
       material: digest(record['material'], 'material digest'),
-      keys: keysOf(record['keys']),
+      keys, ...(stop === undefined ? {} : { stop: stop as ReturnType<typeof stopped> }),
     }
   } catch (error) {
     if (error instanceof ConflictStoreError) return undefined
     throw error
   }
+}
+
+function validSelection(keys: readonly string[], value: unknown): value is ChoiceReceipt | undefined {
+  const step = keys[0]
+  if (keys.length !== 1 || (step !== 'scope' && step !== 'relation' && step !== 'use')) return value === undefined
+  if (!value || typeof value !== 'object' || !('choice' in value) || !('probabilities' in value)) return false
+  const options: readonly string[] = comparisonOptions[step]
+  if (typeof value.choice !== 'string' || !options.includes(value.choice)) return false
+  const scores = probabilitiesFor(options, value.probabilities as Readonly<Record<string, number>>)
+  return scores !== undefined && Math.abs(Object.values(scores).reduce((total, p) => total + p, 0) - 1) <= 0.001
 }
 
 function parseSettled(value: unknown): SettledRecord | undefined {
@@ -188,6 +220,8 @@ function parseSettled(value: unknown): SettledRecord | undefined {
   if (record['version'] !== 1 || record['status'] !== 'settled') return undefined
   try {
     const keys = keysOf(record['keys'])
+    const selection = record['selection']
+    if (!validSelection(keys, selection)) return undefined
     const raw = record['probabilities']
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
     const values = raw as Record<string, unknown>
@@ -202,7 +236,7 @@ function parseSettled(value: unknown): SettledRecord | undefined {
       version: 1, status: 'settled',
       identity: digest(record['identity'], 'identity'),
       material: digest(record['material'], 'material digest'),
-      keys, probabilities,
+      keys, probabilities, ...(selection === undefined ? {} : { selection }),
     }
   } catch (error) {
     if (error instanceof ConflictStoreError) return undefined
@@ -280,6 +314,10 @@ function digestOfMaterial(request: unknown): string {
   } catch (error) {
     throw new ConflictStoreError('CONFLICT_STORE_FAILED', `comparison request cannot be serialized: ${error instanceof Error ? error.name : 'Error'}`)
   }
+}
+
+function matchesKey(key: string, record: PreparedRecord | SettledRecord): boolean {
+  return digestOfIdentity(JSON.stringify([record.identity, record.material, record.keys])) === key
 }
 
 function validateKeys(keys: readonly string[]): readonly string[] {
@@ -360,7 +398,18 @@ class PrivateConflictStore implements ConflictStore {
     })
   }
 
-  async settle(key: string, probabilities: Readonly<Record<string, number>>): Promise<boolean> {
+  async stop(key: string, reason: string, verified = false): Promise<boolean> {
+    return this.run(async () => {
+      if (!KEY_RE.test(key)) return false
+      const current = parsePrepared(await this.unit.getRecord(TABLE, key))
+      if (!current || current.stop || !matchesKey(key, current)) return false
+      const record = { ...current, stop: stopped(reason, current.keys.length, verified) }
+      await this.unit.putRecord(TABLE, key, record)
+      return isDeepStrictEqual(record, await this.unit.getRecord(TABLE, key))
+    })
+  }
+
+  async settle(key: string, probabilities: Readonly<Record<string, number>>, selection?: ChoiceReceipt): Promise<boolean> {
     return this.run(async () => {
       if (typeof key !== 'string' || !KEY_RE.test(key)) return false
       const existing = await this.unit.getRecord(TABLE, key)
@@ -369,11 +418,12 @@ class PrivateConflictStore implements ConflictStore {
         if (parseSettled(existing) !== undefined || existing === undefined) return false
         throw new ConflictStoreError('CONFLICT_STORE_CORRUPT', `conflict record ${key} is invalid`)
       }
+      if (prepared.stop !== undefined || !matchesKey(key, prepared)) return false
       const checked = probabilitiesFor(prepared.keys, probabilities)
-      if (checked === undefined) return false
+      if (checked === undefined || !validSelection(prepared.keys, selection)) return false
       const record: SettledRecord = {
         version: 1, status: 'settled', identity: prepared.identity, material: prepared.material,
-        keys: prepared.keys, probabilities: checked,
+        keys: prepared.keys, probabilities: checked, ...(selection === undefined ? {} : { selection }),
       }
       await this.unit.putRecord(TABLE, key, record)
       const readBack = await this.unit.getRecord(TABLE, key)
@@ -458,7 +508,12 @@ class PrivateConflictStore implements ConflictStore {
     })
   }
 
-  async lookupPeers(owner: string): Promise<readonly { readonly peer: string; readonly relation: Relation }[]> {
+  async lookupRelation(left: string, right: string): Promise<Relation | undefined> {
+    const matches = (await this.lookupPeers(left, true)).filter(item => item.peer === right)
+    return matches.length === 1 ? matches[0]?.relation : undefined
+  }
+
+  async lookupPeers(owner: string, forwardOnly = false): Promise<readonly { readonly peer: string; readonly relation: Relation }[]> {
     return this.run(async () => {
       if (typeof owner !== 'string' || owner.length === 0) {
         throw new ConflictStoreError('CONFLICT_STORE_FAILED', 'lookupPeers requires a non-empty version identity')
@@ -475,7 +530,7 @@ class PrivateConflictStore implements ConflictStore {
         if (expectedPeer === undefined || ref.peer !== expectedPeer || ref.relation !== record.relation) {
           throw new ConflictStoreError('CONFLICT_STORE_CORRUPT', `adjacency reference ${key} does not match the relation record`)
         }
-        if (record.status !== 'committed') continue
+        if (record.status !== 'committed' || (forwardOnly && record.left !== owner)) continue
         const other = await this.readAdjacency(digestOfIdentity(ref.peer), ref.peer)
         const mirror = other?.refs[key]
         if (other === undefined || mirror === undefined) continue
@@ -513,7 +568,8 @@ export async function openConflictStore(backend: unknown): Promise<ConflictStore
     for (const key of keys) {
       if (!KEY_RE.test(key)) throw new ConflictStoreError('CONFLICT_STORE_CORRUPT', 'conflict unit contains an invalid record key')
       const value = await unit.getRecord(TABLE, key)
-      if (parsePrepared(value) === undefined && parseSettled(value) === undefined) {
+      const record = parsePrepared(value) ?? parseSettled(value)
+      if (!record || !matchesKey(key, record)) {
         throw new ConflictStoreError('CONFLICT_STORE_CORRUPT', `conflict record ${key} is invalid`)
       }
     }

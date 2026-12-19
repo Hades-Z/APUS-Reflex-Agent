@@ -84,14 +84,14 @@
   en: a8477e2d4e568d0f
   zh: ee037ebb5d569913
 /session-persistence-event-catalog/events/continuum/continuum-memory-admission-log-only:
-  en: 25519734c03a42d4
-  zh: 624201523c7d0588
+  en: f24f32666f9484c8
+  zh: 11149f3e3f899b33
 /session-persistence-event-catalog/events/continuum/continuum-memory-budgeted-log-only:
   en: 3863804544fee1d9
   zh: d24ddfb4754a613a
 /session-persistence-event-catalog/events/continuum/continuum-memory-decision-log-only:
-  en: 5208d0fa20cb526b
-  zh: 2f4c1286137896c2
+  en: d5ad2c5994fa1795
+  zh: 4e600117b69fb0d9
 /session-persistence-event-catalog/events/continuum/continuum-memory-index-log-only:
   en: cd47c078bf1c7d20
   zh: 4959ca174f3aa47f
@@ -2325,29 +2325,29 @@
   en: f31838d6882320ed
   zh: 5b10968f5c0962aa
 /session-persistence-event-catalog/resolved-persistence-types/continuummemoryadmissionreceipt:
-  en: a96287155bdeb168
-  zh: 09057e3791f1de7d
+  en: 9a86dc2d61c8d2aa
+  zh: 4f7bfeaaf323068d
 /session-persistence-event-catalog/resolved-persistence-types/continuummemorydecisionpolicy:
   en: 63738a86f058a2a4
   zh: 7f9b6144c6e1e94f
 /session-persistence-event-catalog/resolved-persistence-types/continuummemorydecisionreceipt:
-  en: a67476879f2abe97
-  zh: 662ab72d4c12ed66
+  en: c8d054122fd51540
+  zh: 8a8e00f2105be87a
 /session-persistence-event-catalog/resolved-persistence-types/continuummemoryevaluation:
-  en: 636b99b87b12a5a5
-  zh: 061748fe263bb008
+  en: 32ee19596e01447c
+  zh: a56c3d5bc9fdee78
 /session-persistence-event-catalog/resolved-persistence-types/continuummemoryquestionbinding:
-  en: 89fbe0e28caedc14
-  zh: 4329a6af6ab16348
+  en: 21e455782c410b02
+  zh: 925e13e50a6e773f
 /session-persistence-event-catalog/resolved-persistence-types/continuummemoryquestionbinding~2:
   en: 142062b0d0c3d7ca
   zh: ad7b19a05a1487ff
 /session-persistence-event-catalog/resolved-persistence-types/continuummemoryrouting:
-  en: 42031b3b1b06564b
-  zh: 7f8f1f47469f3dc6
+  en: af2014c8334eb642
+  zh: a53eb13e5df88428
 /session-persistence-event-catalog/resolved-persistence-types/continuummemorysource:
-  en: 9397a5b61166b684
-  zh: b04a81d46f6bed82
+  en: 4d4fc8ca42d46505
+  zh: ab20977a854cf623
 /session-persistence-event-catalog/resolved-persistence-types/debughistoryreplayresult:
   en: e6403bab133520f1
   zh: 16f0c3307a646c02
@@ -3075,8 +3075,8 @@
   en: ffd92fe0982b03b5
   zh: ea1e97606ed91140
 /session-persistence-event-catalog/resolved-persistence-types/taxonomybatchreceipt:
-  en: c1a011c6dfff0093
-  zh: eff404ec67ab02ee
+  en: be377c0a1c73c84a
+  zh: 0d2178e56b7624a9
 /session-persistence-event-catalog/resolved-persistence-types/taxonomybatchreceipt~2:
   en: 888f976ed25cce59
   zh: a211607bf55d3e33
@@ -3636,8 +3636,8 @@
   en: b154e0eb4dc33a64
   zh: b7dbe40f3e476a2e
 /session-persistence-event-catalog/resolved-persistence-types/candidatecount-excludedids-outcome:
-  en: cb94810c32c255d9
-  zh: eafe7fca11108dbf
+  en: cc1ccda6e0eaea6c
+  zh: 8c6102fb8fe0dd7b
 /session-persistence-event-catalog/resolved-persistence-types/candidaterecords-writtenrecords:
   en: 5f83c313b245fbb2
   zh: a1624f89817e66d4
