@@ -111,11 +111,8 @@ describe('HTTP response recovery through the production loop', () => {
     expect(events.filter(event => event.type === 'assistant/attempt')).toHaveLength(0)
   }, 15000)
 
-  it('still retries a genuinely truncated SSE stream and keeps the recovered response', async () => {
-    const server = await mockServer([
-      { events: ['{"choices":[{"delta":{"content":"unfinished"},"index":0,"finish_reason":null}]}'] },
-      { events: textEvents },
-    ])
+  async function runTruncatedStream(firstEvents: string[]) {
+    const server = await mockServer([{ events: firstEvents }, { events: textEvents }])
     const ctx = await harness(server.url)
     const agent = await ctx.agentLoop.create(SessionId('truncated-sse'), {
       provider: 'gateway', model: 'test-model',
@@ -124,9 +121,13 @@ describe('HTTP response recovery through the production loop', () => {
       source: { kind: 'user' }, content: [{ type: 'text', text: 'Complete the task.' }],
     }))
     await agent.whenIdle()
+    return { server, agent, events: agent.session.snapshotEvents() }
+  }
 
+  it('retries a truncated SSE stream before model output and keeps the recovered response', async () => {
+    // The opening delta declares the assistant role but carries no text.
+    const { server, agent, events } = await runTruncatedStream(textEvents.slice(0, 1))
     expect(server.requests).toHaveLength(2)
-    const events = agent.session.snapshotEvents()
     expect(events.filter(event => event.type === 'llm/retry').map(event => event.data.failure.code))
       .toEqual(['TRANSPORT'])
     expect(events.filter(event => event.type === 'assistant/attempt')).toHaveLength(1)
@@ -135,6 +136,22 @@ describe('HTTP response recovery through the production loop', () => {
     expect(messages[0]?.content).toEqual([{ type: 'text', text: 'hello' }])
     expect(events.at(-1)).toMatchObject({
       type: 'turn/end', data: { reason: { kind: 'completed' } },
+    })
+  }, 15000)
+
+  it('retains partial SSE output as a failed attempt without retrying or committing a reply', async () => {
+    const { server, agent, events } = await runTruncatedStream([
+      '{"choices":[{"delta":{"content":"unfinished"},"index":0,"finish_reason":null}]}',
+    ])
+    expect(server.requests).toHaveLength(1)
+    expect(events.some(event => event.type === 'llm/retry' || event.type === 'assistant/message')).toBe(false)
+    expect(agent.session.deriveMessages().filter(message => message.role === 'assistant')).toHaveLength(0)
+    const attempts = events.filter(event => event.type === 'assistant/attempt')
+    expect(attempts).toHaveLength(1)
+    const chunks = expandAssistantStream(attempts[0]!.data.stream)
+    expect(chunks.some(({ chunk }) => chunk.type === 'text-delta' && chunk.text === 'unfinished')).toBe(true)
+    expect(events.at(-1)).toMatchObject({
+      type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'TRANSPORT' } } },
     })
   }, 15000)
 })
