@@ -1,3 +1,4 @@
+import { observeAssistantSources } from './source-excerpt.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import type { AssistantMessage, GenerateOptions, Message, ToolCallId } from '@deepseek-ai/dsh-llm'
@@ -97,6 +98,7 @@ export class ContinuumRequestHistory extends RequestHistory {
     private readonly config: {
       readonly historyRetainTokens?: number
       readonly evidenceRecall?: boolean | undefined
+      readonly evidenceCoverageMode?: 'off' | 'shadow' | 'active' | undefined
       readonly conflict?: { readonly queryMode?: 'off' | 'shadow' | 'active'; readonly writeMode?: 'off' | 'shadow' | 'active' } | undefined
     },
   ) {
@@ -153,6 +155,7 @@ export class ContinuumRequestHistory extends RequestHistory {
     // Existing Session event-read migration is deferred; this view only reads committed source events.
     // oxlint-disable-next-line typescript/no-deprecated
     const events = session.snapshotEvents()
+    if (this.config.evidenceCoverageMode === 'active') observeAssistantSources(session, events)
     const limit = this.limits.get(session)
     const restricted = limit?.turn === position.turn && limit.step === position.step ? limit : undefined
     const permitted = new Set<string>()

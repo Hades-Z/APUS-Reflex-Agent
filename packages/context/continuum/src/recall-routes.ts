@@ -11,6 +11,8 @@ import { evidenceMatches, evidenceSpan, evidenceTerms, rankEvidence, searchSubje
 
 /** One recall request shared by the draft and completion stages. */
 export interface HybridRecallRequest {
+  /** Revisions already present in this request. Remove them before route depth truncation, not before gating. */
+  readonly visible?: ReadonlyMap<string, number> | undefined
   readonly selector: SnapshotSelector
   readonly query: string
   readonly metadata: CandidateGroups['metadata']
@@ -200,6 +202,7 @@ export async function completeHybridRecall(
     selectedTagIds,
     taxonomy: completion.categories?.taxonomy,
     tags: completion.tags,
+    visible: completion.visible,
     selector,
     limits: completion.limits,
   })
@@ -290,6 +293,7 @@ export function preferHybridPeer(
 }
 
 interface L1GateInput {
+  readonly visible?: ReadonlyMap<string, number> | undefined
   readonly status: 'settled' | 'empty' | 'unavailable'
   readonly selectedTagIds: readonly string[]
   readonly taxonomy?: { readonly version: string; readonly sha256: string } | undefined
@@ -322,7 +326,7 @@ export function applyL1Gate(routes: readonly RankedRoute[], input: L1GateInput):
   const selectedTagIds = input.status === 'settled' ? input.selectedTagIds : []
   if (!triggered) {
     return {
-      routes: routes.map(route => truncateRoute(route, input.limits.maxRerankCandidates)),
+      routes: routes.map(route => truncateRoute(route, input.limits.maxRerankCandidates, input.visible)),
       evidence: Object.freeze({ triggered: false, status: 'not-triggered', selectedTagIds, excludedKeys: [] }),
       active: true,
     }
@@ -367,7 +371,7 @@ export function applyL1Gate(routes: readonly RankedRoute[], input: L1GateInput):
   const filtered = routes.map(route => truncateRoute({
     routeId: route.routeId,
     rows: route.rows.filter(row => !excluded.has(keyOf(row.key))),
-  }, input.limits.maxRerankCandidates))
+  }, input.limits.maxRerankCandidates, input.visible))
   return {
     routes: filtered,
     evidence: Object.freeze({
@@ -447,9 +451,9 @@ export function assertHybridLimits(limits: HybridRankingLimits): void {
   if (!Number.isFinite(limits.bm25B) || limits.bm25B < 0 || limits.bm25B > 1) throw new TypeError('bm25B must be within [0, 1]')
 }
 
-function truncateRoute(route: RankedRoute, depth: number): RankedRoute {
+function truncateRoute(route: RankedRoute, depth: number, visible?: ReadonlyMap<string, number>): RankedRoute {
   const rows = route.rows
-    .filter(row => Number.isFinite(row.score) && row.score > 0)
+    .filter(row => Number.isFinite(row.score) && row.score > 0 && visible?.get(row.key.recordId) !== row.key.revision)
     .sort(compareRows)
   const ranked: RankedRouteRow[] = []
   const seen = new Set<string>()

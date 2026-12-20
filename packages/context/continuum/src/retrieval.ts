@@ -32,9 +32,11 @@ export interface MemoryCandidate {
   /** Query term hits. An unmatched source peer or an `all` pool fallback has zero hits. */
   readonly score: number
   readonly excerpt: string
-  /** Inclusive UTF-16 offset in record.content, not in its source events. */
+  /** Present only for a checked, trimmed assistant source instead of a stored summary. */
+  readonly sourceLength?: number
+  /** Inclusive UTF-16 offset in the rendered source. */
   readonly excerptStart: number
-  /** Exclusive UTF-16 offset in record.content, not in its source events. */
+  /** Exclusive UTF-16 offset in the rendered source. */
   readonly excerptEnd: number
 }
 
@@ -323,9 +325,10 @@ export function budgetMemoryWorkingSetWithDrops(
 
 function renderCandidate(candidate: MemoryCandidate, presentation?: string): string {
   const before = candidate.excerptStart > 0
-  const after = candidate.excerptEnd < candidate.record.content.length
+  const after = candidate.excerptEnd < (candidate.sourceLength ?? candidate.record.content.length)
+  const origin = candidate.sourceLength === undefined ? 'record-content' : 'assistant-source'
   const omitted = before ? (after ? 'both' : 'before') : (after ? 'after' : 'none')
-  const header = `[memory:${JSON.stringify(candidate.id)} revision:${candidate.record.revision} sources:${JSON.stringify(candidate.record.sourceRefs)} record-content-utf16:[${candidate.excerptStart},${candidate.excerptEnd}) omitted:${omitted}]`
+  const header = `[memory:${JSON.stringify(candidate.id)} revision:${candidate.record.revision} sources:${JSON.stringify(candidate.record.sourceRefs)} ${origin}-utf16:[${candidate.excerptStart},${candidate.excerptEnd}) omitted:${omitted}]`
   const line = normalizePresentation(presentation)
   return line === '' ? `${header}\n${candidate.excerpt}` : `${header}\n${line}\n${candidate.excerpt}`
 }

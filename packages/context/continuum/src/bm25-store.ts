@@ -243,11 +243,16 @@ export class ContinuumMemoryIndexStore {
    * concurrent callers for the same user run one at a time in enqueue order.
    * @param write - record identity, attribution and durable sources.
    * @param contribution - seven-window postings produced by the Python worker.
+   * @param verify - Recheck the authorized revision under the write lock. When supplied, verify the body digest and
+   *   source rows before commit, filling missing source positions once without changing postings or counts.
    * @returns the committed record key and resulting snapshot version.
    */
-  enqueue(write: IndexWrite, contribution: DocumentContribution): Promise<Bm25WriteResult> {
-    if (!contribution.complete) return this.schedule(() => this.rejectIncomplete(write, contribution))
-    return this.schedule(() => this.applyCreate(write, contribution))
+  enqueue(write: IndexWrite, contribution: DocumentContribution, verify?: () => boolean): Promise<Bm25WriteResult> {
+    return this.schedule(() => {
+      requireCurrent(verify)
+      if (!contribution.complete) return this.rejectIncomplete(write, contribution)
+      return this.applyCreate(write, contribution, verify)
+    })
   }
 
   /**
@@ -270,10 +275,11 @@ export class ContinuumMemoryIndexStore {
   /**
    * Replace one record revision's label projection in a single transaction.
    * @param projection - same-taxonomy labels for the exact record revision.
+   * @param verify - Recheck the authorized revision under lock and require exact label readback before commit.
    * @returns the resulting snapshot version and publication signal.
    */
-  applyTags(projection: MemoryTagProjection): Promise<{ snapshotVersion: number }> {
-    return this.schedule(() => this.writeTags(projection))
+  applyTags(projection: MemoryTagProjection, verify?: () => boolean): Promise<{ snapshotVersion: number }> {
+    return this.schedule(() => this.writeTags(projection, verify))
   }
 
   /**
@@ -311,39 +317,43 @@ export class ContinuumMemoryIndexStore {
    */
   readSources(scopes: readonly string[], keys: readonly RecordKey[]): Promise<readonly Bm25StoredSource[]> {
     if (scopes.length === 0 || keys.length === 0) return Promise.resolve([])
-    return this.read((db) => {
-      const rows = selectChunked<{
-        record_id: string
-        revision: number
-        scope: string
-        session_id: string
-        event_seq: number
-        time: number
-        turn: number | null
-        step: number | null
-        root_session_id: string | null
-        partition: string | null
-      }>(db, scopes, this.options.maxQueryTermsPerStatement, chunk => `
-        SELECT s.record_id, s.revision, s.scope, s.session_id, s.event_seq, s.time, s.turn, s.step, s.root_session_id, s.partition
-        FROM bm25_sources s
-        JOIN bm25_documents d ON d.user_id = s.user_id AND d.scope = s.scope
-          AND d.record_id = s.record_id AND d.revision = s.revision
-        WHERE s.user_id = ? AND d.algorithm_version = ? AND d.status = 'active' AND s.scope IN (${chunk.placeholders})
-          AND EXISTS (
-            SELECT 1 FROM json_each(?) requested
-            WHERE json_extract(requested.value, '$[0]') = s.record_id
-              AND json_extract(requested.value, '$[1]') = s.revision
-          )
-        ORDER BY s.record_id, s.revision, s.ordinal
-      `, [this.options.userPartition, this.options.algorithm.algorithmVersion], [JSON.stringify(keys.map(key => [key.recordId, key.revision]))])
-      return rows.map(row => ({
-        key: { recordId: row.record_id as MemoryId, revision: row.revision }, scope: row.scope,
-        sessionId: row.session_id as IndexSource['sessionId'], eventSeq: row.event_seq as IndexSource['eventSeq'], time: row.time,
-        ...(row.turn === null ? {} : { turn: row.turn }), ...(row.step === null ? {} : { step: row.step }),
-        ...(row.root_session_id === null ? {} : { rootSessionId: row.root_session_id as IndexSource['sessionId'] }),
-        ...(row.partition === null ? {} : { partition: row.partition }),
-      }))
-    })
+    return this.read(db => this.sourceRows(db, scopes, keys))
+  }
+
+  private sourceRows(
+    db: DatabaseSync, scopes: readonly string[], keys: readonly RecordKey[],
+  ): readonly Bm25StoredSource[] {
+    const rows = selectChunked<{
+      record_id: string
+      revision: number
+      scope: string
+      session_id: string
+      event_seq: number
+      time: number
+      turn: number | null
+      step: number | null
+      root_session_id: string | null
+      partition: string | null
+    }>(db, scopes, this.options.maxQueryTermsPerStatement, chunk => `
+      SELECT s.record_id, s.revision, s.scope, s.session_id, s.event_seq, s.time, s.turn, s.step, s.root_session_id, s.partition
+      FROM bm25_sources s
+      JOIN bm25_documents d ON d.user_id = s.user_id AND d.scope = s.scope
+        AND d.record_id = s.record_id AND d.revision = s.revision
+      WHERE s.user_id = ? AND d.algorithm_version = ? AND d.status = 'active' AND s.scope IN (${chunk.placeholders})
+        AND EXISTS (
+          SELECT 1 FROM json_each(?) requested
+          WHERE json_extract(requested.value, '$[0]') = s.record_id
+            AND json_extract(requested.value, '$[1]') = s.revision
+        )
+      ORDER BY s.record_id, s.revision, s.ordinal
+    `, [this.options.userPartition, this.options.algorithm.algorithmVersion], [JSON.stringify(keys.map(key => [key.recordId, key.revision]))])
+    return rows.map(row => ({
+      key: { recordId: row.record_id as MemoryId, revision: row.revision }, scope: row.scope,
+      sessionId: row.session_id as IndexSource['sessionId'], eventSeq: row.event_seq as IndexSource['eventSeq'], time: row.time,
+      ...(row.turn === null ? {} : { turn: row.turn }), ...(row.step === null ? {} : { step: row.step }),
+      ...(row.root_session_id === null ? {} : { rootSessionId: row.root_session_id as IndexSource['sessionId'] }),
+      ...(row.partition === null ? {} : { partition: row.partition }),
+    }))
   }
 
   /**
@@ -355,53 +365,57 @@ export class ContinuumMemoryIndexStore {
    */
   readTags(scopes: readonly string[], keys: readonly RecordKey[], selected?: Bm25TagQuery): Promise<readonly MemoryTagProjection[]> {
     if (scopes.length === 0 || (keys.length === 0 && (selected === undefined || selected.tags.length === 0))) return Promise.resolve([])
-    return this.read((db) => {
-      type TagRow = {
-        record_id: string
-        revision: number
-        scope: string
-        taxonomy_hash: string
-        taxonomy_version: string
-        tags_json: string
-        complete: number
-      }
-      const rows: TagRow[] = []
-      if (keys.length > 0) {
-        rows.push(...selectChunked<TagRow>(db, scopes, this.options.maxQueryTermsPerStatement, chunk => `
-          SELECT t.record_id, t.revision, t.scope, t.taxonomy_hash, t.taxonomy_version, t.tags_json, t.complete
-          FROM bm25_tags t JOIN bm25_documents d
-            ON d.user_id = t.user_id AND d.scope = t.scope AND d.record_id = t.record_id AND d.revision = t.revision
-          WHERE t.user_id = ? AND d.algorithm_version = ? AND d.status = 'active'
-            AND t.scope IN (${chunk.placeholders}) AND EXISTS (
-              SELECT 1 FROM json_each(?) requested
-              WHERE json_extract(requested.value, '$[0]') = t.record_id
-                AND json_extract(requested.value, '$[1]') = t.revision
-            )
-        `, [this.options.userPartition, this.options.algorithm.algorithmVersion],
-        [JSON.stringify(keys.map(key => [key.recordId, key.revision]))]))
-      }
-      if (selected !== undefined && selected.tags.length > 0) {
-        rows.push(...selectChunked<TagRow>(db, scopes, this.options.maxQueryTermsPerStatement, chunk => `
-          SELECT t.record_id, t.revision, t.scope, t.taxonomy_hash, t.taxonomy_version, t.tags_json, t.complete
-          FROM bm25_tags t JOIN bm25_documents d
-            ON d.user_id = t.user_id AND d.scope = t.scope AND d.record_id = t.record_id AND d.revision = t.revision
-          WHERE t.user_id = ? AND d.algorithm_version = ? AND d.status = 'active'
-            AND t.scope IN (${chunk.placeholders}) AND t.taxonomy_hash = ? AND t.taxonomy_version = ? AND EXISTS (
-              SELECT 1 FROM json_each(t.tags_json) actual JOIN json_each(?) chosen ON chosen.value = actual.value
-            )
-          ORDER BY d.created_at DESC, t.record_id, t.revision LIMIT ?
-        `, [this.options.userPartition, this.options.algorithm.algorithmVersion],
-        [selected.taxonomy.sha256, selected.taxonomy.version, JSON.stringify(selected.tags), selected.limit]))
-      }
-      const unique = new Map<string, TagRow>()
-      for (const row of rows) unique.set(JSON.stringify([row.record_id, row.revision]), row)
-      return [...unique.values()].map(row => ({
-        userPartition: this.options.userPartition, scope: row.scope,
-        key: { recordId: row.record_id as MemoryId, revision: row.revision },
-        taxonomy: { version: row.taxonomy_version, sha256: row.taxonomy_hash },
-        tags: JSON.parse(row.tags_json) as string[], complete: row.complete === 1,
-      }))
-    })
+    return this.read(db => this.tagRows(db, scopes, keys, selected))
+  }
+
+  private tagRows(
+    db: DatabaseSync, scopes: readonly string[], keys: readonly RecordKey[], selected?: Bm25TagQuery,
+  ): readonly MemoryTagProjection[] {
+    type TagRow = {
+      record_id: string
+      revision: number
+      scope: string
+      taxonomy_hash: string
+      taxonomy_version: string
+      tags_json: string
+      complete: number
+    }
+    const rows: TagRow[] = []
+    if (keys.length > 0) {
+      rows.push(...selectChunked<TagRow>(db, scopes, this.options.maxQueryTermsPerStatement, chunk => `
+        SELECT t.record_id, t.revision, t.scope, t.taxonomy_hash, t.taxonomy_version, t.tags_json, t.complete
+        FROM bm25_tags t JOIN bm25_documents d
+          ON d.user_id = t.user_id AND d.scope = t.scope AND d.record_id = t.record_id AND d.revision = t.revision
+        WHERE t.user_id = ? AND d.algorithm_version = ? AND d.status = 'active'
+          AND t.scope IN (${chunk.placeholders}) AND EXISTS (
+            SELECT 1 FROM json_each(?) requested
+            WHERE json_extract(requested.value, '$[0]') = t.record_id
+              AND json_extract(requested.value, '$[1]') = t.revision
+          )
+      `, [this.options.userPartition, this.options.algorithm.algorithmVersion],
+      [JSON.stringify(keys.map(key => [key.recordId, key.revision]))]))
+    }
+    if (selected !== undefined && selected.tags.length > 0) {
+      rows.push(...selectChunked<TagRow>(db, scopes, this.options.maxQueryTermsPerStatement, chunk => `
+        SELECT t.record_id, t.revision, t.scope, t.taxonomy_hash, t.taxonomy_version, t.tags_json, t.complete
+        FROM bm25_tags t JOIN bm25_documents d
+          ON d.user_id = t.user_id AND d.scope = t.scope AND d.record_id = t.record_id AND d.revision = t.revision
+        WHERE t.user_id = ? AND d.algorithm_version = ? AND d.status = 'active'
+          AND t.scope IN (${chunk.placeholders}) AND t.taxonomy_hash = ? AND t.taxonomy_version = ? AND EXISTS (
+            SELECT 1 FROM json_each(t.tags_json) actual JOIN json_each(?) chosen ON chosen.value = actual.value
+          )
+        ORDER BY d.created_at DESC, t.record_id, t.revision LIMIT ?
+      `, [this.options.userPartition, this.options.algorithm.algorithmVersion],
+      [selected.taxonomy.sha256, selected.taxonomy.version, JSON.stringify(selected.tags), selected.limit]))
+    }
+    const unique = new Map<string, TagRow>()
+    for (const row of rows) unique.set(JSON.stringify([row.record_id, row.revision]), row)
+    return [...unique.values()].map(row => ({
+      userPartition: this.options.userPartition, scope: row.scope,
+      key: { recordId: row.record_id as MemoryId, revision: row.revision },
+      taxonomy: { version: row.taxonomy_version, sha256: row.taxonomy_hash },
+      tags: JSON.parse(row.tags_json) as string[], complete: row.complete === 1,
+    }))
   }
 
   /**
@@ -603,82 +617,124 @@ export class ContinuumMemoryIndexStore {
     throw new Bm25StoreError('incomplete document contributions never enter BM25 statistics', 'incomplete-contribution')
   }
 
-  private applyCreate(write: IndexWrite, contribution: DocumentContribution): Bm25WriteResult {
+  private applyCreate(write: IndexWrite, contribution: DocumentContribution, verify?: () => boolean): Bm25WriteResult {
     this.assertWriteUser(write)
     this.assertContributionVersions(contribution)
     const dedupKey = dedupKeyFor(write)
     const db = this.requireDb()
     return this.transact(db, () => {
-      const existing = db.prepare(`
-        SELECT record_id, revision, supersedes FROM bm25_documents
-        WHERE user_id = ? AND scope = ? AND dedup_key = ? AND status = 'active'
-      `).get(this.options.userPartition, write.record.scope, dedupKey) as {
-        record_id: string
-        revision: number
+      requireCurrent(verify)
+      const result = this.createDocument(db, write, contribution, dedupKey)
+      if (!verify) return result
+      const repaired = this.verifySources(db, write, dedupKey)
+      requireCurrent(verify)
+      return repaired && result.deduplicated
+        ? { ...result, snapshotVersion: this.bumpSnapshot(db, undefined, undefined) } : result
+    })
+  }
+
+  private createDocument(db: DatabaseSync, write: IndexWrite, contribution: DocumentContribution, dedupKey: string): Bm25WriteResult {
+    const existing = db.prepare(`
+      SELECT record_id, revision, supersedes FROM bm25_documents
+      WHERE user_id = ? AND scope = ? AND dedup_key = ? AND status = 'active'
+    `).get(this.options.userPartition, write.record.scope, dedupKey) as {
+      record_id: string
+      revision: number
+      supersedes: string | null
+    } | undefined
+    if (existing !== undefined) {
+      // The dedup key already covers user, scope, kind, sources, body and
+      // attachment evidence. A correction link is not part of that key, so a
+      // differing supersedes is a real conflict rather than a replay.
+      if ((existing.supersedes ?? null) !== (write.record.supersedes ?? null)) {
+        throw new Bm25StoreError(
+          `dedup key for user "${write.userPartition}" scope "${write.record.scope}" already belongs to `
+          + `${existing.record_id}@${existing.revision} with a different supersedes link`,
+          'dedup-conflict',
+        )
+      }
+      // An equivalent record proposed under another id returns the stored key;
+      // the caller adopts it instead of creating a second revision.
+      return {
+        recordId: existing.record_id as MemoryId, revision: existing.revision,
+        snapshotVersion: this.readUserState().snapshotVersion, deduplicated: true,
+      }
+    }
+    const checkpointId = this.checkpointId(write)
+    const priorCheckpoint = db.prepare(`
+      SELECT record_id, revision, status FROM bm25_checkpoints
+      WHERE user_id = ? AND checkpoint_id = ?
+    `).get(this.options.userPartition, checkpointId) as {
+      record_id: string
+      revision: number
+      status: string
+    } | undefined
+    if (priorCheckpoint !== undefined) {
+      const existingRecord = db.prepare(`
+        SELECT supersedes FROM bm25_documents WHERE user_id = ? AND record_id = ? AND revision = ?
+      `).get(this.options.userPartition, priorCheckpoint.record_id, priorCheckpoint.revision) as {
         supersedes: string | null
       } | undefined
-      if (existing !== undefined) {
-        // The dedup key already covers user, scope, kind, sources, body and
-        // attachment evidence. A correction link is not part of that key, so a
-        // differing supersedes is a real conflict rather than a replay.
-        if ((existing.supersedes ?? null) !== (write.record.supersedes ?? null)) {
+      if (existingRecord !== undefined) {
+        if ((existingRecord.supersedes ?? null) !== (write.record.supersedes ?? null)) {
           throw new Bm25StoreError(
-            `dedup key for user "${write.userPartition}" scope "${write.record.scope}" already belongs to `
-            + `${existing.record_id}@${existing.revision} with a different supersedes link`,
+            `checkpoint for user "${write.userPartition}" already committed ${priorCheckpoint.record_id}@${priorCheckpoint.revision}`
+            + ' with a different supersedes link',
             'dedup-conflict',
           )
         }
-        // An equivalent record proposed under another id returns the stored key;
-        // the caller adopts it instead of creating a second revision.
         return {
-          recordId: existing.record_id as MemoryId, revision: existing.revision,
+          recordId: priorCheckpoint.record_id as MemoryId, revision: priorCheckpoint.revision,
           snapshotVersion: this.readUserState().snapshotVersion, deduplicated: true,
         }
       }
-      const checkpointId = this.checkpointId(write)
-      const priorCheckpoint = db.prepare(`
-        SELECT record_id, revision, status FROM bm25_checkpoints
-        WHERE user_id = ? AND checkpoint_id = ?
-      `).get(this.options.userPartition, checkpointId) as {
-        record_id: string
-        revision: number
-        status: string
-      } | undefined
-      if (priorCheckpoint !== undefined) {
-        const existingRecord = db.prepare(`
-          SELECT supersedes FROM bm25_documents WHERE user_id = ? AND record_id = ? AND revision = ?
-        `).get(this.options.userPartition, priorCheckpoint.record_id, priorCheckpoint.revision) as {
-          supersedes: string | null
-        } | undefined
-        if (existingRecord !== undefined) {
-          if ((existingRecord.supersedes ?? null) !== (write.record.supersedes ?? null)) {
-            throw new Bm25StoreError(
-              `checkpoint for user "${write.userPartition}" already committed ${priorCheckpoint.record_id}@${priorCheckpoint.revision}`
-              + ' with a different supersedes link',
-              'dedup-conflict',
-            )
-          }
-          return {
-            recordId: priorCheckpoint.record_id as MemoryId, revision: priorCheckpoint.revision,
-            snapshotVersion: this.readUserState().snapshotVersion, deduplicated: true,
-          }
-        }
-      }
-      const sameId = db.prepare(`
-        SELECT revision, status FROM bm25_documents WHERE user_id = ? AND record_id = ?
-      `).all(this.options.userPartition, write.record.id) as Array<{ revision: number; status: string }>
-      if (sameId.length > 0) {
-        throw new Bm25StoreError(
-          `record ${write.record.id} already has revision(s) ${sameId.map(row => row.revision).join(', ')}`,
-          'revision-conflict',
-        )
-      }
-      this.insertCheckpoint(db, write, contribution, dedupKey, checkpointId)
-      this.addContribution(db, write, contribution, dedupKey)
-      const snapshotVersion = this.bumpSnapshot(db, write, checkpointId)
-      this.markCheckpoint(db, checkpointId, 'committed')
-      return { recordId: write.record.id, revision: write.record.revision, snapshotVersion, deduplicated: false }
-    })
+    }
+    const sameId = db.prepare(`
+      SELECT revision, status FROM bm25_documents WHERE user_id = ? AND record_id = ?
+    `).all(this.options.userPartition, write.record.id) as Array<{ revision: number; status: string }>
+    if (sameId.length > 0) {
+      throw new Bm25StoreError(
+        `record ${write.record.id} already has revision(s) ${sameId.map(row => row.revision).join(', ')}`,
+        'revision-conflict',
+      )
+    }
+    this.insertCheckpoint(db, write, contribution, dedupKey, checkpointId)
+    this.addContribution(db, write, contribution, dedupKey)
+    const snapshotVersion = this.bumpSnapshot(db, write, checkpointId)
+    this.markCheckpoint(db, checkpointId, 'committed')
+    return { recordId: write.record.id, revision: write.record.revision, snapshotVersion, deduplicated: false }
+  }
+
+  /** The digest binds the body and source identities. Only absent source ordinals can be filled in-place. */
+  private verifySources(db: DatabaseSync, write: IndexWrite, dedupKey: string): boolean {
+    const record = write.record
+    const document = db.prepare(`
+      SELECT 1 FROM bm25_documents WHERE user_id = ? AND scope = ? AND algorithm_version = ?
+        AND record_id = ? AND revision = ? AND status = 'active' AND complete = 1 AND dedup_key = ?
+        AND kind = ? AND supersedes IS ? AND origin = ?
+    `).get(this.options.userPartition, record.scope, this.options.algorithm.algorithmVersion,
+      record.id, record.revision, dedupKey, record.kind, record.supersedes ?? null, write.attribution.origin)
+    if (!document || record.status !== 'active') {
+      throw new Bm25StoreError('The indexed revision does not match the active memory record', 'active-conflict')
+    }
+    const key = { recordId: record.id, revision: record.revision }
+    const read = () => this.sourceRows(db, [record.scope], [key])
+    let sources = read()
+    const repair = sources.length < write.sources.length
+    if (repair) {
+      this.insertSources(db, write, true)
+      sources = read()
+    }
+    if (sources.length !== write.sources.length || record.sourceRefs.length !== sources.length
+      || sources.some((row, index) => {
+        const ref = record.sourceRefs[index]
+        const source = write.sources[index]
+        return !ref || !source || row.sessionId !== ref.sessionId || row.eventSeq !== ref.eventSeq
+          || row.sessionId !== source.sessionId || row.eventSeq !== source.eventSeq || row.time !== source.time
+          || row.turn !== source.turn || row.step !== source.step || row.partition !== source.partition
+          || row.rootSessionId !== source.rootSessionId
+      })) throw new Bm25StoreError('Source readback does not match the authorized memory revision', 'source-missing')
+    return repair
   }
 
   private applyTransition(
@@ -739,7 +795,7 @@ export class ContinuumMemoryIndexStore {
     })
   }
 
-  private writeTags(projection: MemoryTagProjection): { snapshotVersion: number } {
+  private writeTags(projection: MemoryTagProjection, verify?: () => boolean): { snapshotVersion: number } {
     if (projection.userPartition !== this.options.userPartition) {
       throw new Bm25StoreError(
         `label projection for user "${projection.userPartition}" cannot be written by "${this.options.userPartition}"`,
@@ -748,8 +804,9 @@ export class ContinuumMemoryIndexStore {
     }
     const db = this.requireDb()
     return this.transact(db, () => {
+      requireCurrent(verify)
       const row = db.prepare(`
-        SELECT 1 FROM bm25_documents WHERE user_id = ? AND record_id = ? AND revision = ?
+        SELECT status, scope, algorithm_version, complete FROM bm25_documents WHERE user_id = ? AND record_id = ? AND revision = ?
       `).get(this.options.userPartition, projection.key.recordId, projection.key.revision)
       if (row === undefined) {
         throw new Bm25StoreError(
@@ -757,9 +814,22 @@ export class ContinuumMemoryIndexStore {
           'not-found',
         )
       }
-      db.prepare('DELETE FROM bm25_tags WHERE user_id = ? AND record_id = ? AND revision = ?')
-        .run(this.options.userPartition, projection.key.recordId, projection.key.revision)
-      db.prepare(`
+      if (verify && (row['status'] !== 'active' || row['scope'] !== projection.scope || row['complete'] !== 1
+        || row['algorithm_version'] !== this.options.algorithm.algorithmVersion || !projection.complete)) {
+        throw new Bm25StoreError('Tags require a complete active document in the same scope', 'active-conflict')
+      }
+      const read = () => this.tagRows(db, [projection.scope], [projection.key])[0]
+      const matches = (tags: MemoryTagProjection) => tags.complete && tags.taxonomy.version === projection.taxonomy.version
+        && tags.taxonomy.sha256 === projection.taxonomy.sha256 && canonical(tags.tags) === canonical(projection.tags)
+      if (verify) {
+        const prior = read()
+        if (prior && !matches(prior)) throw new Bm25StoreError('Stored classification differs from this replay', 'version-mismatch')
+        if (prior) return { snapshotVersion: this.readUserState().snapshotVersion }
+      } else {
+        db.prepare('DELETE FROM bm25_tags WHERE user_id = ? AND record_id = ? AND revision = ?')
+          .run(this.options.userPartition, projection.key.recordId, projection.key.revision)
+      }
+      const insert = () => db.prepare(`
         INSERT INTO bm25_tags (user_id, scope, record_id, revision, taxonomy_hash, taxonomy_version, tags_json, complete)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
@@ -767,6 +837,17 @@ export class ContinuumMemoryIndexStore {
         projection.taxonomy.sha256, projection.taxonomy.version, JSON.stringify(projection.tags),
         projection.complete ? 1 : 0,
       )
+      insert()
+      if (verify) {
+        let actual = read()
+        if (!actual) {
+          requireCurrent(verify)
+          insert()
+          actual = read()
+        }
+        if (!actual || !matches(actual)) throw new Bm25StoreError('Tag readback failed for the active revision', 'settle-failed')
+        requireCurrent(verify)
+      }
       const snapshotVersion = this.bumpSnapshot(db, undefined, undefined)
       return { snapshotVersion }
     })
@@ -1169,13 +1250,14 @@ export class ContinuumMemoryIndexStore {
     `).run(nextStatus, this.options.userPartition, previous.recordId, previous.revision)
   }
 
-  private insertSources(db: DatabaseSync, write: IndexWrite): void {
+  private insertSources(db: DatabaseSync, write: IndexWrite, fillMissing = false): void {
     write.sources.forEach((source, ordinal) => {
       db.prepare(`
         INSERT INTO bm25_sources (
           user_id, scope, record_id, revision, ordinal, session_id, event_seq, time,
           turn, step, root_session_id, partition
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ${fillMissing ? 'ON CONFLICT(user_id, record_id, revision, ordinal) DO NOTHING' : ''}
       `).run(
         this.options.userPartition, write.record.scope, write.record.id, write.record.revision, ordinal,
         source.sessionId, source.eventSeq, source.time, source.turn ?? null, source.step ?? null,
@@ -1394,6 +1476,10 @@ const WINDOW_SET = new Set<number>(WINDOW_ORDERS)
 /** Seven window lengths in `len_2..len_8` order. */
 function lengthValues(contribution: DocumentContribution): number[] {
   return WINDOW_ORDERS.map(order => contribution.lengths[order])
+}
+
+function requireCurrent(verify?: () => boolean): void {
+  if (verify && !verify()) throw new Bm25StoreError('Index write is no longer authorized for this revision', 'active-conflict')
 }
 
 function closedError(): Bm25StoreError {

@@ -1,3 +1,4 @@
+import { EvidencePass } from './coverage.ts'
 import { randomUUID } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
@@ -72,6 +73,12 @@ export interface ContinuumRecallQuery {
 
 /** Configuration for the deterministic memory context consumer. */
 export interface ContinuumMemoryContextConfig extends MemoryRetrievalConfig {
+  /** Check the evidence set locally; only active may change the original model input. */
+  readonly evidenceCoverageMode?: 'off' | 'shadow' | 'active' | undefined
+  /** One initial pool and at most one local supplement before the existing relevance batch. */
+  readonly maxEvidencePasses?: number | undefined
+  /** Number of additional original messages inspected during one recall. */
+  readonly maxSourceReads?: number | undefined
   /**
    * Candidates offered to a mounted selector, which may route by tag before judging; the final recall still keeps
    * `maxTotalBytes`. Omitted means `maxCandidates`.
@@ -190,6 +197,13 @@ export type ExpandContinuumL1 = (categories: L1QueryCategories) => Promise<{
 
 /** Optional Jev-backed selector installed by the profile's Reflex plugin. */
 export interface ContinuumMemorySelector {
+  /** Assess only the supplied excerpts locally. Missing items are search cues, not proof of absence. */
+  assessCoverage?(query: string, evidence: readonly {
+    readonly id: string
+    readonly excerpt: string
+    readonly role?: 'user' | 'assistant'
+    readonly date?: string
+  }[]): { readonly missing: readonly string[]; readonly order: readonly string[]; readonly notes: ReadonlyMap<string, string> }
   /** @returns Stable model and route identity for versioned comparisons, never a credential or URL. */
   comparisonIdentity?(): string | undefined
   /** Compare authorized source statements independently of ordinary relevance. */
@@ -573,7 +587,17 @@ export function installContinuumMemoryControllerContext(
         && continuing.some(message => message.source.kind === 'continuum-memory' && message.id === previous.recall)
         ? previous.candidates : []
       const prioritize = (available: readonly MemoryCandidate[]) => prioritizeEvidence(available, retained, limit, agent.session, readbacks)
-      const fresh = prioritize(freshness.kept)
+      const selectorSettings = selector?.runtimeConfiguration?.()
+      const coverage = (config.evidenceRecall || config.evidenceCoverageMode === 'shadow') && selector?.assessCoverage && controller.state().mode === 'active'
+        && config.evidenceCoverageMode && config.evidenceCoverageMode !== 'off' && !prefix
+        && (selectorSettings === undefined || selectorSettings.mode === 'active')
+        ? new EvidencePass(agent.session, query.text, config, selector.assessCoverage.bind(selector)) : undefined
+      const original = prioritize(freshness.kept)
+      const fresh = coverage && !hybrid
+        ? coverage.prepare(original, (controller.authorizedCorpus(ticket) ?? []).filter(record =>
+          controller.isIndexedSource(ticket, record) && !alreadyPresentIn(record.content, existingMessages)))
+        : coverage && hybridStage?.currentSnapshot && !hybridStage.draft.unsettled.length
+          ? original.map(item => item.score > 0 ? coverage.restore(item) : item) : original
       const alreadyPresentRecords = freshness.facts.alreadyPresentCount
       // “检索事件是否真的写进了日志”决定回执能否省略查询依据。只看 trace 开关，
       // 会把一次被吞掉的 append 当成已记录，读者从此看不到这次召回的查询全文。
@@ -590,6 +614,7 @@ export function installContinuumMemoryControllerContext(
               recallId: note.recallId, snapshotVersion: hybridStage.draft.snapshotVersion,
               payloadJson: JSON.stringify({
                 version: 1, recallId: note.recallId, retrievalFacts,
+                ...(coverage ? { coverage: coverage.report() } : {}),
                 excludedRecords: [...excludedRecords, ...(extra.injection?.dropped ?? []).flatMap((drop) => {
                   const revision = candidateRevisions.get(String(drop.id))
                   return revision === undefined ? [] : [{ recordId: String(drop.id), reason: drop.reason, revision }]
@@ -624,6 +649,14 @@ export function installContinuumMemoryControllerContext(
           recallId: note.recallId, queryFacts: composition.facts, retrievalFacts, filterFacts: freshness.facts,
           ...extra,
         })
+      }
+      if (config.evidenceCoverageMode === 'active' && hybridStage?.draft.unsettled.length) {
+        retrievalFacts = { ...retrievalFacts, coverage: {
+          complete: false, missingEvidence: hybridStage.draft.unsettled.map(range => range.reason),
+        } }
+        await traced({})
+        note.decide('unavailable', { report, retrievalTraced })
+        return decision
       }
       const freshSet = { ...workingSet, candidates: fresh }
       if (fresh.length === 0 && (ranker === undefined || (hybrid !== undefined && hybridStage === undefined))) {
@@ -666,7 +699,6 @@ export function installContinuumMemoryControllerContext(
       }
       const authorizedCorpus = hybridStage !== undefined || ranker === undefined ? undefined : prefix ?? controller.authorizedCorpus(ticket)
       const added = new Map<string, MemoryCandidate>()
-      const selectorSettings = selector.runtimeConfiguration?.()
       const taxonomy = selectorSettings?.taxonomy
       const captured = authorizedCorpus === undefined ? undefined
         : new Map(authorizedCorpus.map(record => [record.id, tagsOf(agent, record.id, record.revision, taxonomy)]))
@@ -676,7 +708,10 @@ export function installContinuumMemoryControllerContext(
       })
       const expandL1: ExpandContinuumL1 | undefined = hybridStage !== undefined && hybrid !== undefined
         ? async (categories) => {
-          const completed = await hybrid.completeHybridRecall(agent, hybridStage, categories, signal)
+          const visible = config.evidenceCoverageMode === 'active' && coverage && freshness.facts.excluded.length
+            ? new Map(freshness.facts.excluded.map(({ record }) => [record.recordId, record.revision])) : undefined
+          const stage = visible ? { ...hybridStage, request: { ...hybridStage.request, visible } } : hybridStage
+          const completed = await hybrid.completeHybridRecall(agent, stage, categories, signal)
           retrievalFacts = hybridCompletionFacts(completed, retrievalFacts, ticket.principal.scopes, query.text)
           for (const key of completed.candidateKeys) candidateRevisions.set(key.recordId, key.revision)
           for (const drop of completed.plan.budgetDrops) {
@@ -695,7 +730,13 @@ export function installContinuumMemoryControllerContext(
               candidateKeys: completed.candidateKeys, active: false,
             }
           }
-          const freshL1 = prioritize(filter(completed.candidates).kept)
+          const normal = prioritize(filter(completed.candidates).kept)
+          const freshL1 = coverage && completed.active && hybridStage.currentSnapshot
+            ? coverage.prepare(normal, (completed.alternatives ?? []).filter(record =>
+              !alreadyPresentIn(record.content, existingMessages)), true) : normal
+          if (config.evidenceCoverageMode === 'active' && coverage && hybridStage.currentSnapshot && (!await hybridStage.currentSnapshot() || !stillAuthorized())) {
+            return { candidates: [], evidence: completed.evidence, gateEvidence: completed.gateEvidence, active: false }
+          }
           for (const candidate of freshL1) added.set(String(candidate.id), candidate)
           return {
             candidates: freshL1.map(forSelector), evidence: completed.evidence,
@@ -753,7 +794,8 @@ export function installContinuumMemoryControllerContext(
         ? uniqueIds.slice(config.maxCandidates).map(id => ({ id: MemoryId(id), reason: 'jev-k2' as const }))
         : []
       const presentation = config.conflict?.presentation === true ? sourcePresentation(candidates) : undefined
-      let bounded = budgetMemoryWorkingSetWithDrops(freshSet.query, candidates, config.maxTotalBytes, presentation)
+      let bounded = coverage?.render(candidates, presentation)
+        ?? budgetMemoryWorkingSetWithDrops(freshSet.query, candidates, config.maxTotalBytes, presentation)
       let requiredIds: readonly string[] = []
       if (prefix === undefined && compareQuery !== undefined && bounded.workingSet.candidates.length > 0
         && bounded.workingSet.candidates.length + recent.size > 1
@@ -804,6 +846,10 @@ export function installContinuumMemoryControllerContext(
         }); return decision
       }
       if ((compareQuery !== undefined || config.evidenceRecall) && !isCurrent()) { note.decide('stale', { report }); return decision }
+      if (config.evidenceCoverageMode === 'active' && coverage && hybridStage?.currentSnapshot && (!await hybridStage.currentSnapshot() || !isCurrent())) {
+        note.decide('stale', { report }); return decision
+      }
+      signal.throwIfAborted()
       const message = recallMessage(budgeted.workingSet)
       if (config.evidenceRecall && messageId && !prefix && qualifiedIds !== undefined && selection.failure === undefined) {
         prior.set(agent.session, {
@@ -1683,7 +1729,8 @@ export class ContinuumSelectorRequiredError extends Error {
 
 /** Numeric retrieval budgets only; observation switches must not reach budget validation. */
 function retrievalBudget(config: ContinuumMemoryContextConfig): Omit<ContinuumMemoryContextConfig, 'trace' | 'requireSelector' | 'conflict'> {
-  const { trace: _trace, requireSelector: _requireSelector, conflict: _conflict, ...budget } = config
+  const { trace: _trace, requireSelector: _requireSelector, conflict: _conflict, evidenceCoverageMode: _coverage,
+    maxEvidencePasses: _passes, maxSourceReads: _reads, ...budget } = config
   return budget
 }
 

@@ -32,6 +32,7 @@ import {
 } from './context.ts'
 import { MemoryAccess, classifyStatement, memoryDomain, memoryPublication, sessionOnly, type MemoryPublication } from './sharing.ts'
 import { ContinuumRequestHistory } from './request-history.ts'
+import { assistantQuestionSeq, canReadAssistantExcerpt, executionRecordContent, MAX_EXECUTION_RECORD_CHARS } from './source-excerpt.ts'
 import { rankedMemoryCandidate, retrieveMemoryWorkingSet, type MemoryCandidate, type MemoryCandidatePool } from './retrieval.ts'
 import { compareAndSettle, comparisonStatement, makePairs, writeAlternatives, type ComparisonStatement } from './conflict.ts'
 import { ConflictWrites } from './conflict-writes.ts'
@@ -146,6 +147,8 @@ interface OpenStep {
 export interface ContinuumHybridDraftStage {
   readonly draft: HybridDraft
   readonly request: HybridRecallRequest
+  /** Ensure this exact SQLite generation is still usable after a local supplement. */
+  readonly currentSnapshot?: () => Promise<boolean>
   readonly candidates: readonly MemoryCandidate[]
   readonly activeRecords: number
   readonly tags: readonly MemoryTagProjection[]
@@ -154,6 +157,8 @@ export interface ContinuumHybridDraftStage {
 /** Completed nine-route recall ready for the mounted relevance selector. */
 export interface ContinuumHybridCompletion {
   readonly plan: HybridRecallPlan
+  /** Same-session, same-taxonomy records with independently verified SQLite sources. */
+  readonly alternatives?: readonly MemoryRecord[]
   readonly candidates: readonly RoutedMemoryCandidate[]
   readonly dropped: readonly RoutedCandidateDrop[]
   readonly evidence: L1RouteEvidence
@@ -201,6 +206,9 @@ export const ContinuumConfigFields = {
   taskGrant: z.string().min(1),
   sharedGrant: z.string().min(1),
   evidenceRecall: z.boolean().default(false),
+  evidenceCoverageMode: z.union([z.const('off'), z.const('shadow'), z.const('active')]).default('off'),
+  maxEvidencePasses: z.number().step(1).min(1).max(2).default(2),
+  maxSourceReads: z.number().step(1).min(0).default(4),
   admission: z.union([z.const('explicit'), z.const('user-message'), z.const('compaction')]).default('explicit'),
   /** Execution-fact admission; `off` writes no judgement and no record. */
   executionAdmission: z.union([z.const('off'), z.const('verified')]).default('off'),
@@ -871,7 +879,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       }
     })
     const scoped = config.sharing === 'session' || config.sharing === 'scoped'
-    const evidenceRecall = scoped || config.evidenceRecall === true
+    const evidenceRecall = scoped || config.evidenceRecall === true || config.evidenceCoverageMode === 'active'
     if (ctx.get('requestHistory') === undefined) new ContinuumRequestHistory(ctx, this, { ...config, evidenceRecall })
     if (scoped) ctx.on('tools/pre-execute', async (exec, next) => {
       // A grant covers individual records, not the complete log of their source Session.
@@ -907,6 +915,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       }
       const retrievalConfig = {
         maxCandidates: config.maxCandidates, maxExcerptBytes: config.maxExcerptBytes, maxTotalBytes: config.maxTotalBytes,
+        evidenceCoverageMode: config.evidenceCoverageMode, maxSourceReads: config.maxSourceReads,
+        maxEvidencePasses: config.maxEvidencePasses,
         evidenceRecall, candidatePool: config.candidatePool, maxPool: config.maxPool, maxRerankCandidates: config.maxRerankCandidates,
         admission: config.admission ?? 'explicit',
         trace: config.trace, requireSelector: config.requireSelector, conflict: config.conflict,
@@ -1440,7 +1450,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const snapshot = await store.readQueryState(ticket.principal.scopes)
     const limits = this.hybridRankingLimits()
     const rootSessionId = this.rootSessionFor(agent.session)
-    const authorized = this.config.evidenceRecall || this.access(agent.session)
+    const authorized = this.config.evidenceRecall || this.config.evidenceCoverageMode === 'active' || this.access(agent.session)
       ? controller.authorizedCorpus(ticket)?.filter(record => record.sourceRefs.every(ref => ref.sessionId === agent.session.id)) ?? []
       : undefined
     const verified: MemoryCandidate[] = []
@@ -1499,7 +1509,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       const candidate = rankedMemoryCandidate(record, match?.score ?? 0, this.config.maxExcerptBytes, match?.sourceSpans[0])
       return candidate === undefined ? [] : [candidate]
     })
-    return { draft, request, candidates, activeRecords: snapshot.activeRecords, tags }
+    return { draft, request, candidates, activeRecords: snapshot.activeRecords, tags,
+      currentSnapshot: async () => controller.isCurrent(ticket)
+        && (await store.readQueryState(ticket.principal.scopes)).snapshotVersion === snapshot.snapshotVersion,
+    }
   }
 
   /** Complete one existing draft and project only the bounded Jev candidate list. */
@@ -1550,6 +1563,39 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         }
       }
     }
+    const alternatives: MemoryRecord[] = []
+    if (this.config.evidenceCoverageMode === 'active' && plan.active && categories?.tags.length
+      && (this.config.maxEvidencePasses ?? 2) > 1 && stage.request.authorized) {
+      const excluded = new Set([...plan.gateEvidence.excludedKeys, ...plan.jevCandidates].map(hybridRecordKey))
+      const selected = new Set(categories.tags)
+      const available = new Map(stage.request.authorized.map(record => [String(record.id), record]))
+      const matches = tags.filter(tag => tag.complete && tag.userPartition === stage.request.selector.userPartition
+        && tag.taxonomy.version === categories.taxonomy.version && tag.taxonomy.sha256 === categories.taxonomy.sha256
+        && tag.tags.some(id => selected.has(id)) && !excluded.has(hybridRecordKey(tag.key))
+        && available.get(tag.key.recordId)?.scope === tag.scope && available.get(tag.key.recordId)?.revision === tag.key.revision)
+        .slice(0, stage.request.limits.maxPool)
+      const keys = new Map(matches.map(tag => [hybridRecordKey(tag.key), tag.key]))
+      const questions = new Set(plan.jevCandidates.flatMap(key => available.get(key.recordId)?.sourceRefs.map(ref => ref.eventSeq) ?? []))
+      for (const record of available.values()) {
+        if (keys.size >= stage.request.limits.maxPool) break
+        const key = { recordId: String(record.id), revision: record.revision }
+        if (excluded.has(hybridRecordKey(key))) continue
+        const question = assistantQuestionSeq(agent.session, record)
+        if (question === undefined || !questions.has(question) || !canReadAssistantExcerpt(agent.session, record)) continue
+        const tag = tags.find(entry => hybridRecordKey(entry.key) === hybridRecordKey(key))
+        if (tag && tag.complete && tag.tags.length && !tag.tags.some(id => selected.has(id))) continue
+        keys.set(hybridRecordKey(key), key)
+      }
+      const sources = await store.readSources(scopes, [...keys.values()])
+      for (const row of sources) {
+        const record = available.get(row.key.recordId)
+        if (record && record.status === 'active' && record.revision === row.key.revision && record.scope === row.scope
+          && record.sourceRefs.length === 1 && row.sessionId === agent.session.id && row.eventSeq === record.sourceRefs[0].eventSeq) {
+          alternatives.push(record)
+        }
+      }
+      signal.throwIfAborted()
+    }
     const resolved = await this.resolveRecordKeys(agent, plan.jevCandidates, signal)
     const records = new Map<string, MemoryRecord>()
     for (const item of resolved) if (item.record !== undefined) records.set(hybridRecordKey(item.key), item.record)
@@ -1569,7 +1615,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       }
     })
     return {
-      plan,
+      plan, ...(alternatives.length ? { alternatives } : {}),
       candidates: projected.candidates.map(candidate => ({ ...candidate, snapshotVersion: plan.snapshotVersion })),
       dropped: projected.dropped,
       evidence: {
@@ -1845,6 +1891,12 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     return queued
   }
 
+  private indexGuard(agent: Agent, record: MemoryRecord, signal: AbortSignal): (() => boolean) | undefined {
+    if (this.config.evidenceCoverageMode !== 'active') return undefined
+    return () => !signal.aborted && !this.disposedAgents.has(agent) && this.storeFor(agent).get(record.id) === record
+      && this.readable(agent.session).includes(record.scope)
+  }
+
   /** Resolve, tokenize and commit one record before publishing its rebuilt fact. */
   private async indexHybridCreate(
     agent: Agent,
@@ -1860,7 +1912,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const contribution = await ranker.indexDocument(record, signal)
     signal.throwIfAborted()
     const store = await this.hybridStoreFor(contribution)
-    const committed = await store.enqueue(write, contribution)
+    const committed = await store.enqueue(write, contribution, this.indexGuard(agent, record, signal))
     if (committed.recordId !== record.id || committed.revision !== record.revision) {
       throw new Error('Continuum hybrid index resolved a different record identity; the Session fact remains unsettled')
     }
@@ -1919,7 +1971,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     await store.applyTags({
       userPartition, scope: record.scope, key: { recordId: record.id, revision: entry.revision },
       taxonomy: entry.taxonomy, tags: [...entry.tags], complete: true,
-    })
+    }, this.indexGuard(agent, record, signal))
     const snapshot = await store.readQueryState(this.readable(agent.session))
     agent.session.append('continuum/memory-index-rebuilt', {
       scope: 'bounded', indexedRecords: snapshot.activeRecords,
@@ -2758,7 +2810,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   private resumeSettledIndexes(
     agent: Agent, candidate: MemoryWriteCandidatesEventData, writes: ReturnType<typeof replayWriteEvidence>,
   ): void {
-    if (this.config.candidatePool === 'hybrid' && this.config.recoveryManifestPath === undefined) return
+    if (this.config.candidatePool === 'hybrid' && this.config.recoveryManifestPath === undefined
+      && this.config.evidenceCoverageMode !== 'active') return
     const result = writes.results.get(candidate.writeId)
     for (const entry of result?.candidateResults ?? []) {
       if (entry.status !== 'record_accepted' || entry.record === undefined) continue
@@ -2768,7 +2821,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         || stored.data.attemptId === undefined || stored.data.record.revision !== entry.record.revision
         || (this.config.candidatePool !== 'hybrid' && writes.applied.has(recordIndexKey(id, entry.record.revision)))) continue
       const record = this.projectionFor(agent, this.switchConfig()).store.get(id)
-      if (record === undefined || record.revision !== entry.record.revision) continue
+      if (record === undefined || record.status !== 'active' || record.revision !== entry.record.revision) continue
       const attribution = { writeId: candidate.writeId, origin: candidate.origin, attemptId: stored.data.attemptId }
       if (this.config.candidatePool === 'hybrid') {
         this.queueHybridCreate(agent, record, attribution)
@@ -2785,14 +2838,15 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     agent: Agent, id: MemoryId, writeId: string, origin: 'execution' | 'user-message',
     source: MemorySourceRef, classification: Omit<ContinuumAdmittedMemory, 'id'>, evidence: ReturnType<typeof replayWriteEvidence>,
   ) {
-    if (this.config.candidatePool === 'hybrid' && this.config.recoveryManifestPath === undefined) return undefined
+    if (this.config.candidatePool === 'hybrid' && this.config.recoveryManifestPath === undefined
+      && this.config.evidenceCoverageMode !== 'active') return undefined
     const stored = evidence.records.get(id)
     if (stored === undefined || stored.data.writeId !== writeId || stored.data.origin !== origin
       || stored.data.attemptId === undefined || !stored.data.record.sourceRefs.some(ref =>
       ref.sessionId === source.sessionId && ref.eventSeq === source.eventSeq)) return undefined
     const session = agent.session
-    const value = stored.data.record
-    if (this.projectionFor(agent, this.switchConfig()).store.get(id)?.revision !== value.revision) return undefined
+    const value = this.projectionFor(agent, this.switchConfig()).store.get(id)
+    if (!value || value.status !== 'active' || value.revision !== stored.data.record.revision) return undefined
     const attemptId = stored.data.attemptId
     const attribution = { writeId, origin, attemptId }
     const key = recordIndexKey(id, value.revision)
@@ -3030,23 +3084,6 @@ interface MemoryCreateAttempt {
   readonly indexEvents: MemoryIndexObservation
   /** Internal admissions await this exact record commit before applying its tags, without queueing behind themselves. */
   readonly completeHybrid?: (signal: AbortSignal) => Promise<MemoryCreateAttempt>
-}
-
-const MAX_EXECUTION_RECORD_CHARS = 2048
-const EXECUTION_RECORD_OMISSION = '…[source excerpt omitted]…'
-
-/** Keep the beginning and final result of an admitted fact; the source ref retains the complete original. */
-function executionRecordContent(content: string): string {
-  if (content.length <= MAX_EXECUTION_RECORD_CHARS) return content
-  const available = MAX_EXECUTION_RECORD_CHARS - EXECUTION_RECORD_OMISSION.length
-  const head = Math.ceil(available * 2 / 3)
-  const tail = available - head
-  const last = content.charCodeAt(head - 1)
-  const headEnd = last >= 0xD800 && last <= 0xDBFF ? head - 1 : head
-  let tailStart = content.length - tail
-  const low = content.charCodeAt(tailStart)
-  if (low >= 0xDC00 && low <= 0xDFFF) tailStart += 1
-  return content.slice(0, headEnd) + EXECUTION_RECORD_OMISSION + content.slice(tailStart)
 }
 
 /** Message text of an error without assuming its concrete class. */

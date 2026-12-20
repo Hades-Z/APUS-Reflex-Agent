@@ -429,3 +429,16 @@ describe('recall route orchestration', () => {
     await expect(completeHybridRecall(rank, draft, completion(), controller.signal)).rejects.toThrow()
   })
 })
+
+it('removes already visible revisions after checking the category gate but before the top sixteen', () => {
+  const rows = Array.from({ length: 17 }, (_, index) => row(`source-${index}`, 20 - index))
+  const result = applyL1Gate([route('2', ...rows)], {
+    status: 'settled', selectedTagIds: ['work'], selector, tags: [], limits: limits({ maxRerankCandidates: 16, routeAbove: 16 }),
+    visible: new Map([['source-1', 1], ['source-2', 2]]),
+  })
+  expect(result.evidence.triggered).toBe(true)
+  const selected = result.routes.flatMap(entry => entry.rows.map(item => item.key.recordId))
+  expect(selected).toContain('source-16')
+  expect(selected).not.toContain('source-1')
+  expect(selected).toContain('source-2')
+})

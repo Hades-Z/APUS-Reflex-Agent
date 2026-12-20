@@ -3,7 +3,7 @@ import type Jev from '@deepseek-ai/dsh-experimental-apus-dsh-jev-plugin'
 import { parseJevResponse, MAX_JEV_QUESTIONS, JevConfigurationError, JevDisabledError, JevProtocolError, type JevSpec, type JevOutcome, type JevRequest, type JevResponse } from '@deepseek-ai/dsh-experimental-apus-dsh-jev-plugin'
 import { admitSystem3Routes, type System3PrivacyPolicy, type System3DataClass } from '@deepseek-ai/dsh-experimental-system3-policy'
 import { comparisonOptions, MemoryId, type ComparisonInput, type ComparisonResult, type ContinuumAdmittedMemory, type ContinuumMemoryAdmission, type ContinuumMemoryAdmitter, type ContinuumMemorySelection, type ContinuumMemorySelector, type ExpandContinuumL1, type L1RouteEvidence } from '@deepseek-ai/dsh-continuum'
-import type { L1GateEvidence, RecordKey } from '@deepseek-ai/dsh-continuum/src/bm25-types.ts'
+import type { L1GateEvidence, RecordKey } from '@deepseek-ai/dsh-continuum'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import * as HistoryRecall from '@deepseek-ai/dsh-tool-history-recall'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
@@ -13,6 +13,7 @@ import { appendFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { orderScoringPool, selectComplementaryEvidence } from './evidence-selection.ts'
+import { assessCoverage } from './coverage.ts'
 import { bundledTaxonomy, legacyTaxonomy, loadTaxonomy, type ContinuumMemoryTag, type TaxonomyEvidencePolicy, type TaxonomyIdentity, type TaxonomySnapshot } from './taxonomy.ts'
 
 export type { ContinuumMemoryTag } from './taxonomy.ts'
@@ -538,6 +539,7 @@ class ContinuumJevPlugin extends Service {
     }
     const selectedTaxonomy = taxonomyIdentity(config)
     const selector: ContinuumMemorySelector = {
+      assessCoverage,
       comparisonIdentity: () => {
         const provider = ctx.get('jev')?.providerInfo?.()
         return provider && JSON.stringify([provider.id, provider.model])

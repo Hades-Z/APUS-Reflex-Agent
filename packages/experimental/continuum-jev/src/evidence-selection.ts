@@ -11,7 +11,11 @@ function termsOf(text: string): Set<string> {
   return new Set([...memorySearchTerms(text), ...(text.match(/\p{N}+(?:[.,]\p{N}+)*/gu) ?? [])])
 }
 
-function topicTerms(text: string): Set<string> {
+/**
+ * @param text - A query or a record with an optional date header.
+ * @returns Distinct words and numbers from the body, excluding the header.
+ */
+export function topicTerms(text: string): Set<string> {
   // A source header is not evidence of the topic. Keep numbers and dates stated in the body.
   const body = text.replace(/^\s*(?:(?:session|current|local)\s+)?(?:date|time|timestamp|当前日期|当前时间)\s*[:：]\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ \t]+\(\p{L}+\))?(?:[ T]\d{1,2}:\d{2}(?::\d{2})?Z?)?[ \t]*\r?\n/iu, '')
   return termsOf(body)

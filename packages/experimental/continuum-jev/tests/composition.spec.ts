@@ -70,7 +70,8 @@ it.each([
   }
 })
 
-it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['typesafe', 'http-error'], ['openjev', 'invalidate'], ['openjev', 'missing'], ['openjev', 'mismatch'], ['openjev', 'read-error'], ['openjev', 'flush-error'], ['openjev', 'unload-prepared'], ['openjev', 'unload-inflight']] as const)('prepares %s evidence durably with %s', async (protocol, scenario) => {
+it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['typesafe', 'coverage'], ['typesafe', 'http-error'], ['openjev', 'invalidate'], ['openjev', 'missing'], ['openjev', 'mismatch'], ['openjev', 'read-error'], ['openjev', 'flush-error'], ['openjev', 'unload-prepared'], ['openjev', 'unload-inflight']] as const)('prepares %s evidence durably with %s', async (protocol, scenario) => {
+  const coverage = scenario === 'coverage'
   const invalidate = scenario === 'invalidate'
   const pendingInvalidation = invalidate || scenario === 'unload-prepared'
   const httpEntered = Promise.withResolvers<undefined>()
@@ -134,11 +135,12 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
         endpoint: `http://127.0.0.1:${address.port}`, providerId: 'fixture-provider', model: 'fixture-model', protocol, effort: 'high',
       } },
       { id: 'continuum-jev', name: 'cordis:relevance', config: {
-        mode: 'active', selection: scenario === 'evidence' ? 'rank' : 'threshold', evidenceSelection: scenario === 'evidence',
+        mode: 'active', selection: scenario === 'evidence' || coverage ? 'rank' : 'threshold', evidenceSelection: scenario === 'evidence' || coverage,
         timeoutMs: 5000, maxRequestBytes: 32768, sessionDataClasses: ['workspace'],
         privacyPolicy: { mode: 'controlled', approvedRemoteIds: ['fixture-provider'], approvedRemoteDataClasses: ['workspace'] },
       } },
       { id: 'continuum-memory', name: 'cordis:memory', config: {
+        ...(coverage ? { evidenceCoverageMode: 'active' } : {}),
         enabled: true, mode: 'active', admission: 'explicit', scopes: ['workspace'], maxCandidates: 8, maxExcerptBytes: 200, maxTotalBytes: 2048,
       } },
     ]))
@@ -216,7 +218,7 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
       expect(JSON.stringify(receipt)).not.toContain('private upstream detail')
       return
     }
-    if (scenario !== 'rank' && scenario !== 'evidence') {
+    if (scenario !== 'rank' && scenario !== 'evidence' && !coverage) {
       expect(requests).toHaveLength(scenario === 'unload-inflight' ? 1 : 0)
       const recalls = adapter.requests[1]?.messages.filter(message => message.source?.kind === 'continuum-memory') ?? []
       expect(recalls).toEqual([])
@@ -233,6 +235,7 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
     expect(recall?.source).toMatchObject({ recordIds: ['b'] })
     const text = recall?.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n') ?? ''
     expect(text).toContain('Release date is Friday.')
+    if (coverage) expect(text).toContain('A requested detail is not established')
     expect(text).not.toContain('Release PIN is 7319.')
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2048)
     const receipts = agent.session.snapshotEvents().flatMap(event => event.type === 'continuum/memory-decision' ? [event] : [])

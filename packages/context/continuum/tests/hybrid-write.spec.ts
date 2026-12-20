@@ -62,7 +62,7 @@ class TestRanker extends Service implements ContinuumHybridTextRanker {
         directRoutes: (['2', '3', '4', '5', '6', '7', '8'] as const).map(routeId => ({ routeId, rows: [] })),
         metadataRoute: { routeId: 'metadata', rows: [] },
         ...(groups.l1 === undefined ? {} : { l1Route: { routeId: 'l1' as const, rows: [] } }),
-        candidateKeys: [], unranked: [], budgetDrops: this.budgetDrops, unsettled: [],
+        candidateKeys: [], unranked: [], budgetDrops: this.budgetDrops, unsettled: this.unsettled ? [{ reason: 'max-posting-rows' }] : [],
       }
     }
     const rows = [
@@ -84,13 +84,14 @@ class TestRanker extends Service implements ContinuumHybridTextRanker {
       ...(groups.l1 === undefined ? {} : { l1Route: { routeId: 'l1' as const,
         rows: rows.map(row => ({ ...row, routeContributions: { l1: 1 / 61 } })) } }),
       candidateKeys: [{ recordId: 'record-a', revision: 1 }, { recordId: 'record-b', revision: 1 }],
-      unranked: [], budgetDrops: this.budgetDrops, unsettled: [],
+      unranked: [], budgetDrops: this.budgetDrops, unsettled: this.unsettled ? [{ reason: 'max-posting-rows' }] : [],
     }
   }
   readonly storedCalls: { readonly selector: SnapshotSelector; readonly groups: CandidateGroups }[] = []
   budgetDrops: HybridDraft['budgetDrops'] = []
   fuseCalls = 0
   empty = false
+  unsettled = false
   incompleteNext = false
   algorithm = ALGORITHM
   async fuse(): Promise<FusionResult> {
@@ -127,6 +128,7 @@ class TestAdmitter extends Service implements ContinuumMemoryAdmitter {
 class TestSelector extends Service implements ContinuumMemorySelector {
   constructor(ctx: Context) { super(ctx, 'continuumMemorySelector') }
   calls = 0
+  declare assessCoverage?: NonNullable<ContinuumMemorySelector['assessCoverage']>
   scoredBatches = 0
   readonly comparisons: ComparisonInput[] = []
   async compareEvidence(_agent: Agent, input: ComparisonInput): Promise<ComparisonResult> {
@@ -187,6 +189,7 @@ async function harness(
     readonly executionAdmission?: 'verified'
     readonly sharing?: 'scoped' | 'session'
     readonly projectGrant?: string
+    readonly coverage?: boolean
     readonly compare?: boolean
     readonly recovery?: {
       readonly manifestPath: string
@@ -223,6 +226,7 @@ async function harness(
     ctx.effect(() => () => backend.close())
   }
   await ctx.plugin(ContinuumMemory, {
+    ...(reopen?.coverage ? { evidenceCoverageMode: 'active' as const, historyRetainTokens: 1 } : {}),
     ...(reopen?.compare ? { conflict: { queryMode: 'active' as const, writeMode: 'active' as const, singleWriter: true,
       calibrationVersion: 'test', minChoiceConfidence: 0.8, comparisonTimeoutMs: 5000 } } : {}),
     enabled: true, mode: 'active', admission, executionAdmission: reopen?.executionAdmission ?? 'off', scopes: ['workspace'],
@@ -283,6 +287,98 @@ function derivation(
 }
 
 describe('hybrid create indexing', () => {
+  it('does not send an incomplete snapshot to the direct fallback', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, { sessionId: 'unsettled', coverage: true })
+    const source = sourceMessage(h.agent)
+    h.service.create(h.agent, { id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content: 'red green alpha',
+      sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }] })
+    await h.service.whenSettled(h.agent)
+    h.ranker.unsettled = true
+    h.selector.select = async () => { throw new Error('An incomplete draft reached the selector') }
+    const messages = [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'red green' }] })]
+    const step = await agentEvents(h.ctx, h.agent).waterfall('agent/pre-step', {
+      messages, turn: 2, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages }))
+    expect(step).toEqual({ kind: 'enter', messages })
+  })
+
+  it('retains a checked original excerpt when classification returns no categories and fusion is skipped', async () => {
+    const h = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'coverage-empty-route', coverage: true, sharing: 'session', executionAdmission: 'verified',
+    })
+    h.ranker.empty = true
+    h.selector.assessCoverage = (_, rows) => ({ missing: [], order: rows.map(row => row.id), notes: new Map() })
+    h.selector.select = async (_, input) => {
+      const hits = input.candidates.filter(candidate => candidate.score > 0).map(candidate => candidate.id)
+      return { mode: 'active', outcome: 'jev', selectedIds: hits, baselineIds: hits, evaluation: thresholdEvidence(hits) }
+    }
+    const { session } = h.agent
+    const boundary = session.append('turn/start', { turn: 1 })
+    await h.service.admitReplayedHistory(h.agent, { replayId: 'empty-route', afterSeq: boundary.seq }, async () => {
+      session.append('step/start', { turn: 1, step: 1 })
+      sourceMessage(h.agent)
+      session.append('assistant/message', { turn: 1, step: 1, stream: [], message: createAssistantMessage({
+        content: [{ type: 'text', text: `Garden designs\n${'x'.repeat(1700)}\n4. Maple grove\n${'z'.repeat(1000)}` }],
+        source: { provider: 'fixture', model: 'history' },
+      }) }, { surfaceOp: 'append' })
+      session.append('step/end', { turn: 1, step: 1 })
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    })
+    await h.service.whenSettled(h.agent)
+    session.append('turn/start', { turn: 2 })
+    const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'What was the 4th garden design?' }] })
+    const result = await agentEvents(h.ctx, h.agent).waterfall('agent/pre-step', {
+      messages: [user], turn: 2, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [user] }))
+    expect(JSON.stringify(result)).toContain('4. Maple grove')
+  })
+
+  it('rebuilds a missing settled source and classification on replay without a new judgement', async () => {
+    const h = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'coverage-replay', coverage: true, sharing: 'session',
+    })
+    const { session } = h.agent
+    const boundary = session.append('turn/start', { turn: 1 })
+    const scope = { replayId: 'coverage-replay', afterSeq: boundary.seq }
+    await h.service.admitReplayedHistory(h.agent, scope, async () => { sourceMessage(h.agent) })
+    await h.service.whenSettled(h.agent)
+    const admissions = () => session.snapshotEvents().filter(event => event.type === 'continuum/memory-admission').length
+    const before = admissions()
+    const db = new DatabaseSync(h.indexPath)
+    try {
+      const sources = () => db.prepare('SELECT * FROM bm25_sources').all()
+      const tags = () => db.prepare('SELECT * FROM bm25_tags').all()
+      expect(sources()).toHaveLength(1)
+      expect(tags()).toHaveLength(1)
+      db.exec('DELETE FROM bm25_sources; DELETE FROM bm25_tags')
+      await h.service.admitReplayedHistory(h.agent, scope)
+      await h.service.whenSettled(h.agent)
+      expect(sources()).toHaveLength(1)
+      expect(tags()).toHaveLength(1)
+      expect(admissions()).toBe(before)
+    } finally { db.close() }
+  })
+
+  it('offers a same-taxonomy source with no lexical hits for judgement in the same snapshot', async () => {
+    const h = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'coverage-tags', coverage: true, sharing: 'session',
+    })
+    h.ranker.empty = true
+    h.selector.assessCoverage = (_, rows) => ({ missing: rows.length ? [] : ['ingredients'], order: rows.map(row => row.id), notes: new Map() })
+    const source = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'I grow basil and mint.' }] })
+    h.agent.session.append('user/message', source, { surfaceOp: 'append' })
+    await Promise.resolve()
+    await h.service.whenSettled(h.agent)
+    expect(h.agent.session.snapshotEvents().some(event => event.type === 'continuum/memory-index-rebuilt')).toBe(true)
+    h.agent.session.append('turn/start', { turn: 2 })
+    const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Suggest homegrown ingredients.' }] })
+    const result = await agentEvents(h.ctx, h.agent).waterfall('agent/pre-step', {
+      messages: [user], turn: 2, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [user] }))
+    expect(JSON.stringify(result)).toContain('I grow basil and mint.')
+    expect(h.selector.scoredBatches).toBe(1)
+  })
+
   it('does not cold-build the legacy lexical map and preserves the read user identity', async () => {
     const rebuild = vi.spyOn(MemoryRecordIndex.prototype, 'rebuild')
     const h = await harness(Promise.resolve())

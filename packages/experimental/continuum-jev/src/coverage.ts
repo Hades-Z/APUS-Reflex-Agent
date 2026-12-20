@@ -1,0 +1,212 @@
+import type { ContinuumMemorySelector } from '@deepseek-ai/dsh-continuum'
+import { topicTerms } from './evidence-selection.ts'
+
+type Assess = NonNullable<ContinuumMemorySelector['assessCoverage']>
+type Evidence = Parameters<Assess>[1][number]
+
+// Keep identity and relation words; a shared question frame alone is not an answer.
+const framing = new Set(`a an and as are at be been before between by can could date did do does for from had has have how i in is it
+me my of on or our please should that the this to was were what when where which who why with would you your name question answer
+recommend suggest suggested recommended tell remind remember previously mentioned give suggestions advice many much originally
+initially currently now`.split(/\s+/u))
+const hypothetical = /\b(?:might|may buy|could|consider(?:ing)?|plan(?:ning| to)|would|estimate|possibly|if)\b|考虑|打算|计划|预计/iu
+const intent = /\b(?:want|intend|wish|hope) to\b/iu
+const denied = /\b(?:not|never|avoid|cannot|dislike)\b|n['’]t\b|没有|避免|不要|从未/iu
+
+function attribute(item: Evidence, personal: boolean, preference: boolean, history: boolean) {
+  const proposed = hypothetical.test(item.excerpt) || intent.test(item.excerpt)
+  const negative = denied.test(item.excerpt)
+  if (item.role === 'assistant') return {
+    direct: history || !personal,
+    note: 'Historical assistant statement, not confirmation of a user action.',
+  }
+  if (item.role !== 'user') return { direct: !personal && !history, note: '' }
+  if (preference) return {
+    direct: true,
+    note: negative ? 'Check the stated exclusion before recommending.'
+      : proposed ? 'An expressed interest is not proof of ownership.' : 'Apply the stated constraint to the recommendation.',
+  }
+  return {
+    direct: !history && !proposed && !negative,
+    note: proposed ? 'Possible or planned, not necessarily completed.' : negative ? 'Check the scope of the negation.' : '',
+  }
+}
+
+function subjects(text: string): string[] {
+  return [...topicTerms(text)].filter(term => !framing.has(term))
+}
+
+function body(text: string): string {
+  return text.replace(/^\s*(?:current|session) date:[^\n]*\n/iu, '').replace(/^question:\s*/iu, '').replace(/\s*answer:\s*$/iu, '').trim()
+}
+
+// Require a naming relation in the subject's own clause, not a name elsewhere in the record.
+function checkName(subject: string, evidence: readonly Evidence[]): ReturnType<Assess> {
+  const names = new Set<string>()
+  const supporting = new Set<string>()
+  const target = subject.toLowerCase().trim()
+  for (const item of evidence) {
+    if (item.role !== 'user') continue
+    for (const claim of body(item.excerpt).toLowerCase().split(/[.!?;,\n]/u)) {
+      if (denied.test(claim) || hypothetical.test(claim) || intent.test(claim)) continue
+      const pair = /^(?:my|our) (.+?)(?:['’]s name is| is (?:named|called)) ([\p{L}\p{M}'’-]+(?: [\p{L}\p{M}'’-]+)*)$/u.exec(claim.trim())
+      if (pair?.[1] === target && pair[2]) {
+        names.add(pair[2])
+        supporting.add(item.id)
+      }
+    }
+  }
+  const order = [...new Set([...supporting, ...evidence.map(item => item.id)])]
+  const notes = new Map<string, string>()
+  if (names.size !== 1 && order[0]) notes.set(order[0], names.size > 1
+    ? 'The names conflict. Verify the subject and effective time before choosing a name.'
+    : 'The requested name is not established by these excerpts alone.')
+  return { order, notes, missing: names.size === 1 ? [] : subjects(target) }
+}
+
+// Day arithmetic deliberately ignores clock and timezone; verify the day instead of accepting date rollover.
+const dayMs = 86_400_000
+function day(text: string | undefined): number | undefined {
+  const iso = text?.match(/^\d{4}[-/]\d{2}[-/]\d{2}(?=$|[ T])/u)?.[0].replaceAll('/', '-')
+  if (!iso) return undefined
+  const value = Date.parse(`${iso}T00:00:00Z`)
+  return Number.isFinite(value) && new Date(value).toISOString().startsWith(iso) ? value : undefined
+}
+
+function elapsed(query: string, evidence: readonly Evidence[]): ReturnType<Assess> | undefined {
+  const task = /^how many days (?:have |had )?(?:passed )?since (i|we) (.+?)\??$/iu.exec(body(query))
+  const subject = task?.[2]?.toLowerCase()
+  if (!task?.[1] || !subject) return undefined
+  const asked = day(/^current date:\s*(.+)/imu.exec(query)?.[1])
+  const order = evidence.map(item => item.id)
+  const notes = new Map<string, string>()
+  const events = new Map<number, string>()
+  let ambiguous = false
+  for (const item of evidence) {
+    if (item.role !== 'user') continue
+    const source = day(item.date)
+    for (const sentence of body(item.excerpt).toLowerCase().split(/[.!?\n]/u)) {
+      const prefix = `${task[1].toLowerCase()} ${subject} `
+      if (!sentence.trim().startsWith(prefix)) continue
+      const time = sentence.trim().slice(prefix.length)
+      const absolute = day(time.replace(/^on /u, ''))
+      const daysAgo = /^(\d+) days? ago$/u.exec(time)?.[1]
+      const offset = daysAgo ? Number(daysAgo) : time === 'today' ? 0 : time === 'yesterday' ? 1 : undefined
+      const date = absolute ?? (offset !== undefined && source !== undefined ? source - dayMs * offset : undefined)
+      if (asked === undefined || date === undefined || date > asked || date < 0 || (source !== undefined && source > asked)) {
+        ambiguous = true
+      } else events.set(date, item.id)
+    }
+  }
+  if (asked !== undefined && !ambiguous && events.size === 1) {
+    const event = events.entries().next()
+    if (event.done) return undefined
+    const [date, id] = event.value
+    const iso = (value: number) => new Date(value).toISOString().slice(0, 10)
+    notes.set(id, `${iso(asked)} − ${iso(date)} = ${(asked - date) / dayMs} days (elapsed calendar days).`)
+    return { order: [id, ...order.filter(key => key !== id)], missing: [], notes }
+  }
+  if (order[0]) notes.set(order[0], 'The excerpts do not identify a unique event date before the question.')
+  return { order, missing: [subject], notes }
+}
+
+// Use exact hundredths. Only aggregate an explicitly enumerated set, not an open-ended activity log.
+function itemTotal(query: string, evidence: readonly Evidence[]): ReturnType<Assess> | undefined {
+  const list =
+    /^(?:how much did (?:i|we) (?:spend|pay)(?: in total)? (?:on|for)|what (?:was|is) the total cost of) (.+?)\??$/iu.exec(query)?.[1]
+  if (!list || !/\band\b/iu.test(list)) return undefined
+  const items = list.toLowerCase().split(/,\s*(?:and\s+)?|\s+and\s+/u).map(part => part.replace(/^(?:a|an|the|my) /u, '').trim())
+  if (new Set(items).size !== items.length || items.some(part => !part)) return undefined
+  const values = new Map<string, { id: string; currency: string; amount: string; cents: bigint }>()
+  const uncertain = new Set<string>()
+  const seen = new Set<string>()
+  for (const item of evidence) {
+    if (item.role !== 'user') continue
+    const text = body(item.excerpt).toLowerCase()
+    const signature = JSON.stringify([text, item.date])
+    if (seen.has(signature)) continue
+    seen.add(signature)
+    for (const sentence of text.split(/(?:[.!]\s+|\n+)/u)) {
+      const price = /^(?:i|we) (?:paid|spent) ([$£€])(\d+(?:\.\d{1,2})?) (?:for|on) (?:a |an |the |my )?(.+?)\.?$/u.exec(sentence.trim())
+      const [, currency, amount, product] = price ?? []
+      if (!currency || !amount || !product || !items.includes(product)) {
+        if (/[$£€]/u.test(sentence)) for (const key of items) if (sentence.includes(key)) uncertain.add(key)
+        continue
+      }
+      if (values.has(product)) uncertain.add(product)
+      const [units = '0', fraction = ''] = amount.split('.')
+      const cents = BigInt(units) * 100n + BigInt(fraction.padEnd(2, '0'))
+      values.set(product, { id: item.id, currency, amount, cents })
+    }
+  }
+  const currencies = new Set([...values.values()].map(value => value.currency))
+  const missing = items.filter(key => !values.has(key) || uncertain.has(key) || currencies.size !== 1)
+  const prices = items.flatMap(key => values.get(key) ?? [])
+  const order = [...new Set([...prices.map(price => price.id), ...evidence.map(item => item.id)])]
+  const notes = new Map<string, string>()
+  const first = order[0]
+  if (first) {
+    const currency = prices[0]?.currency
+    if (missing.length || !currency) notes.set(first, 'The excerpts do not establish a separate price in the same currency for each item.')
+    else {
+      const total = prices.reduce((acc, price) => acc + price.cents, 0n)
+      const formula = prices.map(price => `${price.currency}${price.amount}`).join(' + ')
+      notes.set(first, `Listed purchases: ${formula} = ${currency}${total / 100n}.${String(total % 100n).padStart(2, '0')}.`)
+    }
+  }
+  return { order, notes, missing }
+}
+
+/**
+ * Assess only the supplied excerpts. A lookup hint describes a gap here, not absence from the source history.
+ * @param query - Original user question, optionally preceded by a current date.
+ * @param evidence - Distinct records authorized and selected by the caller.
+ * @returns An ordering of existing IDs, short search hints and annotations tied to these exact excerpts.
+ */
+export const assessCoverage: Assess = (query, evidence) => {
+  const question = body(query)
+  const calculation = elapsed(query, evidence) ?? itemTotal(question, evidence)
+  if (calculation) return calculation
+  const named = /\bname of (?:my|our) (.+?)\??$/iu.exec(question)?.[1]
+  if (named) return checkName(named, evidence)
+  const needs = subjects(question)
+  const uncovered = new Set(needs)
+  const notes = new Map<string, string>()
+  const order: string[] = []
+  const history = /\b(?:you (?:said|mentioned|suggested|recommended|provided|wrote)|did you|your (?:answer|list|response))\b/iu.test(query)
+    || /你(?:说过|推荐过|提到)/u.test(query)
+  const preference = !history && /\b(?:recommend|suggest|suggestions|advice|tips|should I)\b|推荐|建议/iu.test(query)
+  const personal = preference || /\b(?:I|me|my|we|our)\b|我/iu.test(query)
+  const initial = /\b(?:originally|initially|at first)\b|最初|起初/iu.test(question)
+  const latest = /\b(?:now|currently|latest|current)\b|现在|目前|最新/iu.test(question)
+  const counting = /\b(?:how many|number of|in total|altogether)\b|总共|合计|多少次/iu.test(question)
+  const pool = evidence.map(item => ({ item, words: topicTerms(item.excerpt), ...attribute(item, personal, preference, history) }))
+  // Prefer an explicit event date, not the upload order. Keep contradictory versions for comparison.
+  if (initial !== latest) {
+    const direction = initial ? 1 : -1
+    const eventDay = (row: typeof pool[number]) => {
+      const stated = body(row.item.excerpt).match(/\b\d{4}[-/]\d{2}[-/]\d{2}\b/gu)
+      return stated ? (stated.length === 1 ? day(stated[0]) : undefined) : day(row.item.date)
+    }
+    if (pool.every(row => eventDay(row) !== undefined)) pool.sort((a, b) => direction * ((eventDay(a) ?? 0) - (eventDay(b) ?? 0)))
+  }
+  while (pool.length) {
+    const gain = (row: typeof pool[number]) => row.direct ? needs.filter(term => uncovered.has(term) && row.words.has(term)).length : 0
+    const best = pool.reduce((a, b) => gain(b) > gain(a) ? b : a)
+    pool.splice(pool.indexOf(best), 1)
+    order.push(best.item.id)
+    if (best.note) notes.set(best.item.id, best.note)
+    if (best.direct) for (const term of best.words) uncovered.delete(term)
+  }
+  const first = order[0]
+  if (counting) for (const need of needs) uncovered.add(need)
+  if (first) {
+    const caution = counting ? 'Check distinct events, duplicates and cumulative values; the excerpt count is not a total.'
+      : uncovered.size ? 'A requested detail is not established by these excerpts alone.' : ''
+    const version = initial !== latest
+      ? `Compare ${initial ? 'initial' : 'current'} facts; statement dates need not match effective dates.` : ''
+    const note = [notes.get(first), caution, version].filter(Boolean).join(' ')
+    if (note) notes.set(first, note)
+  }
+  return { order, missing: [...uncovered], notes }
+}
