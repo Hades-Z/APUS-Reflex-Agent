@@ -177,6 +177,8 @@ export interface ContinuumRecordResolution {
 
 /** Identifies the historical source range owned by one SDK replay. */
 export interface ReplayAdmissionScope {
+  /** Optional request ceiling shared by both kinds of judgement, including during recovery. */
+  readonly concurrency?: number
   readonly replayId: string
   /** The replay intent's sequence; history starts strictly after it. */
   readonly afterSeq: SessionSeq
@@ -326,6 +328,10 @@ export interface ContinuumMemoryService {
    * @returns Whether the service can publish and admit a fresh replay turn.
    */
   supportsReplayTurnAdmission?(): boolean
+  /** Read the current shared upper bound for a replay with an explicit concurrency request.
+   * @returns The admission limit, or undefined when either judgement path is unavailable.
+   */
+  replayAdmissionLimit?(): number | undefined
   /**
    * Admit and persist one source-backed record in the Agent's Session.
    * @param agent - Agent whose Session receives the record event.
@@ -1060,14 +1066,24 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   }
 
   supportsReplayTurnAdmission(): boolean {
+    return (this.replayAdmissionLimit() ?? 0) >= 2
+  }
+
+  replayAdmissionLimit(): number | undefined {
     const state = this.state()
     const admitter = this.ctx.get('continuumMemoryAdmitter')
     return state.enabled && state.mode === 'active' && this.config.admission === 'user-message'
-      && this.config.executionAdmission === 'verified' && (this.config.historyReplayConcurrency ?? 4) >= 2
+      && this.config.executionAdmission === 'verified'
       && admitter?.classifyStoredMessage !== undefined && admitter.judgeExecution !== undefined
+      ? this.config.historyReplayConcurrency ?? 4 : undefined
   }
 
   async admitReplayedHistory(agent: Agent, scope?: ReplayAdmissionScope, write?: () => Promise<void>, signal?: AbortSignal): Promise<void> {
+    const concurrency = scope?.concurrency
+    if (concurrency !== undefined && (!Number.isSafeInteger(concurrency) || concurrency < 1
+      || concurrency > (this.replayAdmissionLimit() ?? 0))) {
+      throw new RangeError('Requested history replay concurrency is not supported by this memory service')
+    }
     if (this.config.sharing === 'scoped') this.isolateReplay(agent.session)
     const previous = this.admissions.get(agent)
     const abort = previous?.abort ?? new AbortController()
@@ -1102,8 +1118,15 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         phase, processed, total, elapsedMs: Math.round(performance.now() - started), heapUsed, heapTotal, external, rss,
       })}\n`)
     }
-    const userAdmission = this.replayUserMessages(agent, session, sources, signal, sample, writes, scope)
-    const overlap = (this.config.admission ?? 'explicit') === 'user-message' && writes.userSources.length > 0
+    const requestLimit = scope?.concurrency
+    // Each turn can contribute both a user classification and an execution judgement. A
+    // resumed window may contain many of each; never grant the full limit to both queues.
+    const split = requestLimit !== undefined && requestLimit > 1 && writes.userSources.length > 0
+      && sources.some(event => event.type === 'assistant/message')
+    const userSlots = split ? Math.min(writes.userSources.length, Math.ceil(requestLimit / 2)) : requestLimit
+    const executionSlots = split && userSlots !== undefined ? requestLimit - userSlots : requestLimit
+    const userAdmission = this.replayUserMessages(agent, session, sources, signal, sample, writes, scope, userSlots)
+    const overlap = requestLimit !== 1 && (this.config.admission ?? 'explicit') === 'user-message' && writes.userSources.length > 0
       && this.ctx.get('continuumMemoryAdmitter')?.classifyStoredMessage !== undefined
     if (!overlap) {
       await userAdmission
@@ -1114,7 +1137,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     void userAdmission.then(userSettled.resolve, userSettled.reject)
     await Promise.all([
       userAdmission,
-      this.replayExecutionFacts(agent, sources, signal, sample, writes, scope, userSettled.promise),
+      this.replayExecutionFacts(agent, sources, signal, sample, writes, scope, userSettled.promise, executionSlots),
     ])
   }
 
@@ -1127,10 +1150,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     sample: ((phase: string, processed: number, total: number) => void) | undefined,
     writes: ReturnType<typeof replayWriteEvidence>,
     scope?: ReplayAdmissionScope,
+    limit = this.config.historyReplayConcurrency ?? 4,
   ): Promise<void> {
     sample?.('user_messages_start', 0, sources.length)
     const users = writes.userSources
-    const limit = this.config.historyReplayConcurrency ?? 4
     for (let offset = 0; offset < users.length; offset += limit) {
       const pending: { event: SessionEvent<'user/message'>; writeId: string }[] = []
       for (const event of users.slice(offset, offset + limit)) {
@@ -1221,6 +1244,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     writes: ReturnType<typeof replayWriteEvidence>,
     replayScope?: ReplayAdmissionScope,
     commitAfter?: Promise<void>,
+    limit = replayScope?.concurrency ?? this.config.historyReplayConcurrency ?? 4,
   ): Promise<void> {
     if ((this.config.executionAdmission ?? 'off') !== 'verified' || !this.state().enabled) {
       await commitAfter
@@ -1230,7 +1254,6 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const scope = this.config.scopes[0]
     const admitter = this.ctx.get('continuumMemoryAdmitter')
     const judgeExecution = admitter?.judgeExecution?.bind(admitter)
-    const limit = this.config.historyReplayConcurrency ?? 4
     const steps: ReplayStep[] = []
     let scannedSteps = 0
     let candidatesPublished = 0

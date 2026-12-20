@@ -291,6 +291,7 @@ class DeepSeekHarness:
         exec_endpoint: str | None = None,
         history_messages: list[JsonObject] | None = None,
         history_timeline: JsonObject | None = None,
+        history_replay_concurrency: int | None = None,
         replay_id: str | None = None,
         monitor_context: JsonObject | None = None,
         after_history_replay: Callable[[], None] | None = None,
@@ -307,6 +308,7 @@ class DeepSeekHarness:
             input, on_notification=on_notification, before_deliver=before_deliver,
             exec_endpoint=exec_endpoint, history_messages=history_messages, replay_id=replay_id,
             history_timeline=history_timeline,
+            history_replay_concurrency=history_replay_concurrency,
             after_history_replay=after_history_replay,
             **({"monitor_context": monitor_context} if monitor_context is not None else {}),
         )
@@ -348,6 +350,7 @@ class Session:
         exec_endpoint: str | None = None,
         history_messages: list[JsonObject] | None = None,
         history_timeline: JsonObject | None = None,
+        history_replay_concurrency: int | None = None,
         replay_id: str | None = None,
         monitor_context: JsonObject | None = None,
         after_history_replay: Callable[[], None] | None = None,
@@ -361,6 +364,8 @@ class Session:
         """
         if history_timeline is not None and not history_messages:
             raise ValueError("history_timeline requires non-empty history_messages")
+        if history_replay_concurrency is not None and not history_messages:
+            raise ValueError("history_replay_concurrency requires non-empty history_messages")
         content_blocks = normalize_input(input)
         notifications: list[Notification] = []
         events: list[JsonObject] = []
@@ -423,6 +428,8 @@ class Session:
             self.id
         ) as subscription:
             if history_messages and monitor_context is None and _NATIVE_HISTORY_CAPABILITY in self.harness.capabilities:
+                if history_replay_concurrency is not None:
+                    raise SdkProtocolError("native import does not support replay-concurrency-v1")
                 self.harness.client.open_native_history(
                     self.id, history_messages, cwd=self.cwd, agent_preset=self.agent_preset,
                     **({"history_timeline": history_timeline} if history_timeline is not None else {}),
@@ -445,6 +452,8 @@ class Session:
                     agent_preset=self.agent_preset,
                     on_notification=collect,
                     **({"history_timeline": history_timeline} if history_timeline is not None else {}),
+                    **({"history_replay_concurrency": history_replay_concurrency}
+                       if history_replay_concurrency is not None else {}),
                     **({"monitor_context": monitor_context} if monitor_context is not None else {}),
                 )
                 if not has_native_pressure and replay["historyMode"] != "continuum-active":

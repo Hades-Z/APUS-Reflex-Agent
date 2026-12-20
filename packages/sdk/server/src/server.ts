@@ -75,7 +75,8 @@ interface SettledObservations {
 
 /** The Continuum capability used by history admission; no production import is loaded when absent. */
 interface HistoryContinuumMemory {
-  admitReplayedHistory(agent: Agent, scope?: { readonly replayId: string; readonly afterSeq: SessionSeq },
+  replayAdmissionLimit?(): number | undefined
+  admitReplayedHistory(agent: Agent, scope?: { readonly replayId: string; readonly afterSeq: SessionSeq; readonly concurrency?: number },
     write?: () => Promise<void>, signal?: AbortSignal): Promise<void>
   supportsReplayTurnAdmission?(): boolean
   bindReplaySourceTimes?(session: Session, lookup: ReturnType<typeof historySourceTimes>['lookup']): () => void
@@ -350,6 +351,8 @@ export interface HarnessSdkJsonRpcServerOptions {
   debugHistoryMaxBytes?: number
   /** Maximum concurrent replay operations; additional callers wait. Default 4. */
   debugHistoryMaxConcurrent?: number
+  /** Default judgement window for embedded clients without a request override. Omit for per-turn admission. */
+  debugHistoryCaseConcurrency?: number
   /**
    * Message projections used when rebuilding request views. Defaults to the
    * store's registered projections; a log needing a projection outside this set
@@ -419,6 +422,7 @@ interface DebugHistoryLimits {
   readonly maxMessages: number
   readonly maxBytes: number
   readonly maxConcurrent: number
+  readonly caseConcurrency: number | undefined
 }
 
 /** Resolve and validate debug replay limits for both plugin and direct Server construction. */
@@ -431,11 +435,19 @@ function debugHistoryLimits(options: HarnessSdkJsonRpcServerOptions): DebugHisto
   for (const [name, value] of Object.entries(resolved)) {
     if (!Number.isSafeInteger(value) || value < 1) throw new TypeError(`${name} must be a positive safe integer`)
   }
-  return resolved
+  return { ...resolved, caseConcurrency: replayConcurrency(options.debugHistoryCaseConcurrency) }
 }
 
 const NATIVE_HISTORY_FIELDS = new Set(['sessionId', 'historyMessages', 'historyTimeline', 'cwd', 'agentPreset'])
-const DEBUG_HISTORY_FIELDS = new Set(['replayId', 'monitorContext', ...NATIVE_HISTORY_FIELDS])
+const DEBUG_HISTORY_FIELDS = new Set(['replayId', 'monitorContext', 'historyReplayConcurrency', ...NATIVE_HISTORY_FIELDS])
+
+function replayConcurrency(value: unknown): number | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 16) {
+    throw new RangeError('historyReplayConcurrency must be an integer from 1 to 16')
+  }
+  return value
+}
 
 /** Validate existing text and durable attachment blocks at the debug wire boundary. */
 function debugHistoryContent(content: unknown): SessionHistoryMessage['content'] {
@@ -490,7 +502,11 @@ function debugHistoryReplayParams(params: Record<string, unknown> | undefined): 
   }
   const history = historyImportParams(params)
   const monitorContext = parseSdkMonitorContext(params?.monitorContext, history.sessionId)
-  return { ...history, replayId, ...(monitorContext === undefined ? {} : { monitorContext }) }
+  const historyReplayConcurrency = replayConcurrency(params?.historyReplayConcurrency)
+  return {
+    ...history, replayId, ...(monitorContext === undefined ? {} : { monitorContext }),
+    ...(historyReplayConcurrency === undefined ? {} : { historyReplayConcurrency }),
+  }
 }
 
 function historyImportParams(params: Record<string, unknown> | undefined): NativeHistoryParams {
@@ -729,6 +745,7 @@ export class HarnessSdkJsonRpcServer {
       ...(this.canReleaseSessions() ? [SDK_SESSION_RELEASE_CAPABILITY] : []),
       ...(this.nativeMonitorMounted() ? [SDK_SESSION_MONITOR_CAPABILITY] : []),
       ...(supportsTimeline ? ['history-timeline-v1'] : []),
+      ...(this.options.debugHistoryReplay && memory?.replayAdmissionLimit?.() !== undefined ? ['replay-concurrency-v1'] : []),
     ]
     const runtimeConfiguration = this.runtimeConfiguration(runtimeFeatures.decisions)
     const bootFacts = this.ctx.get('runtimeFacts') as BootRuntimeFacts | undefined
@@ -993,6 +1010,12 @@ export class HarnessSdkJsonRpcServer {
     if (!params.replayId) throw new TypeError('debug history replay requires replayId')
     params = this.normalizeHistoryTimeline(params)
     this.assertHistoryInput(params, DEBUG_HISTORY_FIELDS)
+    const concurrency = replayConcurrency(params.historyReplayConcurrency)
+    if (concurrency !== undefined) {
+      const memory = this.ctx.get('continuumMemory') as HistoryContinuumMemory | undefined
+      const limit = memory?.replayAdmissionLimit?.()
+      if (!limit || concurrency > limit) throw new RangeError('historyReplayConcurrency exceeds the available admission limit')
+    }
     const monitorContext = parseSdkMonitorContext(params.monitorContext, params.sessionId)
     if (monitorContext?.triggerKind === 'sdk') throw new TypeError('replay monitoring requires debug-replay or evaluation triggerKind')
     if (monitorContext !== undefined) this.replayMonitor()
@@ -1005,6 +1028,7 @@ export class HarnessSdkJsonRpcServer {
       cwd: params.cwd ?? null,
       agentPreset: params.agentPreset ?? null,
       historyMessages: params.historyMessages.map(({ role, content }) => ({ role, content })),
+      ...(concurrency === undefined ? {} : { historyReplayConcurrency: concurrency }),
       ...(params.historyTimeline === undefined ? {} : { historyTimeline: params.historyTimeline }),
       ...(monitorContext === undefined ? {} : { monitorContext }),
     }
@@ -1430,11 +1454,19 @@ export class HarnessSdkJsonRpcServer {
         sourceTimes.observe(event)
         return event
       }
-      const admitTurn = prefix === undefined && active && memory?.supportsReplayTurnAdmission?.() === true
-        ? async (write: () => Promise<void>) => {
+      const capacity = memory?.replayAdmissionLimit?.()
+      const window = params.historyReplayConcurrency ?? (capacity === undefined || this.replayLimits.caseConcurrency === undefined
+        ? undefined : Math.min(capacity, this.replayLimits.caseConcurrency))
+      if (window !== undefined && (!active || window > (capacity ?? 0))) {
+        throw new Error('Replay admission is no longer available at the requested concurrency')
+      }
+      const requested = window === undefined ? {} : { concurrency: window }
+      const admitTurn = active && memory && (window !== undefined || (prefix === undefined && memory.supportsReplayTurnAdmission?.()))
+        ? async (write: () => Promise<void>, storedAfter?: SessionSeq) => {
           continueReplay()
-          const afterSeq = SessionSeq(Number(agent.session.seq) - 1)
-          await memory.admitReplayedHistory(agent, { replayId: params.replayId, afterSeq }, write, signal)
+          const afterSeq = storedAfter ?? SessionSeq(Number(agent.session.seq) - 1)
+          await memory.admitReplayedHistory(agent, { replayId: params.replayId, afterSeq, ...requested }, write, signal)
+          continueReplay()
         } : undefined
       await writer.write(agent.session, sourceEvents, async (nextMessageIndex, throughSeq, closedTurn) => {
         continueReplay()
@@ -1458,7 +1490,7 @@ export class HarnessSdkJsonRpcServer {
         }, { ignorable: true })
         failedAt = { turn, nextMessageIndex, progressSeq: progress.seq }
         return false
-      } : undefined, captureSource, admitTurn)
+      } : undefined, captureSource, admitTurn, window)
       if (failedAt !== undefined) {
         await this.drainSettled(agent, params.sessionId)
         continueReplay()
@@ -1473,8 +1505,9 @@ export class HarnessSdkJsonRpcServer {
         }
       }
       const intent = prefix?.find(event => event.type === 'debug/history-replay-intent')
-      if (intent !== undefined) {
-        await memory?.admitReplayedHistory(agent, { replayId: params.replayId, afterSeq: intent.seq })
+      const repair = prefix?.some(event => event.type === 'debug/history-replay' && !event.data.receipt.canPrompt)
+      if (intent !== undefined && (window === undefined || repair)) {
+        await memory?.admitReplayedHistory(agent, { replayId: params.replayId, afterSeq: intent.seq, ...requested }, undefined, signal)
       }
       await this.drainSettled(record.handle.agent, params.sessionId)
       continueReplay()

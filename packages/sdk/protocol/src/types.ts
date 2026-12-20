@@ -259,6 +259,8 @@ export interface SessionHistoryTimeline {
 
 /** Parameters for an explicitly enabled debug history replay or its idempotent continuation. */
 export interface DebugHistoryReplayParams {
+  /** Per-replay cap shared by user and assistant memory judgements. Requires replay-concurrency-v1. */
+  historyReplayConcurrency?: number
   /** Opt into a native monitor run that also owns the separate current question. */
   monitorContext?: SessionMonitorContext
   /** Idempotency identity persisted with this replay and its receipt. */

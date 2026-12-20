@@ -31,6 +31,8 @@ ModelT = TypeVar("ModelT", bound=BaseModel)
 NotificationFilter: TypeAlias = Callable[[Notification], bool]
 _NotificationItem: TypeAlias = Notification | BaseException
 _HISTORY_DIAGNOSTIC_PERIOD = 1.0
+_REPLAY_CONCURRENCY_CAPABILITY = "replay-concurrency-v1"
+_MAX_HISTORY_REPLAY_CONCURRENCY = 16
 
 
 def _write_history_diagnostic(stage: str, **metrics: float | int) -> None:
@@ -375,6 +377,7 @@ class HarnessClient:
         *,
         replay_id: str,
         history_timeline: JsonObject | None = None,
+        history_replay_concurrency: int | None = None,
         monitor_context: JsonObject | None = None,
         cwd: str | None = None,
         agent_preset: str | None = None,
@@ -402,6 +405,13 @@ class HarnessClient:
             payload["agentPreset"] = agent_preset
         if history_timeline is not None:
             payload["historyTimeline"] = history_timeline
+        if history_replay_concurrency is not None:
+            if (type(history_replay_concurrency) is not int or not history_messages
+                    or not 1 <= history_replay_concurrency <= _MAX_HISTORY_REPLAY_CONCURRENCY):
+                raise ValueError("history_replay_concurrency requires nonempty history and an integer from 1 to 16")
+            if _REPLAY_CONCURRENCY_CAPABILITY not in self.capabilities:
+                raise SdkProtocolError("runtime lacks replay-concurrency-v1")
+            payload["historyReplayConcurrency"] = history_replay_concurrency
         if monitor_context is not None:
             payload["monitorContext"] = monitor_context
         response = self._history_request(

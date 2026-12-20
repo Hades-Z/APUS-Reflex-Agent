@@ -44,6 +44,7 @@ class _FakeHarness:
         self.histories: list[list[dict[str, str]] | None] = []
         self.history_timelines: list[dict[str, Any] | None] = []
         self.replay_ids: list[str | None] = []
+        self.replay_limits: list[int | None] = []
         self.cancelled: list[str] = []
         self.cancel_failure: Exception | None = None
         self.gate = threading.Event()
@@ -78,6 +79,7 @@ class _FakeHarness:
         exec_endpoint=None,
         history_messages=None,
         history_timeline=None,
+        history_replay_concurrency=None,
         replay_id=None,
         after_history_replay=None,
     ) -> RunResult:
@@ -86,6 +88,7 @@ class _FakeHarness:
         self.requested_exec_endpoint = exec_endpoint
         self.histories.append(history_messages)
         self.history_timelines.append(history_timeline)
+        self.replay_limits.append(history_replay_concurrency)
         self.replay_ids.append(replay_id)
         if before_deliver is not None:
             before_deliver()
@@ -5377,6 +5380,73 @@ def test_start_run_accepts_explicit_history_and_current_user_query(tmp_path, mon
         service.close()
 
 
+def test_http_replay_concurrency_requires_route_support_and_persists_the_request(tmp_path, monkeypatch):
+    import http.client
+    from http.server import ThreadingHTTPServer
+    from deepseek_harness.service import _handler
+
+    monkeypatch.setenv("DSH_MAX_RUNTIMES", "3")
+    harness = _FakeHarness()
+    harness.gate.set()
+    harness.capabilities = ["native-history/open-v1"]
+    service = HarnessService(DeepSeekHarnessConfig(dsh_home=str(tmp_path)), harness_factory=lambda _: harness)
+    service._api_token = "test-token"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(service))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    headers = {"Authorization": "Bearer test-token", "Content-Type": "application/json"}
+
+    def send(task=None, *, authorized=True):
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+        try:
+            if task is None:
+                conn.request("GET", "/v1/capabilities", headers=headers if authorized else {})
+            else:
+                body = json.dumps({"protocol_version": "2.0", "task": task})
+                conn.request("POST", "/v1/runs", body=body, headers=headers)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    history = [{"role": "user", "content": "Original"}]
+    task = {"request_id": "r", "session_id": "s", "current_user_query": "Now?", "history_messages": history}
+    limits = {"case_concurrency": 3, "history_replay_concurrency": 2}
+    try:
+        assert send(authorized=False)[0] == 401
+        assert "replay-concurrency-v1" not in send()[1]["features"]
+        assert send(task | limits)[0] == 400
+        harness.capabilities = ["replay-concurrency-v1"]
+        status, capabilities = send()
+        assert status == 200 and "replay-concurrency-v1" in capabilities["features"]
+        assert capabilities["limits"]["max_case_concurrency"] == 3
+        assert capabilities["limits"]["max_history_replay_concurrency"] == 16
+        for field, high in (("case_concurrency", 4), ("history_replay_concurrency", 17)):
+            assert send(task | {field: 1})[0] == 400
+            for invalid in (0, -1, high, True, "2", 2.5, None):
+                assert send(task | limits | {field: invalid})[0] == 400
+        assert send(task | limits | {"history_messages": []})[0] == 400
+        assert send({"request_id": "plain", "instruction": "Now?", **limits})[0] == 400
+        assert not service._requests and not harness.prompts
+        status, receipt = send(task | limits)
+        assert status == 202
+        run_id = receipt["run_id"]
+        _wait_for(lambda: service.run_state(run_id)["status"] == "completed", "configured run")
+        assert harness.replay_limits == [2]
+        assert send(task | limits)[1]["run_id"] == run_id
+        assert send(task | limits | {"history_replay_concurrency": 1})[0] == 409
+        state = json.loads((tmp_path / "evaluation-runs" / run_id / "state.json").read_bytes())
+        assert {key: state[key] for key in limits} == limits
+        assert send(task | {"session_id": "s2", "request_id": "r2"})[0] == 202
+        _wait_for(lambda: len(harness.replay_limits) == 2, "legacy run")
+        assert harness.replay_limits == [2, None]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        service.close()
+
+
 def test_http_v2_routes_explicit_history_and_query_and_rejects_legacy_fields() -> None:
     import json
     import urllib.error
@@ -6127,6 +6197,31 @@ def _replay_pending_state(
         **timeline_fields,
     }))
     return home
+
+
+@pytest.mark.parametrize("supported,inner,expected", [(True, 4, True), (False, 4, False), (True, True, False)])
+def test_replay_concurrency_is_restored_or_fails_closed(tmp_path, monkeypatch, supported, inner, expected):
+    monkeypatch.setenv("DSH_MAX_RUNTIMES", "16")
+    home = _replay_pending_state(tmp_path)
+    path = home / "evaluation-runs" / "resume-run" / "state.json"
+    state = json.loads(path.read_bytes())
+    state.update(case_concurrency=16, history_replay_concurrency=inner)
+    path.write_text(json.dumps(state))
+    harness = _FakeHarness()
+    harness.capabilities = ["history-timeline-v1"] + (["replay-concurrency-v1"] if supported else [])
+    harness.gate.set()
+    service = HarnessService(DeepSeekHarnessConfig(dsh_home=str(home)), harness_factory=lambda _: harness)
+    try:
+        service._await_recovery(timeout=5)
+        _wait_for(lambda: service.run_state("resume-run")["status"] in ("completed", "failed"), "replay recovery")
+        assert service.run_state("resume-run")["status"] == ("completed" if expected else "failed")
+        assert harness.replay_limits == ([4] if expected else [])
+        assert harness.replay_ids == (["original-replay"] if expected else [])
+        if expected:
+            saved = json.loads(path.read_bytes())
+            assert (saved["case_concurrency"], saved["history_replay_concurrency"]) == (16, 4)
+    finally:
+        service.close()
 
 
 def test_a_replay_pending_run_resumes_its_original_session_and_replay_once(

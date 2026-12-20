@@ -850,11 +850,12 @@ with open(os.environ["CALLS"], "a") as stream:
     ]
 
 
-@pytest.mark.parametrize("native, via_session", [
-    (True, False), (False, False), (True, True), (False, True),
-], ids=["native-harness", "debug-harness", "native-session", "debug-session"])
+@pytest.mark.parametrize("native, via_session, concurrency", [
+    (True, False, None), (False, False, None), (True, True, None), (False, True, None),
+    (False, False, 4), (False, True, 1),
+], ids=["native-harness", "debug-harness", "native-session", "debug-session", "four-harness", "one-session"])
 def test_run_forwards_history_timeline_only_when_present(
-    tmp_path: Path, native: bool, via_session: bool,
+    tmp_path: Path, native: bool, via_session: bool, concurrency: int | None,
 ) -> None:
     calls = tmp_path / "calls.jsonl"
     script = tmp_path / "fake_timeline_runtime.py"
@@ -875,6 +876,8 @@ with open(os.environ["CALLS"], "a") as stream:
                 ["native-history/open-v1"] if os.environ["NATIVE"] == "1"
                 else ["native-replay-pressure-v1"]
             )
+            if os.environ["CONFIGURABLE"] == "1":
+                capabilities.append("replay-concurrency-v1")
             result = {"serverInfo": {"name": "fake-dsh"}, "capabilities": capabilities}
         elif method == "session/open-native-history":
             result = {"sessionId": msg["params"]["sessionId"]}
@@ -922,14 +925,21 @@ with open(os.environ["CALLS"], "a") as stream:
         }],
         "sha256": "b" * 64,
     }
+    options = {"history_replay_concurrency": concurrency} if concurrency is not None else {}
     with DeepSeekHarness(
         _launch_args=(sys.executable, str(script)),
-        env={"CALLS": str(calls), "NATIVE": str(int(native))},
+        env={"CALLS": str(calls), "NATIVE": str(int(native)), "CONFIGURABLE": str(int(concurrency is not None))},
     ) as harness:
+        if concurrency is None:
+            with pytest.raises(SdkProtocolError, match="replay-concurrency-v1"):
+                harness.run("Now?", session_id="unsupported", history_messages=history, history_replay_concurrency=2)
+        else:
+            with pytest.raises(ValueError, match="history_replay_concurrency"):
+                harness.run("Now?", session_id="invalid", history_messages=history, history_replay_concurrency=True)
         if via_session:
             harness.start_session("with-timeline").run(
                 "How old is my brother?", history_messages=history,
-                history_timeline=timeline, replay_id="request-1",
+                history_timeline=timeline, replay_id="request-1", **options,
             )
             harness.start_session("without-timeline").run(
                 "How old is my brother?", history_messages=history, replay_id="request-2",
@@ -937,7 +947,7 @@ with open(os.environ["CALLS"], "a") as stream:
         else:
             harness.run(
                 "How old is my brother?", session_id="with-timeline",
-                history_messages=history, history_timeline=timeline, replay_id="request-1",
+                history_messages=history, history_timeline=timeline, replay_id="request-1", **options,
             )
             harness.run(
                 "How old is my brother?", session_id="without-timeline",
@@ -950,8 +960,14 @@ with open(os.environ["CALLS"], "a") as stream:
     assert replays[0]["params"]["historyMessages"] == history
     assert replays[0]["params"]["historyTimeline"] == timeline
     assert "historyTimeline" not in replays[1]["params"]
+    if concurrency is not None:
+        assert replays[0]["params"]["historyReplayConcurrency"] == concurrency
+    else:
+        assert "historyReplayConcurrency" not in replays[0]["params"]
+    assert "historyReplayConcurrency" not in replays[1]["params"]
     prompt_params = [call["params"] for call in recorded if call["method"] == "session/prompt"]
     assert len(prompt_params) == 2
+    assert all("historyReplayConcurrency" not in params for params in prompt_params)
     assert all(
         "historyTimeline" not in params and "historyMessages" not in params
         for params in prompt_params

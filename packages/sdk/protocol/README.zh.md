@@ -40,7 +40,7 @@ kind: "package-library"
 | client→server | `initialize` | `InitializeParams` → `InitializeResult` |
 | client→server | `session/prompt` | `SessionPromptParams` → `SessionPromptResult`（入队回执；不确认持久化 flush） |
 | client→server | `session/cancel` | `SessionCancelParams` → `SessionCancelResult`（结算确认） |
-| client→server | `debug/session/replay-history` | `DebugHistoryReplayParams` → `DebugHistoryReplayResult`（仅在创建 Session 时重放记录历史；需要 `debugHistoryReplay`） |
+| client→server | `debug/session/replay-history` | `DebugHistoryReplayParams` → `DebugHistoryReplayResult`（仅在创建 Session 时重放记录历史；需要 `debugHistoryReplay`，可选参数 `historyReplayConcurrency` 还需要 `replay-concurrency-v1`） |
 | client→server | `session/release` | `SessionReleaseParams` → `SessionReleaseResult`（持久会话释放；需要 `session-release/v1`） |
 | client→server | `session/dispatches` | `SessionDispatchesParams` → `SessionDispatchesResult`（已记录的派发事实；需要 `request-view/dispatch-v1`） |
 | client→server | `session/request-view` | `SessionRequestViewParams` → `SessionRequestViewResult`（一次派发重建后的模型输入；需要 `request-view/dispatch-v1`） |

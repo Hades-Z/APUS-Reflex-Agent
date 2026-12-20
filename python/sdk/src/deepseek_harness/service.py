@@ -34,7 +34,12 @@ from urllib.parse import SplitResult, urlencode, urlsplit
 
 from .api import DeepSeekHarness, DeepSeekHarnessConfig, SESSION_RELEASE_CAPABILITY
 from .attached_terminalbench_trace import AttachedTerminalBenchTrace
-from .client import _HISTORY_DIAGNOSTIC_PERIOD, _write_history_diagnostic
+from .client import (
+    _HISTORY_DIAGNOSTIC_PERIOD,
+    _MAX_HISTORY_REPLAY_CONCURRENCY,
+    _REPLAY_CONCURRENCY_CAPABILITY,
+    _write_history_diagnostic,
+)
 from .deployment_artifact import read_artifact_identity
 from .models import DeploymentFacts, RuntimeConfiguration
 
@@ -282,6 +287,7 @@ class _Run:
     # the same replay identity. It is written as a record, not inline.
     replay_record: dict[str, Any] | None = None
     history_timeline_sha256: str = ""
+    replay_options: dict[str, int] = field(default_factory=dict)
     # The replay identity the history was first sent under (C1: one case, one
     # replay id). It is reused by recovery instead of generating a new one.
     replay_id: str = ""
@@ -1225,6 +1231,7 @@ class HarnessService:
                 "replay_id": run.replay_id,
                 "replay_record": run.replay_record,
                 "history_timeline_sha256": run.history_timeline_sha256,
+                **run.replay_options,
                 "records": run.records,
                 # Each dispatch's decided view, including an explicit null: a
                 # restart must repeat the decision instead of asking again. The
@@ -1420,6 +1427,7 @@ class HarnessService:
                 replay_id=data.get("replay_id", ""),
                 replay_record=data.get("replay_record"),
                 history_timeline_sha256=data.get("history_timeline_sha256", ""),
+                replay_options={key: data[key] for key in self._replay_limits() if key in data},
             )
             for decision in data.get("request_views") or []:
                 # Older states have no record; the outbox body still carries
@@ -1769,6 +1777,39 @@ class HarnessService:
             return False
 
     @staticmethod
+    def _supports_replay_concurrency(harness: Any) -> bool:
+        features = getattr(harness, "capabilities", None) or ()
+        return _REPLAY_CONCURRENCY_CAPABILITY in features and "native-history/open-v1" not in features
+
+    def replay_concurrency_available(self, route: dict[str, str]) -> bool:
+        """Require a durable request and the selected runtime's actual debug replay support."""
+        if self._run_store is None or self._shutdown.is_set():
+            return False
+        try:
+            return self._supports_replay_concurrency(self._ensure_started(route))
+        except (OSError, RuntimeError, ValueError, TimeoutError):
+            return False
+
+    def _replay_limits(self) -> dict[str, int]:
+        # The pipeline owns per-evaluation scheduling; this service only caps the request.
+        return {
+            "case_concurrency": min(self._max_runtimes, self._max_sessions_per_runtime, 16),
+            "history_replay_concurrency": _MAX_HISTORY_REPLAY_CONCURRENCY,
+        }
+
+    def _replay_options(self, task: dict[str, Any]) -> dict[str, int]:
+        limits = self._replay_limits()
+        if not limits.keys() & task.keys():
+            return {}
+        options = {}
+        for key, cap in limits.items():
+            value = task.get(key)
+            if type(value) is not int or not 1 <= value <= cap:
+                raise ValueError(f"task.{key} must be an integer from 1 to {cap}; supply both concurrency settings")
+            options[key] = value
+        return options
+
+    @staticmethod
     def _timeline_digest(timeline: Any, history: Any) -> str:
         if (not history or not isinstance(history, list) or not isinstance(timeline, dict)
                 or type(timeline.get("version")) is not int or timeline["version"] != 1
@@ -1818,6 +1859,9 @@ class HarnessService:
             )
         elif not isinstance(instruction, str) or not instruction:
             raise ValueError("task.instruction must be a nonempty string")
+        replay_options = self._replay_options(task)
+        if replay_options and not history:
+            raise ValueError("task.history_replay_concurrency requires nonempty history_messages")
         timeline = task.get("history_timeline")
         timeline_digest = self._timeline_digest(timeline, history) if "history_timeline" in task else ""
         requested_session = task.get("session_id")
@@ -1897,6 +1941,7 @@ class HarnessService:
             session_id=requested_session or f"session-{run_id}",
             history_import=bool(history),
             history_timeline_sha256=timeline_digest,
+            replay_options=replay_options,
             route=_route_key(self._config_for(route)),
             callback_url=callback_url,
             request_id=request_id,
@@ -1921,11 +1966,13 @@ class HarnessService:
             release_state="pending" if self._release_sessions_after_run else "not_required",
         )
         session_key = run.route, run.session_id
-        if timeline is not None:
+        if timeline is not None or replay_options:
             with self._lock:
                 known = request_id and request_id in self._request_digests
-            if not known and not self.timeline_available(route):
+            if not known and timeline is not None and not self.timeline_available(route):
                 raise ValueError("task.history_timeline requires history-timeline-v1 on this route")
+            if not known and replay_options and not self.replay_concurrency_available(route):
+                raise ValueError("task.history_replay_concurrency requires replay-concurrency-v1 on this route")
         with self._session_activity:
             deadline = (
                 time.monotonic() + (self._config.request_timeout_seconds or 30)
@@ -1978,6 +2025,8 @@ class HarnessService:
                     return
                 self._record_progress(run, "starting")
                 harness = self._ensure_started(route)
+                if replay_options and not self._supports_replay_concurrency(harness):
+                    raise RuntimeError("runtime no longer supports replay-concurrency-v1")
                 if timeline is not None and not self._supports_timeline(harness):
                     raise RuntimeError("runtime no longer supports history-timeline-v1")
                 # The launched runtime must supply its facts before the trace opens.
@@ -2013,6 +2062,8 @@ class HarnessService:
                     deliver["monitor_context"] = _native_sdk_monitor_context(run)
                 if history is not None:
                     deliver["history_messages"] = history
+                    if replay_options:
+                        deliver["history_replay_concurrency"] = replay_options["history_replay_concurrency"]
                     if timeline is not None:
                         deliver["history_timeline"] = timeline
                     run.replay_id = run.request_id or run.run_id
@@ -2221,6 +2272,11 @@ class HarnessService:
                 )
             if history is not None:
                 deliver["history_messages"] = history
+                if run.replay_options:
+                    options = self._replay_options(run.replay_options)
+                    if not self._supports_replay_concurrency(harness):
+                        raise RuntimeError("cannot resume a configured replay without replay-concurrency-v1")
+                    deliver["history_replay_concurrency"] = options["history_replay_concurrency"]
                 if timeline is not None:
                     deliver["history_timeline"] = timeline
                 deliver["replay_id"] = run.replay_id or run.request_id or run.run_id
@@ -3395,9 +3451,11 @@ def _handler(service: HarnessService) -> type[BaseHTTPRequestHandler]:
                 return
             if self.path == "/v1/capabilities":
                 features = ["history-timeline-v1"] if service.timeline_available({}) else []
-                self._reply(200, {"protocol_version": "2.0", "limits": {
-                    "max_run_request_bytes": service._max_run_request_bytes,
-                }, "features": features})
+                limits = {"max_run_request_bytes": service._max_run_request_bytes}
+                if service.replay_concurrency_available({}):
+                    features.append(_REPLAY_CONCURRENCY_CAPABILITY)
+                    limits.update({f"max_{key}": cap for key, cap in service._replay_limits().items()})
+                self._reply(200, {"protocol_version": "2.0", "limits": limits, "features": features})
                 return
             if self.path.startswith("/v1/runs/"):
                 run_id = self.path.rsplit("/", 1)[-1]

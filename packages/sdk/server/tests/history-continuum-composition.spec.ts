@@ -53,12 +53,18 @@ describe('two-phase history through a real Loader composition', () => {
     { name: 'native history', memoryEnabled: false, indexConfirmed: true, indexPending: false },
     { name: 'indexed Continuum', memoryEnabled: true, indexConfirmed: true, indexPending: false },
     { name: 'overlapping first replay', memoryEnabled: true, indexConfirmed: true, indexPending: false, parallel: true },
+    { name: 'per-request concurrency', memoryEnabled: true, indexConfirmed: true, indexPending: false, parallel: true, requestLimits: true },
     { name: 'interrupted source append', memoryEnabled: true, indexConfirmed: true, indexPending: false, interruptAppend: true },
     { name: 'cancelled first replay', memoryEnabled: true, indexConfirmed: true, indexPending: false, parallel: true, cancelReplay: true },
+    { name: 'cancelled request window', memoryEnabled: true, indexConfirmed: true, indexPending: false,
+      parallel: true, cancelReplay: true, requested: 3 },
     { name: 'one admission slot', memoryEnabled: true, indexConfirmed: true, indexPending: false, parallel: true, slots: 1 },
     { name: 'unconfirmed Continuum index', memoryEnabled: true, indexConfirmed: false, indexPending: false },
     { name: 'pending Continuum index', memoryEnabled: true, indexConfirmed: false, indexPending: true },
-  ])('uses the APUS memory configuration for $name', async ({ memoryEnabled, indexConfirmed, indexPending, parallel = false, cancelReplay = false, slots = 4, interruptAppend = false }) => {
+  ])('uses the APUS memory configuration for $name', async ({
+    memoryEnabled, indexConfirmed, indexPending, parallel = false, cancelReplay = false,
+    slots = 4, interruptAppend = false, requestLimits = false, requested,
+  }) => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-sdk-history-continuum-'))
     let context: Context | undefined
     let server: HarnessSdkJsonRpcServer | undefined
@@ -93,7 +99,16 @@ describe('two-phase history through a real Loader composition', () => {
       const release = Promise.withResolvers<undefined>()
       const judging = new Set<string>()
       const aborted = new Set<string>()
+      let inProgress = 0
+      let maximum = 0
       const overlap = async (kind: string, signal: AbortSignal): Promise<void> => {
+        if (requestLimits) {
+          signal.throwIfAborted()
+          maximum = Math.max(maximum, ++inProgress)
+          await new Promise<void>(resolve => setImmediate(resolve))
+          inProgress--
+          return
+        }
         if (!parallel) return
         judging.add(kind)
         started.resolve(undefined)
@@ -161,10 +176,45 @@ describe('two-phase history through a real Loader composition', () => {
         notify: (method, params) => {
           notifications.push(params === undefined ? { method } : { method, params })
         },
-      }, { recordLlmDispatch: true, debugHistoryReplay: memoryEnabled })
+      }, { recordLlmDispatch: true, debugHistoryReplay: memoryEnabled, ...(requestLimits ? { debugHistoryCaseConcurrency: 4 } : {}) })
       const initialized = await server.initialize({ cwd: root, provider: 'recording', model: 'recording' })
       expect(initialized.capabilities?.includes('native-history/open-v1') ?? false).toBe(!memoryEnabled)
       expect(initialized.capabilities).toContain('history-timeline-v1')
+      if (requestLimits) {
+        const messages = Array.from({ length: 4 }, (_, i) => [
+          { role: 'user', content: `Input ${i}` }, { role: 'assistant', content: `Answer ${i}` },
+        ]).flat()
+        expect(initialized.capabilities).toContain('replay-concurrency-v1')
+        for (const value of [0, -1, 1.5, true, '2', null, 5, 17]) {
+          await expect(server.handleRequest('debug/session/replay-history', {
+            replayId: 'invalid', sessionId: 'invalid', historyMessages: messages, historyReplayConcurrency: value,
+          })).rejects.toThrow(/historyReplayConcurrency/)
+        }
+        expect(context.agents.get(SessionId('invalid'))).toBeUndefined()
+        for (const value of [4, 1, 3, 2, undefined]) {
+          maximum = 0
+          judge.mockClear()
+          const id = `request-window-${String(value)}`
+          const request = {
+            replayId: id, sessionId: id, historyMessages: messages,
+            ...(value === undefined ? {} : { historyReplayConcurrency: value }),
+          }
+          const result = await server.handleRequest('debug/session/replay-history', request)
+          expect(result).toMatchObject({ canPrompt: true, replayedTurns: 4, admittedRecords: 8 })
+          expect(maximum).toBe(value ?? 4)
+          expect(inProgress).toBe(0)
+          expect(judge).toHaveBeenCalledTimes(4)
+          expect(await server.handleRequest('debug/session/replay-history', request)).toEqual(result)
+          await expect(server.handleRequest('debug/session/replay-history', { ...request, historyReplayConcurrency: value === 2 ? 3 : 2 }))
+            .rejects.toThrow(/different history parameters/)
+          expect(judge).toHaveBeenCalledTimes(4)
+          await using reader = await context.sessionPersistence.open(SessionId(id), 'read')
+          const events = (await reader.read()).events
+          expect(events.flatMap(e => e.type === 'debug/history-replay-progress' ? [e.data.nextMessageIndex] : []))
+            .toEqual([2, 4, 6, 8])
+        }
+        return
+      }
       const sessionId = SessionId(`history-${memoryEnabled}`)
       let restoreIndex: (() => void) | undefined
       if (indexPending) {
@@ -195,6 +245,7 @@ describe('two-phase history through a real Loader composition', () => {
       if (memoryEnabled) {
         const replayParams = {
           replayId: `replay-${memoryEnabled}-${indexConfirmed}`,
+          ...(requested === undefined ? {} : { historyReplayConcurrency: requested }),
           sessionId: String(sessionId),
           historyMessages: history,
           historyTimeline: timeline,
@@ -225,7 +276,8 @@ describe('two-phase history through a real Loader composition', () => {
               await expect(server.cancel({ sessionId: String(sessionId) })).resolves.toMatchObject({ cancelled: true })
               await rejected
               expect([...aborted].sort()).toEqual(inFlight)
-              expect(context.agents.get(sessionId)?.session.snapshotEvents().filter(event => event.type === 'turn/start')).toHaveLength(1)
+              expect(context.agents.get(sessionId)?.session.snapshotEvents().filter(event => event.type === 'turn/start'))
+                .toHaveLength(requested === 3 ? 2 : 1)
               await expect(server.prompt({ sessionId: String(sessionId), contentBlocks: [{ type: 'text', text: query }] }))
                 .rejects.toThrow(/no durable receipt/)
             } finally {
@@ -236,7 +288,9 @@ describe('two-phase history through a real Loader composition', () => {
             release.resolve(undefined)
           }
           await replaying
-          expect(inFlight).toEqual(slots > 1 ? ['My brother is 28.', 'execution'] : ['execution'])
+          const expected = requested === 3 ? ['He moved to Paris.', 'My brother is 28.', 'execution']
+            : slots > 1 ? ['My brother is 28.', 'execution'] : ['execution']
+          expect(inFlight).toEqual(expected)
           expect(earlyProgress).toEqual([])
           expect(judging.has('He moved to Paris.')).toBe(true)
         }
@@ -351,7 +405,15 @@ describe('two-phase history through a real Loader composition', () => {
           return payload.sourcePhase === 'history_replay' && payload.event.type === 'user/message'
         })
         expect(firstMemoryIndex).toBeGreaterThan(firstHistoricalUser)
-        expect(firstMemoryIndex).toBeLessThan(Math.max(...historyIndexes))
+        if (requested === 3) {
+          // All three inputs fit one window. Recovery must settle that window before publishing its first checkpoint.
+          expect(firstMemoryIndex).toBeGreaterThan(Math.max(...historyIndexes))
+          const progress = notifications.findIndex(notification => notification.method === 'session.event'
+            && (notification.params as SessionEventNotification).event.type === 'debug/history-replay-progress')
+          expect(firstMemoryIndex).toBeLessThan(progress)
+        } else {
+          expect(firstMemoryIndex).toBeLessThan(Math.max(...historyIndexes))
+        }
         expect(notifications.some(notification => notification.method === 'session.event'
           && (notification.params as SessionEventNotification).event.type === 'debug/history-replay')).toBe(true)
       }

@@ -41,6 +41,7 @@ kind: "package-reference"
 | `debugHistoryMaxMessages` | `100000` | 单次重放的最大历史消息数 |
 | `debugHistoryMaxBytes` | `67108864` | 完整重放参数的最大 UTF-8 字节数 |
 | `debugHistoryMaxConcurrent` | `4` | 同时执行的重放上限；超出者排队，shutdown 时拒绝 |
+| `debugHistoryCaseConcurrency` | 未设置 | 嵌入式服务的单次回放默认并发；未设置时，不带新参数的请求沿用逐轮准入 |
 | `nativeReplayPressure` | 能力 | 仅当 debug 重放已开启且挂载的压缩服务提供 `assessPressure` 时宣告 `native-replay-pressure-v1`；缺少该能力时重放只写来源，不执行压力压缩 |
 
 profile 组合拥有每个根 agent 的工具。`input`、`output` 与 `exit` 是仅供测试的运行时传输钩子；生产环境使用进程 stdio 与 `process.exit`。生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-sdk-jsonrpc-server)是每个受支持字段的穷尽式真源。
@@ -71,6 +72,8 @@ SDK 当前提问可以通过 `monitorContext` 显式指定普通运行或评测�
 两种历史入口均可接收顶层 `historyTimeline`。第 1 版用 `historySha256` 绑定未改写的消息数组与从零开始、连续覆盖的源会话区间；`sha256` 覆盖去掉自身摘要后的整张表。计算摘要时使用按对象键排序的紧凑 UTF-8 JSON。各段还保留原始发言总数和升序排列的省略位置。未知日期保持未知；日或分钟表示源会话时间，不是事实生效时间。整张表计入请求字节上限。调试重放将表保存在重放意图中，仅在有表时把它纳入指纹。两种入口均不会把日期追加到消息正文。
 
 关闭 debug 重放的原生运行时声明 `native-history/open-v1`。客户端可在新 Session 的当前问题之前调用 `session/open-native-history`，传入 `sessionId`、有序 `historyMessages` 和可选的 `cwd`、`agentPreset`。原生装载不调用历史模型或工具，不执行记忆准入，也不写 debug 回执。已有会话、其他工作区和不可读取的附件引用均会被拒绝。原生装载与 debug 重放共用输入和并发限额。当前问题仍通过 `session/prompt` 提交。
+
+当 `initialize` 返回 `replay-concurrency-v1` 时，可在 `debug/session/replay-history` 请求中传入 `historyReplayConcurrency`，限制本次回放同时进行的记忆判断数。值为 1 到 16 的整数，且不能超过已启用的记忆服务容量。修改参数请使用新的回放编号和会话，重试时须保留原值或原来的省略方式。服务会在创建会话前拒绝不支持的参数。调参不改变跨会话上限 `debugHistoryMaxConcurrent`，也无需重启。
 
 开启 `debugHistoryReplay: true` 后，`debug/session/replay-history` 接收 `replayId`、`sessionId`、有序的 user/assistant `historyMessages` 和可选创建设置。接口先持久化重放意图，再向原生 Session 追加历史事件；每轮与相应的排队事实持久化后才记录进度。重放不重新生成已记录的历史助手回答，也不调用工具。挂载带 `assessPressure` 的压缩服务且记忆不处于 active 时，每个历史轮次还会在该轮内写入真实路由的 `request/header`，在 step 关闭后读取压力，达到阈值就在该轮关闭前执行原生压力压缩；历史阶段唯一允许的模型调用是压缩摘要，其产出只能是 `compaction/*` 与 `compact-checkpoint` 消息，不能冒充原助手回答。进度记录可带 `pressureTokens`、`thresholdTokens`、`pressureOutcome`（`below-threshold`、`compacted`、`failed`）、`pressureFailure`、`compactionId` 与 `compactionThroughSeq`。压力评估失败、没有安全区间、摘要失败或不缩小、压缩后仍高于阈值时，重放以 `canPrompt: false` 和该轮的失败进度结束，调用方不得发送当前问题；原因修复后可用同一 `replayId` 从该轮继续。恢复时，只有压缩开始、摘要、上下文替换和成功结束记录都能对应同一历史轮次及被替换的来源，服务才复用该次压缩。上次尝试的记录不完整时，服务不会重新请求摘要。历史轮次已经关闭、但没有压缩和进度记录时，服务写入 `pressureEvidence: 'inferred-from-closed-turn'`，不补造 token 数。回执报告来源消息数、轮次数、已接纳／去重／拒绝／失败候选数、未覆盖来源数、原文与词法索引持久化状态、历史模式及 `canPrompt`。持久化、索引确认、候选结算、来源覆盖或原生压力压缩不完整时，`canPrompt` 为 false。active 模式下，每条重放用户消息都需要用户消息写入回执，每条助手或工具来源都必须经过执行写入检查；回执缺失或来源被明确列为未检查时，该来源计入未覆盖数；active 模式继续走 Continuum 准入与有界投影，不执行摘要式压力压缩。该接口默认关闭，并在创建 Agent 前拒绝。重放 `cwd` 必须等于初始化工作区；未知字段和顶层附件声明会被拒绝，不会静默丢弃。有序 text/image/file 块可以引用已有的持久附件，但创建 Agent 前必须由已挂载的附件提供方逐个读回验证；缺少提供方或对象未知时失败关闭。消息数与完整 JSON 的 UTF-8 字节限制在创建前执行，超出并发上限的重放等待名额。`replayId` 标识重放意图和最终回执。相同参数重试会返回原持久回执，或在匹配的意图下从首条缺失的来源事件续写。身份冲突的请求不能接管已有 Session。没有允许提示的持久回执时，服务拒绝发送当前问题。
 

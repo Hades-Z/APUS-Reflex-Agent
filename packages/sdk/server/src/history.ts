@@ -4,8 +4,8 @@ import { createAssistantMessage, createSystemMessage, createUserMessage, freezeM
 import type {
   SessionHistoryContentBlock, SessionHistoryStatementTime, SessionHistoryTimeline, SessionHistoryTimelineSegment,
 } from '@deepseek-ai/dsh-sdk-protocol'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 
 /** The Benchmark-neutral message shape accepted by the history boundary. */
 export interface StandardHistoryMessage {
@@ -360,7 +360,8 @@ export class HistoryReplayWriter {
    * @param settleTurn - optional pressure check for a turn without progress. Receives the persisted turn-end seq for a closed turn;
    * `false` stops replay before recording success.
    * @param captureSource - optional synchronous wrapper for an original source append.
-   * @param admitTurn - admits a newly appended whole turn before its durable progress checkpoint.
+   * @param admitTurn - admits newly appended turns before their durable progress checkpoints.
+   * @param window - optional per-request budget for user and assistant judgements across whole turns.
    */
   async write(
     session: Session,
@@ -368,28 +369,12 @@ export class HistoryReplayWriter {
     checkpoint: (nextMessageIndex: number, throughSeq: SessionSeq, turn: number) => Promise<void>,
     settleTurn?: (turn: number, nextMessageIndex: number, stepEndSeq: SessionSeq, closedThroughSeq?: SessionSeq) => Promise<boolean>,
     captureSource?: (append: () => SessionEvent) => SessionEvent,
-    admitTurn?: (write: () => Promise<void>) => Promise<void>,
+    admitTurn?: (write: () => Promise<void>, afterSeq?: SessionSeq) => Promise<void>,
+    window?: number,
   ): Promise<void> {
     const publish = (entry: SourceEntry) => {
       const append = () => appendSource(session, entry, this.replayId)
       return captureSource === undefined ? append() : captureSource(append)
-    }
-    if (admitTurn !== undefined && events.length === 0 && settleTurn === undefined) {
-      const turn: SourceEntry[] = []
-      for (const entry of sourceEntries(this.messages)) {
-        turn.push(entry)
-        if (entry.type !== 'turn/end') continue
-        let through: SessionSeq | undefined
-        await admitTurn(() => {
-          for (const source of turn) through = publish(source).seq
-          return Promise.resolve()
-        })
-        if (through === undefined) throw new Error('replay turn was not appended')
-        // The checkpoint drains admission; it must never run inside that same admission.
-        await checkpoint(entry.index, through, entry.turn)
-        turn.length = 0
-      }
-      return
     }
     let alreadyStored = this.verifyPrefix(events)
     const storedTurnEnds = events.filter(event => event.type === 'turn/end')
@@ -398,6 +383,48 @@ export class HistoryReplayWriter {
     for (const event of events) {
       if (event.type === 'debug/history-replay-progress' && event.data.replayId === this.replayId
         && event.data.pressureOutcome !== 'failed') progress.set(event.data.throughSeq, event.data)
+    }
+    if (admitTurn !== undefined && settleTurn === undefined && (window !== undefined || events.length === 0)) {
+      const stored = events.filter(isReplaySource)
+      let position = 0
+      const batch: SourceEntry[] = []
+      const turn: SourceEntry[] = []
+      let cost = 0
+      const flush = async () => {
+        if (!batch.length) return
+        const first = stored[position]
+        const points: [number, SessionSeq, number][] = []
+        await admitTurn(() => {
+          for (const entry of batch) {
+            const event = stored[position++] ?? publish(entry)
+            if (entry.type === 'turn/end') points.push([entry.index, event.seq, entry.turn])
+          }
+          return Promise.resolve()
+        }, first === undefined ? undefined : SessionSeq(Number(first.seq) - 1))
+        if (!points.length) throw new Error('replay turn was not appended')
+        // A progress flush drains admission and would deadlock inside its own admission callback.
+        for (const point of points) await checkpoint(...point)
+        batch.length = 0
+        cost = 0
+      }
+      for (const entry of sourceEntries(this.messages)) {
+        turn.push(entry)
+        if (entry.type !== 'turn/end') continue
+        const end = storedTurnEnds[entry.turn - 1]
+        const saved = end === undefined ? undefined : progress.get(end.seq)
+        if (saved?.closedTurn === entry.turn && saved.nextMessageIndex === entry.index) {
+          if (batch.length || position + turn.length > alreadyStored) throw new Error('replay progress is not a contiguous prefix')
+          position += turn.length
+        } else {
+          // A turn is indivisible. Continuum enforces the precise limit even for a one-slot request.
+          cost += Number(turn.some(item => item.type === 'user/message')) + Number(turn.some(item => item.type === 'assistant/message'))
+          for (const item of turn) batch.push(item)
+          if (window === undefined || cost >= window) await flush()
+        }
+        turn.length = 0
+      }
+      await flush()
+      return
     }
     let closedTurns = 0
     let stepEndSeq: SessionSeq | undefined

@@ -40,7 +40,7 @@ Both wire ends share one method set: seven client-to-server requests and four se
 | client→server | `initialize` | `InitializeParams` → `InitializeResult` |
 | client→server | `session/prompt` | `SessionPromptParams` → `SessionPromptResult` (enqueue receipt; no persistence flush confirmation) |
 | client→server | `session/cancel` | `SessionCancelParams` → `SessionCancelResult` (settlement confirmation) |
-| client→server | `debug/session/replay-history` | `DebugHistoryReplayParams` → `DebugHistoryReplayResult` (creation-only recorded history; requires `debugHistoryReplay`) |
+| client→server | `debug/session/replay-history` | `DebugHistoryReplayParams` → `DebugHistoryReplayResult` (creation-only recorded history; requires `debugHistoryReplay`; optional `historyReplayConcurrency` requires `replay-concurrency-v1`) |
 | client→server | `session/release` | `SessionReleaseParams` → `SessionReleaseResult` (durable session release; requires `session-release/v1`) |
 | client→server | `session/dispatches` | `SessionDispatchesParams` → `SessionDispatchesResult` (recorded dispatch facts; requires `request-view/dispatch-v1`) |
 | client→server | `session/request-view` | `SessionRequestViewParams` → `SessionRequestViewResult` (one dispatch's rebuilt model input; requires `request-view/dispatch-v1`) |
