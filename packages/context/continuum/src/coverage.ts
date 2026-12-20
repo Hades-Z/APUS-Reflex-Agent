@@ -8,9 +8,14 @@ import { budgetMemoryWorkingSetWithDrops, rankedMemoryCandidate, type MemoryCand
 
 type Assess = NonNullable<ContinuumMemorySelector['assessCoverage']>
 
-/** Keep the speaker and statement time separate from the event described in the text. */
-function evidenceOf({ id, record, excerpt }: MemoryCandidate): Parameters<Assess>[1][number] {
-  const source = record.sourceRefs.length === 1 && record.sourceTimes?.length === 1 ? record.sourceTimes[0] : undefined
+/** Keep the speaker and statement time separate from the event described in the text.
+ * @param candidate - An authorized excerpt and its source revision.
+ * @returns A quote with attribution only when a single matching source exists.
+ */
+export function evidenceOf({ id, record, excerpt }: MemoryCandidate): Parameters<Assess>[1][number] {
+  const ref = record.sourceRefs.length === 1 ? record.sourceRefs[0] : undefined
+  const time = record.sourceTimes?.length === 1 ? record.sourceTimes[0] : undefined
+  const source = ref && time && ref.sessionId === time.source.sessionId && ref.eventSeq === time.source.eventSeq ? time : undefined
   const date = source ? verifiedStatementDate(record, source.source) : undefined
   return { id, excerpt, ...(source?.role ? { role: source.role } : {}), ...(date ? { date } : {}) }
 }

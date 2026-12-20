@@ -64,6 +64,22 @@ it('adds only separately supported item amounts and does not equate list size wi
   }
 })
 
+it('flags a repeated charge inside a longer message without adding unrelated purchases of the same price', () => {
+  const evidence = [
+    'I bought my pass for $15. I also got a new set of seat covers installed, which were $40.',
+    'By the way, I recently got a new set of seat covers installed, which were $40. They look great!',
+    'I bought my car mats for $40.',
+    'Correction: the store refunded the $15 for the pass.',
+  ].map((excerpt, i) => ({ id: String(i), role: 'user' as const, excerpt }))
+  const report = selector.assessCoverage!('How much total money have I spent on my car this year?', evidence)
+  expect(report.notes.get('1')).toContain('same purchase')
+  expect(report.notes.get('2') ?? '').not.toContain('same purchase')
+  expect(report.notes.get('3')).toContain('refund')
+  expect(report.missing.length).toBeGreaterThan(0)
+  expect(report.order.toSorted()).toEqual(['0', '1', '2', '3'])
+  expect([...report.notes.values()].join(' ')).not.toContain(' = ')
+})
+
 it('binds stated relative dates to the original session, not to the latest question', () => {
   const query = 'Current Date: 2026/05/12 (Tue) 08:43\nQuestion: How many days since I adopted Milo?\nAnswer:'
   const event = { id: 'milo', role: 'user', date: '2026-05-04T18:30', excerpt: 'I adopted Milo yesterday.' } as const

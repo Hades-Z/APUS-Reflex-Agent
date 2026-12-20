@@ -1,5 +1,35 @@
 import { memorySearchTerms, type MemoryId } from '@deepseek-ai/dsh-continuum'
 
+/** A single excerpt need not answer all parts of a compound question. */
+export const contributionRules = {
+  spending: 'For a total, one completed purchase with an amount for the requested category counts as partial evidence. '
+    + 'It need not give the total.',
+  count: 'Evidence of one distinct occurrence or a stated count within the requested scope is enough. A mention is not an event.',
+  time: 'An event date, relative time or ordering of one relevant event helps establish the requested timeline.',
+  duration: 'One duration or a start or end of the activity helps establish the requested duration.',
+  change: 'An earlier or later value, correction or effective date for the requested subject helps establish the change.',
+  compare: 'A fact about one side of the comparison on a requested dimension is enough. Keep each value tied to its subject.',
+  fact: 'Evidence applies to the requested subject and conditions.',
+} as const
+
+/** Select a judgement rule from the question alone, never from candidate text.
+ * @param query - Bounded user question.
+ * @returns The contribution a single record can make to the answer.
+ */
+export function evidenceKind(query: string): keyof typeof contributionRules {
+  const q = query.replace(/^\s*current date:[^\n]*\n/iu, '').replace(/^question:\s*/iu, '').trim()
+  if (/\b(?:compare|versus|vs|difference between|more than|less than)\b|对比|比较|相比|哪(?:个|种)更/iu.test(q)) return 'compare'
+  if (/\b(?:how many days .*since|when|chronological|happened first|in what order)\b|先后|哪天|什么时候|顺序/iu.test(q)) return 'time'
+  if (/\b(?:how long|how much time|how many (?:minutes|hours|days|weeks)|duration)\b|多久|多少(?:时间|小时|天)/iu.test(q)) return 'duration'
+  if (/\b(?:should|would|budget|plan to|will|might|estimate)\b|预计|打算|计划|预算/iu.test(q)) return 'fact'
+  if (/\b(?:how many|how often|number of|count of)\b|多少次|几次|多少个|几个/iu.test(q)) return 'count'
+  const money = /\b(?:spent|spend|paid|pay|expenses?|purchases?|costs?|spending)\b|花费|支出|开销|花了|支付|费用/iu
+  const amount = /\b(?:how much|total|altogether|sum|combined)\b|合计|总共|一共|多少(?:钱|元)|总额/iu
+  if (money.test(q) && amount.test(q)) return 'spending'
+  if (/\b(?:change[ds]?|updated?|latest|originally|previously|used to|changed from)\b|变化|改成|更新|原来|目前|最新/iu.test(q)) return 'change'
+  return 'fact'
+}
+
 interface ScoredExcerpt {
   readonly id: MemoryId
   readonly excerpt: string

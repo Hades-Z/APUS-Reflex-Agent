@@ -63,6 +63,25 @@ function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePas
   return { add, run, checks, batches, controller, selector, session, store }
 }
 
+it('offers the verified statement date even without a coverage pass, not a date inferred from the purchase', async () => {
+  const h = fixture('off')
+  const content = 'I bought a train ticket last winter.'
+  const event = h.session.append('user/message', human(content), { surfaceOp: 'append' })
+  const source = { sessionId: h.session.id, eventSeq: event.seq }
+  h.controller.observe(h.store.create({ id: MemoryId('train'), scope: 'own', content, kind: 'fact', sourceRefs: [source],
+    sourceTimes: [{ source, role: 'user', sourceSessionIndex: 1, messageIndex: 0, rawMessageIndex: 0,
+      statementTime: { raw: '2026/01/08', value: '2026-01-08', precision: 'day', granularity: 'session', zone: 'unspecified' } }],
+  }))
+  const select = h.selector.select
+  const batches: (readonly object[])[] = []
+  h.selector.select = async (agent, input, signal) => {
+    batches.push(input.candidates)
+    return select(agent, input, signal)
+  }
+  await h.run('When did I buy my train ticket?')
+  expect(batches[0]).toContainEqual(expect.objectContaining({ id: 'train', date: '2026-01-08', role: 'user', excerpt: content }))
+})
+
 it('finds a missing fare inside the original judgement budget without reading another scope', async () => {
   const h = fixture('active')
   h.add('hotel', 'I paid $50 for the hotel.')

@@ -1,4 +1,4 @@
-import { EvidencePass } from './coverage.ts'
+import { EvidencePass, evidenceOf } from './coverage.ts'
 import { randomUUID } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
@@ -137,6 +137,10 @@ function sourcePresentation(candidates: readonly MemoryCandidate[]): ReadonlyMap
 
 /** Candidate passed to the optional mounted Reflex selector. */
 export interface ContinuumMemorySelectionCandidate {
+  /** Verified source Session date or minute, not the event date. */
+  readonly date?: string
+  /** Speaker of a single attributed source. */
+  readonly role?: 'user' | 'assistant'
   readonly id: string
   readonly label: string
   readonly excerpt: string
@@ -703,7 +707,7 @@ export function installContinuumMemoryControllerContext(
       const captured = authorizedCorpus === undefined ? undefined
         : new Map(authorizedCorpus.map(record => [record.id, tagsOf(agent, record.id, record.revision, taxonomy)]))
       const forSelector = (candidate: MemoryCandidate): ContinuumMemorySelectionCandidate => ({
-        id: String(candidate.id), label: candidate.record.kind, excerpt: candidate.excerpt, score: candidate.score,
+        ...evidenceOf(candidate), label: candidate.record.kind, score: candidate.score,
         ...(captured?.get(candidate.id) ?? tagsOf(agent, candidate.id, candidate.record.revision, taxonomy)),
       })
       const expandL1: ExpandContinuumL1 | undefined = hybridStage !== undefined && hybrid !== undefined

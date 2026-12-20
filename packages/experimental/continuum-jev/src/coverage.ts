@@ -1,5 +1,5 @@
 import type { ContinuumMemorySelector } from '@deepseek-ai/dsh-continuum'
-import { topicTerms } from './evidence-selection.ts'
+import { evidenceKind, topicTerms } from './evidence-selection.ts'
 
 type Assess = NonNullable<ContinuumMemorySelector['assessCoverage']>
 type Evidence = Parameters<Assess>[1][number]
@@ -157,6 +157,32 @@ function itemTotal(query: string, evidence: readonly Evidence[]): ReturnType<Ass
   return { order, notes, missing }
 }
 
+// A repeated clause can occur inside two longer excerpts. Keep both sources: matching words
+// are a reason to check identity, not proof that two separate charges are the same event.
+function spendingNotes(evidence: readonly Evidence[], notes: Map<string, string>): void {
+  const mentions = new Map<string, string>()
+  for (const item of evidence) {
+    if (item.role !== 'user') continue
+    const text = body(item.excerpt).toLowerCase()
+    const warnings: string[] = []
+    if (/\b(?:refund(?:ed)?|reimbursed|returned|correction|cancelled)\b|退款|退货|报销|更正/iu.test(text)) {
+      warnings.push('Match the correction or refund to its original charge before calculating the requested amount.')
+    }
+    for (const clause of text.split(/[.!?。！？;；\n]+(?=\s|$)/u)) {
+      const action = clause.match(/\b(?:got|bought|spent|paid|purchased|ordered|replaced)\b.+|(?:支付了|买了|花了).+/u)?.[0]
+      if (!action || !/(?:\p{Sc}\s*\d|\d\s*(?:元|dollars?|euros?|pounds?))/u.test(action)) continue
+      const key = action.trim().replace(/\s+/gu, ' ')
+      const prior = mentions.get(key)
+      if (prior && prior !== item.id) {
+        warnings.push('Repeated description: count the same purchase only once. Check dates and separate transactions.')
+        break
+      }
+      mentions.set(key, item.id)
+    }
+    if (warnings.length) notes.set(item.id, [notes.get(item.id), ...warnings].filter(Boolean).join(' '))
+  }
+}
+
 /**
  * Assess only the supplied excerpts. A lookup hint describes a gap here, not absence from the source history.
  * @param query - Original user question, optionally preceded by a current date.
@@ -179,7 +205,8 @@ export const assessCoverage: Assess = (query, evidence) => {
   const personal = preference || /\b(?:I|me|my|we|our)\b|我/iu.test(query)
   const initial = /\b(?:originally|initially|at first)\b|最初|起初/iu.test(question)
   const latest = /\b(?:now|currently|latest|current)\b|现在|目前|最新/iu.test(question)
-  const counting = /\b(?:how many|number of|in total|altogether)\b|总共|合计|多少次/iu.test(question)
+  const kind = evidenceKind(question)
+  const counting = kind === 'count' || kind === 'spending' || /\b(?:in total|altogether)\b|总共|合计/iu.test(question)
   const pool = evidence.map(item => ({ item, words: topicTerms(item.excerpt), ...attribute(item, personal, preference, history) }))
   // Prefer an explicit event date, not the upload order. Keep contradictory versions for comparison.
   if (initial !== latest) {
@@ -198,11 +225,13 @@ export const assessCoverage: Assess = (query, evidence) => {
     if (best.note) notes.set(best.item.id, best.note)
     if (best.direct) for (const term of best.words) uncovered.delete(term)
   }
+  if (kind === 'spending') spendingNotes(evidence, notes)
   const first = order[0]
   if (counting) for (const need of needs) uncovered.add(need)
   if (first) {
-    const caution = counting ? 'Check distinct events, duplicates and cumulative values; the excerpt count is not a total.'
-      : uncovered.size ? 'A requested detail is not established by these excerpts alone.' : ''
+    const caution = kind === 'spending' ? 'Count distinct purchases, not mentions. Verify the period and adjustments before summing.'
+      : counting ? 'Check distinct events, duplicates and cumulative values; the excerpt count is not a total.'
+        : uncovered.size ? 'A requested detail is not established by these excerpts alone.' : ''
     const version = initial !== latest
       ? `Compare ${initial ? 'initial' : 'current'} facts; statement dates need not match effective dates.` : ''
     const note = [notes.get(first), caution, version].filter(Boolean).join(' ')

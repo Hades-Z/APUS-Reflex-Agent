@@ -292,6 +292,49 @@ describe('Continuum coverage-preserving relevance', () => {
 })
 
 describe('Continuum evidence decisions', () => {
+  it('tells the judge when the user spoke, not when the event occurred, without changing the quote', async () => {
+    const provider = fake()
+    const candidates = [{ ...first, date: '2026-05-01', role: 'user' as const, excerpt: 'I paid last winter.' }, second]
+    await selectContinuumMemory(provider, { ...activeConfig, evidenceSelection: true }, { ...input, candidates })
+    const questions = provider.calls[0]!.questions
+    expect(questions.m0?.instructions).toContain('User statement: 2026-05-01 (not the event date)')
+    expect(questions.m0?.instructions).toContain('Candidate m0: «I paid last winter.»')
+    expect(questions.m1?.instructions).not.toContain('2026-05-01')
+    const plain = fake()
+    await selectContinuumMemory(plain, activeConfig, { ...input, candidates })
+    expect(plain.calls[0]!.questions.m0?.instructions).not.toContain('2026-05-01')
+  })
+
+  it('asks for one contribution to a spending total without changing the score gate or raw excerpt', async () => {
+    const provider = fake([0.73, 0.69])
+    const query = 'Current Date: 2026/01/15\nQuestion: How much total money have I spent on pottery this year?\nAnswer:'
+    const candidates = [{ ...first, excerpt: 'I bought clay for $17.' }, { ...second, excerpt: 'I might buy a $50 kiln.' }]
+    const result = await selectContinuumMemory(provider, { ...activeConfig, evidenceSelection: true }, { query, candidates })
+    const question = provider.calls[0]?.questions.m0
+    expect(question).toMatchObject({ criteria: { true: expect.stringContaining('one completed purchase with an amount') } })
+    expect(question?.instructions).toContain('Candidate m0: «I bought clay for $17.»')
+    expect(result.selectedIds).toEqual(['a'])
+    expect(result.evaluation.policy?.minRelevance).toBe(0.7)
+    expect(provider.calls).toHaveLength(1)
+  })
+
+  it.each([
+    ['How many concerts have I attended?', 'one distinct occurrence'],
+    ['这个月参加过几次展览？', 'one distinct occurrence'],
+    ['How many days since I adopted my cat?', 'event date'],
+    ['Which trip happened first?', 'event date'],
+    ['What did my address change to?', 'earlier or later'],
+    ['Compare the weight of my two bags.', 'one side'],
+    ['今年在园艺上一共花了多少钱？', 'one completed purchase'],
+    ['How much time did I spend painting?', 'duration'],
+    ['How much should I spend on lessons?', 'requested subject'],
+    ['What was my last name?', 'requested subject'],
+  ])('uses the requested unit of evidence for %s', async (query, rule) => {
+    const provider = fake()
+    await selectContinuumMemory(provider, { ...activeConfig, evidenceSelection: true }, { ...input, query })
+    expect(provider.calls[0]?.questions.m0).toMatchObject({ criteria: { true: expect.stringContaining(rule) } })
+  })
+
   it('spends each relevance slot on a distinct excerpt before repeating one, without inventing a score', async () => {
     const provider = fake([0.99, 0.88])
     const policy = { ...activeConfig, selection: 'rank', evidenceSelection: true,
@@ -377,6 +420,19 @@ describe('Continuum evidence decisions', () => {
     }, { query: 'Current Date: 2024/11/18 (Mon) 12:00\nQuestion: Who taught Lee drum and piano?\nAnswer:', candidates })
     expect(result.selectedIds).toEqual(['topic0', 'topic1', 'topic4'])
     expect(result.evaluation.unscoredIds?.toSorted()).toEqual(['topic2', 'topic3'])
+  })
+
+  it('prefers a different purchase to a repeated clause but never loses the other scored receipt', async () => {
+    const candidates = [
+      'I paid $15 for entry. I also got a new set of seat covers installed, which were $40.',
+      'Speaking of cars, I recently got a new set of seat covers installed, which were $40. They are bright.',
+      'I bought car mats for $40.',
+    ].map((excerpt, i) => ({ ...first, id: MemoryId(`item${i}`), excerpt }))
+    const result = await selectContinuumMemory(fake([0.99, 0.98, 0.73]), {
+      ...activeConfig, evidenceSelection: true, maxRerankCandidates: 3, maxCandidates: 2,
+    }, { query: 'How much did I spend on my car?', candidates })
+    expect(result.selectedIds).toEqual(['item0', 'item2'])
+    expect(result.evaluation.rankedIds).toEqual(['item0', 'item1', 'item2'])
   })
 
   it('uses a limited selection for complementary costs rather than another copy of the same expense', async () => {
