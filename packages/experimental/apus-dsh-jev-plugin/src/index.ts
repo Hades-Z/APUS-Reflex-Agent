@@ -10,6 +10,7 @@ import { JevProviderError, SystemOneProvider, resolveJevApiKey, normalizeJevEndp
 import { createPooledFetch } from './pool.ts'
 import { MAX_JEV_QUESTIONS, validateJevRequest } from './protocol.ts'
 import type { JevFailure, JevOutcome, JevProvider, JevProviderInfo, JevRequest, JevResponse, JevSpec } from './types.ts'
+import type { JevPositionRequest, JevPositionResponse } from './types.ts'
 
 export type * from './types.ts'
 export { JevProtocolError, MAX_JEV_CHOICES, MAX_JEV_QUESTIONS, parseJevResponse, validateJevRequest } from './protocol.ts'
@@ -326,15 +327,34 @@ export default class Jev extends TypertRemoteService {
     }
   }
 
+  /**
+   * Score a single prefilled sequence on the built-in chat provider without splitting or retrying it.
+   * @param request - One instruction and an ordered sequence of scoring markers.
+   * @param signal - Caller cancellation, including queue time.
+   * @returns Raw token log probabilities. Unsupported providers and incomplete responses reject the request.
+   */
+  async scorePositions(request: JevPositionRequest, signal?: AbortSignal): Promise<JevPositionResponse> {
+    signal?.throwIfAborted()
+    const provider = this.provider(this.defaultProviderId())
+    if (!(provider instanceof SystemOneProvider) || provider.info.id !== this.builtinProviderId) {
+      throw new JevConfigurationError('Selective scoring requires the built-in chat provider')
+    }
+    const pinned = { ...request }
+    return this.dispatch(stop => provider.scorePositions(pinned, stop), signal)
+  }
+
+  private dispatchGroup(provider: JevProvider, spec: JevSpec, signal?: AbortSignal, siblings?: AbortController): Promise<JevResponse> {
+    return this.dispatch(stop => provider.decide(spec, stop), signal, siblings)
+  }
+
   /** Queue whole groups before the provider starts its timer. Caller cancellation also covers the queue. */
-  private async dispatchGroup(
-    provider: JevProvider,
-    spec: JevSpec,
+  private async dispatch<T>(
+    execute: (stop?: AbortSignal) => Promise<T>,
     signal?: AbortSignal,
     siblings?: AbortController,
-  ): Promise<JevResponse> {
+  ): Promise<T> {
     const limit = this.maxConcurrentRequests
-    if (limit === undefined) return provider.decide(spec, signal)
+    if (limit === undefined) return execute(signal)
     const stop = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal
     stop.throwIfAborted()
     if (this.activeRequests < limit) {
@@ -359,7 +379,7 @@ export default class Jev extends TypertRemoteService {
     }
     try {
       stop.throwIfAborted()
-      return await provider.decide(spec, stop)
+      return await execute(stop)
     } catch (error) {
       // Withdraw siblings before handing the same slot to a queued request.
       siblings?.abort(error)

@@ -70,8 +70,9 @@ it.each([
   }
 })
 
-it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['typesafe', 'coverage'], ['typesafe', 'http-error'], ['openjev', 'invalidate'], ['openjev', 'missing'], ['openjev', 'mismatch'], ['openjev', 'read-error'], ['openjev', 'flush-error'], ['openjev', 'unload-prepared'], ['openjev', 'unload-inflight']] as const)('prepares %s evidence durably with %s', async (protocol, scenario) => {
-  const coverage = scenario === 'coverage'
+it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['typesafe', 'coverage'], ['typesafe', 'unbound'], ['typesafe', 'http-error'], ['openjev', 'invalidate'], ['openjev', 'missing'], ['openjev', 'mismatch'], ['openjev', 'read-error'], ['openjev', 'flush-error'], ['openjev', 'unload-prepared'], ['openjev', 'unload-inflight']] as const)('prepares %s evidence durably with %s', async (protocol, scenario) => {
+  const unbound = scenario === 'unbound'
+  const coverage = scenario === 'coverage' || unbound
   const invalidate = scenario === 'invalidate'
   const pendingInvalidation = invalidate || scenario === 'unload-prepared'
   const httpEntered = Promise.withResolvers<undefined>()
@@ -157,11 +158,26 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
     const sourceText = 'Here is what I know about the release.'
     agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: sourceText }] }))
     await agent.whenIdle()
+    const firstRequest = adapter.requests[0]?.messages ?? []
+    const guidance = 'For questions about earlier conversations, a search of archived excerpts does not cover the full history. '
+      + 'If a missing fact could change the answer, check the original messages in this session when available. '
+      + 'Stop when you have enough evidence or further searches yield no new facts. '
+      + 'Give the supported answer, with conditional counts if scope is ambiguous. Never infer a missing identity or place from the question.'
+    const instructions = firstRequest.filter(message => message.role === 'system')
+    expect(JSON.stringify(instructions).includes(guidance)).toBe(coverage)
+    if (coverage) {
+      expect(firstRequest.some(message => message.source?.kind === 'continuum-memory')).toBe(false)
+      const logged = agent.session.snapshotEvents().filter(event => event.type === 'system/message')
+      expect(JSON.stringify(logged)).toContain(guidance)
+    }
     const source = agent.session.snapshotEvents().find(event => event.type === 'user/message')
     if (source === undefined) throw new Error('seed input was not logged')
     // The records are explicit memories, not copies of the seed sentence: a record whose text the request already
     // carries is not injected again, and this suite exercises selection and recall rather than that deduplication.
-    for (const [id, content] of [['a', 'Release PIN is 7319.'], ['b', 'Release date is Friday.']] as const) {
+    const memories = unbound
+      ? [['a', 'I moved into my apartment in April.'], ['b', 'I moved into my apartment in March.']] as const
+      : [['a', 'Release PIN is 7319.'], ['b', 'Release date is Friday.']] as const
+    for (const [id, content] of memories) {
       ctx.continuumMemory.create(agent, { id: MemoryId(id), kind: 'fact', scope: 'workspace', content,
         sourceRefs: [{ sessionId, eventSeq: source.seq }] })
     }
@@ -184,7 +200,8 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
       await release.promise
       return originalFlush(session)
     }) : undefined
-    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'What are the release PIN and date?' }] }))
+    const query = unbound ? 'How long have I lived in my apartment in Brighton?' : 'What are the release PIN and date?'
+    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: query }] }))
     if (pendingInvalidation) {
       try {
         await entered.promise
@@ -232,12 +249,17 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
     expect(Object.keys(requests[0]!.questions)).toEqual(['m0', 'm1'])
     expect(requests[0]!.effort).toBe(protocol === 'openjev' ? 'high' : undefined)
     const recall = adapter.requests[1]?.messages.find(message => message.source?.kind === 'continuum-memory')
-    expect(recall?.source).toMatchObject({ recordIds: ['b'] })
-    const text = recall?.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n') ?? ''
-    expect(text).toContain('Release date is Friday.')
-    if (coverage) expect(text).toContain('A requested detail is not established')
-    expect(text).not.toContain('Release PIN is 7319.')
-    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2048)
+    if (unbound) {
+      expect(recall).toBeUndefined()
+      expect(JSON.stringify(adapter.requests[1]?.messages)).not.toContain('I moved into my apartment')
+    } else {
+      expect(recall?.source).toMatchObject({ recordIds: ['b'] })
+      const text = recall?.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n') ?? ''
+      expect(text).toContain('Release date is Friday.')
+      if (coverage) expect(text).toContain('A requested detail is not established')
+      expect(text).not.toContain('Release PIN is 7319.')
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2048)
+    }
     const receipts = agent.session.snapshotEvents().flatMap(event => event.type === 'continuum/memory-decision' ? [event] : [])
     expect(receipts.map(event => event.data.evaluation?.phase)).toEqual(['prepared', 'settled'])
     expect(receipts[1]?.data.evaluation?.preparedSeq).toBe(receipts[0]?.seq)
@@ -248,6 +270,14 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
     const replay = await persisted.read()
     expect(replay.events.filter(event => event.type === 'continuum/memory-decision')).toEqual(receipts)
     expect(requests).toHaveLength(1)
+    if (coverage) {
+      const stored = replay.events.filter(event => event.type === 'system/message')
+      expect(JSON.stringify(stored)).toContain(guidance)
+      const section = 'continuum:history-guidance'
+      expect((await ctx.systemPrompt.assemble()).sections.some(row => row.name === section)).toBe(true)
+      await [...ctx.loader.entries()].find(entry => entry.options.id === 'continuum-memory')!.fiber!.dispose()
+      expect((await ctx.systemPrompt.assemble()).sections.some(row => row.name === section)).toBe(false)
+    }
   } finally {
     releaseHttp.resolve(undefined)
     await ctx?.fiber.dispose()

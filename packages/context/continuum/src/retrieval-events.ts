@@ -1,5 +1,5 @@
 /** Durable retrieval facts for one bounded memory read; log-only and never model-visible. */
-import type { Session } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type Session } from '@deepseek-ai/dsh-session'
 import type {
   MemoryFilterFacts,
   MemoryInjectedEventData,
@@ -51,6 +51,45 @@ export interface MemoryRetrievalRecorder {
   readonly warn: (message: string) => void
 }
 
+// A single committed scan per live Session. A failed append cannot become a reference target.
+const lastScan = new WeakMap<Session, { seq: number; rows: MemoryQueryFacts['surfaceMessages'] }>()
+
+function appendQuery(
+  session: Session, facts: MemoryQueryFacts | undefined,
+  append: (query: MemoryQueryFacts | undefined) => { seq: number; data: { queryFacts?: MemoryQueryFacts } },
+): void {
+  if (!facts || !facts.surfaceMessages.length) {
+    append(facts)
+    return
+  }
+  const rows = facts.surfaceMessages
+  let prior = lastScan.get(session)
+  // A new turn or monitor may be exported separately from its predecessor.
+  if (prior) {
+    for (let i = prior.seq + 1; i < session.seq; i++) {
+      const type: string | undefined = session.eventAt(SessionSeq(i))?.type
+      if (type === 'turn/start' || type === 'monitor/run-intent') {
+        prior = undefined
+        break
+      }
+    }
+  }
+  let count = 0
+  if (prior) {
+    while (count < rows.length && count < prior.rows.length) {
+      const a = rows.at(-1 - count)
+      const b = prior.rows.at(-1 - count)
+      if (!a || !b || a.messageId !== b.messageId || a.role !== b.role || a.sourceKind !== b.sourceKind || a.text !== b.text) break
+      count++
+    }
+  }
+  const event = append(prior && count ? {
+    ...facts, surfaceMessages: rows.slice(0, -count), surfaceTail: { sessionId: session.id, eventSeq: prior.seq, count },
+  } : facts)
+  const saved = event.data.queryFacts?.surfaceMessages
+  if (saved) lastScan.set(session, { seq: event.seq, rows: prior && count ? saved.concat(prior.rows.slice(-count)) : saved })
+}
+
 /**
  * Append the terminal outcome of one pre-step recall judgement, including an empty store or a skipped read.
  * This fact is independent of the detailed `trace` switch and never changes the read or its injection.
@@ -59,7 +98,8 @@ export interface MemoryRetrievalRecorder {
  */
 export function recordMemoryRecallDecision(recorder: MemoryRetrievalRecorder, decision: MemoryRecallDecisionEventData): void {
   try {
-    recorder.session.append('continuum/memory-recall-decision', decision)
+    appendQuery(recorder.session, decision.queryFacts, queryFacts =>
+      recorder.session.append('continuum/memory-recall-decision', queryFacts ? { ...decision, queryFacts } : decision))
   } catch (error: unknown) {
     recorder.warn(`continuum recall decision was not recorded: ${String(error)}`)
   }
@@ -77,7 +117,7 @@ export function recordMemoryRetrieval(recorder: MemoryRetrievalRecorder, trace: 
   try {
     const { report } = trace
     const query = trace.query.slice(0, MAX_RECORDED_QUERY_CHARS)
-    recorder.session.append('continuum/memory-retrieval', {
+    appendQuery(recorder.session, trace.queryFacts, queryFacts => recorder.session.append('continuum/memory-retrieval', {
       querySource: 'latest-user-message',
       queryOrigin: trace.querySource,
       query,
@@ -92,10 +132,10 @@ export function recordMemoryRetrieval(recorder: MemoryRetrievalRecorder, trace: 
       matchedRecords: report.matchedRecords,
       selectorMounted: trace.selectorMounted,
       ...(trace.recallId === undefined ? {} : { recallId: trace.recallId }),
-      ...(trace.queryFacts === undefined ? {} : { queryFacts: trace.queryFacts }),
+      ...(queryFacts === undefined ? {} : { queryFacts }),
       ...(trace.retrievalFacts === undefined ? {} : { retrievalFacts: trace.retrievalFacts }),
       ...(trace.filterFacts === undefined ? {} : { filterFacts: trace.filterFacts }),
-    })
+    }))
     if (report.ranked.length > 0) {
       recorder.session.append('continuum/memory-scored', {
         candidates: report.ranked.map(candidate => ({

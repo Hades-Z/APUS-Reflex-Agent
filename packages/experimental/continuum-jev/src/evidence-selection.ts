@@ -4,12 +4,17 @@ import { memorySearchTerms, type MemoryId } from '@deepseek-ai/dsh-continuum'
 export const contributionRules = {
   spending: 'For a total, one completed purchase with an amount for the requested category counts as partial evidence. '
     + 'It need not give the total.',
-  count: 'Evidence of one distinct occurrence or a stated count within the requested scope is enough. A mention is not an event.',
+  count: 'Evidence of one distinct occurrence or a stated count within the requested scope is enough. '
+    + 'Keep a reported event even within a plan or question. A mere mention is not an event.',
   time: 'An event date, relative time or ordering of one relevant event helps establish the requested timeline.',
-  duration: 'One duration or a start or end of the activity helps establish the requested duration.',
+  duration: 'A stated elapsed time is direct evidence of duration even if the topic changes. A start or end of the activity also helps.',
+  measurement: 'The source reports a measurement or observed rate for the requested activity. '
+    + 'A proposed target in the same passage does not invalidate the actual measurement.',
   change: 'An earlier or later value, correction or effective date for the requested subject helps establish the change.',
   compare: 'A fact about one side of the comparison on a requested dimension is enough. Keep each value tied to its subject.',
-  fact: 'Evidence applies to the requested subject and conditions.',
+  preference: 'A user preference, experience, existing resource, constraint or future plan would personalize the advice. '
+    + 'A preference may carry over to a new occasion or destination.',
+  fact: 'A statement gives the requested subject’s attribute or a fact needed to identify it, even as background to another request.',
 } as const
 
 /** Select a judgement rule from the question alone, never from candidate text.
@@ -19,10 +24,18 @@ export const contributionRules = {
 export function evidenceKind(query: string): keyof typeof contributionRules {
   const q = query.replace(/^\s*current date:[^\n]*\n/iu, '').replace(/^question:\s*/iu, '').trim()
   if (/\b(?:compare|versus|vs|difference between|more than|less than)\b|对比|比较|相比|哪(?:个|种)更/iu.test(q)) return 'compare'
+  const pastAdvice = /\b(?:did you|you (?:recommended|suggested|advised)|advice you gave)\b/iu.test(q)
+    || /你.{0,8}(?:建议过|推荐过)|(?:上次|之前|以前).{0,8}(?:建议|推荐)/u.test(q)
+  const advice = /\b(?:recommend(?:ations?)?|suggest(?:ions?)?|advice|tips|should I)\b|推荐|建议|有什么办法|如何选择/iu
+  const target = /\b(?:budget|target|goal|aim for|how much should I|how many should I)\b|目标|预算/iu
+  const quantity = /\b(?:how many|how often|number of|count of)\b|多少次|几次|多少个|几个/iu.test(q)
+  if (advice.test(q) && !quantity && !target.test(q) && !pastAdvice) return 'preference'
   if (/\b(?:how many days .*since|when|chronological|happened first|in what order)\b|先后|哪天|什么时候|顺序/iu.test(q)) return 'time'
+  if (/\b(?:average[ds]?|averaging)\b|平均|日均|周均|月均/iu.test(q)
+    && !/\b(?:should|would|will|target|goal|aim|plan|budget|estimate)\b|目标|计划|预算|建议|应该/iu.test(q)) return 'measurement'
   if (/\b(?:how long|how much time|how many (?:minutes|hours|days|weeks)|duration)\b|多久|多少(?:时间|小时|天)/iu.test(q)) return 'duration'
   if (/\b(?:should|would|budget|plan to|will|might|estimate)\b|预计|打算|计划|预算/iu.test(q)) return 'fact'
-  if (/\b(?:how many|how often|number of|count of)\b|多少次|几次|多少个|几个/iu.test(q)) return 'count'
+  if (quantity) return 'count'
   const money = /\b(?:spent|spend|paid|pay|expenses?|purchases?|costs?|spending)\b|花费|支出|开销|花了|支付|费用/iu
   const amount = /\b(?:how much|total|altogether|sum|combined)\b|合计|总共|一共|多少(?:钱|元)|总额/iu
   if (money.test(q) && amount.test(q)) return 'spending'

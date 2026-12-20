@@ -1810,6 +1810,57 @@ def test_debug_replay_attachment_counts_are_read_and_checked(tmp_path: Path, cou
             assert runtime.debug_session_replay_history("session", history, replay_id="receipt")["attachments"] == counts
 
 
+def test_cancel_reaches_replay_before_its_receipt(tmp_path: Path) -> None:
+    """The runtime can only finish this replay once it receives session/cancel."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    started = tmp_path / "started"
+    script = tmp_path / "replay_runtime.py"
+    script.write_text('''
+import json, sys
+from pathlib import Path
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg['method']
+    if method == 'debug/session/replay-history':
+        replay = msg
+        Path(__file__).with_name('started').touch()
+        continue
+    if method == 'session/cancel':
+        sid = msg['params']['sessionId']
+        if sid == replay['params']['sessionId']:
+            print(json.dumps({'jsonrpc': '2.0', 'id': replay['id'],
+                              'error': {'code': 7, 'message': 'replay cancelled'}}), flush=True)
+        result = {'sessionId': sid, 'cancelled': True}
+    elif method == 'session/release':
+        result = {'sessionId': msg['params']['sessionId'], 'released': True}
+    else:
+        result = {}
+    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': result}), flush=True)
+    if method == 'shutdown':
+        break
+''', encoding="utf-8")
+    config = HarnessConfig(request_timeout_seconds=2, history_import_timeout_seconds=3)
+    with HarnessClient(config, _launch_args=(sys.executable, str(script))) as client:
+        client.initialize(provider="fixture", cwd=str(tmp_path), model="fixture")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replay = pool.submit(
+                client.debug_session_replay_history, "busy", [{"role": "user", "content": "A"}],
+                replay_id="history-1",
+            )
+            _wait_until(started.exists, "the runtime to start replay")
+            client.session_cancel("other")
+            assert not replay.done()
+            release = pool.submit(client.session_release, "busy")
+            with pytest.raises(TimeoutError):
+                release.result(timeout=0.15)
+            client.session_cancel("busy")
+            with pytest.raises(JsonRpcError, match="replay cancelled"):
+                replay.result(timeout=1)
+            release.result(timeout=1)
+
+
 def test_history_prompt_uses_a_separate_bounded_request_budget(tmp_path: Path) -> None:
     script = tmp_path / "slow_history_runtime.py"
     script.write_text("""

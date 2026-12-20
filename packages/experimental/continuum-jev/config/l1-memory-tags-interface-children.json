@@ -147,7 +147,7 @@
     {
       "id": "library:computing-information",
       "label": "计算机与信息技术",
-      "description": "computing, software, databases, information systems, and networking",
+      "description": "computing, software, databases, information systems, and networking, including verified software requirements, reproduced defects, supported root causes, code changes, and test results",
       "path": [
         "计算机与信息技术"
       ]

@@ -37,31 +37,42 @@ interface AssistantSource {
 interface SourceProjection {
   through: number
   readonly admitted: Map<MemoryId, AssistantSource>
+  readonly users: Map<MemoryId, SessionEvent<'continuum/memory-record'>>
 }
 
 const projections = new WeakMap<Session, SourceProjection>()
 
-/** Project only accepted execution records from the history provider's existing immutable snapshot.
+/** Project admitted user and assistant sources from the history provider's existing immutable snapshot.
  * @param session - Owning session; a fork's inherited messages are not local admissions.
  * @param events - Full snapshot supplied by the history projection, in sequence order.
  */
 export function observeAssistantSources(session: Session, events: readonly SessionEvent[]): void {
-  const state = projections.get(session) ?? { through: 0, admitted: new Map<MemoryId, AssistantSource>() }
+  const state: SourceProjection = projections.get(session) ?? { through: 0, admitted: new Map(), users: new Map() }
   projections.set(session, state)
   for (; state.through < events.length; state.through++) {
     const creation = events[state.through]
     if (creation?.type !== 'continuum/memory-record' || !session.isOwnSeq(creation.seq)) continue
     const { record, operation, origin, previous } = creation.data
-    if (previous) state.admitted.delete(previous.id)
+    if (previous) {
+      state.admitted.delete(previous.id)
+      state.users.delete(previous.id)
+    }
     if (operation !== 'create') {
       state.admitted.delete(record.id)
+      state.users.delete(record.id)
       continue
     }
-    if (origin !== 'execution' || record.kind !== 'fact' || record.status !== 'active' || record.sourceRefs.length !== 1) continue
+    if (record.kind !== 'fact' || record.status !== 'active' || record.sourceRefs.length !== 1) continue
     const ref = record.sourceRefs[0]
     if (ref.sessionId !== session.id || !session.isOwnSeq(ref.eventSeq) || ref.eventSeq >= creation.seq) continue
     const reply = events[ref.eventSeq]
-    if (reply?.type !== 'assistant/message' || reply.data.interrupted || reply.seq !== ref.eventSeq) continue
+    if (!reply || reply.seq !== ref.eventSeq) continue
+    if (origin === 'user-message' && reply.type === 'user/message' && reply.data.source.kind === 'user') {
+      const text = reply.data.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n').trim()
+      if (text === record.content) state.users.set(record.id, creation)
+      continue
+    }
+    if (origin !== 'execution' || reply.type !== 'assistant/message' || reply.data.interrupted) continue
     const { turn, step } = reply.data
     let question: SessionSeq | undefined
     let start = Number(reply.seq) - 1
@@ -80,6 +91,27 @@ export function observeAssistantSources(session: Session, events: readonly Sessi
       break
     }
   }
+}
+
+/** Bind a speaker to a single matching timeline entry or to a verified local admission.
+ * @param record - The current authorized revision.
+ * @param session - Current owner when live source verification is enabled.
+ * @returns No speaker for ambiguous sources, explicit notes or missing admission evidence.
+ */
+export function admittedSpeaker(record: MemoryRecord, session?: Session): 'user' | 'assistant' | undefined {
+  const ref = record.sourceRefs[0]
+  if (record.sourceRefs.length !== 1) return undefined
+  if (record.sourceTimes?.length) {
+    const [time] = record.sourceTimes
+    return time && record.sourceTimes.length === 1 && time.source.sessionId === ref.sessionId && time.source.eventSeq === ref.eventSeq
+      ? time.role : undefined
+  }
+  if (!session || ref.sessionId !== session.id) return undefined
+  const creation = projections.get(session)?.users.get(record.id)
+  const position = memoryRecordPosition(record)
+  if (creation && position?.recordSessionId === session.id && position.recordEventSeq === creation.seq
+    && isDeepStrictEqual(creation.data.record, record)) return 'user'
+  return sourceOf(session, record) ? 'assistant' : undefined
 }
 
 function sourceOf(session: Session, record: MemoryRecord): AssistantSource | undefined {

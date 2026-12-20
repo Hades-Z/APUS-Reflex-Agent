@@ -901,6 +901,23 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       evidenceRecall, evidenceCoverageMode: config.evidenceCoverageMode, conflict: config.conflict,
       ...(config.historyRetainTokens === undefined ? {} : { historyRetainTokens: config.historyRetainTokens }),
     })
+    // An empty selection cannot carry guidance. Keep it separate from source-backed memory and its byte budget.
+    if (config.evidenceCoverageMode === 'active') ctx.inject(['systemPrompt', 'continuumMemorySelector'], (scope) => {
+      scope.systemPrompt.section({
+        name: 'continuum:history-guidance',
+        order: scope.systemPrompt.getSectionOrder('TOOL_HISTORY_RECALL'),
+        text: () => {
+          const state = this.state()
+          const selector = scope.continuumMemorySelector
+          if (!state.enabled || state.mode !== 'active' || !this.reflexReady() || !selector?.assessCoverage
+            || selector.runtimeConfiguration?.().mode !== 'active') return ''
+          return 'For questions about earlier conversations, a search of archived excerpts does not cover the full history. '
+            + 'If a missing fact could change the answer, check the original messages in this session when available. '
+            + 'Stop when you have enough evidence or further searches yield no new facts. '
+            + 'Give the supported answer, with conditional counts if scope is ambiguous. Never infer a missing identity or place from the question.'
+        },
+      })
+    })
     if (scoped) ctx.on('tools/pre-execute', async (exec, next) => {
       // A grant covers individual records, not the complete log of their source Session.
       if (exec.name !== 'history_read' && exec.name !== 'history_search') return next()
@@ -964,7 +981,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     })
     ctx.on('agent/disposed', ({ agent }) => {
       this.projections.get(agent)?.controller.setSwitch({ enabled: false, mode: 'off', reflexMounted: false })
-      if (this.access(agent.session)) this.invalidateReaders()
+      this.invalidateReaders(agent.session)
       this.projections.delete(agent)
       this.admissions.get(agent)?.abort.abort()
       this.admissions.delete(agent)
@@ -978,8 +995,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       observeMemorySource(session, event)
       const type: string = event.type
       if (type === 'debug/history-replay-intent' && this.config.sharing === 'scoped') {
-        this.accesses.set(session, new MemoryAccess(this.config, session.id, true))
-        this.invalidateReaders()
+        this.isolateReplay(session)
       }
       if (event.type === 'continuum/memory-record' && (event.data.operation === 'create' || event.data.operation === 'supersede')) {
         this.observeConflictWrite(session, event)
@@ -1052,10 +1068,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   }
 
   async admitReplayedHistory(agent: Agent, scope?: ReplayAdmissionScope, write?: () => Promise<void>, signal?: AbortSignal): Promise<void> {
-    if (this.config.sharing === 'scoped' && !this.access(agent.session)?.isolated) {
-      this.accesses.set(agent.session, new MemoryAccess(this.config, agent.session.id, true))
-      this.invalidateReaders()
-    }
+    if (this.config.sharing === 'scoped') this.isolateReplay(agent.session)
     const previous = this.admissions.get(agent)
     const abort = previous?.abort ?? new AbortController()
     const operation = signal === undefined ? abort.signal : AbortSignal.any([abort.signal, signal])
@@ -1347,7 +1360,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const previous = store.get(id)
     const placed = this.place(agent.session, replacement, 'explicit', previous && memoryPublication(previous))
     const next = store.supersede(id, expectedRevision, placed)
-    if (this.access(agent.session)) this.invalidateReaders()
+    this.invalidateReaders(agent.session, previous)
     if (this.config.candidatePool === 'hybrid') {
       if (previous === undefined) throw new Error('Continuum supersede lost its exact previous revision')
       const attribution = { writeId: randomUUID(), attemptId: randomUUID(), origin: 'explicit' as const }
@@ -1362,16 +1375,17 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
 
   deactivate(agent: Agent, id: MemoryId, expectedRevision: number): MemoryRecord {
     const previous = this.storeFor(agent).get(id)
-    if (this.access(agent.session)) this.invalidateReaders()
     if (this.config.candidatePool === 'hybrid') {
       if (previous === undefined) throw new Error('Continuum deactivate lost its exact previous revision')
       const next = this.storeFor(agent).deactivate(id, expectedRevision)
+      this.invalidateReaders(agent.session, previous)
       const attribution = { writeId: randomUUID(), attemptId: randomUUID(), origin: 'explicit' as const }
       appendMemoryRecordEvent(agent.session, 'deactivate', next, previous, attribution)
       this.queueHybridTransition(agent, next, previous, attribution)
       return next
     }
     const next = this.controller(agent).deactivate(id, expectedRevision)
+    this.invalidateReaders(agent.session, previous)
     appendMemoryRecordEvent(agent.session, 'deactivate', next, previous)
     return next
   }
@@ -2272,8 +2286,31 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     return this.access(session)?.readable(this.config.scopes) ?? this.config.scopes
   }
 
-  private invalidateReaders(): void {
-    for (const projection of this.projections.values()) projection.controller.invalidate()
+  private isolateReplay(session: Session): void {
+    if (this.accesses.get(session)?.isolated) return
+    this.invalidateReaders(session)
+    this.accesses.set(session, new MemoryAccess(this.config, session.id, true))
+  }
+
+  /** The owner loses its old view. Only readers with a grant for withdrawn sources can lose a peer record. */
+  private invalidateReaders(owner: Session, withdrawn?: MemoryRecord): void {
+    const access = this.accesses.get(owner)
+    if (!access) return
+    const scopes = new Set<string>()
+    for (const [agent, projection] of this.projections) {
+      if (agent.session !== owner) continue
+      projection.controller.invalidate()
+      if (access.isolated && !withdrawn) continue
+      for (const record of withdrawn ? [withdrawn] : projection.store.snapshot()) {
+        if (record.status === 'active' && memoryPublication(record)?.audience !== 'session') scopes.add(record.scope)
+      }
+    }
+    if (!scopes.size) return
+    for (const [agent, { controller }] of this.projections) {
+      if (agent.session === owner) continue
+      const reader = this.accesses.get(agent.session)
+      if (reader && !reader.isolated && reader.readable(this.config.scopes).some(scope => scopes.has(scope))) controller.invalidate()
+    }
   }
 
   private place(session: Session, record: NewMemoryRecord, origin: MemoryWriteOrigin, publication?: MemoryPublication): NewMemoryRecord {

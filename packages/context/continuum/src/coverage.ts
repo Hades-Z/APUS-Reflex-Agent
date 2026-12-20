@@ -1,24 +1,29 @@
-import { assistantQuestionSeq, recoverAssistantExcerpt, canReadAssistantExcerpt } from './source-excerpt.ts'
+import { assistantQuestionSeq, recoverAssistantExcerpt, canReadAssistantExcerpt, admittedSpeaker } from './source-excerpt.ts'
+import { personalContext } from './personal-context.ts'
 import { verifiedStatementDate } from './conflict-cutoff.ts'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { ContinuumMemoryContextConfig, ContinuumMemorySelector } from './context.ts'
 import type { MemoryId, MemoryRecord } from './records.ts'
 import { evidenceMatches, evidenceSpan, evidenceTerms, rankEvidence } from './evidence-recall.ts'
-import { budgetMemoryWorkingSetWithDrops, rankedMemoryCandidate, type MemoryBudgetOutcome, type MemoryCandidate } from './retrieval.ts'
+import {
+  budgetMemoryWorkingSetWithDrops, rankedMemoryCandidate, type MemoryBudgetOutcome, type MemoryCandidate, type MemoryDroppedRecord,
+} from './retrieval.ts'
 
 type Assess = NonNullable<ContinuumMemorySelector['assessCoverage']>
 
 /** Keep the speaker and statement time separate from the event described in the text.
  * @param candidate - An authorized excerpt and its source revision.
+ * @param session - Active coverage may also verify live admissions against the current session.
  * @returns A quote with attribution only when a single matching source exists.
  */
-export function evidenceOf(candidate: MemoryCandidate): Parameters<Assess>[1][number] {
+export function evidenceOf(candidate: MemoryCandidate, session?: Session): Parameters<Assess>[1][number] {
   const { id, record, excerpt } = candidate
   const ref = record.sourceRefs.length === 1 ? record.sourceRefs[0] : undefined
   const time = record.sourceTimes?.length === 1 ? record.sourceTimes[0] : undefined
   const source = ref && time && ref.sessionId === time.source.sessionId && ref.eventSeq === time.source.eventSeq ? time : undefined
   const date = source ? verifiedStatementDate(record, source.source) : undefined
-  return { id, excerpt, ...(source?.role ? { role: source.role } : {}), ...(date ? { date } : {}) }
+  const role = admittedSpeaker(record, session)
+  return { id, excerpt, ...(role ? { role } : {}), ...(date ? { date } : {}) }
 }
 
 /** Only a permutation of the original, already qualified candidates is admissible. */
@@ -90,32 +95,48 @@ export class EvidencePass {
    */
   prepare(pool: readonly MemoryCandidate[], available: readonly MemoryRecord[], classified = false): readonly MemoryCandidate[] {
     const initial = pool.slice(0, this.limit).map(item => this.restore(item))
-    const check = this.assess(this.query, initial.map(evidenceOf))
+    const check = this.assess(this.query, initial.map(item => evidenceOf(item, this.active ? this.session : undefined)))
     this.missing = check.missing
     if (!this.active) return pool
     const ranked = arrange(initial, check.order)
-    if (this.supplemented || !check.missing.length || (this.config.maxEvidencePasses ?? 2) < 2) return ranked
+    const personalContextForQuery = check.preference ? personalContext(this.query) : undefined
+    const matchPersonal = personalContextForQuery?.match
+    const lookup = !matchPersonal && (
+      /\b(?:your (?:answer|list|recommendations?)|you (?:said|wrote|gave|suggested|recommended))\b/iu.test(this.query)
+      || /\bdid you (?:say|write|give|list|suggest|recommend|mention|provide)\b/iu.test(this.query)
+      || /\b\d+(?:st|nd|rd|th) (?:item|entry)\b|你(?:写|说|列|推荐)|第\d+项/iu.test(this.query)
+    )
+    if (this.supplemented || (!check.missing.length && !matchPersonal && !lookup) || (this.config.maxEvidencePasses ?? 2) < 2) return ranked
     this.supplemented = true
     const seen = new Set(initial.map(item => item.id))
     const terms = evidenceTerms(check.missing.join(' '))
-    const questions = new Set(initial.flatMap(item => item.record.sourceRefs
-      .filter(ref => ref.sessionId === this.session.id).map(ref => ref.eventSeq)))
-    const lookup = /\b(?:your (?:answer|list|recommendations?)|you (?:said|wrote|gave|suggested|recommended))\b/iu.test(this.query)
-      || /\b\d+(?:st|nd|rd|th)\b|你(?:写|说|列|推荐)|第\d+/iu.test(this.query)
+    const questions = new Map(initial.flatMap((item) => {
+      const [ref] = item.record.sourceRefs
+      return item.record.sourceRefs.length === 1 && ref.sessionId === this.session.id ? [[ref.eventSeq, item] as const] : []
+    }))
     const hits = available.flatMap((record) => {
       if (seen.has(record.id) || record.status !== 'active' || record.sourceRefs.length !== 1
         || record.sourceRefs[0].sessionId !== this.session.id) return []
       const matchedTerms = evidenceMatches(record, terms)
+      const personal = matchPersonal && admittedSpeaker(record, this.session) === 'user' ? matchPersonal(record) : undefined
       const question = assistantQuestionSeq(this.session, record)
-      const reply = question !== undefined && questions.has(question)
+      const request = question === undefined ? undefined : questions.get(question)
+      const reply = request !== undefined
       const inspect = lookup && canReadAssistantExcerpt(this.session, record)
-      return matchedTerms.length || classified || reply || inspect
-        ? [{ record, matchedTerms, score: matchedTerms.length, reply, inspect }] : []
+      return personal || matchedTerms.length || classified || reply || inspect
+        ? [{ record, matchedTerms, score: matchedTerms.length, reply, request, inspect, personal }] : []
     })
-    const extra: MemoryCandidate[] = []
-    const slots = Math.min(this.config.maxSourceReads ?? 4, this.limit - (ranked.length ? 1 : 0))
-    const ordered = rankEvidence(hits, this.query).sort((a, b) => Number(b.reply) - Number(a.reply)
-      || Number(b.inspect) - Number(a.inspect))
+    // A verified answer can take its own question's slot only when the user is looking up a prior reply.
+    const kept = [...ranked]
+    const vacancies = this.limit - ranked.length
+    const replaceable = lookup ? [] : ranked.filter(item => admittedSpeaker(item.record, this.session) === 'assistant')
+    const generic = personalContextForQuery ? ranked.filter(item => item.score > 0
+      && admittedSpeaker(item.record, this.session) === 'user' && personalContextForQuery.genericOnly(item.record)) : []
+    const capacity = lookup ? hits.filter(hit => hit.reply).length : replaceable.length + generic.length
+    const slots = Math.min(this.config.maxSourceReads ?? 4, vacancies + capacity)
+    const ordered = rankEvidence(hits, this.query).sort((a, b) => Number(!!b.personal?.span) - Number(!!a.personal?.span)
+      || (b.personal?.priority ?? 0) - (a.personal?.priority ?? 0)
+      || (lookup ? Number(b.reply) - Number(a.reply) || Number(b.inspect) - Number(a.inspect) : 0))
     const groups = new Set<number>()
     const preferred = ordered.filter(({ record, matchedTerms, reply }) => {
       const segment = record.sourceTimes?.[0]?.sourceSessionIndex
@@ -125,17 +146,23 @@ export class EvidencePass {
       return true
     })
     for (const hit of preferred) {
-      if (extra.length >= slots) break
-      const candidate = rankedMemoryCandidate(hit.record, 0, this.config.maxExcerptBytes, evidenceSpan(hit))
+      if (this.nominated.length >= slots) break
+      const anchor = hit.personal?.anchor
+      const span = hit.personal?.span ?? evidenceSpan(anchor ? { ...hit, anchor } : hit)
+      const candidate = rankedMemoryCandidate(hit.record, 0, this.config.maxExcerptBytes, span)
       if (!candidate) continue
       const excerpt = this.restore(candidate)
       if (hit.inspect && !classified && !hit.reply && !hit.matchedTerms.length && excerpt.sourceLength === undefined) continue
-      if (!hit.reply && !hit.matchedTerms.length && excerpt.sourceLength === undefined
-        && ranked.length + extra.length >= this.limit) continue
-      extra.push(excerpt)
+      if (kept.length === this.limit) {
+        if (!lookup && ((!hit.matchedTerms.length && !hit.personal) || admittedSpeaker(excerpt.record, this.session) !== 'user')) continue
+        const displaced = lookup ? hit.request : replaceable.pop() ?? (hit.personal?.span ? generic.pop() : undefined)
+        if (!displaced || !kept.includes(displaced)) continue
+        kept.splice(kept.indexOf(displaced), 1)
+      }
+      kept.push(excerpt)
       this.nominated.push(candidate.id)
     }
-    return [...ranked.slice(0, this.limit - extra.length), ...extra]
+    return kept
   }
 
   /**
@@ -145,18 +172,37 @@ export class EvidencePass {
    * @returns The byte-bounded recall and any candidates the budget excluded.
    */
   render(candidates: readonly MemoryCandidate[], labels?: ReadonlyMap<MemoryId, string>): MemoryBudgetOutcome {
-    const check = this.assess(this.query, candidates.map(evidenceOf))
+    const check = this.assess(this.query, candidates.map(item => evidenceOf(item, this.active ? this.session : undefined)))
     const ordered = this.active ? arrange(candidates, check.order) : candidates
-    const bounded = budgetMemoryWorkingSetWithDrops(this.query, ordered, this.config.maxTotalBytes, labels)
-    const kept = bounded.workingSet.candidates
-    const final = bounded.dropped.length ? this.assess(this.query, kept.map(evidenceOf)) : check
+    const rejected: MemoryDroppedRecord[] = []
+    // Every retry removes at least one qualified record. Refill from the original order, never from rejected IDs.
+    let eligible = ordered
+    let final = check
+    let bounded: ReturnType<typeof budgetMemoryWorkingSetWithDrops>
+    for (;;) {
+      const blocked = new Set(this.active ? final.blocked : undefined)
+      eligible = eligible.filter((item) => {
+        if (!blocked.has(item.id)) return true
+        rejected.push({ id: item.id, reason: 'no-query-match' })
+        return false
+      })
+      bounded = budgetMemoryWorkingSetWithDrops(this.query, eligible, this.config.maxTotalBytes, labels)
+      const visible = bounded.workingSet.candidates
+      if (visible.length === ordered.length) break
+      final = this.assess(this.query, visible.map(item => evidenceOf(item, this.active ? this.session : undefined)))
+      if (!this.active || !visible.some(item => final.blocked?.includes(item.id))) break
+    }
+    const { dropped } = bounded
     this.missing = final.missing
-    if (!this.active || !kept.length) return bounded
+    if (!this.active) return bounded
+    const kept = bounded.workingSet.candidates
     const presentation = new Map(labels)
     for (const item of kept) {
       const note = final.notes.get(item.id)
-      if (note) presentation.set(item.id, [labels?.get(item.id), note].filter(Boolean).join(' '))
+      const advice = item === kept[0] ? final.advice : undefined
+      if (note || advice) presentation.set(item.id, [labels?.get(item.id), note, advice].filter(Boolean).join(' '))
     }
-    return budgetMemoryWorkingSetWithDrops(this.query, ordered, this.config.maxTotalBytes, presentation)
+    const { workingSet } = budgetMemoryWorkingSetWithDrops(this.query, kept, this.config.maxTotalBytes, presentation)
+    return { workingSet, dropped: [...rejected, ...dropped] }
   }
 }

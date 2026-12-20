@@ -52,9 +52,9 @@ The opt-in [hierarchical taxonomy](config/l1-memory-tags-interface-children.json
 
 Enable `protectLexicalRecall` to keep authorized positive lexical hits eligible when independent L1 routing finds no matching category. With `evidenceSelection: true` this also applies to lexical pools without L1 expansion. When a successful route selects no category, only direct hits proceed to scoring. Hybrid deployments must also enable lexical protection in the Continuum memory service, which filters routes before this selector receives them.
 
-When Continuum requests a coverage check, the active selector compares the supplied excerpts locally. It prioritizes complementary evidence and distinguishes user statements from prior assistant suggestions when the role is known. It can flag missing or conflicting details and annotate unambiguous cases such as itemized purchases in one currency or elapsed calendar days with a known date. These are bounded language rules, not a general answer verifier. The check makes no additional model request. Only the surviving excerpts can support an annotation.
+The local coverage check distinguishes user statements from assistant suggestions when it can verify the speaker. It checks naming relations and residence durations against the requested subject or location. In active coverage mode, Continuum excludes mismatched excerpts before allocating bytes and reassesses the remaining text. For ambiguous counts the selector suggests stating the assumptions and giving separate counts. It can annotate itemized purchases in one currency or elapsed calendar days with a known date. These rules use no extra model request and cannot verify every answer.
 
-With evidence selection enabled, the question determines what one excerpt can contribute: one purchase toward a total, an occurrence toward a count, a date or duration, an earlier or later value, or one side of a comparison. Other questions retain the subject and condition check. A verified source date identifies when the speaker made the statement, not when the event happened. Plans and suggestions do not establish completed actions.
+With `evidenceSelection` enabled, one completed purchase, event, date, duration, version or side of a comparison can help answer a broader question. A question or plan can contain a separate fact. A target does not invalidate a reported measurement, but a question about a target needs different evidence. The statement date need not be the event date. For new recommendations, preferences, experience, available resources and plans can apply in a new setting. An old suggestion alone does not establish a user preference, and a plan does not prove completion.
 
 Before scoring, keep the leading match and defer recognizable restatements. Different values, dates and corrections remain distinct. Active coverage checks flag repeated purchase descriptions and adjustments such as refunds. A matching price does not identify a transaction. An open-ended list is not proof of a complete total.
 
@@ -93,7 +93,7 @@ Each selection uses at most one relevance batch. With the default taxonomy, rout
 
 #### KV Cache effect
 
-Recall is a new message appended after the existing history, so the existing request prefix stays stable; only the appended recall differs between selections.
+With settings unchanged, only the appended recall differs between selections. Enabling active coverage in [Continuum](../../context/continuum/README.md) can also add a fixed history guidance section to the system prompt.
 
 ## Known Limitations and Deferred Work
 
@@ -102,7 +102,7 @@ Recall is a new message appended after the existing history, so the existing req
 - While Reflex is turned off in settings, admission still records `provider-unavailable` receipts; no index entry, recall, `history_read`, or `history_search` is offered, and turning Reflex back on restores the tools at the next request.
 - The service does not implement retrieval or records. Core owns the bundle's Session-backed records and their lifecycle; Reflex judgements do not establish facts.
 - Real Jev quality and latency require a reachable configured gateway; fake-provider tests do not establish model effectiveness. The live headless acceptance covers one constraint-recall scenario, and `minRelevance` and `minTagProbability` are not yet calibrated on a labeled set. The relevance request sits on the turn's critical path.
-- Only the first sixteen candidates are scored; `rank` retains the rest and active recall does not include unscored candidates. Semantic indexing, query expansion, and per-record classification are separate work. Declared session data classes cover supplied candidates and the query; no content classifier detects embedded secrets.
+- A batch scores at most sixteen candidates. The ranking receipt retains unscored IDs, but active recall never injects those records. Semantic indexing, query expansion, and per-record classification are separate work. Declared session data classes cover supplied candidates and the query; no content classifier detects embedded secrets.
 
 No invariant companion is published because the request and receipt adapter owns no independent persistent projection.
 

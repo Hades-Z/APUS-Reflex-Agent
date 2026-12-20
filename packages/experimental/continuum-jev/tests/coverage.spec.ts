@@ -24,6 +24,7 @@ it('requests the missing object rather than assigning the name of a similar obje
   const related = { id: 'related', role: 'user', excerpt: 'My motorboat is named Magnolia.' } as const
   const incomplete = selector.assessCoverage?.(query, [related])
   expect(incomplete?.missing).toEqual(['sailboat'])
+  expect(incomplete?.blocked).toEqual(['related'])
   expect(incomplete?.notes.get(related.id)).toContain('not established')
   const checked = selector.assessCoverage!(query, [related, { id: 'name', role: 'user', excerpt: 'My sailboat is named Rose.' }])
   expect(checked.missing).toEqual([])
@@ -44,6 +45,82 @@ it('distinguishes user constraints from an assistant suggestion and uses the req
   expect(selector.assessCoverage!('What coffee did I buy?', [
     { id: 'plan', role: 'user', excerpt: 'I might buy coffee.' },
   ]).missing).toContain('coffee')
+})
+
+it('binds durations to the requested place and person rather than borrowing a date from another clause', () => {
+  const query = 'How long have I been living in my current flat in Bristol?'
+  const vague = { id: 'vague', role: 'user', excerpt: 'I moved into my new flat in March. I work in Bristol.' } as const
+  const wrong = { id: 'other', role: 'user', excerpt: 'I lived in a flat in Bath for two years.' } as const
+  const friend = { id: 'peer', role: 'user', excerpt: 'Sam moved into his flat in Bristol last January.' } as const
+  const related = { id: 'tips', role: 'assistant', excerpt: 'Bristol has good trains.' } as const
+  const gap = selector.assessCoverage!(query, [vague, wrong, friend, related])
+  expect(gap.blocked).toEqual(['vague', 'other', 'peer'])
+  expect(gap.missing).toContain('bristol')
+  expect(gap.advice).toMatch(/do not.*duration/iu)
+  const valid = { id: 'valid', role: 'user', excerpt: 'I moved into my flat in Bristol last May.' } as const
+  const accepted = selector.assessCoverage!(query, [vague, valid])
+  expect(accepted.blocked).toEqual(['vague'])
+  expect(accepted.order[0]).toBe('valid')
+  expect(accepted.missing).toEqual([])
+  expect(selector.assessCoverage!('How long have I been living in my flat?', [vague]).blocked).toBeUndefined()
+})
+
+it('does not join different residences, similar names, or people mentioned in one excerpt', () => {
+  const query = 'How long have I lived in my apartment in Brighton?'
+  const input = [
+    'I lived in Bath for three years and now live in Brighton.',
+    'I lived in Brighton Heights for three years.',
+    'I moved to Leeds in April, and my brother moved to Brighton in May.',
+    'My recent move to my apartment in June was stressful. My sister lives in Brighton.',
+    'I lived in an apartment in Brighton for two months.',
+  ].map((excerpt, i) => ({ id: String(i), role: 'user' as const, excerpt }))
+  const report = selector.assessCoverage!(query, input)
+  expect(report.blocked).toEqual(['0', '1', '2', '3'])
+  expect(report.order[0]).toBe('4')
+  const named = selector.assessCoverage!('How long has Mara lived in Brighton?', [
+    { id: 'wrong', role: 'user', excerpt: 'Mara told me I have lived in Brighton for two years.' },
+    { id: 'right', role: 'user', excerpt: 'Mara has lived in Brighton for a month.' },
+  ])
+  expect(named.blocked).toEqual(['wrong'])
+  expect(named.order[0]).toBe('right')
+})
+
+it('does not treat a nearby place or a longer city name as the requested residence', () => {
+  const local = selector.assessCoverage!('我在杭州住了多久？', [
+    { id: 'bay', role: 'user', excerpt: '我在杭州湾住了三个月。' },
+    { id: 'city', role: 'user', excerpt: '我在杭州住了两年。' },
+  ])
+  expect(local.blocked).toEqual(['bay'])
+  expect(local.order[0]).toBe('city')
+  const remote = selector.assessCoverage!('How long have I lived in Lisbon?', [
+    { id: 'outside', role: 'user', excerpt: 'I lived near Lisbon for six months.' },
+    { id: 'inside', role: 'user', excerpt: 'I lived in Lisbon for two years.' },
+  ])
+  expect(remote.blocked).toEqual(['outside'])
+  expect(remote.order[0]).toBe('inside')
+})
+
+it('keeps completed clauses despite a future plan or negative claim elsewhere in the message', () => {
+  const query = 'What instrument did I buy?'
+  const mixed = { id: 'mixed', role: 'user', excerpt: 'I never tried brass, but I did buy a violin. Could I rent a piano?' } as const
+  const pending = { id: 'pending', role: 'user', excerpt: 'I might buy an instrument. I work downtown.' } as const
+  const facts = selector.assessCoverage!(query, [pending, mixed])
+  expect(facts.order[0]).toBe('mixed')
+  expect(facts.missing).not.toContain('buy')
+  expect(facts.notes.get('mixed') ?? '').not.toContain('not necessarily completed')
+  const blocked = selector.assessCoverage!('Did I buy a piano?', [mixed])
+  expect(blocked.missing).toContain('piano')
+  const direct = selector.assessCoverage!('What time did I visit the gallery?', [
+    { id: 'visit', role: 'user', excerpt: 'I plan to visit Paris. I visited the gallery at noon.' },
+  ])
+  expect(direct.missing).not.toContain('gallery')
+  const plan = selector.assessCoverage!('Can you recommend furniture?', [
+    { id: 'plan', role: 'user', excerpt: 'I plan to replace the furniture in my study.' },
+  ])
+  expect(plan.preference).toBe(true)
+  expect(plan.missing).not.toContain('furniture')
+  expect(plan.notes.get('plan')).toContain('planned')
+  expect(selector.assessCoverage!('What furniture did I order?', []).preference).toBeUndefined()
 })
 
 it('adds only separately supported item amounts and does not equate list size with coverage', () => {
@@ -105,6 +182,28 @@ it('uses the requested version of a fact and does not treat a full page as an ex
   expect(count.notes.get('0')).toContain('distinct events')
 })
 
+
+it('prioritizes distinct user events, preserves role uncertainty and avoids a guessed total', () => {
+  const question = 'How many projects have I directed?'
+  const evidence = [
+    { id: 'design', role: 'user', excerpt: 'I directed the design project.' },
+    { id: 'repeat', role: 'user', excerpt: 'I directed the design project.' },
+    { id: 'team', role: 'user', excerpt: 'I am directing eight people on the new product.' },
+    { id: 'outreach', role: 'user', excerpt: 'I directed the outreach project.' },
+    { id: 'offer', role: 'assistant', excerpt: 'You could direct a sales project.' },
+  ] as const
+  const totals = selector.assessCoverage!(question, evidence)
+  expect(totals.order.indexOf('repeat')).toBeGreaterThan(totals.order.indexOf('outreach'))
+  expect(totals.notes.get('repeat')).toContain('Repeated')
+  expect(totals.advice).toContain('conditional')
+  expect(totals.advice).not.toMatch(/\d/u)
+  expect(totals.missing.length).toBeGreaterThan(0)
+  const dated = selector.assessCoverage!(question, [
+    { ...evidence[0], date: '2024-05-01' }, { ...evidence[1], date: '2024-10-05' },
+  ])
+  expect(dated.notes.get('repeat') ?? '').not.toContain('Repeated')
+  expect(selector.assessCoverage!(question, [evidence[4]]).advice).toBeUndefined()
+})
 
 it('requires the requested attribute in the same claim, not scattered subject words', () => {
   const query = 'What is the name of my pet rabbit?'

@@ -30,6 +30,8 @@ with DeepSeekHarness(
 print(result.final_response)
 ```
 
+`DeepSeekHarness.cancel_session(session_id)` 停止一个会话的活动工作和排队工作，并且只在运行时确认该会话已停止后返回；共享运行时和其他会话继续运行。历史回放请求写出后，取消操作会发送 `session/cancel`，不等待整段回放回执；会话释放仍会等待该回放请求结算。取消到达时已经在投递的提示词会被拒绝，因此被取消的工作不会随后开始；取消返回后发送的提示词会在同一会话中开始新工作。运行时拒绝、失败或超时都会抛出异常，而不会正常返回。`HarnessClient.session_cancel(session_id)` 是 run API 下层的同一操作。
+
 `DeepSeekHarness.release_session(session_id)` 会请求运行时释放一个空闲会话，并且只在完整日志可从持久化存储读取后确认成功。Python 的 `Session` wrapper 会保留，使其事件游标阻止下一轮重复上报旧事件；运行时随后从持久日志恢复同一会话。为 HTTP 服务设置 `DSH_RELEASE_SESSION_AFTER_RUN=true`，可在该路由上的最后一个并发运行结束后自动释放会话；默认值为 `false`。开启自动释放时，运行时必须声明 `session-release/v1`，否则当前任务会在提示词发送前失败。释放失败会单独记录，不会改写已完成的 run 结果。取消无法确认时，服务调用 `release_session(session_id, force=True)`：运行时拒绝已取消代次的后续投递，取消活动工作并 dispose 会话，不再让会话无限期留在注册表中。
 
 `DeepSeekHarness` 延迟启动运行时，并在调用 `close()` 或退出上下文管理器前复用该进程。首次 profile 握手通过 `initialize_timeout_seconds` 使用独立的 30 秒默认上限；普通轮次在未设置 `request_timeout_seconds` 时仍不设上限。超时诊断会指明所选 profile，并包含保留的运行时诊断。`cwd` 是 agent workspace；`runtime_cwd` 独立选择子进程工作目录。两者都会在启动前转成绝对路径。`provider`、`model`、可选的 `reasoning_effort` 和可选的正整数 `max_tokens` 通过 JSON-RPC 初始化发送。`base_url` 与 `api_key` 会显式覆盖子进程环境中的 `DEEPSEEK_BASE_URL` 与 `DEEPSEEK_API_KEY`。

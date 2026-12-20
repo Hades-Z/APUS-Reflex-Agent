@@ -14,22 +14,30 @@ const intent = /\b(?:want|intend|wish|hope) to\b/iu
 const denied = /\b(?:not|never|avoid|cannot|dislike)\b|n['’]t\b|没有|避免|不要|从未/iu
 
 function attribute(item: Evidence, personal: boolean, preference: boolean, history: boolean) {
-  const proposed = hypothetical.test(item.excerpt) || intent.test(item.excerpt)
-  const negative = denied.test(item.excerpt)
+  const all = topicTerms(item.excerpt)
   if (item.role === 'assistant') return {
+    words: all,
     direct: history || !personal,
     note: 'Historical assistant statement, not confirmation of a user action.',
   }
-  if (item.role !== 'user') return { direct: !personal && !history, note: '' }
+  if (item.role !== 'user') return { words: all, direct: !personal && !history, note: '' }
+  const parts = clauses(item.excerpt)
+  const planned = (part: string) => hypothetical.test(part) || intent.test(part) || /\b(?:will|shall|going to)\b|将要/iu.test(part)
+  const negative = parts.some(part => denied.test(part))
+  const proposed = parts.some(planned)
   if (preference) return {
+    words: all,
     direct: true,
     note: negative ? 'Check the stated exclusion before recommending.'
-      : proposed ? 'An expressed interest is not proof of ownership.' : 'Apply the stated constraint to the recommendation.',
+      : proposed ? 'Use a planned change as a recommendation constraint, not as completed ownership.'
+        : 'Apply the stated constraint to the recommendation.',
   }
-  return {
-    direct: !history && !proposed && !negative,
-    note: proposed ? 'Possible or planned, not necessarily completed.' : negative ? 'Check the scope of the negation.' : '',
-  }
+  const facts = parts.filter(part => !planned(part) && !denied.test(part))
+  const words = topicTerms(facts.join(' '))
+  const mixed = facts.length > 0 && facts.length < parts.length
+  const note = mixed ? 'Separate stated facts from plans or negations in other clauses.'
+    : proposed ? 'Possible or planned, not necessarily completed.' : negative ? 'Check the scope of the negation.' : ''
+  return { words, direct: !history && facts.length > 0, note }
 }
 
 function subjects(text: string): string[] {
@@ -45,23 +53,73 @@ function checkName(subject: string, evidence: readonly Evidence[]): ReturnType<A
   const names = new Set<string>()
   const supporting = new Set<string>()
   const target = subject.toLowerCase().trim()
+  const blocked: string[] = []
   for (const item of evidence) {
     if (item.role !== 'user') continue
-    for (const claim of body(item.excerpt).toLowerCase().split(/[.!?;,\n]/u)) {
+    let other = false
+    for (const claim of clauses(item.excerpt.toLowerCase())) {
       if (denied.test(claim) || hypothetical.test(claim) || intent.test(claim)) continue
-      const pair = /^(?:my|our) (.+?)(?:['’]s name is| is (?:named|called)) ([\p{L}\p{M}'’-]+(?: [\p{L}\p{M}'’-]+)*)$/u.exec(claim.trim())
+      const pair = /^(?:my|our) (.+?)(?:['’]s name is| is (?:named|called)) ([\p{L}\p{M}'’-]+(?: [\p{L}\p{M}'’-]+)*)$/u.exec(claim)
       if (pair?.[1] === target && pair[2]) {
         names.add(pair[2])
         supporting.add(item.id)
-      }
+      } else if (pair?.[1] && !pair[1].split(' ').includes(target.split(' ').at(-1) ?? target)) other = true
     }
+    if (other && !supporting.has(item.id)) blocked.push(item.id)
   }
   const order = [...new Set([...supporting, ...evidence.map(item => item.id)])]
   const notes = new Map<string, string>()
   if (names.size !== 1 && order[0]) notes.set(order[0], names.size > 1
     ? 'The names conflict. Verify the subject and effective time before choosing a name.'
     : 'The requested name is not established by these excerpts alone.')
-  return { order, notes, missing: names.size === 1 ? [] : subjects(target) }
+  return { order, notes, missing: names.size === 1 ? [] : subjects(target), ...(blocked.length ? { blocked } : {}) }
+}
+
+// A date on its own, or a place in a neighbouring statement, cannot establish a duration at that place.
+const residence = /\b(?:liv(?:e|ed|ing)|resid(?:e|ed|ing)|mov(?:e|ed|ing)|apartment|flat|house|home|studio|residence)\b|住|搬家/iu
+const months = /\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\b/iu
+const timeUnit = /\b(?:\d{4}|since|days?|weeks?|months?|years?|today|yesterday)\b|[年月日周天]/iu
+const resident = /\b([\p{L}]+)(?:['’](?:ve|m|re))? (?:have |has |had |been |just |recently )*(?:liv|resid|mov|rent)/iu
+const namedPlace = /\b(in|at|near|to) (\p{Lu}[\p{L}'’-]*(?: \p{Lu}[\p{L}'’-]*){0,4})(?!\p{L})/gu
+const localResidence = /我在([\p{Script=Han}]{2,10}?)(?:的(?:公寓|房子|家)|居住|住)/u
+
+function clauses(text: string): string[] {
+  return body(text).split(/[.!?;。！？；\n]+|,\s+|\s+(?:but|whereas|while|and (?=(?:I|we|they|he|she|my|our)\b))\s+|，|但是|不过/iu)
+    .map(part => part.trim()).filter(Boolean)
+}
+
+function residenceDuration(question: string, evidence: readonly Evidence[]): ReturnType<Assess> | undefined {
+  if (!residence.test(question) || !/\bhow (?:long|many (?:days|weeks|months|years))\b|多久|多少[年月天]/iu.test(question)) return undefined
+  const subject = /\b(?:have|did|do|was|has) (I|we|[A-Z][\p{L}'’-]*)\b/u.exec(question)?.[1]
+  const requested = /\b(in|at|near) (\p{Lu}[\p{L}'’-]*(?: \p{Lu}[\p{L}'’-]*){0,4})[?.!]*$/u.exec(question)
+  const place = requested?.[2] ?? localResidence.exec(question)?.[1]
+  if (!place || (!subject && !question.includes('我')) || months.test(place) || timeUnit.test(place)) return undefined
+  const target = place.toLowerCase()
+  const supporting = new Set<string>()
+  const blocked: string[] = []
+  const notes = new Map<string, string>()
+  for (const item of evidence) {
+    const facts = clauses(item.excerpt).filter(clause => residence.test(clause) && (timeUnit.test(clause) || months.test(clause)))
+    if (!facts.length) continue
+    const matches = facts.some((fact) => {
+      if (item.role !== 'user' || hypothetical.test(fact) || denied.test(fact) || intent.test(fact)) return false
+      if (!subject) return (localResidence.exec(fact)?.[1] ?? /我住在([\p{Script=Han}]{2,10}?)了/u.exec(fact)?.[1]) === target
+      const actor = resident.exec(fact)?.[1]?.toLowerCase()
+      const owns = /^(?:I|we)$/iu.test(subject)
+        ? actor === 'i' || actor === 'we' || /\b(?:my|our) (?:recent )?move\b/iu.test(fact)
+        : actor === subject.toLowerCase()
+      const locations = [...fact.matchAll(namedPlace)].filter(match => match[2] && !months.test(match[2]))
+      const [location] = locations
+      return owns && locations.length === 1 && location?.[2]?.toLowerCase() === target
+        && (location[1] === 'near') === (requested?.[1] === 'near')
+    })
+    if (matches) supporting.add(item.id)
+    else blocked.push(item.id)
+  }
+  const order = [...new Set([...supporting, ...evidence.map(item => item.id)])]
+  const advice = supporting.size ? undefined
+    : 'No stated time here is linked to both the requested resident and location. Do not infer a duration from a different move.'
+  return { order, notes, missing: supporting.size ? [] : [target], ...(blocked.length ? { blocked } : {}), ...(advice ? { advice } : {}) }
 }
 
 // Day arithmetic deliberately ignores clock and timezone; verify the day instead of accepting date rollover.
@@ -191,7 +249,7 @@ function spendingNotes(evidence: readonly Evidence[], notes: Map<string, string>
  */
 export const assessCoverage: Assess = (query, evidence) => {
   const question = body(query)
-  const calculation = elapsed(query, evidence) ?? itemTotal(question, evidence)
+  const calculation = residenceDuration(question, evidence) ?? elapsed(query, evidence) ?? itemTotal(question, evidence)
   if (calculation) return calculation
   const named = /\bname of (?:my|our) (.+?)\??$/iu.exec(question)?.[1]
   if (named) return checkName(named, evidence)
@@ -201,13 +259,13 @@ export const assessCoverage: Assess = (query, evidence) => {
   const order: string[] = []
   const history = /\b(?:you (?:said|mentioned|suggested|recommended|provided|wrote)|did you|your (?:answer|list|response))\b/iu.test(query)
     || /你(?:说过|推荐过|提到)/u.test(query)
-  const preference = !history && /\b(?:recommend|suggest|suggestions|advice|tips|should I)\b|推荐|建议/iu.test(query)
+  const kind = evidenceKind(question)
+  const preference = !history && kind === 'preference'
   const personal = preference || /\b(?:I|me|my|we|our)\b|我/iu.test(query)
   const initial = /\b(?:originally|initially|at first)\b|最初|起初/iu.test(question)
   const latest = /\b(?:now|currently|latest|current)\b|现在|目前|最新/iu.test(question)
-  const kind = evidenceKind(question)
   const counting = kind === 'count' || kind === 'spending' || /\b(?:in total|altogether)\b|总共|合计/iu.test(question)
-  const pool = evidence.map(item => ({ item, words: topicTerms(item.excerpt), ...attribute(item, personal, preference, history) }))
+  const pool = evidence.map(item => ({ item, ...attribute(item, personal, preference, history) }))
   // Prefer an explicit event date, not the upload order. Keep contradictory versions for comparison.
   if (initial !== latest) {
     const direction = initial ? 1 : -1
@@ -226,6 +284,24 @@ export const assessCoverage: Assess = (query, evidence) => {
     if (best.direct) for (const term of best.words) uncovered.delete(term)
   }
   if (kind === 'spending') spendingNotes(evidence, notes)
+  let advice: string | undefined
+  if (kind === 'count' && !history) {
+    const seen = new Set<string>()
+    const repeated = new Set<string>()
+    for (const item of evidence) {
+      if (item.role !== 'user') continue
+      const signature = JSON.stringify([item.date, body(item.excerpt).replace(/\s+/gu, ' ').toLowerCase()])
+      if (seen.has(signature)) {
+        repeated.add(item.id)
+        notes.set(item.id, 'Repeated wording. Verify event identity before adding this mention to the count.')
+      }
+      seen.add(signature)
+    }
+    order.sort((a, b) => Number(repeated.has(a)) - Number(repeated.has(b)))
+    if (seen.size) {
+      advice = 'Give the supported count and its scope. If an inclusion is ambiguous, give conditional counts and state the assumption.'
+    }
+  }
   const first = order[0]
   if (counting) for (const need of needs) uncovered.add(need)
   if (first) {
@@ -237,5 +313,5 @@ export const assessCoverage: Assess = (query, evidence) => {
     const note = [notes.get(first), caution, version].filter(Boolean).join(' ')
     if (note) notes.set(first, note)
   }
-  return { order, missing: [...uncovered], notes }
+  return { order, missing: [...uncovered], notes, ...(preference ? { preference: true } : {}), ...(advice ? { advice } : {}) }
 }

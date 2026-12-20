@@ -209,7 +209,17 @@ export interface ContinuumMemorySelector {
     readonly excerpt: string
     readonly role?: 'user' | 'assistant'
     readonly date?: string
-  }[]): { readonly missing: readonly string[]; readonly order: readonly string[]; readonly notes: ReadonlyMap<string, string> }
+  }[]): {
+    readonly missing: readonly string[]
+    readonly order: readonly string[]
+    readonly notes: ReadonlyMap<string, string>
+    /** Existing IDs that would attach a value to the wrong subject. Never adds evidence. */
+    readonly blocked?: readonly string[]
+    /** Guidance grounded in this exact set. Recompute it if a cited excerpt disappears. */
+    readonly advice?: string
+    /** The question asks for a recommendation conditioned on prior personal context. */
+    readonly preference?: boolean
+  }
   /** @returns Stable model and route identity for versioned comparisons, never a credential or URL. */
   comparisonIdentity?(): string | undefined
   /** Compare authorized source statements independently of ordinary relevance. */
@@ -712,7 +722,8 @@ export function installContinuumMemoryControllerContext(
       const captured = authorizedCorpus === undefined ? undefined
         : new Map(authorizedCorpus.map(record => [record.id, tagsOf(agent, record.id, record.revision, taxonomy)]))
       const forSelector = (candidate: MemoryCandidate): ContinuumMemorySelectionCandidate => ({
-        ...evidenceOf(candidate), label: candidate.record.kind, score: candidate.score,
+        ...evidenceOf(candidate, coverage && config.evidenceCoverageMode === 'active' ? agent.session : undefined),
+        label: candidate.record.kind, score: candidate.score,
         ...(captured?.get(candidate.id) ?? tagsOf(agent, candidate.id, candidate.record.revision, taxonomy)),
       })
       const expandL1: ExpandContinuumL1 | undefined = hybridStage !== undefined && hybrid !== undefined

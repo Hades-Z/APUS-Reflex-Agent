@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -191,6 +191,37 @@ describe('Continuum execution admission question', () => {
     for (const question of Object.values(defaults.calls[0]!.questions)) {
       expect(question.instructions).toContain('about the executed task — its requirements, constraints, decisions, or artifacts — concerning')
     }
+  })
+
+  it('admits verified coding facts under a task taxonomy without weakening the evidence bar', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'continuum-task-admission-'))
+    roots.push(root)
+    const tagsPath = join(root, 'tags.json')
+    await writeFile(tagsPath, JSON.stringify({
+      schemaVersion: 1, taxonomyVersion: 'task-test-1', source: { name: 'fixture' }, evidencePolicy: 'user-and-task',
+      nodes: [
+        { id: 'people', label: '人物', description: 'people in their life', path: ['人物'] },
+        { id: 'computing', label: '技术', description: 'computing and software', path: ['技术'] },
+      ], activeTagIds: ['people', 'computing'],
+    }))
+    const taskConfig = { ...config, tagsPath }
+    const fact = 'Reproduced the defect: HTML ignores formats. Confirmed root cause: html.py bypasses BaseData._set_col_formats().'
+    const provider = fake([0.1, 0.5])
+    const result = await admitContinuumMemory(provider, taskConfig, {
+      candidates: [memory('root-cause', fact)], subject: 'executed output',
+    })
+    expect(result).toMatchObject({ admittedIds: ['root-cause'], admittedTags: [['computing']] })
+    const questions = Object.values(provider.calls[0]!.questions)
+    expect(questions).toHaveLength(2)
+    for (const question of questions) {
+      expect(question.instructions).toContain('verified, reusable fact about the current task')
+      expect(question.instructions).toContain('reproduced behavior, a supported root cause, a concrete artifact change, or a test/build result')
+      expect(question.instructions).toContain('Reject raw source or terminal output without a concluded fact, guesses, proposed next steps, and searches that only found no match')
+    }
+    const rejected = await admitContinuumMemory(fake([0.1, 0.49]), taskConfig, {
+      candidates: [memory('raw', 'Proposed next step: inspect the writer. No verification has run.')], subject: 'executed output',
+    })
+    expect(rejected.admittedIds).toEqual([])
   })
 
   it('keeps the user-message and compaction question verbatim', async () => {

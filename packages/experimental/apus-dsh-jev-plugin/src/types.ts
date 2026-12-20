@@ -64,6 +64,27 @@ export type JevAnswer = JevChoiceAnswer | JevScoreAnswer | JevNoulAnswer
 /** Usage counters returned by a Jev provider, retained as finite numeric facts. */
 export type JevUsage = Readonly<Record<string, number>>
 
+/** Explicit selective scoring input. Count refers to marked positions, not messages. */
+export interface JevPositionRequest {
+  readonly instruction: string
+  readonly prefill: string
+  readonly count: number
+}
+
+/** Natural log probabilities of the two token ids at each zero-based prompt position. */
+export interface JevPositionResponse {
+  readonly model: string
+  readonly usage: { readonly inputTokens: number; readonly outputTokens: number }
+  readonly jev_scores: {
+    readonly version: 1
+    readonly positions: readonly number[]
+    readonly yes: readonly number[]
+    readonly no: readonly number[]
+    readonly yes_id: 7179
+    readonly no_id: 2233
+  }
+}
+
 /** A validated System One response. */
 export interface JevResponse {
   readonly model: string

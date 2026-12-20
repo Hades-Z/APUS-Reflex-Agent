@@ -229,6 +229,32 @@ describe('Continuum recall source facts', () => {
     expect(fallbackChecks.slice(2).every(check => check.result === 'not_consulted')).toBe(true)
   })
 
+  it.each([true, false])('records unchanged surface history once across steps (trace=%s)', async (trace) => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    const session = Session.create(SessionId('recall-delta'))
+    const question = user('Migration status?')
+    session.append('user/message', question, { surfaceOp: 'append' })
+    installContinuumMemoryContext(ctx, () => store(), { maxCandidates: 4, maxExcerptBytes: 200, maxTotalBytes: 1024, trace })
+    const history = 'long audit payload '.repeat(500)
+    for (const step of [1, 2, 3]) {
+      const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: step === 1 ? history : '' }] })
+      session.append('user/message', message, { surfaceOp: 'append' })
+      await agentEvents(ctx, { session } as Agent).waterfall('agent/pre-step', {
+        messages: [], turn: 1, step, signal: new AbortController().signal,
+      }, () => Promise.resolve({ kind: 'enter' as const, messages: [] }))
+    }
+    const reads = session.snapshotEvents().flatMap(event =>
+      (event.type === 'continuum/memory-retrieval' || event.type === 'continuum/memory-recall-decision') && event.data.queryFacts
+        ? [{ seq: event.seq, facts: event.data.queryFacts }] : [])
+    expect(reads).toHaveLength(3)
+    expect(reads.map(r => r.facts.queryText)).toEqual(Array(3).fill(history.trim()))
+    expect(reads[0]?.facts.surfaceMessages[0]?.text).toBe(history.trim())
+    expect(reads[1]?.facts).toMatchObject({ surfaceTail: { sessionId: session.id, eventSeq: reads[0]?.seq, count: 1 } })
+    expect(reads[2]?.facts).toMatchObject({ surfaceTail: { sessionId: session.id, eventSeq: reads[1]?.seq, count: 2 } })
+    expect(reads.map(r => r.facts.surfaceMessages.length)).toEqual([1, 1, 1])
+  })
+
   it('keeps the no-query outcome without inventing a query or a later source read', async () => {
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())

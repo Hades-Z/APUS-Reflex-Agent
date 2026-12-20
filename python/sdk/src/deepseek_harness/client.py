@@ -158,9 +158,8 @@ class HarnessClient:
             str, tuple[_NotificationQueue, NotificationFilter | None],
         ] = {}
         self._session_parents: dict[str, str] = {}
-        # Prompt calls in progress per session, guarded by ``_lock``. A
-        # cancellation waits for them so a prompt that was already decided is
-        # written before the cancel frame instead of after it.
+        # Cancellation must not overtake an input frame. A written debug replay
+        # can be interrupted, but still holds the history count until it settles.
         self._session_prompts_in_flight: dict[str, int] = {}
         self._session_history_prompts_in_flight: dict[str, int] = {}
         self._session_prompts_settled = threading.Condition(self._lock)
@@ -455,29 +454,39 @@ class HarnessClient:
             self._session_history_prompts_in_flight[session_id] = (
                 self._session_history_prompts_in_flight.get(session_id, 0) + 1
             )
+        replay_written = False
+
+        def allow_replay_cancel() -> None:
+            nonlocal replay_written
+            with self._session_prompts_settled:
+                self._finish_prompt_delivery_locked(session_id)
+                replay_written = True
+
         try:
-            return self.request(
+            result = self._request_raw(
                 method,
                 payload,
-                response_model=response_model,
                 timeout_seconds=self.config.history_import_timeout_seconds,
                 on_notification=on_notification,
                 notification_filter=self._notification_belongs_to_session_tree(session_id),
                 notification_subscription=notification_subscription,
+                after_write=allow_replay_cancel if method == "debug/session/replay-history" else None,
             )
+            return self._validate_response(method, result, response_model)
         finally:
             with self._session_prompts_settled:
-                history_remaining = self._session_history_prompts_in_flight.get(session_id, 1) - 1
-                if history_remaining > 0:
-                    self._session_history_prompts_in_flight[session_id] = history_remaining
-                else:
-                    self._session_history_prompts_in_flight.pop(session_id, None)
-                remaining = self._session_prompts_in_flight.get(session_id, 1) - 1
-                if remaining > 0:
-                    self._session_prompts_in_flight[session_id] = remaining
-                else:
-                    self._session_prompts_in_flight.pop(session_id, None)
+                if not replay_written:
+                    self._finish_prompt_delivery_locked(session_id)
+                self._session_history_prompts_in_flight[session_id] -= 1
+                if not self._session_history_prompts_in_flight[session_id]:
+                    del self._session_history_prompts_in_flight[session_id]
                     self._session_prompts_settled.notify_all()
+
+    def _finish_prompt_delivery_locked(self, session_id: str) -> None:
+        self._session_prompts_in_flight[session_id] -= 1
+        if not self._session_prompts_in_flight[session_id]:
+            del self._session_prompts_in_flight[session_id]
+            self._session_prompts_settled.notify_all()
 
     def session_prompt(
         self,
@@ -528,12 +537,7 @@ class HarnessClient:
             )
         finally:
             with self._session_prompts_settled:
-                remaining = self._session_prompts_in_flight.get(session_id, 1) - 1
-                if remaining > 0:
-                    self._session_prompts_in_flight[session_id] = remaining
-                else:
-                    self._session_prompts_in_flight.pop(session_id, None)
-                    self._session_prompts_settled.notify_all()
+                self._finish_prompt_delivery_locked(session_id)
         return response.messageId
 
     def session_monitor_status(self, session_id: str, run_id: str) -> JsonObject:
@@ -642,7 +646,8 @@ class HarnessClient:
                 if self._session_history_prompts_in_flight.get(session_id):
                     budget = max(budget or 0, self.config.history_import_timeout_seconds)
                 deadline = None if budget is None else time.monotonic() + budget
-                while self._session_prompts_in_flight.get(session_id):
+                while (self._session_prompts_in_flight.get(session_id)
+                       or self._session_history_prompts_in_flight.get(session_id)):
                     if deadline is None:
                         self._session_prompts_settled.wait()
                         continue
@@ -730,6 +735,10 @@ class HarnessClient:
             notification_filter=notification_filter,
             notification_subscription=notification_subscription,
         )
+        return self._validate_response(method, result, response_model)
+
+    @staticmethod
+    def _validate_response(method: str, result: JsonValue, response_model: type[ModelT]) -> ModelT:
         if not isinstance(result, dict):
             raise TypeError(f"{method} response must be a JSON object")
         return response_model.model_validate(result)
@@ -798,6 +807,7 @@ class HarnessClient:
         on_notification: Callable[[Notification], None] | None = None,
         notification_filter: NotificationFilter | None = None,
         notification_subscription: NotificationSubscription | None = None,
+        after_write: Callable[[], None] | None = None,
     ) -> JsonValue:
         request_id = str(uuid.uuid4())
         waiter: queue.Queue[JsonValue | BaseException] = queue.Queue(maxsize=1)
@@ -813,6 +823,8 @@ class HarnessClient:
             if params is not None:
                 message["params"] = params
             self._write_message(message)
+            if after_write is not None:
+                after_write()
         except BaseException:
             with self._lock:
                 self._responses.pop(request_id, None)

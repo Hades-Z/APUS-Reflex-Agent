@@ -174,8 +174,10 @@ export interface MemoryQueryFacts {
   readonly lookupPolicy: MemoryQueryLookupPolicy
   /** Request messages inspected, in the order the composer scanned them. */
   readonly requestMessages: readonly MemoryQueryMessageFact[]
-  /** Session messages inspected from the current surface, in scan order. */
+  /** Messages in scan order, followed by the referenced suffix when present. */
   readonly surfaceMessages: readonly MemoryQueryMessageFact[]
+  /** Last `count` rows of the named earlier query in this Session, after expanding it. */
+  readonly surfaceTail?: { readonly sessionId: string; readonly eventSeq: number; readonly count: number }
   /** Goal objective the composer actually read, when it reached that branch. */
   readonly goalObjective?: string
   /** The message or projection position that supplied the query. */

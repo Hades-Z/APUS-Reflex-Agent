@@ -1,10 +1,11 @@
 import { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import AgentRegistry, { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
+import { thresholdEvidence } from './threshold-evidence.ts'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import { makePairs } from '../src/conflict.ts'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { SessionId, type RequestHistory } from '@deepseek-ai/dsh-session'
 import { afterEach, expect, it } from 'vitest'
 import Jev from '../../../experimental/apus-dsh-jev-plugin/src/index.ts'
 import { ContinuumMemory, MemoryId, memoryPublication, type MemoryPublication } from '../src/index.ts'
@@ -12,14 +13,14 @@ import { ContinuumMemory, MemoryId, memoryPublication, type MemoryPublication } 
 const contexts: Context[] = []
 afterEach(async () => { await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose())) })
 
-async function setup(grants: { taskGrant?: string; projectGrant?: string; sharedGrant?: string } = {}) {
+async function setup(grants: { sharing?: 'session' | 'scoped'; taskGrant?: string; projectGrant?: string; sharedGrant?: string } = {}) {
   const ctx = new Context()
   contexts.push(ctx)
   await ctx.plugin(SessionStore)
   await ctx.plugin(Jev, { endpoint: 'http://localhost:1', model: 'test' })
   await ctx.plugin(ContinuumMemory, {
     enabled: true, mode: 'active', scopes: ['workspace'], sharing: 'scoped', userPartition: 'owner-1', ...grants,
-    maxCandidates: 8, maxExcerptBytes: 2048, maxTotalBytes: 8192,
+    maxCandidates: 8, maxExcerptBytes: 2048, maxTotalBytes: 8192, historyRetainTokens: 1,
   })
   const agent = (id: string) => ({ session: ctx.sessions.create(SessionId(id)) }) as Agent
   const service = ctx.continuumMemory
@@ -34,6 +35,126 @@ async function setup(grants: { taskGrant?: string; projectGrant?: string; shared
   }
   return { ctx, agent, service, create }
 }
+
+it('keeps an isolated read in flight when another session closes but revokes the closing session', async () => {
+  const { ctx, agent, service, create } = await setup({ sharing: 'session' })
+  const reader = agent('reader')
+  const peer = agent('peer')
+  const local = create(reader, 'local', 'I prefer black ink.')
+  create(peer, 'other', 'I prefer blue ink.')
+  const controller = service.controller(reader)
+  const closing = service.controller(peer)
+  const ticket = controller.beginRead({ scopes: ['workspace'] })!
+  const otherTicket = closing.beginRead({ scopes: ['workspace'] })!
+  ctx.emit('agent/disposed', { agent: peer })
+  expect(closing.isCurrent(otherTicket)).toBe(false)
+  expect(controller.isCurrent(ticket)).toBe(true)
+  expect(controller.authorizedCorpus(ticket)).toEqual([local])
+})
+
+it.each(['reader', 'peer'] as const)('checks projected evidence after closing the %s during selection', async (closing) => {
+  const { ctx, agent, service, create } = await setup({ sharing: 'session' })
+  await ctx.plugin(AgentRegistry)
+  const reader = agent('reader')
+  const peer = agent('peer')
+  create(reader, 'local', 'I prefer black ink.')
+  create(peer, 'other', 'I prefer blue ink.')
+  reader.session.append('turn/start', { turn: 1 })
+  const current: boolean[] = []
+  ctx.provide('continuumMemorySelector', {
+    select: async (_, input) => {
+      const ids = input.candidates.map(candidate => candidate.id)
+      expect(ids).toEqual(['local'])
+      current.push(input.isCurrent())
+      await Promise.resolve()
+      ctx.emit('agent/disposed', { agent: closing === 'reader' ? reader : peer })
+      current.push(input.isCurrent())
+      return { mode: 'active', outcome: 'jev', selectedIds: ids, baselineIds: ids, evaluation: thresholdEvidence(ids) }
+    },
+  })
+  const messages = [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Which ink do I prefer?' }] })]
+  const decision = await agentEvents(ctx, reader).waterfall('agent/pre-step', {
+    turn: 1, step: 1, messages, signal: new AbortController().signal,
+  }, () => Promise.resolve({ kind: 'enter' as const, messages }))
+  expect(current).toEqual([true, closing === 'peer'])
+  if (decision.kind !== 'enter') throw new Error('Expected a pre-step decision')
+  for (const message of decision.messages) reader.session.append('user/message', message, { surfaceOp: 'append' })
+  const history = ctx.get('requestHistory') as RequestHistory
+  const visible = history.project(reader.session, reader.session.deriveMessages(), { turn: 1, step: 1 })
+  expect(visible.flatMap(message => message.source.kind === 'continuum-memory' ? message.source.recordIds : []))
+    .toEqual(closing === 'peer' ? ['local'] : [])
+  expect(service.state().enabled).toBe(true)
+})
+
+it.each(['close', 'replay', 'deactivate', 'supersede'] as const)(
+  'revokes reads of a withdrawn shared record on %s but leaves isolated replays alone', async (change) => {
+    const { ctx, agent, service, create } = await setup()
+    const isolated = agent('replay')
+    await service.admitReplayedHistory(isolated)
+    const owner = agent('author')
+    const reader = service.controller(agent('reader'))
+    const replay = service.controller(isolated)
+    const source = create(owner, 'old', 'I prefer blue ink.')
+    const read = reader.beginRead({ scopes: ['workspace'] })!
+    const local = replay.beginRead({ scopes: ['workspace'] })!
+    expect(reader.authorizedCorpus(read)).toEqual([source])
+    expect(replay.authorizedCorpus(local)).toEqual([])
+    if (change === 'close') ctx.emit('agent/disposed', { agent: owner })
+    if (change === 'replay') await service.admitReplayedHistory(owner)
+    if (change === 'deactivate') service.deactivate(owner, source.id, 1)
+    if (change === 'supersede') {
+      const content = 'I prefer green ink.'
+      const ref = owner.session.append('user/message', createUserMessage({
+        source: { kind: 'user' }, content: [{ type: 'text', text: content }],
+      }), { surfaceOp: 'append' })
+      service.supersede(owner, source.id, 1, {
+        id: MemoryId('new'), kind: 'fact', content, scope: 'workspace', sourceRefs: [{ sessionId: owner.session.id, eventSeq: ref.seq }],
+      })
+    }
+    expect(reader.isCurrent(read)).toBe(false)
+    expect(reader.authorizedCorpus(reader.beginRead({ scopes: ['workspace'] })!)?.map(record => record.id))
+      .toEqual(change === 'supersede' ? ['new'] : [])
+    expect(replay.isCurrent(local)).toBe(true)
+  },
+)
+
+it('keeps peer reads on a rejected withdrawal or private change, not after the shared source closes', async () => {
+  const { ctx, agent, service, create } = await setup()
+  const writer = agent('author')
+  const source = create(writer, 'published', 'I prefer blue ink.')
+  const local = create(writer, 'private', 'I prefer pink ink for this session only.')
+  const owner = service.controller(writer)
+  const ownerRead = owner.beginRead({ scopes: ['workspace'] })!
+  const reader = service.controller(agent('reader'))
+  const read = reader.beginRead({ scopes: ['workspace'] })!
+  expect(() => service.deactivate(writer, source.id, 99)).toThrow('revision conflict')
+  expect(owner.isCurrent(ownerRead)).toBe(true)
+  expect(reader.isCurrent(read)).toBe(true)
+  service.deactivate(writer, local.id, 1)
+  expect(owner.isCurrent(ownerRead)).toBe(false)
+  expect(reader.authorizedCorpus(read)).toEqual([source])
+  ctx.emit('agent/disposed', { agent: writer })
+  expect(reader.isCurrent(read)).toBe(false)
+})
+
+it('narrows the replay reader immediately without revoking readers of other sources', async () => {
+  const { ctx, agent, create, service } = await setup()
+  const writer = agent('writer')
+  const source = create(writer, 'public', 'I prefer green ink.')
+  const restricted = agent('restricted')
+  create(restricted, 'local', 'For this session only: use a red pencil.')
+  const replay = service.controller(restricted)
+  const before = replay.beginRead({ scopes: ['workspace'] })!
+  const ordinary = service.controller(agent('ordinary'))
+  const read = ordinary.beginRead({ scopes: ['workspace'] })!
+  expect(replay.authorizedCorpus(before)).toContain(source)
+  await service.admitReplayedHistory(restricted)
+  expect(replay.isCurrent(before)).toBe(false)
+  expect(replay.authorizedCorpus(replay.beginRead({ scopes: ['workspace'] })!)).not.toContain(source)
+  expect(ordinary.authorizedCorpus(read)).toEqual([source])
+  ctx.emit('agent/disposed', { agent: restricted })
+  expect(ordinary.authorizedCorpus(read)).toEqual([source])
+})
 
 it('does not let a raw history tool bypass record authorization', async () => {
   const { ctx, agent } = await setup()

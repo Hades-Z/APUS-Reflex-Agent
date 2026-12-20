@@ -119,7 +119,7 @@ interface ActiveRun {
   readonly childStarts: Map<string, number>
   readonly outbox: DurableMonitorOutbox
   readonly unit: KvUnit
-  withdraw: (() => void) | undefined
+  withdraw?: () => void
   writes: Promise<void>
   /** Writes handed over and not yet settled. */
   pending: number
@@ -134,6 +134,18 @@ interface ActiveRun {
   /** One abortable cooldown between bounded retry windows; it never owns a Session. */
   cooldown?: Promise<void>
   ended: boolean
+}
+
+/** Release the live Session without closing the delivery queue that outlives it. */
+function detachSession(run: ActiveRun): void {
+  const { unwatch, withdraw } = run
+  delete run.unwatch
+  delete run.withdraw
+  try {
+    unwatch?.()
+  } finally {
+    withdraw?.()
+  }
 }
 
 /** One accepted record waiting for a write slot, with everything its write needs. */
@@ -277,7 +289,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       this.requestDrain(identity.runId)
     } catch (error: unknown) {
       if (registration !== undefined) {
-        registration.withdraw?.()
+        detachSession(registration)
         this.runs.delete(identity.runId)
         await registration.writes
       }
@@ -418,8 +430,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       this.runs.set(identity.runId, run)
       return () => {
         if (this.runs.get(identity.runId) !== run || run.ended) return
-        run.withdraw?.()
-        run.unwatch?.()
+        detachSession(run)
         // Keep the delivery handle until backend shutdown; the run may still have pending events.
       }
     } catch (error: unknown) {
@@ -817,14 +828,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     if (run === undefined || run.ended) throw new Error('native monitor run is not open')
     // Stop capture before waiting for capacity. Already accepted records belong to the run, not the Session.
     run.ended = true
-    try {
-      run.unwatch?.()
-    } finally {
-      delete run.unwatch
-      const withdraw = run.withdraw
-      run.withdraw = undefined
-      withdraw?.()
-    }
+    detachSession(run)
     while ((run.queue.length > 0 || run.pending > 0) && run.error === undefined) {
       this.drainQueue(run)
       const settled = run.writes
@@ -921,8 +925,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     this.stopping.abort()
     await this.recoveryTask
     for (const run of this.runs.values()) {
-      run.unwatch?.()
-      run.withdraw?.()
+      detachSession(run)
       await run.writes
       await run.pump
       await run.cooldown

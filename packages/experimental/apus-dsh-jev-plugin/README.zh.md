@@ -31,6 +31,8 @@ kind: "package-bundle"
 
 传输使用 `@typesafe-ai/sdk` 0.6.0，禁用自动重试及 SDK 日志。`protocol: openjev` 发送配置的 effort，`protocol: typesafe` 不发送该扩展。`protocol: chat-completions` 绕过该 SDK：每个问题发一个带 `logprobs` 的 chat 请求，再从模型自己的 token 概率里读裁决——`noul` 取最后一个 `yes`／`no` token，`choice` 取最后一个选项字母，并按末步给出的候选概率归一。回答中没有裁决时按 `invalid-response` 失败，而不是记 0 分，因为 0 会让模型从未判过的候选进入排序。端点可使用 API 根地址或 `/v1` 前缀。超时覆盖凭据解析与响应接收；取消后迟到的凭据不会触发网络调用。网络响应体在交给 SDK 前完整读取，取消保持当前调用的失败，不产生脱离请求的拒绝。state 接受文本、对象、数组和 null。
 
+`ctx.jev.scorePositions({ instruction, prefill, count }, signal)` 是内置 `chat-completions` 提供方的可选内部方法。调用前须确认目标服务和发送的文本均已获准。助手预填文本须按评分顺序包含 1～400 个 ` Answer: No` 标记，指令中不得包含该标记。一次调用占用一个排队名额，只发送一次带 `vllm_xargs.jev_score_v1` 的请求，不发送 `prompt_logprobs`。客户端将完整请求体限制在 131,072 字节以内，网关须在分词后执行 16,384 词元上限。`jev_scores` 按从零开始的位置返回 ` Yes` 和 ` No` 的原始自然对数概率，不代表已校准的类别判断。调用失败或响应不完整时抛错，不拆单、不重试。普通 `decide()` 不使用此扩展。
+
 <a id="configure-the-gateway"></a>
 ### 配置 gateway
 

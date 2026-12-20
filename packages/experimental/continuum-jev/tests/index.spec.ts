@@ -305,15 +305,36 @@ describe('Continuum evidence decisions', () => {
     expect(plain.calls[0]!.questions.m0?.instructions).not.toContain('2026-05-01')
   })
 
+  it('distinguishes a personal recommendation from a completed action or a request for a prior answer', async () => {
+    const candidates = [
+      { ...first, role: 'user' as const, excerpt: 'I have a balcony and plan to add shade. I prefer fragrant herbs.' },
+      { ...second, role: 'assistant' as const, date: '2026-02-10', excerpt: 'Consider planting vegetables.' },
+    ]
+    const provider = fake([0.7, 0.69])
+    const policy = { ...activeConfig, evidenceSelection: true }
+    const query = 'Current Date: 2026/02/11\nQuestion: I am planning a garden. Any tips?\nAnswer:'
+    const result = await selectContinuumMemory(provider, policy, { query, candidates })
+    const questions = provider.calls[0]!.questions
+    expect(questions.m0).toHaveProperty('criteria.true', expect.stringContaining('personalize'))
+    expect(questions.m0?.instructions).toContain(candidates[0]!.excerpt)
+    expect(questions.m1?.instructions).toContain('Assistant statement: 2026-02-10')
+    expect(questions.m1).toHaveProperty('criteria.false', expect.stringContaining('assistant suggestion'))
+    expect(result.selectedIds).toEqual(['a'])
+    expect(provider.calls).toHaveLength(1)
+    for (const question of ['What did you recommend last year?', 'What budget should I plan for seeds?']) {
+      const old = fake()
+      await selectContinuumMemory(old, policy, { query: question, candidates })
+      expect(old.calls[0]?.questions.m0).toHaveProperty('criteria.true', expect.stringContaining('requested subject'))
+    }
+  })
+
   it('asks for one contribution to a spending total without changing the score gate or raw excerpt', async () => {
     const provider = fake([0.73, 0.69])
     const query = 'Current Date: 2026/01/15\nQuestion: How much total money have I spent on pottery this year?\nAnswer:'
     const candidates = [{ ...first, excerpt: 'I bought clay for $17.' }, { ...second, excerpt: 'I might buy a $50 kiln.' }]
     const result = await selectContinuumMemory(provider, { ...activeConfig, evidenceSelection: true }, { query, candidates })
     const question = provider.calls[0]?.questions.m0
-    expect(question?.type).toBe('noul')
-    if (question?.type !== 'noul') throw new Error('expected a noul question')
-    expect(question.criteria?.true).toContain('one completed purchase with an amount')
+    expect(question).toMatchObject({ criteria: { true: expect.stringContaining('one completed purchase with an amount') } })
     expect(question?.instructions).toContain('Candidate m0: «I bought clay for $17.»')
     expect(result.selectedIds).toEqual(['a'])
     expect(result.evaluation.policy?.minRelevance).toBe(0.7)
@@ -329,15 +350,24 @@ describe('Continuum evidence decisions', () => {
     ['Compare the weight of my two bags.', 'one side'],
     ['今年在园艺上一共花了多少钱？', 'one completed purchase'],
     ['How much time did I spend painting?', 'duration'],
+    ['How much exercise have I been averaging per day?', 'observed rate'],
+    ['What was my average walking distance?', 'observed rate'],
+    ['过去两周我平均每天走多远？', 'observed rate'],
+    ['What average should I aim for?', 'requested subject'],
+    ['Would you recommend a backpack for me?', 'personalize'],
+    ['Should I choose a folding bike for my commute?', 'personalize'],
+    ['How many minutes should I spend practicing?', 'duration'],
+    ['What average should I aim for each week?', 'requested subject'],
+    ['我想布置阳台，有什么建议？', 'personalize'],
+    ['How many suggestions did I receive?', 'one distinct occurrence'],
+    ['What advice did you give me yesterday?', 'requested subject'],
+    ['你之前给我的建议是什么？', 'requested subject'],
     ['How much should I spend on lessons?', 'requested subject'],
     ['What was my last name?', 'requested subject'],
   ])('uses the requested unit of evidence for %s', async (query, rule) => {
     const provider = fake()
     await selectContinuumMemory(provider, { ...activeConfig, evidenceSelection: true }, { ...input, query })
-    const question = provider.calls[0]?.questions.m0
-    expect(question?.type).toBe('noul')
-    if (question?.type !== 'noul') throw new Error('expected a noul question')
-    expect(question.criteria?.true).toContain(rule)
+    expect(provider.calls[0]?.questions.m0).toMatchObject({ criteria: { true: expect.stringContaining(rule) } })
   })
 
   it('spends each relevance slot on a distinct excerpt before repeating one, without inventing a score', async () => {
@@ -523,6 +553,54 @@ describe('Continuum evidence decisions', () => {
     expect(settled.evaluation).not.toHaveProperty('emptyReason')
     const shadow = await selectContinuumMemory(fake([0.1, 0.3]), { ...policy, mode: 'shadow' }, offered)
     expect(shadow.selectedIds).toEqual(['a', 'b', 'unscored'])
+  })
+
+  it.each([
+    ['How many new members joined my club?', 'We plan a party for Kai, who joined last spring.', 'reported event'],
+    ['How long have I kept fish?', 'I have kept fish for a year. Can you suggest a larger tank?', 'stated elapsed time'],
+  ])('asks for a single supporting clause rather than the full answer to %s', async (query, excerpt, rule) => {
+    const provider = fake([0.71, 0.21])
+    const candidates = [{ ...first, excerpt }, { ...second, excerpt: 'I might arrange something next year.' }]
+    const result = await selectContinuumMemory(provider, { ...activeConfig, evidenceSelection: true }, { query, candidates })
+    expect(provider.calls[0]?.questions.m0).toHaveProperty('criteria.true', expect.stringContaining(rule))
+    expect(provider.calls[0]?.questions.m0?.instructions).toContain(`Candidate m0: «${excerpt}»`)
+    expect(result.selectedIds).toEqual(['a'])
+    expect(provider.calls).toHaveLength(1)
+  })
+
+  it('requires a link to the requested entity instead of borrowing a missing place from the question', async () => {
+    const query = 'How long did I rent my studio in Brighton?'
+    const candidates = [
+      { ...first, excerpt: 'I rented a studio in Leeds for two years.' },
+      { ...second, excerpt: 'I moved to a new studio in April.' },
+    ]
+    const provider = fake([0.2, 0.6])
+    const result = await selectContinuumMemory(provider, { ...activeConfig, evidenceSelection: true }, { query, candidates })
+    for (const question of Object.values(provider.calls[0]!.questions)) {
+      expect(question.instructions).toContain('Do not transfer values between similar subjects')
+      expect(question).toHaveProperty('criteria.false', expect.stringContaining('missing location'))
+    }
+    expect(result.selectedIds).toEqual([])
+    expect(result.evaluation.questionBindings).toHaveLength(2)
+  })
+
+  it('keeps asserted facts inside a request separate from the action being considered', async () => {
+    const provider = fake([0.91, 0.04])
+    const candidates = [
+      { ...first, role: 'user' as const, excerpt: 'Which case should I buy for my walnut viola?' },
+      { ...second, role: 'assistant' as const, date: '2026-01-12', excerpt: 'You could try a maple case.' },
+    ]
+    const result = await selectContinuumMemory(provider, { ...activeConfig, evidenceSelection: true }, {
+      query: 'What wood is my viola made of?', candidates,
+    })
+    const questions = provider.calls[0]!.questions
+    expect(questions.m0?.instructions).toContain('User statement')
+    expect(questions.m0?.instructions).toContain('facts embedded in a question')
+    expect(questions.m0).toHaveProperty('criteria.true', expect.stringContaining('attribute'))
+    expect(questions.m1?.instructions).toContain('Assistant statement: 2026-01-12 (not the event date)')
+    expect(questions.m1?.instructions).toContain('does not establish a user action')
+    expect(result.selectedIds).toEqual(['a'])
+    expect(provider.calls).toHaveLength(1)
   })
 
   it('asks for matching subjects and factual status in the same request without excluding partial evidence or corrections', async () => {

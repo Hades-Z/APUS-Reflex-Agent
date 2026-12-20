@@ -7,6 +7,17 @@ import type { Context } from '@deepseek-ai/cordis'
 import { parseJevResponse, JevProtocolError, validateJevRequest } from './protocol.ts'
 import type { JevAnswer, JevChoiceAnswer, JevChoiceQuestion, JevFailure, JevProvider, JevProviderInfo, JevQuestion, JevRequest, JevResponse, JevUsage } from './types.ts'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import type { JevPositionRequest, JevPositionResponse } from './types.ts'
+import { z } from 'zod'
+
+const positionsReply = z.object({
+  model: z.string(), choices: z.array(z.object({ index: z.literal(0) })).length(1),
+  usage: z.object({ prompt_tokens: z.int().min(1).max(16_384), completion_tokens: z.literal(1) }),
+  jev_scores: z.object({
+    version: z.literal(1), yes_id: z.literal(7179), no_id: z.literal(2233),
+    positions: z.array(z.int().positive()), yes: z.array(z.number().nonpositive()), no: z.array(z.number().nonpositive()),
+  }),
+})
 
 /** Fetch seam used by tests and by the built-in provider. */
 export type JevFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
@@ -257,6 +268,70 @@ export class SystemOneProvider implements JevProvider {
     }
   }
 
+  /**
+   * Fetch all marked token pairs in one request. Missing scores never trigger individual decisions.
+   * @param request - User instruction and assistant prefill with the declared number of markers.
+   * @param signal - Caller cancellation, including credential lookup.
+   * @returns Validated raw log probabilities and actual token usage.
+   */
+  async scorePositions(request: JevPositionRequest, signal?: AbortSignal): Promise<JevPositionResponse> {
+    signal?.throwIfAborted()
+    const { instruction, prefill, count } = request
+    const marker = ' Answer: No'
+    if (this.options.protocol !== 'chat-completions' || !Number.isInteger(count) || count < 1 || count > 400
+      || !instruction.trim() || instruction.includes(marker) || prefill.split(marker).length !== count + 1) {
+      throw new JevProtocolError('Selective scoring requires chat-completions and 1–400 matching assistant markers')
+    }
+    const body = JSON.stringify({
+      model: this.options.model, temperature: 0, n: 1, max_tokens: 1,
+      messages: [{ role: 'user', content: instruction }, { role: 'assistant', content: prefill }],
+      continue_final_message: true, add_generation_prompt: false, chat_template_kwargs: { enable_thinking: false },
+      vllm_xargs: { jev_score_v1: count },
+    })
+    if (new TextEncoder().encode(body).byteLength > 131_072) throw new JevProtocolError('Selective scoring request exceeds 131072 bytes')
+    const timeout = AbortSignal.timeout(this.options.timeoutMs)
+    const stop = signal ? AbortSignal.any([signal, timeout]) : timeout
+    const cancelled = Promise.withResolvers<never>()
+    const abort = () => { cancelled.reject(stop.reason) }
+    stop.addEventListener('abort', abort, { once: true })
+    try {
+      const key = await Promise.race([this.options.resolveApiKey?.(), cancelled.promise])
+      stop.throwIfAborted()
+      const response = await Promise.race([this.postChat(body, key, stop, 'error'), cancelled.promise])
+      const result = positionsReply.safeParse(await Promise.race([response.json(), cancelled.promise]))
+      stop.throwIfAborted()
+      if (!result.success || result.data.model !== this.options.model) throw new JevProtocolError('Invalid selective scoring response')
+      const { model, jev_scores, usage } = result.data
+      const { positions, yes, no } = jev_scores
+      if (positions.length !== count || yes.length !== count || no.length !== count
+        || positions.some((position, i) => position >= usage.prompt_tokens || position <= (positions[i - 1] ?? 0))) {
+        throw new JevProtocolError('Incomplete or misordered selective scores')
+      }
+      return { model, jev_scores, usage: { inputTokens: usage.prompt_tokens, outputTokens: usage.completion_tokens } }
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (timeout.aborted) throw failure('timeout', 'Jev selective scoring timed out')
+      if (error instanceof JevProviderError) throw error
+      if (error instanceof SyntaxError || error instanceof JevProtocolError) throw failure('invalid-response', 'Invalid Jev selective scores')
+      throw failure('transport', 'Jev selective scoring request failed')
+    } finally {
+      stop.removeEventListener('abort', abort)
+    }
+  }
+
+  private async postChat(body: string, key: string | undefined, signal: AbortSignal, redirect?: RequestRedirect): Promise<Response> {
+    const base = this.options.endpoint.replace(/\/v1$/, '')
+    const response = await this.fetcher(`${base}/v1/chat/completions`, {
+      method: 'POST', body, signal, ...redirect === undefined ? {} : { redirect },
+      headers: { 'content-type': 'application/json', ...key === undefined ? {} : { authorization: `Bearer ${key}` } },
+    })
+    if (!response.ok) {
+      if (redirect === 'error') await response.body?.cancel()
+      throw failure('http', `jev provider returned HTTP ${response.status}`, response.status)
+    }
+    return response
+  }
+
   /** Ask one question and map the reply's verdict onto its typed answer. */
   private async askOne(
     state: JsonValue,
@@ -271,28 +346,16 @@ export class SystemOneProvider implements JevProvider {
     }
     const prompt = question.type === 'choice' && options !== undefined
       ? renderChoicePrompt(state, name, question, options)
-      : renderYesNoPrompt(state, name, question)    // `this.options.endpoint` is already normalized; it may or may not name
-    // its API root, so strip one `/v1` before adding the full path — appending
-    // twice would 404.
-    const base = this.options.endpoint.replace(/\/v1$/, '')
-    const response = await this.fetcher(`${base}/v1/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        ...key === undefined ? {} : { authorization: `Bearer ${key}` },
-      },
-      body: JSON.stringify({
-        model: this.options.model,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: 0,
-        max_tokens: this.options.maxAnswerTokens ?? 4096,
-        logprobs: true,
-        top_logprobs: 20,
-        ...this.options.chatTemplateKwargs === undefined ? {} : { chat_template_kwargs: this.options.chatTemplateKwargs },
-      }),
-      signal,
-    })
-    if (!response.ok) throw failure('http', `jev provider returned HTTP ${response.status}`, response.status)
+      : renderYesNoPrompt(state, name, question)
+    const response = await this.postChat(JSON.stringify({
+      model: this.options.model,
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0,
+      max_tokens: this.options.maxAnswerTokens ?? 4096,
+      logprobs: true,
+      top_logprobs: 20,
+      ...this.options.chatTemplateKwargs === undefined ? {} : { chat_template_kwargs: this.options.chatTemplateKwargs },
+    }), key, signal)
     const payload = await response.json() as ChatCompletionPayload
     const usage = payload.usage === undefined ? undefined : {
       ...payload.usage.prompt_tokens === undefined ? {} : { inputTokens: payload.usage.prompt_tokens },

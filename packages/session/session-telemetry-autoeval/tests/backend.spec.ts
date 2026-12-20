@@ -41,7 +41,12 @@ it('queues every record when a burst exceeds the handoff slots instead of failin
       session.append('turn/start', { turn })
       session.append('turn/end', { turn, reason: { kind: 'completed' } })
     }
+    const delivery = backend['runs'].get('run-burst')
+    expect(delivery?.withdraw).toBeTypeOf('function')
     await backend.finish('run-burst', 'succeeded')
+    // The pending outbox must not retain the Session through either disposer.
+    expect(delivery?.withdraw).toBeUndefined()
+    expect(delivery?.unwatch).toBeUndefined()
 
     // Every record reached the durable queue. `status().pending` counts queued
     // events waiting for delivery, not write slots, so it stays non-zero until
