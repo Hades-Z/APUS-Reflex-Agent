@@ -228,7 +228,7 @@ describe('Continuum execution admission', () => {
     const sources = agent.session.snapshotEvents()
     let sourceReads = 0
     const observed = new Proxy(sources, {
-      get(target, key, receiver) {
+      get(target, key, receiver): unknown {
         if (typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key)) sourceReads += 1
         return Reflect.get(target, key, receiver)
       },
@@ -315,7 +315,7 @@ describe('Continuum execution admission', () => {
         return new Promise((_, reject) => {
           signal.addEventListener('abort', () => {
             attemptsAborted.push(text)
-            reject(signal.reason)
+            reject(signal.reason instanceof Error ? signal.reason : new Error('Replay aborted', { cause: signal.reason }))
           }, { once: true })
           if (sources.length === 2) started.resolve(undefined)
         })
@@ -337,10 +337,11 @@ describe('Continuum execution admission', () => {
       expect(h.adapter.requests).toEqual([])
       const prefix = 'DSH_HISTORY_DIAG_WINDOW '
       const diagnostics = stderr.mock.calls.map(([line]) => String(line))
-        .filter(line => line.startsWith(prefix)).map(line => JSON.parse(line.slice(prefix.length)))
+        .filter(line => line.startsWith(prefix)).map((line): unknown => JSON.parse(line.slice(prefix.length)))
+      const numeric: unknown = expect.any(Number)
       expect(diagnostics).toEqual([{
         window: 1, steps: 2, judgementsStarted: 2, judgementsRejected: 0, judgementsCancelled: 2,
-        preDispatchMs: expect.any(Number), admitterMs: expect.any(Number), commitMs: expect.any(Number),
+        preDispatchMs: numeric, admitterMs: numeric, commitMs: numeric,
       }])
     } finally {
       stderr.mockRestore()

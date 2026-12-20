@@ -4,7 +4,7 @@
 
 > 机制订正（核实于 APUS 提交 `c080afc80b`，2026-10-28）：APUS 没有方案早期设想的 `appendPluginRecord()` / `PluginRecordMap` API。真实记录 API `Session.append()` 构造事件时不设 `ignorable`，且无任何 overload 能设它；持久化读取端（`session-persistence/src/storage-contract.ts:75`）对“未知类型且非 ignorable”拒绝整条日志；`KNOWN_SESSION_EVENT_TYPES` 由生成器只扫 APUS 仓内源码维护，仓外插件的 declaration merging 永不进入。因此“探针记录写回 session log 且可重放”在零源码改动约束下不成立，会破坏 session JSONL 恢复。APUS 自身的外挂记录插件 `session-telemetry`（订阅 `session/event` firehose + `agent/error`，经自带后端写出，全程不碰 session log）是仓内现成范式。本方案据此将探针记录改为 live-only：live 观察所有事件，整理成 `ProbeRecordData`，经探针自带 sink 送出，AutoEval 的 SDK 采集走 live 通道（首版已通过 `RunResult.events` / `RunResult.notifications` 消费）。已获用户确认走此路径。代价：放弃原 REQ-03 的“持久化可重放”——session JSONL 重放不再能恢复探针记录；AutoEval 的 Langfuse 全量覆盖目标不依赖该能力，故无损。
 
-范围以 [Agent 轨迹追记持久化事件总表](../../../AutoEval/docs/logging-plan/agent-trajectory-persistence-events.md) 的 100 行为准。按 APUS 当前源码核对：54 行现有事件已经完整；其余 46 行需要补记录，其中探针基线可直接完整记录 12 行、部分记录 29 行、完全不可见 4 行、无触发路径 1 行。第二阶段定点补全后，98 行可完整记录；`working-directory/change` 因 APUS 没有该机制，超出“只补记录”的范围；`tool/retry-started` 当前没有通用工具重试 wrapper，只保留合同。
+范围以 Agent 轨迹追记持久化事件总表（外部仓库 `AutoEval`：`docs/logging-plan/agent-trajectory-persistence-events.md`） 的 100 行为准。按 APUS 当前源码核对：54 行现有事件已经完整；其余 46 行需要补记录，其中探针基线可直接完整记录 12 行、部分记录 29 行、完全不可见 4 行、无触发路径 1 行。第二阶段定点补全后，98 行可完整记录；`working-directory/change` 因 APUS 没有该机制，超出“只补记录”的范围；`tool/retry-started` 当前没有通用工具重试 wrapper，只保留合同。
 
 本文是设计稿，未获评审、未实施、未执行测试。探针包位于 AutoEval 仓，不写入 APUS；AutoEval 的 SDK 采集与 Langfuse 写入不在本方案范围。下文的状态词：`现状` 为本次源码核对，`设计` 为拟议改动，`待验证` 为实施后验证，`不适用` 附机制缺失依据。
 
@@ -155,6 +155,8 @@ APUS 侧不新增类。第二阶段的补全点只在原属主包增加私有函
 每条事实记录含：
 
 ```ts
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+
 interface ProbeRecordData {
   schemaVersion: 1
   canonicalKey: string

@@ -700,7 +700,7 @@ export class LocalJobRegistry extends JobRegistry {
         label: job.label,
         status: job.status,
         finishedAt: job.finishedAt ?? Date.now(),
-        cause: String(cause),
+        cause,
         producerReported: cause === 'producer',
         ...job.detail === undefined ? {} : { detail: job.detail },
       })

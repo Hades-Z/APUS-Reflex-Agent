@@ -156,7 +156,7 @@ describe('Continuum automatic admission durable profile path', () => {
     await using handle = await ctx.sessionPersistence.open(agent!.session.id, 'read')
     const { events } = await handle.read()
     const index = new ContinuumL1Index()
-    foldMemoryRecordEvents(events, new MemoryRecordStore(), undefined, agent!.session.id, entry => index.add(entry))
+    foldMemoryRecordEvents(events, new MemoryRecordStore(), undefined, agent!.session.id, (entry) => { index.add(entry) })
     const id = classified[0]!.data.entry.id
     expect(index.lookup(id, 1, nextTaxonomy)?.tags).toEqual(['new-tag'])
     expect(index.lookup(id, 1, oldTaxonomy)?.tags).toEqual(['old-tag'])

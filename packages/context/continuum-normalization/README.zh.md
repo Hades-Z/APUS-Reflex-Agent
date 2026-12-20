@@ -5,16 +5,20 @@ description: "使用受管理的本地 Python 进程为 Continuum 的独立 L1 �
 
 # Continuum 文本标准化
 
-## Summary
+[English](README.md) | 中文
 
-挂载此提供方后，Continuum 增加一路独立的 L1 分类召回，不改变原有词法检索。提供方在本机运行 [Python 排序进程](../../../python/continuum-normalization/README.md)。进程只接收本次读取有权使用的有效记忆，不调用模型。
+## 概述
 
-## Table of contents
+挂载此提供方后，Continuum 增加一路独立的 L1 分类召回，不改变原有词法检索。提供方在本机运行 [Python 排序进程](../../../python/continuum-normalization/README.zh.md)。进程只接收本次读取有权使用的有效记忆，不调用模型。
 
-- [配置](#配置)
-- [Model Experience](#model-experience)
-- [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
+## 目录
 
+- [配置](#configuration)
+- [模型体验](#model-experience)
+- [已知限制与后续工作](#known-limitations-and-deferred-work)
+- [开发备注](#dev-note)
+
+<a id="configuration"></a>
 ## 配置
 
 在运行本地 `subprocess` 提供方、Continuum 以及支持分类版本的 Jev 选择器的配置方案中，挂载 `@deepseek-ai/dsh-continuum-normalization`。`python` 指向已安装 `dsh-continuum-normalization` 的部署解释器。一个配置方案复用一个排序进程；操作取消或协议失败时停止该进程，后续请求可重新启动。提供方不记录语料正文。
@@ -27,7 +31,8 @@ description: "使用受管理的本地 Python 进程为 Continuum 的独立 L1 �
 | `timeoutMs` | `3000` | 启动进程并完成本次排序的时间上限，单位为毫秒。 |
 | `untaggedLimit` | `2` | 没有可比较标签的补偿候选上限；`0` 关闭补偿。 |
 
-## Model Experience
+<a id="model-experience"></a>
+## 模型体验
 
 ### L1 候选排序
 
@@ -43,6 +48,13 @@ description: "使用受管理的本地 Python 进程为 Continuum 的独立 L1 �
 
 挂载提供方不会向系统提示词增加内容；每次查询的召回文本可随选中的记录变化。
 
-## Known Limitations and Deferred Work
+## 已知限制与后续工作
 
-提供方一次只处理一个请求。进程繁忙、超时或语料超过配置上限时，独立召回不可用。提供方不会截断语料或换用另一套分词器。候选归属由调用方负责，协议状态由进程负责，因此本包不另设运行时不变量插件。
+<a id="known-limitations-and-deferred-work"></a>
+
+- 提供方一次只处理一个请求。进程繁忙、超时或语料超过配置上限时，独立召回不可用。提供方不会截断语料或换用另一套分词器。候选归属由调用方负责，协议状态由进程负责，因此本包不另设运行时不变量插件。
+
+<a id="dev-note"></a>
+### 开发备注
+
+无。

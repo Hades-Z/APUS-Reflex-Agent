@@ -353,6 +353,7 @@
       "@deepseek-ai/dsh-compaction-image-offload/projection": ["./packages/compaction/compaction-image-offload/src/projection.ts"],
       "@deepseek-ai/dsh-session-format-catalog/message-projections": ["./packages/session/session-format-catalog/src/message-projections.ts"],
       "@deepseek-ai/dsh-native-command/types": ["./packages/util/native-command/src/types.ts"],
+      "@deepseek-ai/dsh-session-telemetry-autoeval/mount": ["./packages/session/session-telemetry-autoeval/src/mount.ts"],
       // BEGIN generated package aliases — pnpm run gen-tsconfig-paths
       "@deepseek-ai/dsh-acp": ["./packages/acp/acp/src"],
       "@deepseek-ai/dsh-acp-app": ["./packages/bundle/acp-app/src"],
@@ -486,7 +487,6 @@
       "@deepseek-ai/dsh-session-stats": ["./packages/session/session-stats/src"],
       "@deepseek-ai/dsh-session-telemetry": ["./packages/session/session-telemetry/src"],
       "@deepseek-ai/dsh-session-telemetry-autoeval": ["./packages/session/session-telemetry-autoeval/src"],
-      "@deepseek-ai/dsh-session-telemetry-autoeval/mount": ["./packages/session/session-telemetry-autoeval/src/mount.ts"],
       "@deepseek-ai/dsh-session-telemetry-otel": ["./packages/session/session-telemetry-otel/src"],
       "@deepseek-ai/dsh-session-title": ["./packages/session/session-title/src"],
       "@deepseek-ai/dsh-session-title/invariant": ["./packages/session/session-title/src/invariant.ts"],

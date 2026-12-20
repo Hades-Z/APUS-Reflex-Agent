@@ -89,7 +89,7 @@ it('resumes the same persisted history after interruption before the completion 
   const stop = new Error('test interruption before completion receipt')
   try {
     const beforeRestart = await withRuntime(root, async (sdk, ctx, adapter) => {
-      const originalAppend = Session.prototype.append
+      const originalAppend = Object.getOwnPropertyDescriptor(Session.prototype, 'append')?.value as Session['append']
       const failReceipt = vi.spyOn(Session.prototype, 'append').mockImplementation(function (this: Session, ...args) {
         if (this.id === id && args[0] === 'debug/history-replay') throw stop
         return originalAppend.apply(this, args)
@@ -185,7 +185,7 @@ it('continues an open historical turn without repairing it as a crashed live tur
   const stop = new Error('test interruption before historical assistant append')
   try {
     const prefix = await withRuntime(root, async (sdk, ctx, adapter) => {
-      const originalAppend = Session.prototype.append
+      const originalAppend = Object.getOwnPropertyDescriptor(Session.prototype, 'append')?.value as Session['append']
       const failAssistant = vi.spyOn(Session.prototype, 'append').mockImplementation(function (this: Session, ...args) {
         if (this.id === id && args[0] === 'assistant/message') throw stop
         return originalAppend.apply(this, args)

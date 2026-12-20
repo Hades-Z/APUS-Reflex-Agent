@@ -281,7 +281,8 @@ export class BasicCompactionEngine extends CompactionEngine {
     const required = totalTokens >= thresholdTokens
     const base = { routeKnown: true, totalTokens, thresholdTokens, retainTokens, required }
     if (!required) return { ...base, compactable: false, reason: 'below-threshold' }
-    if (this.ctx.get('requestHistory')?.allowsSummaryCompaction(agent.session) === false) {
+    const history = this.ctx.get('requestHistory') as RequestHistory | undefined
+    if (history?.allowsSummaryCompaction(agent.session) === false) {
       return { ...base, compactable: false, reason: 'summary-disabled' }
     }
     const compactable = selectCompactableRange(agent.session, measurement, retainTokens) !== null

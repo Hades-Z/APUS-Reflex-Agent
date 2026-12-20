@@ -130,7 +130,7 @@ it('infers below-threshold without fabricating token counts for a closed turn wi
   try {
     await withRuntime(root, async (sdk, ctx, adapter) => {
       const stop = new Error('interrupted after turn/end and before its replay progress')
-      const append = Session.prototype.append
+      const append = Object.getOwnPropertyDescriptor(Session.prototype, 'append')?.value as Session['append']
       const interrupt = vi.spyOn(Session.prototype, 'append').mockImplementation(function (
         this: Session, ...args: Parameters<Session['append']>
       ) {
@@ -187,7 +187,7 @@ it.each(['before-turn-end', 'after-turn-end', 'start-only', 'summary-without-end
   try {
     const interrupted = await withRuntime(root, async (sdk, ctx, adapter) => {
       const stop = new Error(`test interruption ${interruption}`)
-      const originalAppend = Session.prototype.append
+      const originalAppend = Object.getOwnPropertyDescriptor(Session.prototype, 'append')?.value as Session['append']
       let compactedTurn: number | undefined
       const interrupt = vi.spyOn(Session.prototype, 'append').mockImplementation(function (
         this: Session, ...args: Parameters<Session['append']>

@@ -956,7 +956,8 @@ export class HarnessSdkJsonRpcServer {
       const abort = () => {
         const index = this.replayWaiters.indexOf(waiter)
         if (index >= 0) this.replayWaiters.splice(index, 1)
-        reject(signal?.reason)
+        const reason: unknown = signal?.reason
+        reject(reason instanceof Error ? reason : new Error('Replay aborted', { cause: reason }))
       }
       const waiter = {
         resolve: () => {
@@ -1270,7 +1271,7 @@ export class HarnessSdkJsonRpcServer {
     const replacement = events[matchingSummary.seq + 1 - first]
     const { shadowedRange, shadowedSeqs } = matchingSummary.data
     if (replacement?.type !== 'user/message' || replacement.data.source.kind !== 'compact-checkpoint'
-      || replacement.seq >= close.seq || typeof replacement.surfaceOp !== 'object' || replacement.surfaceOp.op !== 'replace'
+      || replacement.seq >= close.seq || typeof replacement.surfaceOp !== 'object' || !Object.is(replacement.surfaceOp.op, 'replace')
       || replacement.surfaceOp.startSeq !== shadowedRange.start || replacement.surfaceOp.endSeq !== shadowedRange.end
       || shadowedSeqs[0] !== shadowedRange.start || shadowedSeqs.at(-1) !== shadowedRange.end
       || shadowedSeqs.some((seq, index) => {
@@ -1964,22 +1965,13 @@ export class HarnessSdkJsonRpcServer {
   private withSettlementDeadline<T>(work: Promise<T>, sessionId: string): Promise<T> {
     const timeoutMs = this.options.settlementTimeoutMs ?? 30_000
     if (timeoutMs <= 0) return work
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new Error(`session "${sessionId}" did not settle and flush within ${timeoutMs}ms`))
-      }, timeoutMs)
-      timer.unref()
-      work.then(
-        (value) => { clearTimeout(timer); resolve(value) },
-        (error: unknown) => {
-          clearTimeout(timer)
-          // The barrier's own rejection is the caller-visible failure: it may
-          // carry an arbitrary value from a listener, so it is preserved
-          // verbatim rather than wrapped.
-          reject(error)
-        },
-      )
-    })
+    const deadline = Promise.withResolvers<never>()
+    const timer = setTimeout(() => {
+      deadline.reject(new Error(`session "${sessionId}" did not settle and flush within ${timeoutMs}ms`))
+    }, timeoutMs)
+    timer.unref()
+    // Pass through the listener's original rejection, including non-Error values.
+    return Promise.race([work, deadline.promise]).finally(() => { clearTimeout(timer) })
   }
 
   /**
@@ -2024,7 +2016,7 @@ export class HarnessSdkJsonRpcServer {
         )
         // `false` 表示没有任何持久化监听器参与：此时没有“已落盘”这件事，
         // 不能凭一次返回就写出成功确认。
-        if (participated === true && throughSeq >= 0) {
+        if (participated && throughSeq >= 0) {
           live.append('session/flushed', {
             sessionId: SessionId(sessionId),
             throughSeq: SessionSeq(throughSeq),
@@ -2032,7 +2024,7 @@ export class HarnessSdkJsonRpcServer {
           // 确认记录本身也必须持久化：它回答“已落盘到哪里”，若重启后这段结论
           // 消失，读者就无法核对。再走一次屏障把它写入存储。
           await this.withSettlementDeadline(Promise.resolve(store.flush(live)), sessionId)
-        } else if (participated !== true) {
+        } else if (!participated) {
           // 没有任何持久化监听器参与：这一次没有“已落盘”的事实可报告。
           // 不能静默通过——调用方会看到 settled，却找不到落盘证据。
           this.ctx.logger.warn(

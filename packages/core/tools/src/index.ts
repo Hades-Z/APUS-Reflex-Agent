@@ -506,6 +506,12 @@ interface ToolProposalLink {
   readonly parentCallId?: ToolCallId
 }
 
+/**
+ * Scheduler-only staged view of tool execution. The loop scheduler uses it
+ * through {@link TOOL_RUNTIME_SCHEDULER} to keep pre/post policy ordered while
+ * dispatch overlaps; ordinary callers use {@link ToolRuntime.execute}.
+ * @internal
+ */
 export interface ToolRuntimeScheduler {
   /** Materialize input, run the ordered pre-execute/guard gate, and decide what stage follows. */
   prepare(exec: ToolExecutionInput, proposal?: ToolProposalLink): Promise<ScheduledToolPreparation>
@@ -1597,7 +1603,7 @@ export class ToolRuntime extends Service {
       const current = bodyAccess.getStore()
       if (!current?.open || current.exec !== context) return
       if (kind === 'writes' && event.seq <= current.proposalSeq) return
-      if (current.session.eventAt(event.seq) === event) current[kind].add(event.seq)
+      if (current.session.containsEvent(event)) current[kind].add(event.seq)
     }
     const base = {
       token,
@@ -1817,9 +1823,11 @@ export class ToolRuntime extends Service {
     // tool rather than a source file: a plugin can register one tool name in
     // several builds, while owner+name stays stable across them.
     const argumentsEvidence = { status: 'recorded', value: structuredClone(exec.arguments) } as const
-    const enter = () => observe({ ...identity, phase: 'entered', receiverId,
-      symbolRef: `${tool.pluginOwner ?? this.fallbackOwners.get(tool) ?? 'unattributed'}#${tool.name}`,
-      arguments: argumentsEvidence })
+    const enter = (): void => {
+      observe({ ...identity, phase: 'entered', receiverId,
+        symbolRef: `${tool.pluginOwner ?? this.fallbackOwners.get(tool) ?? 'unattributed'}#${tool.name}`,
+        arguments: argumentsEvidence })
+    }
     const access = {
       exec, session, proposalSeq: proposal.seq,
       reads: new Set<SessionSeq>(), writes: new Set<SessionSeq>(), open: true,

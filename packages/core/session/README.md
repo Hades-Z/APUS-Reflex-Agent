@@ -39,6 +39,8 @@ ctx.sessions.list()              // every live session, in creation order
 
 ### Append and derive
 
+`session.containsEvent(event)` checks the exact event object, not just its sequence number. A copy or a different Session's event at the same position does not establish access. `session.executionEndpoint` returns the latest nonempty `exec/endpoint` declared after the inherited prefix. Without a local declaration, each remote provider uses its deployment default.
+
 `session.append(type, data, opts?)` commits one typed event — it snapshots and freezes the payload, validates it as lossless JSON, and notifies observers. `session.deriveMessages()` projects the log into the `Message[]` the model sees, incrementally and cached:
 
 ```text

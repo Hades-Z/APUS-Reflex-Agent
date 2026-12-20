@@ -318,7 +318,7 @@ export class AcpSession {
           inflight.messageQueued = false
           this.pendingSelections.delete(message.id)
           await monitor?.finish?.(runId, admissionController.signal.aborted ? 'cancelled' : 'failed')
-            .catch((failure: unknown) => this.ctx.logger.warn(`acp: could not settle the native monitor: ${String(failure)}`))
+            .catch((failure: unknown) => { this.ctx.logger.warn(`acp: could not settle the native monitor: ${String(failure)}`) })
           throw error
         }
       } catch (error: unknown) {

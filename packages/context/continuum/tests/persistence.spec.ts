@@ -142,7 +142,7 @@ describe('Continuum record-before-index fold order', () => {
     // Spliced in JSON order: same pointer, different property order.
     const reordered = JSON.stringify({ ...created, sourceRefs: [{ eventSeq: source.seq, sessionId: session.id }] })
     const events = session.snapshotEvents()
-    const replay = { ...events.at(-1), data: { operation: 'create', record: JSON.parse(reordered) } }
+    const replay = { ...events.at(-1), data: { operation: 'create', record: JSON.parse(reordered) as typeof created } }
     const store = foldMemoryRecordEvents([...events, replay as never], new MemoryRecordStore())
     expect(store.snapshot()).toHaveLength(1)
     expect(store.get(id)).toEqual(created)
@@ -186,7 +186,7 @@ describe('Continuum record-before-index fold order', () => {
         sourceSessionIndex: entry.sourceSessionIndex, source: { eventSeq: entry.source.eventSeq, sessionId: entry.source.sessionId },
       })),
     }
-    const replay = { ...events.at(-2), data: { operation: 'create', record: JSON.parse(JSON.stringify(reordered)) } }
+    const replay = { ...events.at(-2), data: { operation: 'create', record: JSON.parse(JSON.stringify(reordered)) as typeof reordered } }
     const store = foldMemoryRecordEvents([...events, replay as never], new MemoryRecordStore())
     expect(store.get(id)).toEqual(created)
     expect(store.get(MemoryId('source-times-legacy'))).toEqual(legacy)

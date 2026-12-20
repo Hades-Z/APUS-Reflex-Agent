@@ -4,26 +4,37 @@ import type { KvUnit } from '@deepseek-ai/dsh-storage'
 
 /** Existing AutoEval source identity and JSON event fields. */
 export interface MonitorSourceEnvelope extends Readonly<Record<string, unknown>> {
+  /** Registered run that owns the queued source event. */
   readonly run_id: string
+  /** `'session'` when a manual Web turn appends to its root Session trace; omitted for ordinary runs. */
   readonly trace_scope?: 'session'
+  /** Preceding registered Web delivery on the same Session; `null` for the first ordered run, omitted outside Web session traces. */
   readonly previous_run_id?: string | null
+  /** Session whose event produced this record, or `<root>:service` for run lifecycle records. */
   readonly source_session_id: string
+  /** Source event sequence within `source_session_id`; 0 for `run/start` and 1 for `run/end` lifecycle records. */
   readonly seq: number
+  /** First source sequence this run covers for `source_session_id`; 0 for `<root>:service` lifecycle records. */
   readonly first_seq: number
+  /** Whether this is the run's terminal record and no later source event may follow it. */
   readonly final: boolean
 }
 
 /** A source event followed by its stable run-wide delivery sequence. */
 export interface MonitorEnvelope extends MonitorSourceEnvelope {
+  /** Stable 1-based position of this event in the run's durable delivery queue. */
   readonly delivery_seq: number
 }
 
 /** Queue limits apply to stored events; batch limits include the encoded JSON array. */
 export interface MonitorOutboxLimits {
+  /** Maximum UTF-8 bytes of queued events retained in the outbox, counted as the sum of each event's encoded JSON. */
   readonly maxBytes: number
+  /** Maximum number of events in one send batch. */
   readonly batchItems: number
   /** Maximum UTF-8 bytes per JSON batch, including brackets and separators. */
   readonly batchBytes?: number
+  /** Optional maximum number of events retained in the outbox. */
   readonly maxItems?: number
 }
 
@@ -267,8 +278,18 @@ export class DurableMonitorOutbox {
     return new DurableMonitorOutbox(unit, { ...limits }, state)
   }
 
-  /** @returns the last persisted send phase, delivery cursor, and persisted byte count; an accepted cursor does not imply Hub closure. */
-  status() {
+  /**
+   * Read persisted delivery progress. Acceptance alone does not establish Hub storage or closure.
+   * @returns Phase, accepted position, pending events, queued bytes and any stored position and trace identity.
+   */
+  status(): {
+    phase: 'queued' | 'delivering' | 'accepted' | 'stored' | 'closed' | 'degraded'
+    acceptedThrough: number
+    pending: number
+    queuedBytes: number
+    storedThrough?: number
+    traceId?: string | undefined
+  } {
     const { phase, acceptedThrough, pending, eventCount, queuedBytes, storedThrough, traceId } = this.state
     return { phase, acceptedThrough, pending: Math.max(pending.length, eventCount ?? 0), queuedBytes: queuedBytes ?? 0,
       ...(storedThrough === undefined ? {} : { storedThrough, traceId }),
@@ -499,12 +520,18 @@ export class DurableMonitorOutbox {
       && this.state.sources.every(entry => entry.id === root || entry.id === service)
   }
 
-  /** @returns whether the original terminal event is durably queued or already delivered. */
+  /**
+   * Report whether the original terminal event has been accepted into the queue, whether it is still queued or already delivered.
+   * @returns whether the final event has been enqueued.
+   */
   hasFinalEvent(): boolean {
     return this.state.finalEnqueued
   }
 
-  /** @returns the final delivery position only after the full final batch was durably accepted. */
+  /**
+   * Read the final delivery position after the complete final batch was durably accepted.
+   * @returns the accepted position once the final event is enqueued and no queued event remains, or undefined otherwise.
+   */
   finalAcceptedPosition(): number | undefined {
     const state = this.state
     const queued = Math.max(state.pending.length, state.eventCount ?? 0)

@@ -123,9 +123,10 @@ it.each(['debug-replay', 'evaluation'] as const)('uses one %s monitor run for hi
     expect(adapter.requests).toHaveLength(1)
     const settled = rows.find(row => row.event && typeof row.event === 'object' && 'type' in row.event
       && row.event.type === 'llm/dispatch-settled')
+    const numeric: unknown = expect.any(Number)
     expect(settled).toMatchObject({ event: { data: { sessionId: 'root' } }, request_view: {
       sessionId: 'root', messages: adapter.requests[0]?.messages,
-      dispatchSeq: expect.any(Number), settlementSeq: expect.any(Number),
+      dispatchSeq: numeric, settlementSeq: numeric,
     } })
     expect(new Set(rows.map(row => row.run_id))).toEqual(new Set(['monitor-1']))
     expect(rows.filter(row => row.event && typeof row.event === 'object' && 'type' in row.event && row.event.type === 'run/start')).toHaveLength(1)
@@ -209,9 +210,10 @@ it('sends the exact request view for a monitored Web turn without an SDK server'
       })
       expect(adapter.requests).toHaveLength(1)
       const record = rows.find(row => row.request_view !== undefined)
+      const numeric: unknown = expect.any(Number)
       expect(record).toMatchObject({ trace_scope: 'session', event: { type: 'llm/dispatch-settled' }, request_view: {
         sessionId: 'web-session', messages: adapter.requests[0]?.messages,
-        dispatchSeq: expect.any(Number), settlementSeq: expect.any(Number),
+        dispatchSeq: numeric, settlementSeq: numeric,
       } })
       expect(adapter.requests[0]?.messages).toContainEqual(recall)
     } finally {

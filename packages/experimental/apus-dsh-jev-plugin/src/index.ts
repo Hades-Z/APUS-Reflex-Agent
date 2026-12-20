@@ -156,7 +156,7 @@ export default class Jev extends TypertRemoteService {
     this.defaultEffort = () => config.effort.get()
     this.questionsPerRequest = config.questionsPerRequest
     this.maxConcurrentRequests = config.maxConcurrentRequests
-    if (this.maxConcurrentRequests !== undefined) ctx.effect(() => () => this.lifetime.abort())
+    if (this.maxConcurrentRequests !== undefined) ctx.effect(() => () => { this.lifetime.abort() })
     this.enabled = () => config.enabled.get()
     let announced = this.enabled()
     ctx.on('loader/volatile-update', () => {
@@ -351,7 +351,7 @@ export default class Jev extends TypertRemoteService {
         }
         const cancel = () => {
           this.waiting.delete(resume)
-          reject(stop.reason)
+          reject(stop.reason instanceof Error ? stop.reason : new Error('Jev request aborted', { cause: stop.reason }))
         }
         this.waiting.add(resume)
         stop.addEventListener('abort', cancel, { once: true })

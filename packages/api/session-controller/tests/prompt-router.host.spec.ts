@@ -186,8 +186,10 @@ it.each([
     getPlatformSession.mockResolvedValue({ userId: 'different-account' })
     expect(await command.prompt(request)).toEqual(accepted)
     expect(getPlatformSession).toHaveBeenCalledTimes(1)
+    const trackedMessageId = trackTurn.mock.calls[0]?.[2]
+    expect(trackedMessageId).toBeTypeOf('string')
     expect(trackTurn).toHaveBeenCalledExactlyOnceWith(h.agent.session, {
-      runId: expect.any(String), triggerKind: 'manual', requestId: h.request.requestId,
+      runId: trackedMessageId, triggerKind: 'manual', requestId: h.request.requestId,
       traceScope: 'session', traceUserId, traceUserIdSource,
     }, expect.any(String))
     expect(h.adapter.requests.map(request => request.model)).toEqual(['specialist'])

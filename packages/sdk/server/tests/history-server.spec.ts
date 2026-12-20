@@ -69,7 +69,7 @@ function setup(
   const ctx = new Context()
   const create = vi.fn(async (options: CreateAgentOptions) => {
     const session = Session.create(options.sessionId, options.seed)
-    const append = session.append
+    const append = session.append.bind(session)
     vi.spyOn(session, 'append').mockImplementation((...args) => {
       const event = append.apply(session, args)
       ctx.emit('session/event', session, event)
@@ -410,15 +410,18 @@ describe('SDK history admission', () => {
       await replayAndPrompt(enabled.server, 'diagnostic-on')
       const lines = write.mock.calls.map(([line]) => String(line))
         .filter(line => line.startsWith('DSH_HISTORY_DIAG_NODE '))
-      const records = lines.map(line => JSON.parse(line.slice('DSH_HISTORY_DIAG_NODE '.length)))
+      const records = lines.map(
+        line => JSON.parse(line.slice('DSH_HISTORY_DIAG_NODE '.length)) as { phase: string; historyMessages: number; heapUsed: number })
       expect(records.map(record => record.phase)).toEqual([
         'replay_start', 'replay_sources_durable', 'replay_receipt_durable',
       ])
       expect(records.map(record => record.historyMessages)).toEqual([2, 2, 2])
+      const numeric: unknown = expect.any(Number)
+      const text: unknown = expect.any(String)
       for (const record of records) {
         expect(record).toEqual({
-          phase: expect.any(String), elapsedMs: expect.any(Number), historyMessages: 2,
-          heapUsed: expect.any(Number), heapTotal: expect.any(Number), external: expect.any(Number), rss: expect.any(Number),
+          phase: text, elapsedMs: numeric, historyMessages: 2,
+          heapUsed: numeric, heapTotal: numeric, external: numeric, rss: numeric,
         })
         expect(record.heapUsed).toBeGreaterThan(0)
       }

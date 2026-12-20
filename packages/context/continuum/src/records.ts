@@ -248,7 +248,7 @@ function freezeSourceTimes(
       || !nonNegativeInteger(entry.rawMessageIndex)) {
       throw new TypeError('source time indices must be non-negative integers')
     }
-    if (entry.role !== undefined && entry.role !== 'user' && entry.role !== 'assistant') {
+    if (entry.role !== undefined && !['user', 'assistant'].includes(entry.role)) {
       throw new TypeError('source time role must be user or assistant')
     }
     const statementTime = entry.statementTime === null ? null : freezeStatementTime(entry.statementTime)
@@ -272,7 +272,7 @@ function freezeStatementTime(statementTime: MemoryStatementTime): MemoryStatemen
   if (typeof statementTime.raw !== 'string' || statementTime.raw.trim().length === 0
     || (statementTime.value !== undefined && typeof statementTime.value !== 'string')
     || !['minute', 'day', 'unknown'].includes(statementTime.precision)
-    || statementTime.granularity !== 'session' || statementTime.zone !== 'unspecified') {
+    || !Object.is(statementTime.granularity, 'session') || !Object.is(statementTime.zone, 'unspecified')) {
     throw new TypeError('statement time must include raw text, a supported precision, session granularity and an unspecified zone')
   }
   const { raw, value, precision, granularity, zone } = statementTime
@@ -285,8 +285,7 @@ function freezeStatementTime(statementTime: MemoryStatementTime): MemoryStatemen
 function sameStatementTime(actual: MemoryStatementTime | null, expected: MemoryStatementTime | null): boolean {
   if (actual === null || expected === null) return actual === expected
   return actual.raw === expected.raw && actual.value === expected.value
-    && actual.precision === expected.precision && actual.granularity === expected.granularity
-    && actual.zone === expected.zone
+    && actual.precision === expected.precision
 }
 
 function nonNegativeInteger(value: number): boolean {

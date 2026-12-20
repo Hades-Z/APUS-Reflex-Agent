@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-sdk-jsonrpc-server` serves the SDK wire protocol over stdio so out-of-process clients can drive harness agents: it opens one session per `sessionId`, queues user prompts, cancels one session's work on request, releases an idle durable session when asked, and streams every session event and agent status transition back to the client. Mount it as the `jsonrpc` plugin in a Loader composition; the surrounding tree supplies everything else — agents, model adapters, persistence, and tools. Stdout carries only JSON-RPC frames, so a deployment must not compose a stdout logger. It answers `shutdown` by disposing the root runtime and exiting 0; the app bin owns EOF and signal exits.
+Mount `dsh-sdk-jsonrpc-server` as `jsonrpc` to drive agents over stdio. The surrounding Loader tree supplies agents, model adapters, persistence and tools. Each `sessionId` identifies one session. Clients can queue prompts, cancel session work, release idle durable sessions and stream every session event and agent status transition. Reserve stdout for JSON-RPC frames; never attach a stdout logger. `shutdown` disposes the root runtime and exits with code 0. The app executable handles EOF and signals.
 
 ## Table of Contents
 

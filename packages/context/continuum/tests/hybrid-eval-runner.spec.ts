@@ -102,7 +102,7 @@ describe('hybrid eval runner', () => {
     const record = store.getCase('scored-case')
     expect(record.phase).toBe('scored')
     expect(record.score).toBe(0)
-    expect(record.evidence.scoringResult).toEqual(scoringResult)
+    expect((record.evidence as { scoringResult: typeof scoringResult }).scoringResult).toEqual(scoringResult)
     store.close()
   })
 
@@ -138,7 +138,7 @@ describe('hybrid eval runner', () => {
       expect(fetches).toBe(1)
       expect(store.getCase('case-a').phase).toBe('scored')
       expect(store.getCase('case-b').phase).toBe('budget-exceeded')
-      const saved = JSON.parse(await readFile(join(root, 'pilot10-nonofficial-scores.json'), 'utf8'))
+      const saved = JSON.parse(await readFile(join(root, 'pilot10-nonofficial-scores.json'), 'utf8')) as { case_id: string }[]
       expect(saved.map((result: { case_id: string }) => result.case_id)).toEqual(['case-a'])
     } finally {
       globalThis.fetch = previousFetch
@@ -183,10 +183,10 @@ describe('hybrid eval runner', () => {
 
   it('rejects missing or changed input before any runtime call', async () => {
     const root = await tempRoot()
-    expect(() => preflightCases([{ id: 'missing', path: 'cases/missing.json', sha256: 'x', historyMessages: 1 }], root))
+    expect(() => { preflightCases([{ id: 'missing', path: 'cases/missing.json', sha256: 'x', historyMessages: 1 }], root) })
       .toThrow(/missing.json/)
     await writeFile(join(root, 'case.json'), JSON.stringify({ case_id: 'wrong', messages: [], current_user_query: '' }))
-    expect(() => preflightCases([{ id: 'wrong', path: 'case.json', sha256: 'x', historyMessages: 0 }], root))
+    expect(() => { preflightCases([{ id: 'wrong', path: 'case.json', sha256: 'x', historyMessages: 0 }], root) })
       .toThrow(/content changed|invalid case/)
   })
 
@@ -205,17 +205,17 @@ describe('hybrid eval runner', () => {
       },
       sessionPersistence: {
         open: async (sessionId: string) => {
-          const id = String(sessionId)
+          const id = sessionId
           calls.push(['open', id])
           if (id === 'lme-new') throw new SessionPersistenceNotFoundError(SessionId(id))
           return { close: async () => { calls.push(['close', id]) } }
         },
       },
     }
-    expect((await resumeOrCreateAgent(ctx, { caseId: 'partial', sessionId: 'lme-partial' }, {})).id)
+    expect((await resumeOrCreateAgent(ctx, { caseId: 'partial', sessionId: 'lme-partial' }, {}) as { id: string }).id)
       .toBe('resumed')
-    expect((await resumeOrCreateAgent(ctx, { caseId: 'persisted' }, {})).id).toBe('resumed')
-    expect((await resumeOrCreateAgent(ctx, { caseId: 'new', seed: [] }, {})).id).toBe('created')
+    expect((await resumeOrCreateAgent(ctx, { caseId: 'persisted' }, {}) as { id: string }).id).toBe('resumed')
+    expect((await resumeOrCreateAgent(ctx, { caseId: 'new', seed: [] }, {}) as { id: string }).id).toBe('created')
     expect(calls).toEqual([
       ['resume', 'lme-partial'],
       ['open', 'lme-persisted'], ['close', 'lme-persisted'], ['resume', 'lme-persisted'],

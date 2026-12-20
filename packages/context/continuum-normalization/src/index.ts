@@ -208,7 +208,7 @@ function decodeRanking(value: unknown): readonly L1RankedRecord[] {
       throw invalid('Invalid Continuum rank contribution')
     }
     return { recordId: fused.recordId, revision: fused.revision, fusedRank: fused.fusedRank, fusedScore: fused.fusedScore,
-      routeContributions: contributions as Readonly<Record<string, number>>, matchSpan: fused.matchSpan }
+      routeContributions: contributions, matchSpan: fused.matchSpan }
   })
 }
 
@@ -360,7 +360,7 @@ export default class ContinuumNormalization extends Service implements Continuum
     const worker = { handle, peer }
     this.worker = worker
     peer.start()
-    void handle.done.then(() => this.onExit(worker), () => this.onExit(worker))
+    void handle.done.then(() => { this.onExit(worker) }, () => { this.onExit(worker) })
     const info = await peer.request('continuum.normalizerInfo', { version: 1 }, signal)
     if (!object(info) || info.version !== 1) throw new Error('Unsupported Continuum worker protocol')
     return worker

@@ -16,7 +16,8 @@ export interface ToolCatalogEntry {
 /** One known tool name the assembly withheld, and the stage that withheld it. */
 export interface ToolCatalogSkip {
   name: string
-  reason: 'restricted' | 'ptc-collapse' | unknown
+  /** The registry emits `restricted` or `ptc-collapse`; historical readers accept other recorded values. */
+  reason: unknown
 }
 
 /** Payload of one `tool/catalog-resolved` event. */

@@ -12,11 +12,11 @@
 
 关闭「无限记忆」和「即时决策」时，普通多轮对话按 Deepseek-Harness-main 的原生方式管理上下文：同一会话的对话记录逐轮累积，达到压缩阈值后，用摘要替换较早的一段。后续请求从这份摘要和未被替换的近期原文继续，加入新的对话记录；再次达到阈值时，再压缩当前上下文中较早的一段。变化的是窗口里承载的消息，不是模型的窗口容量。
 
-1. **未达阈值，逐轮累积。** 用户输入、助手回复及实际产生的工具结果按顺序加入同一会话。每次调用模型，DSH 从会话当前的消息清单构造请求。普通对话在下一步开始前检查已经加入清单的历史；这一步的新输入随后写入，并随本次请求发送。DSH 按当前历史的估算 token 数检查压力，阈值由模型窗口、输出预留和压缩配置决定，不按轮数触发。见[步骤前的检查](../../../Deepseek-Harness-main/packages/compaction/compaction-basic/src/index.ts#L191-L228)、[阈值计算](../../../Deepseek-Harness-main/packages/compaction/compaction-basic/src/config.ts#L172-L197)和[新输入写入](../../../Deepseek-Harness-main/packages/core/agent-loop/src/agent.ts#L430-L461)。
-2. **达到阈值，压缩较早的一段。** 如果已挂载的工具结果剪枝器就能把估算量降到阈值以下，DSH 不生成摘要。否则，DSH 按 token 预算保留近期消息原文，保留开头的系统消息，不拆开工具调用和结果；有可压缩区间时，生成摘要并用它替换这段旧消息。没有安全区间就不强行切割。见[压力压缩](../../../Deepseek-Harness-main/packages/compaction/compaction-basic/src/index.ts#L345-L400)、[区间选择](../../../Deepseek-Harness-main/packages/compaction/compaction-basic/src/region.ts#L108-L156)和[摘要替换](../../../Deepseek-Harness-main/packages/compaction/compaction-basic/src/region.ts#L497-L515)。
-3. **在压缩结果上继续对话，再次达阈时再压缩。** 后续请求读取的是替换后的消息清单：摘要占据原来那段历史的位置，近期原文仍在，新的对话消息继续追加在后面。下一次压缩仍从当时的清单选择较早的一段，这一段可以同时包含上次的摘要和后来累积的消息。例如，第一次以摘要 A 替换第 1–2 轮并保留第 3–4 轮；后面陆续又有新对话，再达阈值时，DSH 可以把摘要 A 和第 3–4 轮合成摘要 B，同时保留更近的消息。它不会为第二次压缩重新装入第 1–2 轮原文，也不是每轮都生成摘要。见[从当前清单派生消息](../../../Deepseek-Harness-main/packages/core/session-store/src/index.ts#L551-L579)和[构造模型请求](../../../Deepseek-Harness-main/packages/core/agent-loop/src/agent.ts#L708-L725)。
+1. **未达阈值，逐轮累积。** 用户输入、助手回复及实际产生的工具结果按顺序加入同一会话。每次调用模型，DSH 从会话当前的消息清单构造请求。普通对话在下一步开始前检查已经加入清单的历史；这一步的新输入随后写入，并随本次请求发送。DSH 按当前历史的估算 token 数检查压力，阈值由模型窗口、输出预留和压缩配置决定，不按轮数触发。见步骤前的检查（外部仓库 `Deepseek-Harness-main`：`packages/compaction/compaction-basic/src/index.ts#L191-L228`）、阈值计算（外部仓库 `Deepseek-Harness-main`：`packages/compaction/compaction-basic/src/config.ts#L172-L197`）和新输入写入（外部仓库 `Deepseek-Harness-main`：`packages/core/agent-loop/src/agent.ts#L430-L461`）。
+2. **达到阈值，压缩较早的一段。** 如果已挂载的工具结果剪枝器就能把估算量降到阈值以下，DSH 不生成摘要。否则，DSH 按 token 预算保留近期消息原文，保留开头的系统消息，不拆开工具调用和结果；有可压缩区间时，生成摘要并用它替换这段旧消息。没有安全区间就不强行切割。见压力压缩（外部仓库 `Deepseek-Harness-main`：`packages/compaction/compaction-basic/src/index.ts#L345-L400`）、区间选择（外部仓库 `Deepseek-Harness-main`：`packages/compaction/compaction-basic/src/region.ts#L108-L156`）和摘要替换（外部仓库 `Deepseek-Harness-main`：`packages/compaction/compaction-basic/src/region.ts#L497-L515`）。
+3. **在压缩结果上继续对话，再次达阈时再压缩。** 后续请求读取的是替换后的消息清单：摘要占据原来那段历史的位置，近期原文仍在，新的对话消息继续追加在后面。下一次压缩仍从当时的清单选择较早的一段，这一段可以同时包含上次的摘要和后来累积的消息。例如，第一次以摘要 A 替换第 1–2 轮并保留第 3–4 轮；后面陆续又有新对话，再达阈值时，DSH 可以把摘要 A 和第 3–4 轮合成摘要 B，同时保留更近的消息。它不会为第二次压缩重新装入第 1–2 轮原文，也不是每轮都生成摘要。见从当前清单派生消息（外部仓库 `Deepseek-Harness-main`：`packages/core/session-store/src/index.ts#L551-L579`）和构造模型请求（外部仓库 `Deepseek-Harness-main`：`packages/core/agent-loop/src/agent.ts#L708-L725`）。
 
-压缩只改变模型读取的消息清单，不删除已落盘的原始事件；[JSONL 写入](../../../Deepseek-Harness-main/packages/session/session-persistence-jsonl/src/index.ts#L1016-L1029)仍在已有日志上追加事件。若第一轮的工具结果给出了 `/exports/q7`，而摘要只写「已经指定交付目录」，后续模型不能仅凭摘要还原路径；只有通过获准的方式查到原始记录，才可能找回这一细节。普通对话的上述循环不依赖评测或调试入口；如何准备受控历史另见[三项目执行计划](执行方案.md#native-replay)。
+压缩只改变模型读取的消息清单，不删除已落盘的原始事件；JSONL 写入（外部仓库 `Deepseek-Harness-main`：`packages/session/session-persistence-jsonl/src/index.ts#L1016-L1029`）仍在已有日志上追加事件。若第一轮的工具结果给出了 `/exports/q7`，而摘要只写「已经指定交付目录」，后续模型不能仅凭摘要还原路径；只有通过获准的方式查到原始记录，才可能找回这一细节。普通对话的上述循环不依赖评测或调试入口；如何准备受控历史另见[三项目执行计划](执行方案.md#native-replay)。
 
 ### 无限记忆保留来源和有效状态，即时决策选择本次需要的证据
 
@@ -199,9 +199,9 @@ APUS 上报运行开始、运行和请求身份、根 Session、真实触发方�
 
 #### DSH 写摘要和替换事件，不覆盖底层原事件
 
-1. DSH 的[压缩提交](../../../Deepseek-Harness/packages/compaction/compaction-basic/src/region.ts#L540-L591)先追加 `compaction/summary`，保存摘要、选中范围和被遮蔽的事件序号，再追加带 `surfaceOp: replace` 的 `user/message`。这条用户消息提供新的模型可见检查点；它不是用户新说了一句。
-2. [原生消息选择](../../../Deepseek-Harness/packages/core/session/src/surface.ts#L563-L584)用一个节点替代选中的位置范围，只改变后续派生会读取的节点。[`deriveMessages()`](../../../Deepseek-Harness/packages/core/session/src/index.ts#L998-L1036)沿这个节点序列生成模型历史；它不遍历所有原始事件把旧正文带回。
-3. [DSH JSONL 写入](../../../Deepseek-Harness/packages/session/session-persistence-jsonl/src/index.ts#L904-L925)对已有文件追加事件。被替换的原事件没有因压缩而被物理删除。原项目还提供可选的 `session_event_read` 和 `session_event_search` 等事件查询工具；是否挂载、是否获得授权要另核，不能用包存在推断任何原生部署都能自动读回。
+1. DSH 的压缩提交（外部仓库 `Deepseek-Harness`：`packages/compaction/compaction-basic/src/region.ts#L540-L591`）先追加 `compaction/summary`，保存摘要、选中范围和被遮蔽的事件序号，再追加带 `surfaceOp: replace` 的 `user/message`。这条用户消息提供新的模型可见检查点；它不是用户新说了一句。
+2. 原生消息选择（外部仓库 `Deepseek-Harness`：`packages/core/session/src/surface.ts#L563-L584`）用一个节点替代选中的位置范围，只改变后续派生会读取的节点。`deriveMessages()`（外部仓库 `Deepseek-Harness`：`packages/core/session/src/index.ts#L998-L1036`）沿这个节点序列生成模型历史；它不遍历所有原始事件把旧正文带回。
+3. DSH JSONL 写入（外部仓库 `Deepseek-Harness`：`packages/session/session-persistence-jsonl/src/index.ts#L904-L925`）对已有文件追加事件。被替换的原事件没有因压缩而被物理删除。原项目还提供可选的 `session_event_read` 和 `session_event_search` 等事件查询工具；是否挂载、是否获得授权要另核，不能用包存在推断任何原生部署都能自动读回。
 
 #### APUS 运行时事件、磁盘记录与记忆记录的关系
 

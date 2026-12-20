@@ -435,13 +435,16 @@ export class ContinuumMemoryIndexStore {
    * @returns resolves after the diagnostic transaction commits.
    */
   recordRecall(trace: Bm25RecallTraceInput): Promise<void> {
-    return this.schedule(() => this.transact(this.requireDb(), () => {
-      this.requireDb().prepare(`
-        INSERT INTO bm25_recall_traces (user_id, recall_id, session_id, snapshot_version, payload_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(this.options.userPartition, trace.recallId, trace.sessionId, trace.snapshotVersion,
-        trace.payloadJson, this.clock.now())
-    }))
+    return this.schedule(() => {
+      const db = this.requireDb()
+      this.transact(db, () => {
+        db.prepare(`
+          INSERT INTO bm25_recall_traces (user_id, recall_id, session_id, snapshot_version, payload_json, created_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(this.options.userPartition, trace.recallId, trace.sessionId, trace.snapshotVersion,
+          trace.payloadJson, this.clock.now())
+      })
+    })
   }
 
   /**
@@ -495,14 +498,17 @@ export class ContinuumMemoryIndexStore {
    * @returns resolves after the recovery marker commits; it does not bump the corpus snapshot.
    */
   markRecovery(manifestSha256: string, coverageJson: string): Promise<void> {
-    return this.schedule(() => this.transact(this.requireDb(), () => {
-      this.requireDb().prepare(`
-        INSERT INTO bm25_recovery_runs (user_id, manifest_sha256, coverage_json, created_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET manifest_sha256 = excluded.manifest_sha256,
-          coverage_json = excluded.coverage_json, created_at = excluded.created_at
-      `).run(this.options.userPartition, manifestSha256, coverageJson, this.clock.now())
-    }))
+    return this.schedule(() => {
+      const db = this.requireDb()
+      this.transact(db, () => {
+        db.prepare(`
+          INSERT INTO bm25_recovery_runs (user_id, manifest_sha256, coverage_json, created_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(user_id) DO UPDATE SET manifest_sha256 = excluded.manifest_sha256,
+            coverage_json = excluded.coverage_json, created_at = excluded.created_at
+        `).run(this.options.userPartition, manifestSha256, coverageJson, this.clock.now())
+      })
+    })
   }
 
   /**
@@ -582,8 +588,7 @@ export class ContinuumMemoryIndexStore {
     if (this.closed) throw closedError()
     if (this.db !== undefined) return this.db
     await this.open()
-    if (this.db === undefined) throw closedError()
-    return this.db
+    return this.requireDb(closedError)
   }
 
   private readUserState(): Bm25UserState {
@@ -931,7 +936,7 @@ export class ContinuumMemoryIndexStore {
         this.tail,
         new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, drainMs)
-          timer.unref?.()
+          timer.unref()
         }),
       ])
     }
@@ -941,9 +946,9 @@ export class ContinuumMemoryIndexStore {
     db?.close()
   }
 
-  private requireDb(): DatabaseSync {
+  private requireDb(missing?: () => Bm25StoreError): DatabaseSync {
     if (this.db === undefined) {
-      throw new Bm25StoreError('BM25 store is not open; call open() first', 'closed')
+      throw missing?.() ?? new Bm25StoreError('BM25 store is not open; call open() first', 'closed')
     }
     return this.db
   }
@@ -1448,7 +1453,7 @@ export class ContinuumMemoryIndexStore {
         SELECT record_id, revision, scope, kind, status, dedup_key, complete FROM bm25_documents
         WHERE user_id = ? AND record_id = ? AND revision = ?
       `).get(this.options.userPartition, checkpoint.record_id, checkpoint.revision)
-    if (document === undefined || document === null) return undefined
+    if (document === undefined) return undefined
     const row = document as {
       record_id: string
       revision: number
@@ -1460,7 +1465,7 @@ export class ContinuumMemoryIndexStore {
     }
     return {
       record: {
-        key: { recordId: row.record_id as MemoryId, revision: row.revision },
+        key: { recordId: row.record_id, revision: row.revision },
         scope: row.scope, kind: row.kind, status: row.status as DocumentStatus,
         dedupKey: row.dedup_key, complete: row.complete === 1,
       },
@@ -1521,7 +1526,8 @@ export function dedupKeyFor(write: IndexWrite): string {
 }
 
 function canonical(value: unknown): string {
-  return JSON.stringify(value) ?? 'null'
+  const encoded: unknown = JSON.stringify(value)
+  return typeof encoded === 'string' ? encoded : 'null'
 }
 
 type Bindable = string | number
@@ -1531,7 +1537,7 @@ interface Chunk {
   readonly values: readonly Bindable[]
 }
 
-function chunkValues<T extends Bindable>(values: readonly T[], size: number): Chunk[] {
+function chunkValues(values: readonly Bindable[], size: number): Chunk[] {
   const chunks: Chunk[] = []
   for (let offset = 0; offset < values.length; offset += size) {
     const slice = values.slice(offset, offset + size)

@@ -308,9 +308,11 @@ it('recalls a lexical hit through the product rank defaults without requesting t
   for (const settlement of userSettlements) {
     if (settlement.type !== 'continuum/memory-admission') throw new Error('missing admission receipt')
     expect(settlement.data).toMatchObject({ reason: 'judged', taxonomy: { version: 'library-top-level-2' } })
-    expect(indexEntries).toContainEqual(expect.objectContaining({ data: expect.objectContaining({
-      entry: expect.objectContaining({ id: settlement.data.candidateIds[0], revision: 1, judgementSeq: settlement.seq }),
-    }) }))
+    const entry = indexEntries.find(event => event.type === 'continuum/memory-index' && event.data.entry.judgementSeq === settlement.seq)
+    expect(entry).toBeDefined()
+    if (entry?.type !== 'continuum/memory-index') throw new Error('missing memory index entry')
+    expect(entry.data.entry.id).toBe(settlement.data.candidateIds[0])
+    expect(entry.data.entry.revision).toBe(1)
   }
   expect(decide).toHaveBeenCalled()
 })

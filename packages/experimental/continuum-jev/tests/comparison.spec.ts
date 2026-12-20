@@ -64,7 +64,7 @@ describe('Continuum evidence comparison', () => {
 
   it('binds a single use decision to the question and the verified relation', async () => {
     const provider = local()
-    const prepared: unknown[] = []
+    const prepared: { request: unknown; keys: readonly string[] }[] = []
     const result = await compareContinuumEvidence(provider, config, {
       ...queryInput, prepare: async (request, keys) => { prepared.push({ request, keys }); return true },
     })
@@ -72,7 +72,9 @@ describe('Continuum evidence comparison', () => {
     expect(provider.calls).toHaveLength(1)
     expect(provider.calls[0]?.state).toEqual({ purpose: 'query', left: queryInput.left, right: queryInput.right,
       question: queryInput.question, relation: 'unresolved' })
-    expect(prepared).toEqual([{ request: expect.objectContaining({ providerId: 'fake', model: 'local-model' }), keys: ['use'] }])
+    expect(prepared).toHaveLength(1)
+    expect(prepared[0]?.request).toMatchObject({ providerId: 'fake', model: 'local-model' })
+    expect(prepared[0]?.keys).toEqual(['use'])
   })
 
   it('classifies a comparable pair without a query, keeping explicit corrections distinct from changes', async () => {
@@ -83,9 +85,11 @@ describe('Continuum evidence comparison', () => {
     const request = provider.calls[0]!
     expect(request.state).toEqual({ purpose: 'write', left: writeInput.left, right: writeInput.right, scope: 'comparable' })
     expect(request.state).not.toHaveProperty('question')
-    expect(request.questions.relation).toMatchObject({ type: 'choice', criteria: {
-      correction: expect.stringContaining('explicitly identifies an earlier error'), update: expect.stringContaining('real-world change'),
-    } })
+    const relation = request.questions.relation
+    expect(relation?.type).toBe('choice')
+    if (relation?.type !== 'choice') throw new Error('expected a choice relation question')
+    expect(relation.criteria.correction).toContain('explicitly identifies an earlier error')
+    expect(relation.criteria.update).toContain('real-world change')
   })
 
   it.each(['scope', 'relation', 'use'] as const)('sends one copy of the original and a closed %s decision', async (step) => {
@@ -95,7 +99,8 @@ describe('Continuum evidence comparison', () => {
     const provider = new SystemOneProvider({
       id: 'fake', model: 'local-model', endpoint: 'https://fixture.invalid', effort: 'high', protocol: 'chat-completions', timeoutMs: 5000,
       fetcher: async (_url, init) => {
-        prompts.push(JSON.parse(String(init?.body)).messages[0].content)
+        const parsed = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { messages: { content: string }[] }
+        prompts.push(parsed.messages[0]?.content ?? '')
         return Response.json({ choices: [{ logprobs: { content: [{ token: 'B', logprob: -0.1 }] } }] })
       },
     })
@@ -121,7 +126,7 @@ describe('Continuum evidence comparison', () => {
     const provider = new SystemOneProvider({
       id: 'fake', model: 'local-model', endpoint: 'https://fixture.invalid', effort: 'low', protocol, timeoutMs: 5000,
       fetcher: async (_url, init) => {
-        sent.push(JSON.parse(String(init?.body)))
+        sent.push(JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as JevRequest)
         return Response.json({ model: 'local-model', answers: {
           use: { type: 'choice', choice: 'left', probabilities: distribution(useOptions), confidence: 1 },
         } })
@@ -142,8 +147,9 @@ describe('Continuum evidence comparison', () => {
     const provider = new SystemOneProvider({
       id: 'fake', model: 'local-model', endpoint: 'https://fixture.invalid', protocol: 'chat-completions', effort: 'high', timeoutMs: 5000,
       fetcher: async (_url, init) => {
-        const prompt = JSON.parse(String(init?.body)).messages[0].content
-        asked.push(prompt.match(/\nQuestion (\w+):/u)?.[1])
+        const parsed = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { messages: { content: string }[] }
+        const prompt = parsed.messages[0]?.content ?? ''
+        asked.push(prompt.match(/\nQuestion (\w+):/u)?.[1] ?? '')
         return Response.json({ choices: [{ logprobs: { content: [{ token: 'unsure', logprob: -0.1 }] } }] })
       },
     })

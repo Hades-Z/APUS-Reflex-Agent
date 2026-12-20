@@ -5,6 +5,8 @@ kind: "package-reference"
 
 # @deepseek-ai/dsh-tool-call-retry-policy
 
+English | [中文](README.zh.md)
+
 ## Summary
 
 Use this package to let a tool's own definition declare how many times one call may be attempted, and to record each retried attempt in the session log. A tool that declares no budget is dispatched exactly once, so the shipped composition keeps single-attempt behavior. The budget is opt-in rather than a deployment default because a retry reruns the body, side effects included.
@@ -15,6 +17,7 @@ Use this package to let a tool's own definition declare how many times one call 
 - [Understand the implementation](#understand-the-implementation)
 - [Model Experience](#model-experience)
 - [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
+- [Dev Note](#dev-note)
 
 -----
 
@@ -30,9 +33,19 @@ Mount the plugin with no configuration; the `dsh` base bundle already has it:
 A tool opts in through its own definition:
 
 ```ts
+import { defineTool } from '@deepseek-ai/dsh-tools'
+
+declare function lookup(code: string, signal: AbortSignal): Promise<string>
+
 defineTool({
-  name: 'read',
-  // ...schema and body...
+  name: 'lookup',
+  description: 'Look up a product by code.',
+  parameters: { code: { type: 'string', required: true } },
+  output: {
+    schema: { type: 'string' },
+    render: (_args, value) => [{ type: 'text', text: value }],
+  },
+  execute: (args, exec) => lookup(args.code, exec.signal),
   retry: { maxAttempts: 2, backoffMs: 100 },
 })
 ```
@@ -57,11 +70,29 @@ An attempt whose failure carries the registry's cancellation codes (`ABORTED`, `
 <a id="model-experience"></a>
 ## Model Experience
 
-The plugin never sends anything to the model: the retry budget is not part of the tool schema, and `tool/retry-started` is a durable record the model never sees. A retried call produces one model-visible `tool/result` for the winning attempt; earlier failed attempts are visible only in the trajectory. Prompt content, token count, and KV-cache behavior are unchanged.
+### Retried tool calls
+
+#### What the model sees
+
+The tool schema omits `retry`. The model receives one final `tool/result`, not the `tool/retry-started` records or intermediate errors in the trajectory.
+
+#### Token effect
+
+Retries add no prompt tokens. Only the final result enters model history.
+
+#### KV Cache effect
+
+The wrapper does not change the request prefix or the cache policy.
+
+## Known Limitations and Deferred Work
 
 <a id="known-limitations-and-deferred-work"></a>
-## Known Limitations and Deferred Work
 
 - Only the `guard/retry-policy` wrapper decides retries. A capability that retries internally (for example an MCP connection supervisor's reconnect loop) keeps its own record and is not reported as `tool/retry-started`.
 - The budget cannot be set per deployment; a tool that does not declare one is never retried. Adding a deployment default would need an explicit product decision because it changes side-effect behavior for every tool.
 - Nested and PTC sub-dispatches that do not traverse `tools/execute` are outside this wrapper's reach.
+
+<a id="dev-note"></a>
+### Dev Note
+
+None.

@@ -36,7 +36,9 @@ it('returns ambiguity for an explicit version selection and cancels the original
   expect(await submitTerminalBenchTrace('same', requestId)).toEqual({ kind: 'ambiguous', candidates })
   expect(await submitTerminalBenchTrace('same', requestId, candidates[0])).toEqual({ kind: 'accepted', receipt })
   await cancelTerminalBenchTrace(traceId)
-  expect(JSON.parse(String(send.mock.calls[1]?.[1]?.body))).toEqual({ query: 'same', requestId, selection: candidates[0] })
+  const body = send.mock.calls[1]?.[1]?.body
+  if (typeof body !== 'string') throw new TypeError('Expected a JSON request body')
+  expect(JSON.parse(body)).toEqual({ query: 'same', requestId, selection: candidates[0] })
   expect(send.mock.calls[2]?.[1]?.method).toBe('DELETE')
 })
 

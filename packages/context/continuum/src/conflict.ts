@@ -64,20 +64,20 @@ export function writeAlternatives(
   limits = { depth: 2, minShared: 2, maxFraction: 0.01 },
 ): MemoryRecord[] {
   const source = next.sourceRefs[0]
-  if (!source || next.sourceRefs.length !== 1 || next.status !== 'active') return []
+  if (next.sourceRefs.length !== 1 || next.status !== 'active') return []
   const terms = new Set(memorySearchTerms(next.content))
   const frequencies = new Map<string, number>()
   const rows: { record: MemoryRecord; shared: string[]; length: number }[] = []
   let size = 0
   for (const record of snapshot) {
     const ref = record.sourceRefs[0]
-    if (!ref || record.sourceRefs.length !== 1 || record.status !== 'active' || record.scope !== next.scope
+    if (record.sourceRefs.length !== 1 || record.status !== 'active' || record.scope !== next.scope
       || ref.sessionId !== source.sessionId || ref.eventSeq >= source.eventSeq || record.id === next.id) continue
     size++
     const words = memorySearchTerms(record.content)
     const shared = words.filter(word => terms.has(word))
     for (const word of shared) frequencies.set(word, (frequencies.get(word) ?? 0) + 1)
-    if (shared.length && record.id !== first.id && ref.eventSeq !== first.sourceRefs[0]?.eventSeq) {
+    if (shared.length && record.id !== first.id && ref.eventSeq !== first.sourceRefs[0].eventSeq) {
       rows.push({ record, shared, length: words.length })
     }
   }
@@ -213,7 +213,12 @@ export async function compareAndSettle(
     let settling = false
     const stop = async (reason: string): Promise<UnknownComparison> => {
       if (key !== undefined) {
-        const cause = !settling && signal.aborted ? (signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled') : reason
+        let cause = reason
+        if (!settling && signal.aborted) {
+          const error: unknown = signal.reason
+          cause = typeof error === 'object' && error !== null && 'name' in error && error.name === 'TimeoutError'
+            ? 'timeout' : 'cancelled'
+        }
         try {
           if (!await journal.stop(key, cause, settling)) return { kind: 'unknown', reason: 'settlement-unavailable' }
         } catch (_error: unknown) {
@@ -232,10 +237,10 @@ export async function compareAndSettle(
           return key !== undefined && current()
         },
       }, signal)
-      if (!current()) return stop('invalidated')
+      if (!current()) return await stop('invalidated')
       if (result.kind === 'unknown') {
         if (!started && result.reason === 'request-budget') return { kind: 'unknown', reason: result.reason, beforePrepare: true }
-        return stop(result.reason)
+        return await stop(result.reason)
       }
       if (key === undefined) return { kind: 'unknown', reason: 'unprepared-response' }
       const { probabilities, confidence, choice } = result
@@ -245,9 +250,9 @@ export async function compareAndSettle(
         || !options.every(k => Object.hasOwn(probabilities, k))
         || !Object.values(probabilities).every(p => Number.isFinite(p) && p >= 0 && p <= 1)
         || Math.abs(Object.values(probabilities).reduce((sum, p) => sum + p, 0) - 1) > 0.001
-        || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) return stop('invalid-response')
+        || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) return await stop('invalid-response')
       settling = true
-      if (!await journal.settle(key, { [step]: confidence }, { choice, probabilities })) return stop('settlement-unavailable')
+      if (!await journal.settle(key, { [step]: confidence }, { choice, probabilities })) return await stop('settlement-unavailable')
       if (!current()) return { kind: 'unknown', reason: 'invalidated' }
       onSettled?.(key)
       const minimum = material.minChoiceConfidence ?? 0

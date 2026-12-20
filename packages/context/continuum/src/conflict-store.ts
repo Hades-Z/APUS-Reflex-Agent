@@ -210,7 +210,7 @@ function validSelection(keys: readonly string[], value: unknown): value is Choic
   if (!value || typeof value !== 'object' || !('choice' in value) || !('probabilities' in value)) return false
   const options: readonly string[] = comparisonOptions[step]
   if (typeof value.choice !== 'string' || !options.includes(value.choice)) return false
-  const scores = probabilitiesFor(options, value.probabilities as Readonly<Record<string, number>>)
+  const scores = probabilitiesFor(options, value.probabilities)
   return scores !== undefined && Math.abs(Object.values(scores).reduce((total, p) => total + p, 0) - 1) <= 0.001
 }
 
@@ -320,22 +320,22 @@ function matchesKey(key: string, record: PreparedRecord | SettledRecord): boolea
   return digestOfIdentity(JSON.stringify([record.identity, record.material, record.keys])) === key
 }
 
-function validateKeys(keys: readonly string[]): readonly string[] {
-  if (!Array.isArray(keys) || keys.length === 0 || keys.some(key => typeof key !== 'string' || key.length === 0)) {
+function validateKeys(keys: unknown): readonly string[] {
+  if (!Array.isArray(keys) || keys.length === 0 || !keys.every((key: unknown): key is string => typeof key === 'string' && key.length > 0)) {
     throw new ConflictStoreError('CONFLICT_STORE_FAILED', 'comparison keys must be non-empty strings')
   }
   if (new Set(keys).size !== keys.length) throw new ConflictStoreError('CONFLICT_STORE_FAILED', 'comparison keys must be unique')
   return [...keys]
 }
 
-function probabilitiesFor(keys: readonly string[], probabilities: Readonly<Record<string, number>>): Record<string, number> | undefined {
+function probabilitiesFor(keys: readonly string[], probabilities: unknown): Record<string, number> | undefined {
   if (typeof probabilities !== 'object' || probabilities === null || Array.isArray(probabilities)) return undefined
   const entries = Object.keys(probabilities)
   if (entries.length !== keys.length || !keys.every(key => Object.hasOwn(probabilities, key))) return undefined
   const checked: Record<string, number> = {}
   for (const key of keys) {
-    const value = probabilities[key]
-    if (value === undefined || !Number.isFinite(value) || value < 0 || value > 1) return undefined
+    const value: unknown = Reflect.get(probabilities, key)
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) return undefined
     checked[key] = value
   }
   return checked

@@ -4,7 +4,7 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import type { ContinuumMemoryContextConfig, ContinuumMemorySelector } from './context.ts'
 import type { MemoryId, MemoryRecord } from './records.ts'
 import { evidenceMatches, evidenceSpan, evidenceTerms, rankEvidence } from './evidence-recall.ts'
-import { budgetMemoryWorkingSetWithDrops, rankedMemoryCandidate, type MemoryCandidate } from './retrieval.ts'
+import { budgetMemoryWorkingSetWithDrops, rankedMemoryCandidate, type MemoryBudgetOutcome, type MemoryCandidate } from './retrieval.ts'
 
 type Assess = NonNullable<ContinuumMemorySelector['assessCoverage']>
 
@@ -12,7 +12,8 @@ type Assess = NonNullable<ContinuumMemorySelector['assessCoverage']>
  * @param candidate - An authorized excerpt and its source revision.
  * @returns A quote with attribution only when a single matching source exists.
  */
-export function evidenceOf({ id, record, excerpt }: MemoryCandidate): Parameters<Assess>[1][number] {
+export function evidenceOf(candidate: MemoryCandidate): Parameters<Assess>[1][number] {
+  const { id, record, excerpt } = candidate
   const ref = record.sourceRefs.length === 1 ? record.sourceRefs[0] : undefined
   const time = record.sourceTimes?.length === 1 ? record.sourceTimes[0] : undefined
   const source = ref && time && ref.sessionId === time.source.sessionId && ref.eventSeq === time.source.eventSeq ? time : undefined
@@ -45,8 +46,17 @@ export class EvidencePass {
     this.limit = config.maxRerankCandidates ?? config.maxCandidates
   }
 
-  /** Metadata for the existing recall trace. Shadow mode never alters the submitted messages. */
-  report() {
+  /**
+   * Build metadata for the existing recall trace. Shadow mode never alters the submitted messages.
+   * @returns The configured mode, missing topics, nominated ids, source reads, and recovered excerpt ranges.
+   */
+  report(): {
+    mode: 'off' | 'shadow' | 'active' | undefined
+    missing: readonly string[]
+    nominated: string[]
+    sourceReads: number
+    recovered: { id: MemoryId; revision: number; from: number; to: number }[]
+  } {
     return {
       mode: this.config.evidenceCoverageMode, missing: this.missing, nominated: this.nominated,
       sourceReads: this.quotes.size, recovered: [...this.quotes.values()].flatMap(item => item ? [{
@@ -55,7 +65,11 @@ export class EvidencePass {
     }
   }
 
-  /** Also handle a positive direct draft when an empty classification skips fusion. */
+  /**
+   * Also handle a positive direct draft when an empty classification skips fusion.
+   * @param item - Candidate whose original assistant excerpt may be recovered when active.
+   * @returns The candidate with its recovered excerpt when readable, otherwise the supplied candidate.
+   */
   restore(item: MemoryCandidate): MemoryCandidate {
     if (!this.active || !canReadAssistantExcerpt(this.session, item.record)) return item
     if (!this.quotes.has(item.id)) {
@@ -67,7 +81,13 @@ export class EvidencePass {
       ? { ...item, ...quote, record: item.record, score: item.score } : item
   }
 
-  /** Offer missing facts for the normal, bounded relevance judgement. No nomination is a selection. */
+  /**
+   * Offer missing facts for the normal, bounded relevance judgement. No nomination is a selection.
+   * @param pool - Already qualified candidates in ranking order.
+   * @param available - Authorized active records eligible for local supplement checks.
+   * @param classified - Whether category classification already ran for this question.
+   * @returns Candidates in the order offered to the bounded relevance judgement.
+   */
   prepare(pool: readonly MemoryCandidate[], available: readonly MemoryRecord[], classified = false): readonly MemoryCandidate[] {
     const initial = pool.slice(0, this.limit).map(item => this.restore(item))
     const check = this.assess(this.query, initial.map(evidenceOf))
@@ -118,8 +138,13 @@ export class EvidencePass {
     return [...ranked.slice(0, this.limit - extra.length), ...extra]
   }
 
-  /** Reassess exactly what fits, without letting commentary displace evidence. */
-  render(candidates: readonly MemoryCandidate[], labels?: ReadonlyMap<MemoryId, string>) {
+  /**
+   * Reassess exactly what fits, without letting commentary displace evidence.
+   * @param candidates - Candidates selected for the final model request.
+   * @param labels - Optional one-line presentation metadata keyed by record id.
+   * @returns The byte-bounded recall and any candidates the budget excluded.
+   */
+  render(candidates: readonly MemoryCandidate[], labels?: ReadonlyMap<MemoryId, string>): MemoryBudgetOutcome {
     const check = this.assess(this.query, candidates.map(evidenceOf))
     const ordered = this.active ? arrange(candidates, check.order) : candidates
     const bounded = budgetMemoryWorkingSetWithDrops(this.query, ordered, this.config.maxTotalBytes, labels)

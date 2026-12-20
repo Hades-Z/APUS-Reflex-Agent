@@ -283,9 +283,9 @@ describe('Continuum compaction admission', () => {
     }).projections
     const held = projections.get(h.agent)
     if (held === undefined) throw new Error('no projection for the seeded agent')
-    vi.spyOn(held.store, 'create').mockImplementationOnce((() => {
+    vi.spyOn(held.store, 'create').mockImplementationOnce(() => {
       throw new Error('store rejected this record')
-    }) as never)
+    })
 
     await h.compaction.compactNow(h.agent, SIGNAL)
     await new Promise(resolve => setTimeout(resolve, 10))
@@ -301,10 +301,11 @@ describe('Continuum compaction admission', () => {
       expect.objectContaining({ reason: 'store-rejected' }),
     ])
     expect(candidateResults.some(entry => entry.status === 'record_accepted')).toBe(true)
+    const storeFailure: unknown = expect.objectContaining({ stage: 'store' })
     expect(results[0]?.attemptResults).toEqual(expect.arrayContaining([
       expect.objectContaining({
         storeStatus: 'rejected', appendStatus: 'unverifiable', l1Status: 'not_applicable',
-        failure: expect.objectContaining({ stage: 'store' }),
+        failure: storeFailure,
       }),
     ]))
     expect(results[0]?.partialFailures).toEqual([expect.stringContaining(': store')])

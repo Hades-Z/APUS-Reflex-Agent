@@ -150,6 +150,21 @@ Abstract compaction service. Implementations own trigger policy, retention, and 
 
 ```ts cordis-catalog
 /**
+ * Read the current route's pressure and summary-range eligibility without settling or replacing history.
+ * @param agent - agent holding the native history and routed request envelope.
+ * @param signal - optional cancellation for provider metadata resolution.
+ * @returns current pressure and eligibility before any preparation listeners run.
+ */
+abstract assessPressure?(agent: CompactionAgentContext, signal?: AbortSignal): Promise<CompactionPressureAssessment>
+
+/**
+ * Identify the effective configured pressure policy for durable replay retries.
+ * @param target - initialized provider and model whose policy is selected.
+ * @returns a stable description that changes when the effective policy changes.
+ */
+abstract replayPressurePolicyIdentity?(target: { provider: string; model: string }): string
+
+/**
  * Consider automatic compaction for one explicit trigger. Pressure policy
  * uses the latest durable routed request, while context-overflow policy may
  * force a useful balanced reduction even below the normal threshold. Return

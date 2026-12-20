@@ -54,7 +54,7 @@ export const InputBar = memo(function InputBar({
   placeholder, accessory, terminalBench, useTerminalBenchVersion, terminalBenchTrace, useTerminalBenchTraceVersions,
 }: InputBarProps) {
   const terminalBenchVersion = useTerminalBenchVersion(version => version)
-  const terminalBenchTraceVersions = useTerminalBenchTraceVersions?.(versions => versions) ?? []
+  const terminalBenchTraceVersions = useTerminalBenchTraceVersions(versions => versions)
   const [terminalBenchMode, setTerminalBenchMode] = useState(false)
   const [terminalBenchTraceMode, setTerminalBenchTraceMode] = useState(false)
   const closeTerminalBench = useCallback(() => { setTerminalBenchMode(false) }, [])
@@ -466,11 +466,11 @@ export const InputBar = memo(function InputBar({
               ? null
               : renderSlot('conversation.input.left', {})}
           </div>
-          {terminalBenchAvailable && terminalBenchVersion !== undefined && (
+          {terminalBenchAvailable && (
             <button
               type="button"
               className={clsx(css.terminalBenchAction, css.terminalBenchMode)}
-              onClick={event => {
+              onClick={(event) => {
                 event.stopPropagation()
                 setTerminalBenchMode(true)
               }}
@@ -480,7 +480,7 @@ export const InputBar = memo(function InputBar({
             <button
               type="button"
               className={clsx(css.terminalBenchAction, css.terminalBenchMode)}
-              onClick={event => {
+              onClick={(event) => {
                 event.stopPropagation()
                 setTerminalBenchTraceMode(true)
               }}

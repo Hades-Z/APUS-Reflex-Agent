@@ -5,6 +5,8 @@ kind: "package-reference"
 
 # @deepseek-ai/dsh-fs-remote
 
+English | [中文](README.zh.md)
+
 ## Summary
 
 `dsh-fs-remote` serves `ctx.fs` from the environment a benchmark service owns. A benchmark trial can hand its work to this harness while its files stay in a container this process never touches, so every operation runs a short program in that task container and returns its real answer.
@@ -71,6 +73,8 @@ No prompt text or model call is added; the native file consumers keep their exis
 No direct invalidation; the native file consumers own any request-prefix changes.
 
 ## Known Limitations and Deferred Work
+
+<a id="known-limitations-and-deferred-work"></a>
 
 - **No watching.** `watch` inherits the base refusal; a task trial does not need change notifications.
 - **Streaming uses bounded round trips.** A changed file version interrupts a streamed read instead of combining different versions.

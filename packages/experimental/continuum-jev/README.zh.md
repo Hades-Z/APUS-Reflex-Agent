@@ -9,7 +9,7 @@ kind: package-bundle
 
 ## 概述
 
-APUS Reflex Agent Full 和 Lite 默认启用此配置方案层的 Session 记忆。`workspace` 范围内每条已提交的用户消息都可成为逐字保存的记录；已执行任务的事实会交给现有 Reflex admitter 判断。每轮召回有界记录，`history_read` 可以读回被压缩的原文。远程判断仅在受控策略下允许现有 `system-one` Provider 处理 `workspace` 数据；凭据、Provider 就绪、持久化准备、网络和响应检查仍然生效。显式关闭记忆、关闭 Reflex 或选择 `local-only` 仍有效。Reflex 提供方未就绪时，active 模式不向模型补入记忆；记忆写入规则不变。
+APUS Reflex Agent Full 和 Lite 默认启用会话记忆。`workspace` 中已提交的用户消息可按原文记录，执行事实由 Reflex 核验。每轮召回数量受限，`history_read` 可读回压缩前的原文。远程判断仅允许受控策略下的 `system-one` 提供方和 `workspace` 数据，仍须核对凭据、提供方就绪状态、准备记录持久化、网络和响应。关闭记忆或 Reflex、选择 `local-only` 仍然有效。Reflex 不可用时，主动召回不注入任何记录，写入规则不变。
 
 ## 目录
 

@@ -309,7 +309,12 @@ export interface DebugHistoryReplayResult {
   canPrompt: boolean
 }
 
-/** Parse and validate a replay receipt at a wire or durable-storage boundary. */
+/**
+ * Parse and validate a replay receipt at a wire or durable-storage boundary.
+ * @param value - Untrusted decoded receipt value to validate.
+ * @param expected - Replay and Session identity the receipt must belong to.
+ * @returns The validated replay receipt with replayId and sessionId taken from `expected`.
+ */
 export function parseDebugHistoryReplayResult(
   value: unknown,
   expected: { readonly replayId: string; readonly sessionId: string },

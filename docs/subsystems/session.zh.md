@@ -73,12 +73,10 @@ interface SessionEventMap {
     rejectedMessageIds?: MessageId[]
     /** The rejecting listener's reason; present only when it supplied one. */
     blockedReason?: string
-    /** Default-batch delta and digests; present only when the entered batch differs. */
+    /** Default-batch delta; present only when the entered batch differs. */
     rewrite?: {
       addedMessageIds: MessageId[]
       removedMessageIds: MessageId[]
-      beforeDigest: string
-      afterDigest: string
     }
   }
   /** Opens step `step` of turn `turn` — one model call plus the tool executions it requested. */
@@ -132,13 +130,38 @@ interface SessionEventMap {
     stream: AssistantStreamRecord[]
     usage?: TokenUsage
     interrupted?: true
+    /**
+     * Last committed session offset the request was built from, matching the
+     * `llm/dispatch` of that request. It lets an audit prove that a recorded
+     * request view and the call it explains derive from the same log prefix
+     * instead of inferring it from turn/step alone.
+     *
+     * Optional: logs written before this field existed carry no prefix, and a
+     * reader must treat those as unverifiable rather than assume a match.
+     */
+    prefixEnd?: SessionSeq
   }
   /**
    * One model attempt that committed no surface message. The embedded stream
    * preserves a failed, retried, cancelled, or stream-error attempt that
    * reached settlement without fabricating model-visible history.
    */
-  'assistant/attempt': { turn: number; step: number; stream: AssistantStreamRecord[] }
+  'assistant/attempt': {
+    turn: number
+    step: number
+    stream: AssistantStreamRecord[]
+    /**
+     * Last committed session offset the request was built from, matching the
+     * `llm/dispatch` of that request. Same field and meaning as on
+     * `assistant/message`: it lets an audit pair a recorded request view with
+     * the failed, retried, or cancelled call it explains instead of inferring
+     * the pairing from turn/step alone.
+     *
+     * Optional: logs written before this field existed carry no prefix, and a
+     * reader must treat those as unverifiable rather than assume a match.
+     */
+    prefixEnd?: SessionSeq
+  }
   /**
    * The model requested one tool invocation: `name` with the raw `arguments`
    * JSON string exactly as the model produced it (unparsed). `callId` pairs the
@@ -168,18 +191,6 @@ interface SessionEventMap {
      */
     error?: { name: string; code: string; reason?: string }
     meta?: JsonValue
-    /**
-     * Plugin that registered the tool, when its definition declares one. Not
-     * model-visible; absent for tools that declare no owner and for calls
-     * skipped before dispatch.
-     */
-    pluginOwner?: string
-    /**
-     * Execution backend that ran the tool, when its definition declares one.
-     * Not model-visible; absent for tools that declare no backend and for
-     * calls skipped before dispatch.
-     */
-    executionBackend?: string
   }
   /**
    * Full header for the next request, appended inside its step before dispatch.
@@ -241,6 +252,21 @@ interface SessionEventMap {
    * so tolerating concurrent writers needs a signal beyond the log.
    */
   'session/end-seed': { inherited?: true }
+  /**
+   * Declares where this session's task environment serves file and command
+   * requests. A benchmark harness that runs the task in a container of its own
+   * publishes the address here, once, before the agent starts.
+   *
+   * Readers that reach the task environment (`fs-remote`, `subprocess-remote`)
+   * take the endpoint from this event for the owning session, falling back to
+   * their configured value when the session declares none. The declaration is
+   * part of the log so a restored session keeps addressing the environment its
+   * own run used, rather than a deployment-wide default.
+   *
+   * `request_id` names the run that declared it; a later declaration for the
+   * same session replaces the earlier one.
+   */
+  'exec/endpoint': { endpoint: string; requestId: string }
 }
 ```
 
@@ -638,6 +664,12 @@ declare class Session {
    */
   ownEvents(): readonly SessionEvent[];
   /**
+   * Verify a submitted event by object identity, not just its sequence number.
+   * @param event - Event offered as evidence of a Session read or write.
+   * @returns Whether this Session holds this exact immutable event at its declared position.
+   */
+  containsEvent(event: SessionEvent): boolean;
+  /**
    * Whether one existing event position is outside the fork-inherited prefix.
    * @param seq - event position in this Session.
    * @returns true when the event belongs to this Session rather than its parent.
@@ -689,6 +721,11 @@ declare class Session {
       ? [opts: SurfaceIntent<T> & { ignorable?: never }]
       : [opts?: { ignorable: true }]
   ): SessionEvent<T>;
+  /**
+   * Resolve the task service from this Session's own endpoint declarations.
+   * @returns The last nonempty endpoint, or undefined to use the deployment default.
+   */
+  get executionEndpoint(): string | undefined;
   /**
    * The {@link EpochHeader} in force after the log's last header event — the
    * header the NEXT request will be compared against — or undefined before

@@ -72,7 +72,7 @@ it('keeps an excluded free-execution run in native Session storage without an ex
     await ctx.plugin(AutoEvalMonitorBackend, {
       kv: storage.kv, limits: { maxBytes: 8192, batchItems: 2 }, pendingHandoffs: 8,
       excludedBenchmarks: ['terminalbench-trace'],
-      send: async batch => { sent.push(batch) },
+      send: async (batch) => { sent.push(batch) },
     })
     const backend = ctx.sessionTelemetry
     if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('the native monitor did not mount')

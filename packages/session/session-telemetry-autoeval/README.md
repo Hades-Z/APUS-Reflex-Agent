@@ -52,9 +52,19 @@ When `maxStartupRecoverySessionBytes` is set, startup recovery checks the on-dis
 <a id="model-experience"></a>
 ## Model Experience
 
-- **Model sees:** No prompt, tool, message, or model route change.
-- **Token impact:** None.
-- **KV cache impact:** None.
+### Capture and delivery
+
+#### What the model sees
+
+The monitor does not change prompts, tools, messages or model routing. When enabled, `summaryRequestBytes` bounds a separate request snapshot for the approved receiver, subject to the configured redaction policy.
+
+#### Token effect
+
+Delivery copies existing records. It adds no tokens to a model request.
+
+#### KV Cache effect
+
+The monitor leaves the request prefix unchanged and does not invalidate cached keys or values.
 
 ## Known Limitations and Deferred Work
 

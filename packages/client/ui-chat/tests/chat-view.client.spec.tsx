@@ -2130,8 +2130,8 @@ describe('ChatView', () => {
       ...h.props,
       renderMessageImages: () => null,
       __renders: undefined,
-      useTurnData: (() => { throw new Error('not used by the process view') }) as ComponentProps<typeof TurnProcessNodeView>['useTurnData'],
-      useDisclosure: (() => { throw new Error('not used by the process view') }) as ComponentProps<typeof TurnProcessNodeView>['useDisclosure'],
+      useTurnData: () => { throw new Error('not used by the process view') },
+      useDisclosure: () => { throw new Error('not used by the process view') },
       node: { ...node, data: { ...node.data, timeoutRetry: { retry: 2, maxRetries: 5, started: true } } },
       turnProcess: { foldable: false, open: true, hasContent: true, spec: node.data, setOpen: vi.fn() },
     }

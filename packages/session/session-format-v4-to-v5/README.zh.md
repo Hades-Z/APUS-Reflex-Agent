@@ -95,16 +95,29 @@ const targetHeader = sessionFormatV4ToV5.migrateHeader(sourceHeader)
 <a id="model-experience"></a>
 ## 模型体验
 
-本包不接触模型请求、提示词、工具 schema 或模型可见文本。它在 Session 还原之前转换已存储历史，因此迁移后的 Session 推导出的消息与其 V4 源完全一致。
+### 还原会话
+
+#### 模型看到的内容
+
+`sessionFormatV4ToV5` 转换后，会话派生的消息不变。转换不会添加提示或工具定义。
+
+#### Token 影响
+
+还原同一份 V4 历史不会给模型请求增加 token。
+
+#### KV 缓存影响
+
+升级文件头不改变模型可见的前缀。缓存是否复用取决于消费方。
+
+## 已知限制与后续工作
 
 <a id="known-limitations-and-deferred-work"></a>
-## 已知限制与后续工作
 
 - **被移除的提供方选择名** —— `lsp/provider-selected` 与 `web/provider-selected` 目录条目保持不解释。V5 读取方把它们当作未知历史记录；本边不把它们改名为 `tool/provider-selected`，因为没有任何已发布写入器产生过它们，凭空编造载荷映射会赋予旧名从未保证过的字段。
 - **转换覆盖** —— 正文无法原样转发的 V4 源会被拒绝，不发布后继也不改动源文件。后续修复可以在 V5 输出保持兼容的前提下扩大可接受源。
 - **已安装词汇** —— 还原只解释已安装 Session 包认识的事件类型；其余必需类型被拒绝，未知 ignorable 载荷保持不透明。
 
 <a id="dev-note"></a>
-## 开发备注
+### 开发备注
 
 无。

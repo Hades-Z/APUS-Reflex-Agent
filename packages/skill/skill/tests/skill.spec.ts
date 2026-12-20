@@ -505,11 +505,13 @@ describe('SkillRegistry registry', () => {
 
     const receipts = session.snapshotEvents().filter(event => event.type === 'skill/loaded')
     expect(receipts).toHaveLength(1)
+    const loadedAt = receipts[0]?.data.loadedAt
+    expect(loadedAt).toBeTypeOf('number')
     expect(receipts[0]?.data).toEqual({
       name: 'durable-skill',
       provider: 'memory',
       source: 'memory',
-      loadedAt: expect.any(Number),
+      loadedAt,
       cached: false,
     })
   })

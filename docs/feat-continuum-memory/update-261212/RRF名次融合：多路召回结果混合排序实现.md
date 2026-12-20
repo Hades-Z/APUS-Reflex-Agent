@@ -94,9 +94,7 @@ $k=60$ 时第 1 名只比第 10 名高 15%，位置在头部内部几乎不重�
 
 设文档 B 在 $m$ 路都出现且都排第 $r$，文档 A 只在单路出现且排第 1。B 压过 A 的条件是：
 
-$$
-\frac{m}{k+r}>\frac{1}{k+1}\quad\Longleftrightarrow\quad r<m(k+1)-k
-$$
+$$\frac{m}{k+r}>\frac{1}{k+1}\quad\Longleftrightarrow\quad r<m(k+1)-k$$
 
 把 $m=2$、$m=3$ 代进去，得到"多路中段的文档需要排到多深，才仍然压过某一路的第 1 名"：
 
@@ -130,9 +128,7 @@ d5 与 d6 的交叉点精确在 $k\approx4.46$，d2 与 d6 的交叉点精确在
 
 等权融合假设各路同等可信。当某一路整体质量明显偏低，或者业务上更信任其中某一路时，给它乘一个权重 $w_l$：
 
-$$
-\mathrm{score}(d)=\sum_{l\in L(d)}\frac{w_l}{k+r_l(d)}
-$$
+$$\mathrm{score}(d)=\sum_{l\in L(d)}\frac{w_l}{k+r_l(d)}$$
 
 权重只改变各路之间的相对话语权，不改变单路内部的衰减形状。**权重必须由验证集上的排序指标确定，不能凭感觉给**；并且要先确信弱路的问题不是"候选里根本没有好文档"——如果是，加权也救不回来，应当直接剔除该路。
 
@@ -165,15 +161,11 @@ $$
 
 ### 2.1 公式
 
-$$
-\mathrm{score}(d)=\sum_{l\in L(d)}\frac{w_l}{k+r_l(d)}
-$$
+$$\mathrm{score}(d)=\sum_{l\in L(d)}\frac{w_l}{k+r_l(d)}$$
 
 等权时简化为：
 
-$$
-\mathrm{score}(d)=\sum_{l\in L(d)}\frac{1}{k+r_l(d)}=\frac{1}{k+r_{l_1}(d)}+\frac{1}{k+r_{l_2}(d)}+\cdots
-$$
+$$\mathrm{score}(d)=\sum_{l\in L(d)}\frac{1}{k+r_l(d)}=\frac{1}{k+r_{l_1}(d)}+\frac{1}{k+r_{l_2}(d)}+\cdots$$
 
 单个路对文档的贡献只有两个输入：**名次**决定这一路认为它多好，**权重**决定这一路的话语权；文档频次则由求和项数隐含表达。
 
@@ -267,9 +259,7 @@ assert abs(rrf_score([(0, 1), (1, 3)]) - 0.032266) < 1e-6           # d6, k=60
 
 **有天然上界。** 单个文档最多被 $L$ 路同时召回且都排第 1，因此
 
-$$
-\mathrm{score}(d)\le\frac{\sum_l w_l}{k+1}
-$$
+$$\mathrm{score}(d)\le\frac{\sum_l w_l}{k+1}$$
 
 等权时就是 $L/(k+1)$，本例为 $3/61\approx0.04918$。这个上界可以在剪枝时使用：任何文档的分数都不会超过它。
 

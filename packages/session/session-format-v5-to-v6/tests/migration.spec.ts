@@ -75,7 +75,7 @@ describe('V5 to V6 header promotion', () => {
   it('refuses an unseeded artifact that carries an inherited end-seed marker', () => {
     const current = stage()
     const output = new SessionFormatEventCollector()
-    expect(() => current.transformEvent(seed, output)).toThrow('unseeded format v5')
+    expect(() => { current.transformEvent(seed, output) }).toThrow('unseeded format v5')
   })
 
   it('refuses a supplied source cut that disagrees with the marker-derived cut', () => {

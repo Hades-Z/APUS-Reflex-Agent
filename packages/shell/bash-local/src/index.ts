@@ -271,11 +271,10 @@ export class LocalBashExecutor extends ShellExecutor {
     const collected = running !== undefined
       ? LocalBashExecutor.collected(running)
       : { stdout: emptyReader, stderr: emptyReader }
-    const spawnThrow = (): unknown => (syncSpawnError as { error: unknown }).error
     const spawned = preparationTimedOut
       ? Promise.resolve({ exitCode: null, signal: null })
       : running !== undefined ? running.done
-        : Promise.reject(spawnThrow())
+        : Promise.reject(new Error('Synchronous spawn failed', { cause: syncSpawnError?.error }))
 
     // A provider rejection produces no process output, so the subprocess
     // service has nothing to buffer: once the provider rejected, its
@@ -315,7 +314,8 @@ export class LocalBashExecutor extends ShellExecutor {
         proc.signal = outcome.signal
         this.onProcessDone(proc, collected.stderr.readFrom(0).text, false)
         disarm()
-      }, (error: unknown) => {
+      }, (reason: unknown) => {
+        const error = syncSpawnError === undefined ? reason : syncSpawnError.error
         // A live handle whose rejection follows this execution's own
         // termination — kill() or the spawn signal's abort — reports its
         // terminal outcome: a provider that terminated the range before the

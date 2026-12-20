@@ -120,7 +120,11 @@ export function openaiAttempt(
   }
 }
 
-/** Whether a status means the *dialect* is wrong rather than the call failing. */
+/**
+ * Whether a status means the *dialect* is wrong rather than the call failing.
+ * @param status - HTTP response status from a search attempt.
+ * @returns True when the status indicates the selected protocol dialect is wrong and another may be tried.
+ */
 export function isProtocolMismatch(status: number): boolean {
   // 404/405: the path does not exist here. 400/422: the body shape was rejected
   // before any search ran. 503 with `model_not_found` (handled by the caller)

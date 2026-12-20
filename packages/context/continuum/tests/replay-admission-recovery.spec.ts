@@ -64,7 +64,7 @@ function sourceHistory(withAnswer = true) {
   }, { surfaceOp: 'append' })
   draft.append('step/end', { turn: 1, step: 1 })
   draft.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-  // oxlint-disable-next-line typescript/no-deprecated -- The existing constructor seed accepts the detached test log.
+
   return draft.snapshotEvents()
 }
 
@@ -120,7 +120,7 @@ it.each(['l1', 'lexical'] as const)('rebuilds a missing %s index without rewriti
   try {
     const before = await withRuntime(root, judge, async (ctx) => {
       const { agent } = await ctx.agents.create({ sessionId: id, seed: sourceHistory(false) })
-      const append = Session.prototype.append
+      const append = Object.getOwnPropertyDescriptor(Session.prototype, 'append')?.value as Session['append']
       const fault = vi.spyOn(Session.prototype, 'append').mockImplementation(function (this: Session, ...args) {
         if (this.id === id && (failure === 'l1' ? args[0] === 'continuum/memory-index'
           : args[0] === 'continuum/memory-index-rebuilt' && 'scope' in args[1] && args[1].scope === 'bounded')) {

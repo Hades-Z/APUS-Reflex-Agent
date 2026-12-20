@@ -53,6 +53,7 @@ declare module '@deepseek-ai/cordis' {
     /**
      * One MCP connection lifecycle fact.
      * @param fact - server identity, status, attempt budget and failure text.
+     * @mode emit
      */
     'mcp/connection'(fact: McpConnectionFact): void
   }

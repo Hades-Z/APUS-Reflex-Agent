@@ -213,7 +213,13 @@ it('preserves a non-Error caller abort reason while cancelling pending credentia
 describe('chat-completions dialect', () => {
   const chatProvider = (reply: (body: Record<string, unknown>) => Response) => new SystemOneProvider({
     id: 'test', endpoint: 'http://127.0.0.1:30135/v1', model: 'reflex-test', effort: 'high', protocol: 'chat-completions',
-    timeoutMs: 1000, resolveApiKey: async () => 'chat-key', fetcher: async (_url, init) => reply(JSON.parse(String(init?.body))),
+    timeoutMs: 1000, resolveApiKey: async () => 'chat-key',
+    fetcher: async (_url, init) => {
+      if (typeof init?.body !== 'string') throw new TypeError('Expected a JSON chat request')
+      const parsed: unknown = JSON.parse(init.body)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new TypeError('Expected a chat request object')
+      return reply(Object.fromEntries(Object.entries(parsed)))
+    },
   })
 
   type ReplyToken = {
@@ -262,7 +268,7 @@ describe('chat-completions dialect', () => {
     const provider = new SystemOneProvider({
       id: 'test', endpoint: 'http://127.0.0.1:30135/v1', model: 'reflex-test', effort: 'high', protocol: 'chat-completions',
       timeoutMs: 1000, chatTemplateKwargs: { enable_thinking: false }, fetcher: async (_url, init) => {
-        bodies.push(String(init?.body))
+        bodies.push(typeof init?.body === 'string' ? init.body : '{}')
         return completion([{ token: 'YES', logprob: Math.log(0.9) }])
       },
     })

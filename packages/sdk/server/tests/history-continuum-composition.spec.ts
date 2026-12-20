@@ -168,13 +168,13 @@ describe('two-phase history through a real Loader composition', () => {
       const sessionId = SessionId(`history-${memoryEnabled}`)
       let restoreIndex: (() => void) | undefined
       if (indexPending) {
-        const append = Session.prototype.append
+        const append = Object.getOwnPropertyDescriptor(Session.prototype, 'append')?.value as Session['append']
         const interrupt = vi.spyOn(Session.prototype, 'append').mockImplementation(function (this: Session, ...args) {
           if (this.id === sessionId && args[0] === 'continuum/memory-index-rebuilt'
             && 'scope' in args[1] && args[1].scope === 'bounded') throw new Error('test interruption before index confirmation')
           return append.apply(this, args)
         })
-        restoreIndex = () => interrupt.mockRestore()
+        restoreIndex = () => { interrupt.mockRestore() }
       } else if (!indexConfirmed) {
         const memory = context.continuumMemory
         const originalController = memory.controller.bind(memory)
@@ -183,7 +183,7 @@ describe('two-phase history through a real Loader composition', () => {
           const controller = originalController(agent)
           if (!restores.has(controller)) {
             const observe = vi.spyOn(controller, 'observe').mockReturnValue([])
-            restores.set(controller, () => observe.mockRestore())
+            restores.set(controller, () => { observe.mockRestore() })
           }
           return controller
         })
@@ -200,7 +200,7 @@ describe('two-phase history through a real Loader composition', () => {
           historyTimeline: timeline,
         }
         if (interruptAppend) {
-          const append = Session.prototype.append
+          const append = Object.getOwnPropertyDescriptor(Session.prototype, 'append')?.value as Session['append']
           const interruption = new Error('interrupted before publishing sources')
           const fault = vi.spyOn(Session.prototype, 'append').mockImplementation(function (this: Session, ...args) {
             if (this.id === sessionId && args[0] === 'turn/start') throw interruption

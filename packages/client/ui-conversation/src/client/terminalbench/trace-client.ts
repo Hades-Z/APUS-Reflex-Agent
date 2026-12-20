@@ -22,16 +22,27 @@ function receiptOf(data: unknown): TerminalBenchTraceReceipt {
   return { traceId, sessionId: sessionId as SessionId, datasetVersion, caseId }
 }
 
-/** Read enabled dataset versions without starting a run. */
+/**
+ * Read enabled dataset versions without starting a run.
+ * @param signal - Lifetime of the Web client's discovery request.
+ * @returns Enabled dataset versions, or an empty list when unavailable or invalid.
+ */
 export async function getTerminalBenchTraceVersions(signal: AbortSignal): Promise<readonly string[]> {
   const response = await fetch(ROUTE, { signal, credentials: 'same-origin' })
   if (response.status !== 200) return []
   const versions = field(await response.json(), 'versions')
-  return Array.isArray(versions) && versions.every(version => typeof version === 'string' && /^TB[1-9][0-9]*$/.test(version))
-    ? versions : []
+  return Array.isArray(versions) && versions.every(
+    (version: unknown): version is string => typeof version === 'string' && /^TB[1-9][0-9]*$/.test(version),
+  ) ? versions : []
 }
 
-/** Submit official text or an explicit disambiguation; never submit evaluation coordinates. */
+/**
+ * Submit official text or an explicit disambiguation; never submit evaluation coordinates.
+ * @param query - Official question text without chat parsing or expansion.
+ * @param requestId - Stable request id reused when receipt confirmation is uncertain.
+ * @param selection - Explicit dataset version and case chosen to disambiguate a repeated question.
+ * @returns The accepted trace receipt or the candidate selections for an ambiguous query.
+ */
 export async function submitTerminalBenchTrace(
   query: string, requestId: string, selection?: TerminalBenchTraceSelection,
 ): Promise<TerminalBenchTraceSubmission> {
@@ -48,7 +59,12 @@ export async function submitTerminalBenchTrace(
   throw new Error('TerminalBench trace submission not accepted')
 }
 
-/** Read execution/session state without starting another run. */
+/**
+ * Read execution/session state without starting another run.
+ * @param traceId - Accepted trace job id.
+ * @param signal - Lifetime of this status lookup.
+ * @returns The trace readiness state and any reported execution and cleanup statuses.
+ */
 export async function getTerminalBenchTraceStatus(traceId: string, signal: AbortSignal): Promise<TerminalBenchTraceStatus> {
   const response = await fetch(`${ROUTE}?${new URLSearchParams({ traceId })}`, {
     signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]), credentials: 'same-origin',
@@ -64,7 +80,10 @@ export async function getTerminalBenchTraceStatus(traceId: string, signal: Abort
   }
 }
 
-/** Request cancellation of the original execution, not a replacement. */
+/**
+ * Request cancellation of the original execution, not a replacement.
+ * @param traceId - Accepted trace job id whose original execution is cancelled.
+ */
 export async function cancelTerminalBenchTrace(traceId: string): Promise<void> {
   const response = await fetch(`${ROUTE}?${new URLSearchParams({ traceId })}`, {
     method: 'DELETE', credentials: 'same-origin', signal: AbortSignal.timeout(8_000),

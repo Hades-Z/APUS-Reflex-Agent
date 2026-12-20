@@ -420,7 +420,7 @@ export class SessionCommandController {
           assertLive(signal)
           await monitor.trackTurn(agent.session, {
             runId, triggerKind: 'manual', traceScope: 'session', ...traceIdentity,
-            ...(request.requestId === undefined ? {} : { requestId: String(request.requestId) }),
+            requestId: String(request.requestId),
           }, runId)
         }
         try {
@@ -429,7 +429,7 @@ export class SessionCommandController {
           else agent.followup(message)
         } catch (error: unknown) {
           await monitor?.finish?.(runId, signal?.aborted === true ? 'cancelled' : 'failed')
-            .catch((failure: unknown) => this.ctx.logger.warn(`session: could not settle the native monitor: ${String(failure)}`))
+            .catch((failure: unknown) => { this.ctx.logger.warn(`session: could not settle the native monitor: ${String(failure)}`) })
           throw error
         }
         select?.()

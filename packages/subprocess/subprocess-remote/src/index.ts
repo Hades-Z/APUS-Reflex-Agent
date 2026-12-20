@@ -114,15 +114,7 @@ function rootSession(ctx: Context, agentId: string): string {
  * session store) keeps the deployment default.
  */
 function serviceEndpoint(ctx: Context, owner: string, configured: string): string {
-  const events = ctx.get('sessions')?.get(SessionId(owner))?.ownEvents()
-  if (events === undefined) return configured
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]
-    if (event?.type !== 'exec/endpoint') continue
-    const endpoint = event.data.endpoint
-    if (typeof endpoint === 'string' && endpoint.length > 0) return endpoint
-  }
-  return configured
+  return ctx.get('sessions')?.get(SessionId(owner))?.executionEndpoint ?? configured
 }
 
 /** The collector uses byte coordinates; only task-world recovery paths are public. */
@@ -216,7 +208,7 @@ class RemoteProcess implements SubprocessHandle {
   private inputEnded = false
   private childEnded = false
   private rangeEmpty = false
-  private readonly abort = () => this.terminate()
+  private readonly abort = () => { this.terminate() }
   private readonly callId = randomUUID()
 
   constructor(
@@ -238,13 +230,22 @@ class RemoteProcess implements SubprocessHandle {
     if (spec.stdio.stdin === 'pipe') {
       this.stdin = new Writable({
         write: (chunk: Buffer, _encoding, callback) => {
-          void this.input({ data_b64: chunk.toString('base64') }).then(() => callback(), error => callback(asError(error)))
+          void this.input({ data_b64: chunk.toString('base64') }).then(
+            () => { callback() },
+            (error: unknown) => { callback(asError(error)) },
+          )
         },
         final: (callback) => {
-          void this.endInput().then(() => callback(), error => callback(asError(error)))
+          void this.endInput().then(
+            () => { callback() },
+            (error: unknown) => { callback(asError(error)) },
+          )
         },
         destroy: (error, callback) => {
-          void this.endInput().then(() => callback(error), failure => callback(error ?? asError(failure)))
+          void this.endInput().then(
+            () => { callback(error) },
+            (failure: unknown) => { callback(error ?? asError(failure)) },
+          )
         },
       })
       this.stdin.on('error', (error) => {
@@ -351,7 +352,7 @@ class RemoteProcess implements SubprocessHandle {
       const frame = await this.recover({ op: 'terminate', grace_ms: this.spec.graceMs })
       if (frame.range_empty) { this.rangeEmpty = true; this.empty.resolve(true) }
     })()
-    void this.stopping.catch(error => this.empty.reject(error))
+    void this.stopping.catch((error: unknown) => { this.empty.reject(error) })
   }
 
   async waitForExit(signal?: AbortSignal): Promise<boolean> {
@@ -360,7 +361,7 @@ class RemoteProcess implements SubprocessHandle {
     if (signal === undefined) return this.empty.promise
     let abort!: () => void
     const cancelled = new Promise<boolean>((resolve) => {
-      abort = () => resolve(false)
+      abort = () => { resolve(false) }
       signal.addEventListener('abort', abort, { once: true })
     })
     try { return await Promise.race([this.empty.promise, cancelled]) } finally { signal.removeEventListener('abort', abort) }
@@ -408,22 +409,28 @@ export class RemoteSubprocessRuntime extends SubprocessRuntime {
     ctx.effect(() => async () => {
       this.closed = true
       const results = await Promise.allSettled([...this.live].map(handle => handle.dispose()))
-      const failures = results.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
+      const failures: unknown[] = []
+      for (const result of results) {
+        if (result.status === 'rejected') failures.push(result.reason)
+      }
       this.live.clear()
       if (failures.length > 0) throw new AggregateError(failures, 'remote process cleanup could not be confirmed')
     })
   }
 
-  override async resolveExecutable(command: string, env?: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<string> {
-    signal?.throwIfAborted()
-    void env
-    if (!command || command.includes('\0')) throw new Error('subprocess-remote executable must be nonempty')
-    return command
+  override resolveExecutable(command: string, _env?: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<string> {
+    return new Promise((resolve) => {
+      signal?.throwIfAborted()
+      if (!command || command.includes('\0')) throw new Error('subprocess-remote executable must be nonempty')
+      resolve(command)
+    })
   }
 
-  override async terminalEnvironment(signal?: AbortSignal): Promise<SubprocessTerminalEnvironment> {
-    signal?.throwIfAborted()
-    return { platform: 'posix', defaultShell: '/bin/sh' }
+  override terminalEnvironment(signal?: AbortSignal): Promise<SubprocessTerminalEnvironment> {
+    return new Promise((resolve) => {
+      signal?.throwIfAborted()
+      resolve({ platform: 'posix', defaultShell: '/bin/sh' })
+    })
   }
 
   override spawn(spec: SubprocessSpawnSpec): SubprocessHandle {

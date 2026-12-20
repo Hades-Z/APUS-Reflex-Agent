@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-sdk-jsonrpc-server` 通过 stdio 服务 SDK 协议格式（wire format），使进程外客户端能够驱动 harness agent（智能体）：它为每个 `sessionId` 打开一个会话、把用户提示词排入队列、按请求取消某个会话的工作、按请求释放已持久化且空闲的会话，并把每个会话事件与 agent 状态转换流式发回客户端。把它作为 `jsonrpc` 插件挂载到 Loader 组合中；外围插件树提供其余一切——agent、模型适配器、持久化与工具。Stdout 只承载 JSON-RPC 帧，因此部署不得组合 stdout logger。它通过 dispose（资源释放）根运行时并以 0 退出应答 `shutdown`；EOF 与信号退出归 app bin 负责。
+将 `dsh-sdk-jsonrpc-server` 挂载为 `jsonrpc`，进程外客户端即可通过标准输入输出驱动智能体。Loader 的其余插件提供智能体、模型适配器、持久化和工具。每个 `sessionId` 对应一个会话。客户端可将提示排队、取消单个会话的工作、释放已持久化的空闲会话，并接收全部会话事件和智能体状态变化。标准输出专用于 JSON-RPC 帧，不得挂载向它写入的日志器。`shutdown` 释放根运行时并以退出码 0 结束进程。应用入口负责处理 EOF 和信号。
 
 ## 目录
 
@@ -61,6 +61,7 @@ SDK 当前提问可以通过 `monitorContext` 显式指定普通运行或评测�
 
 要监控 Debug 重放，请向 `debug/session/replay-history` 和后续 `session/prompt` 传入同一份 `monitorContext`。普通重放使用 `debug-replay`；评测使用 `evaluation`，并同时提供评测 ID 与题目 ID。服务端先登记监控运行，再写入历史；只有认领当前消息的轮次能结束监控运行。重启后，如果回执还未写入，请用原参数重试重放。当前提问尚未被认领时，服务端可以续接原运行。它根据持久队列的游标从原会话日志补入缺失后缀，并在入队前执行配置的脱敏规则。已受理事件不再发送。当前提问必须等原持久回执许可后才能下发。核对失败时拒绝请求，不另开监控运行。
 
+<a id="debug-history-replay"></a>
 ### Debug 历史重放
 
 首次重放时，启用的 Continuum 可在同一已结束的历史轮次内并行判断用户消息和执行事实。SDK 等该轮准入结算并写入持久存储后，才记录进度。并发上限为一、缺少任一路判断能力或正在恢复已保存的前缀时，SDK 仍使用原有重放路径。

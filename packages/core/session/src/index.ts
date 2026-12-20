@@ -312,7 +312,7 @@ function assertAssistantSettlementShape(
     || !Array.isArray(data?.['stream'])) {
     throw new Error(`seed ${type} at index ${index} has invalid settlement fields`)
   }
-  const prefixEnd = data?.['prefixEnd']
+  const prefixEnd = data['prefixEnd']
   // Same `SessionSeq` rule as turn/step above: a negative zero is not a valid
   // offset, and `JSON.parse` can hand one back from a logged `-0`.
   if (prefixEnd !== undefined
@@ -698,6 +698,15 @@ export class Session {
   }
 
   /**
+   * Verify a submitted event by object identity, not just its sequence number.
+   * @param event - Event offered as evidence of a Session read or write.
+   * @returns Whether this Session holds this exact immutable event at its declared position.
+   */
+  containsEvent(event: SessionEvent): boolean {
+    return this.log[event.seq] === event
+  }
+
+  /**
    * Whether one existing event position is outside the fork-inherited prefix.
    * @param seq - event position in this Session.
    * @returns true when the event belongs to this Session rather than its parent.
@@ -755,15 +764,14 @@ export class Session {
       ? [opts: SurfaceIntent<T> & { ignorable?: never }]
       : [opts?: { ignorable: true }]
   ): SessionEvent<T> {
-    const options = opts[0]
+    const options: { surfaceOp?: SurfaceIntent['surfaceOp']; sourceEventSeqs?: SessionSeq[]; ignorable?: boolean } = opts[0] ?? {}
     const surfaceMetadata = {
-      ...options !== undefined && 'sourceEventSeqs' in options && options.sourceEventSeqs !== undefined
+      ...options.sourceEventSeqs !== undefined
         ? { sourceEventSeqs: options.sourceEventSeqs } : {},
-      ...options !== undefined && 'surfaceOp' in options && options.surfaceOp !== undefined
+      ...options.surfaceOp !== undefined
         ? { surfaceOp: options.surfaceOp } : {},
     }
-    const ignorable = !isSurfaceEligibleType(type)
-      && options !== undefined && 'ignorable' in options && options.ignorable === true
+    const ignorable = !isSurfaceEligibleType(type) && options.ignorable === true
     const dataSnapshot = snapshotJsonValue(data)
     if (dataSnapshot === undefined) {
       throw new Error(`session event "${type}" carries non-JSON-serializable data`)
@@ -806,6 +814,24 @@ export class Session {
         if (entry.detachRequested && !entry.announcing) entry.detach()
       }
     }
+  }
+
+  private endpointFoldSeq = 0
+  private endpoint: string | undefined
+
+  /**
+   * Resolve the task service from this Session's own endpoint declarations.
+   * @returns The last nonempty endpoint, or undefined to use the deployment default.
+   */
+  get executionEndpoint(): string | undefined {
+    for (let index = Math.max(this.endpointFoldSeq, this.inheritedEventCount); index < this.log.length; index++) {
+      const event = this.log[index]
+      if (event?.type !== 'exec/endpoint') continue
+      const { endpoint } = event.data
+      if (typeof endpoint === 'string' && endpoint.length > 0) this.endpoint = endpoint
+    }
+    this.endpointFoldSeq = this.log.length
+    return this.endpoint
   }
 
   /** Cached fold of the request-header events — see {@link requestHeader}. */

@@ -318,7 +318,6 @@ export class PerRecordJsonUnit implements KvUnit {
     await this.tracked(this.writeDocument(join(this.dir, 'global.json'), value))
   }
 
-  // oxlint-disable-next-line typescript/require-await -- the closed and declaration guards reject through the async contract.
   async getGlobal(): Promise<unknown> {
     this.assertOpen()
     if (!this.descriptor.hasGlobal) return null

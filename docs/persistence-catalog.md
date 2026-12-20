@@ -633,7 +633,7 @@ Source: [`packages/context/continuum/src/persistence.ts:700`](../packages/contex
 'continuum/memory-admission': ContinuumMemoryAdmissionReceipt
 ```
 
-Source: [`packages/experimental/continuum-jev/src/index.ts:396`](../packages/experimental/continuum-jev/src/index.ts)
+Source: [`packages/experimental/continuum-jev/src/index.ts:401`](../packages/experimental/continuum-jev/src/index.ts)
 
 <a id="continuummemory-budgeted--log-only"></a>
 
@@ -655,7 +655,7 @@ Source: [`packages/context/continuum/src/persistence.ts:688`](../packages/contex
 'continuum/memory-decision': ContinuumMemoryDecisionReceipt
 ```
 
-Source: [`packages/experimental/continuum-jev/src/index.ts:305`](../packages/experimental/continuum-jev/src/index.ts)
+Source: [`packages/experimental/continuum-jev/src/index.ts:310`](../packages/experimental/continuum-jev/src/index.ts)
 
 <a id="continuummemory-index--log-only"></a>
 
@@ -2034,7 +2034,7 @@ Source: [`packages/core/session/src/types.ts:437`](../packages/core/session/src/
 'tool/catalog-resolved': ToolCatalogResolvedEventData
 ```
 
-Source: [`packages/core/agent-loop/src/types.ts:71`](../packages/core/agent-loop/src/types.ts)
+Source: [`packages/core/agent-loop/src/types.ts:72`](../packages/core/agent-loop/src/types.ts)
 
 <a id="toolexecute-deadline--log-only"></a>
 
@@ -2076,7 +2076,7 @@ Source: [`packages/guard/timeout-policy/src/index.ts:66`](../packages/guard/time
 'tool/execution-plan': ToolExecutionPlanEventData
 ```
 
-Source: [`packages/core/agent-loop/src/types.ts:85`](../packages/core/agent-loop/src/types.ts)
+Source: [`packages/core/agent-loop/src/types.ts:86`](../packages/core/agent-loop/src/types.ts)
 
 <a id="toolpipeline-error--log-only"></a>
 
@@ -2409,7 +2409,7 @@ Source: [`packages/core/session/src/types.ts:301`](../packages/core/session/src/
 }
 ```
 
-Source: [`packages/core/agent-loop/src/types.ts:95`](../packages/core/agent-loop/src/types.ts)
+Source: [`packages/core/agent-loop/src/types.ts:96`](../packages/core/agent-loop/src/types.ts)
 
 ### `user/*`
 
@@ -7495,7 +7495,7 @@ Sources: [`packages/subagent/subagent/src/descriptor.ts:72`](../packages/subagen
 
 SHA-256: `8e864843108a0d21cd2301ab5d0f30774ce699b393eab6ce4574bf9bd2675acb`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:21`](../packages/experimental/continuum-jev/src/index.ts) · [`packages/experimental/system3/src/decision-kernel.ts:12`](../packages/experimental/system3/src/decision-kernel.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:22`](../packages/experimental/continuum-jev/src/index.ts) · [`packages/experimental/system3/src/decision-kernel.ts:12`](../packages/experimental/system3/src/decision-kernel.ts)
 
 One of:
 
@@ -7513,7 +7513,7 @@ One of:
 
 SHA-256: `2bd4d155e0d70fb47ca6b81a759c522059e8488a5ea533a62403ab6c5ca373d2`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:27`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:28`](../packages/experimental/continuum-jev/src/index.ts)
 
 One of:
 
@@ -7530,7 +7530,7 @@ One of:
 
 SHA-256: `2f5a5cee50e9541ffc01b6cf5c3fb490d566d31f934618686036f4b0f714b070`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:345`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:350`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7568,7 +7568,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:345`](../packages/ex
 
 SHA-256: `06664c0cff6c57bd47611d2b5e2b0b60be362bef0ca3cc0c4e3454f25938d3b1`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:30`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:31`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7591,7 +7591,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:30`](../packages/exp
 
 SHA-256: `356a3ab873426cc36e9fc074019dbc2a026ac4e0e581afdd03d54a6fc3f1cb22`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:288`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:293`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7615,7 +7615,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:288`](../packages/ex
 
 SHA-256: `4ddb0d7566e6e8d734a70f6fde5ecf31353ee8f6b260b858e4cc5abcda91d132`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:195`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:200`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7649,7 +7649,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:195`](../packages/ex
 
 SHA-256: `cfd25744094d2310920781b3300d0a782f90e918740f5f79838e0a013618db24`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:244`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:249`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7675,7 +7675,7 @@ Array of [`ContinuumMemoryQuestionBinding`](#persistence-type-sha256-cfd25744094
 
 SHA-256: `feec3344fa97e499c0fce35bcd10f597e9b92ad498336eab741062ea90b62d91`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:262`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:267`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7697,7 +7697,7 @@ Sources: [`packages/experimental/continuum-jev/src/index.ts:262`](../packages/ex
 
 SHA-256: `3651a7f1d68099fdb0190e7b83c590f74801cf16a8473b1df6fe6a9b6c12103f`
 
-Sources: [`packages/context/continuum/src/context.ts:51`](../packages/context/continuum/src/context.ts)
+Sources: [`packages/context/continuum/src/context.ts:54`](../packages/context/continuum/src/context.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8933,7 +8933,7 @@ One of:
 
 SHA-256: `667782f187c26743906b658564b9a0d026c193538338bb77389a3d43a97fe821`
 
-Sources: [`packages/context/continuum/src/retrieval.ts:60`](../packages/context/continuum/src/retrieval.ts)
+Sources: [`packages/context/continuum/src/retrieval.ts:62`](../packages/context/continuum/src/retrieval.ts)
 
 One of:
 
@@ -8978,7 +8978,7 @@ One of:
 
 SHA-256: `0ef0ebc7c51cc70fd9f50e79f796f35c7c596a0bb14b0d82d7b70fcfa77ad9ee`
 
-Sources: [`packages/context/continuum/src/retrieval.ts:63`](../packages/context/continuum/src/retrieval.ts)
+Sources: [`packages/context/continuum/src/retrieval.ts:65`](../packages/context/continuum/src/retrieval.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -9848,7 +9848,7 @@ Array of [`MemorySelectionInvalidFact`](#persistence-type-sha256-9c627acb4435fc2
 
 SHA-256: `aa31f0de827715b4b3a726287b151e45fafca1cf3d4a4e5217e776fcfaa5e2b6`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:57`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:58`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -12370,7 +12370,7 @@ Array of [`TaskRetirementBasis`](#persistence-type-sha256-d22515c1c96133c182de2a
 
 SHA-256: `619af1c5f22dad8f7c90b5a32c8dc6d41e3136c61dc325ec0c89ffe93edff5ea`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:906`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:912`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -12671,7 +12671,7 @@ Array of [`ToolCatalogEntry`](#persistence-type-sha256-f2da0b3c321af2fd7a8594c5b
 
 SHA-256: `82fe43422f880a9858b855551161bc3fc04b8bcad777543519102886405dfe97`
 
-Sources: [`packages/core/agent-loop/src/types.ts:23`](../packages/core/agent-loop/src/types.ts)
+Sources: [`packages/core/agent-loop/src/types.ts:24`](../packages/core/agent-loop/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -12755,7 +12755,7 @@ Sources: [`packages/guard/timeout-policy/src/index.ts:38`](../packages/guard/tim
 
 SHA-256: `8e05d884cfe10c63fd2f24b15c5fa6bd3c792eb3ac138dcbcbaba65a0470a3d8`
 
-Sources: [`packages/core/agent-loop/src/types.ts:33`](../packages/core/agent-loop/src/types.ts)
+Sources: [`packages/core/agent-loop/src/types.ts:34`](../packages/core/agent-loop/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -12782,7 +12782,7 @@ Array of [`ToolExecutionPlanCall`](#persistence-type-sha256-8e05d884cfe10c63fd2f
 
 SHA-256: `5e669398bbb491a6d6541394029f57e8e1a6baefde807753b1f8e62939cd6b6c`
 
-Sources: [`packages/core/agent-loop/src/types.ts:43`](../packages/core/agent-loop/src/types.ts)
+Sources: [`packages/core/agent-loop/src/types.ts:44`](../packages/core/agent-loop/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -12942,7 +12942,7 @@ Sources: [`packages/llm/llm/src/types.ts:127`](../packages/llm/llm/src/types.ts)
 
 SHA-256: `3cfc3a56502da1f8c6153c2c56657bab4b749056968634dd0991d325ec1c919f`
 
-Sources: [`packages/core/tools/src/index.ts:806`](../packages/core/tools/src/index.ts)
+Sources: [`packages/core/tools/src/index.ts:812`](../packages/core/tools/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -15117,7 +15117,7 @@ Sources: [`packages/context/continuum/src/persistence.ts:506`](../packages/conte
 
 SHA-256: `ce760a1915b58316d4426f69f1b76d8dea9d307c3655604b7e5809dfc78b9c1a`
 
-Sources: [`packages/experimental/continuum-jev/src/index.ts:211`](../packages/experimental/continuum-jev/src/index.ts)
+Sources: [`packages/experimental/continuum-jev/src/index.ts:216`](../packages/experimental/continuum-jev/src/index.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -17630,7 +17630,7 @@ Array of [`{ name, reason }`](#persistence-type-sha256-9bcfaa57a4acbe1157d1f638e
 
 SHA-256: `0dbc20d0cadfd96279d582bfaabd9883030515eec89d8361213fe6f0031c54d6`
 
-Sources: [`packages/core/agent-loop/src/types.ts:95`](../packages/core/agent-loop/src/types.ts)
+Sources: [`packages/core/agent-loop/src/types.ts:96`](../packages/core/agent-loop/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|

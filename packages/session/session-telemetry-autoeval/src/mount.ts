@@ -73,6 +73,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       lookup: sink.lookup,
     },
   })
-  const monitor = ctx.get('sessionNativeMonitor')
+  const monitor: unknown = ctx.get('sessionNativeMonitor')
   if (monitor instanceof AutoEvalMonitorBackend) monitor.restorePendingDelivery()
 }

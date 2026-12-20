@@ -62,13 +62,11 @@ describe('HTTP response recovery through the production loop', () => {
     const attempts = events.filter(event => event.type === 'assistant/attempt')
     expect(attempts).toHaveLength(1)
     if (attempts[0]?.type !== 'assistant/attempt') throw new Error('失败请求应保留尝试事件')
-    expect(expandAssistantStream(attempts[0].data.stream)).toContainEqual(expect.objectContaining({
-      chunk: {
-        type: 'finish', reason: expect.objectContaining({
-          kind: 'error', failure: expect.objectContaining({ code: 'INVALID_REQUEST' }),
-        }),
-      },
-    }))
+    const finished = expandAssistantStream(attempts[0].data.stream).filter(item => item.chunk.type === 'finish')
+    expect(finished).toHaveLength(1)
+    expect(finished[0]?.chunk).toMatchObject({
+      type: 'finish', reason: { kind: 'error', failure: { code: 'INVALID_REQUEST' } },
+    })
     expect(events.at(-1)).toMatchObject({
       type: 'turn/end', data: { reason: { kind: 'error' } },
     })

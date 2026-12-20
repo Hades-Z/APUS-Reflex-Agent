@@ -38,28 +38,50 @@ type DeliveryIdentity = NativeRunIdentity & Pick<NativeMonitorRunIntent, 'previo
 
 /** Runtime dependencies of the registered Session sender. */
 export interface AutoEvalMonitorOptions {
+  /** Storage facet that opens one dedicated KV unit for each run's outbox. */
   readonly kv: KvFacet
+  /** Optional KV unit whose `runs` records retain delivery bindings and terminal checkpoints for startup recovery. */
   readonly deliveryIndex?: KvUnit
+  /** Storage and batch limits applied when opening each run's outbox. */
   readonly limits: MonitorOutboxLimits
+  /** Caps pending writes, the registration prefix and retained recovery statuses before capture queues more records. */
   readonly pendingHandoffs: number
   /** Native-only runs whose records must not enter the external evaluation queue. */
   readonly excludedBenchmarks?: readonly string[]
+  /** Maximum UTF-8 bytes of one compaction summary adapter request captured for delivery; unset disables capture. */
   readonly summaryRequestBytes?: number
   /** Maximum on-disk Session bytes opened during automatic startup recovery. */
   readonly maxStartupRecoverySessionBytes?: number
+  /** Opt-in automatic send and receipt confirmation settings; unset leaves delivery to explicit callers. */
   readonly automaticDelivery?: {
+    /** Maximum send attempts per batch, receipt lookups per confirmation pass, and recovery send attempts before waiting to retry. */
     readonly maxAttempts: number
+    /** Delay between attempts; a failed automatic batch or recovery retry waits for the longer of this and `attemptTimeoutMs`. */
     readonly retryDelayMs: number
+    /** Timeout of one send or receipt lookup attempt. */
     readonly attemptTimeoutMs: number
+    /** Reads one receipt query for the accepted position; unset skips closure confirmation. */
     readonly lookup?: (query: NativeReceiptQuery, signal: AbortSignal) => Promise<unknown>
   }
+  /** Sends one ordered batch to the sink and returns its durable intake receipt. */
   readonly send: (entries: readonly MonitorEnvelope[], signal: AbortSignal) => Promise<unknown>
 }
 
 /** Query parameters accepted by the AutoEval receipt endpoint. */
-export type NativeReceiptQuery = { readonly through: number } & (
-  | { readonly run_id: string }
-  | { readonly evaluation_id: string; readonly case_id: string }
+export type NativeReceiptQuery = {
+  /** Last delivery position accepted by the receiver that the receipt query confirms. */
+  readonly through: number
+} & (
+  | {
+    /** Run identity for an ordinary run receipt query. */
+    readonly run_id: string
+  }
+  | {
+    /** Evaluation identity for a case-scoped receipt query. */
+    readonly evaluation_id: string
+    /** Case identity paired with `evaluation_id` for a case-scoped receipt query. */
+    readonly case_id: string
+  }
 )
 
 type TerminalStatus = 'succeeded' | 'failed' | 'cancelled'
@@ -165,7 +187,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     if (options.excludedBenchmarks?.some(value => typeof value !== 'string' || value.trim() === '')) {
       throw new TypeError('excluded monitor benchmarks must be nonempty strings')
     }
-    const registered = ctx.get('sessionRunContext') as SessionRunContextRegistry | undefined
+    const registered = ctx.get('sessionRunContext')
     this.registry = registered ?? new SessionRunContextRegistry()
     if (registered === undefined) ctx.provide('sessionRunContext', this.registry)
     ctx.provide('sessionNativeMonitor', this)
@@ -919,12 +941,16 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     })
   }
 
+  private isClosed(): boolean {
+    return this.closed
+  }
+
   private async restoreIndexedDelivery(index: KvUnit): Promise<void> {
     let keys = await index.listRecordKeys('runs')
     const options = this.options.automaticDelivery
-    while (!this.closed && keys.length > 0) {
+    while (!this.isClosed() && keys.length > 0) {
       keys = await this.restoreDeliveryPass(index, keys)
-      if (!options || !keys.length || this.closed) return
+      if (!options || !keys.length || this.isClosed()) return
       await delay(Math.max(options.attemptTimeoutMs, options.retryDelayMs), undefined, { signal: this.stopping.signal })
     }
   }
@@ -932,7 +958,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
   private async restoreDeliveryPass(index: KvUnit, keys: readonly string[]): Promise<string[]> {
     const deferred: string[] = []
     for (const key of keys) {
-      if (this.closed) break
+      if (this.isClosed()) break
       try {
         const entry = await index.getRecord('runs', key)
         if (typeof entry !== 'object' || entry === null || !('root' in entry) || typeof entry.root !== 'string'
@@ -944,7 +970,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
         const maxBytes = this.options.maxStartupRecoverySessionBytes
         if (maxBytes !== undefined) {
           const size = (await this.host.get('sessionPersistence')?.stat(root))?.sizeBytes
-          if (this.closed) break
+          if (this.isClosed()) break
           if (size === undefined || size > maxBytes) {
             this.host.logger.warn('native monitor deferred startup delivery recovery for a Session with unavailable or oversized log',
               entry.runId, size, maxBytes)
@@ -967,7 +993,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
           this.reservedIds.delete(entry.runId)
         }
       } catch (error: unknown) {
-        if (this.closed) break
+        if (this.isClosed()) break
         if (error instanceof RecoveryCapacityError) deferred.push(key)
         this.host.logger.warn('could not resume a native monitor delivery', error instanceof Error ? error.name : 'Error')
       }

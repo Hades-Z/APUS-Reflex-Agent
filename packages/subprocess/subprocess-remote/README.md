@@ -5,6 +5,8 @@ kind: "package-reference"
 
 # @deepseek-ai/dsh-subprocess-remote
 
+English | [中文](README.zh.md)
+
 ## Summary
 
 `dsh-subprocess-remote` provides live `ctx.subprocess` handles for commands executed by a Benchmark task process worker. It sends one spawn request with a stable call id, reads bounded output windows by absolute byte offset, and addresses termination and stdin updates to that same id. Lost acknowledgements never cause another spawn.
@@ -16,6 +18,7 @@ kind: "package-reference"
 - [Model Experience](#model-experience)
 - [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
 
+<a id="use-this-package"></a>
 ## Use this package
 
 Mount this provider in the task Agent's isolated subprocess context. Keep Harness-owned services on their original local provider. A command requires `spec.agentId`; when a SessionStore is present, its native parent-session chain selects the root task route without changing the source identity.
@@ -43,6 +46,7 @@ Mount this provider in the task Agent's isolated subprocess context. Keep Harnes
 | `maxReadBytes` | Output window per stream; the protocol permits at most 1 MiB. |
 | `pipeBufferBytes` | Stream backpressure threshold and remote retention budget for pipe consumers. |
 
+<a id="process-and-output-lifecycle"></a>
 ## Process and output lifecycle
 
 `done` settles after the worker reports the child's exit and its output has been drained. `waitForExit` separately requires `range_empty`: a child's exit does not establish that descendants are gone. `terminate`, caller cancellation and provider disposal all address the existing process; disposal awaits termination confirmation and releases owned streams.
@@ -51,6 +55,7 @@ Mount this provider in the task Agent's isolated subprocess context. Keep Harnes
 
 Explicit environment entries travel to the worker; `undefined` is encoded as `null` to remove an ambient entry. The worker owns parent-environment credential scrubbing. Caller-owned signals and the Bash consumer own command deadlines.
 
+<a id="model-experience"></a>
 ## Model Experience
 
 ### Task-environment process results
@@ -68,6 +73,8 @@ No model call or context is added; the native consumers keep their existing inpu
 No direct invalidation; the native consumers own any request-prefix changes.
 
 ## Known Limitations and Deferred Work
+
+<a id="known-limitations-and-deferred-work"></a>
 
 - The process protocol exposes stdin, stdout and stderr, but no PTY or separate control descriptor. These requests fail before a command starts rather than receiving an unusable handle.
 - Transport recovery is bounded. When the worker remains unknown, process outcome and cleanup remain unconfirmed; the provider reports that failure instead of restarting the command.

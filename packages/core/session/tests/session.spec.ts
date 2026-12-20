@@ -1121,6 +1121,32 @@ describe('Session', () => {
     expect(() => { (appendedEvent.data.content[0] as { text: string }).text = 'mutated' }).toThrow(TypeError)
   })
 
+  it('restores only the latest nonempty execution endpoint owned by this Session', () => {
+    const parent = Session.create(SessionId('parent-endpoint'))
+    parent.append('exec/endpoint', { endpoint: 'parent', requestId: 'first' })
+    const id = SessionId('child-endpoint')
+    const header = { id, version: SESSION_FORMAT_VERSION, createdAt: 1, isSeeded: true } as const
+    const child = Session.create(id, parent.snapshotEvents(), header, parent.seq)
+    expect(child.executionEndpoint).toBeUndefined()
+    child.append('exec/endpoint', { endpoint: 'task-1', requestId: 'second' })
+    expect(child.executionEndpoint).toBe('task-1')
+    child.append('exec/endpoint', { endpoint: 'task-2', requestId: 'third' })
+    child.append('exec/endpoint', { endpoint: '', requestId: 'fourth' })
+    expect(child.executionEndpoint).toBe('task-2')
+    expect(Session.fromRestore(id, child.snapshotEvents(), header, parent.seq, 'shared-frozen').executionEndpoint).toBe('task-2')
+  })
+
+  it('accepts only the original event as evidence, not a copy or an equal position in another Session', () => {
+    const session = Session.create(SessionId('owner'))
+    const other = Session.create(SessionId('other'))
+    const original = session.append('turn/start', { turn: 1 })
+    const foreign = other.append('turn/start', { turn: 1 })
+    expect(original.seq).toBe(foreign.seq)
+    expect(session.containsEvent(original)).toBe(true)
+    expect(session.containsEvent(foreign)).toBe(false)
+    expect(session.containsEvent({ ...original })).toBe(false)
+  })
+
   it('returns cached frozen event-array snapshots that do not grow after append', () => {
     const session = Session.create(SessionId('events-snapshot'))
     session.append('turn/start', { turn: 1 })

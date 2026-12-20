@@ -86,6 +86,14 @@ interface ToolDefinition extends ToolSchema, ToolOrigin {
    */
   timeoutMs?: number
   /**
+   * Opt-in retry budget for this tool's own body. Omit to dispatch exactly once.
+   * Enforced by `@deepseek-ai/dsh-tool-call-retry-policy` (a `tools/execute`
+   * wrapper); it is NEVER sent to the model. Declaring it asserts the body is
+   * replayable: a retried attempt runs the implementation again, including its
+   * external side effects. Caller cancellation is never retried.
+   */
+  retry?: ToolRetryPolicy
+  /**
    * Pure synchronous classifier for overlap with sibling tool calls. Only
    * `true` opts in; omission, exceptions, non-`true` returns, and invalid
    * `defineTool` arguments are exclusive. This metadata is never model-visible.
@@ -578,6 +586,15 @@ restrict(filter: ToolRestriction): () => void
  * @returns the exact disposer that unregisters the guard.
  */
 guard(guard: ToolGuard): () => void
+
+/**
+ * Report the names one scope's model-facing catalog omits and the stage that
+ * omitted each. Read-only: it records what resolution already decided and
+ * never changes admission.
+ * @param scope - the viewing scope (the agent); omitted = the global view.
+ * @returns the presentation mode and the sorted omissions.
+ */
+catalog(scope?: ScopeKey): ToolCatalogResolution
 
 /**
  * Look up a tool as one scope sees it (scoped

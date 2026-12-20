@@ -635,7 +635,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 'continuum/memory-admission': ContinuumMemoryAdmissionReceipt
 ```
 
-来源：[`packages/experimental/continuum-jev/src/index.ts:396`](../packages/experimental/continuum-jev/src/index.ts)
+来源：[`packages/experimental/continuum-jev/src/index.ts:401`](../packages/experimental/continuum-jev/src/index.ts)
 
 <a id="continuummemory-budgeted--log-only"></a>
 
@@ -657,7 +657,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 'continuum/memory-decision': ContinuumMemoryDecisionReceipt
 ```
 
-来源：[`packages/experimental/continuum-jev/src/index.ts:305`](../packages/experimental/continuum-jev/src/index.ts)
+来源：[`packages/experimental/continuum-jev/src/index.ts:310`](../packages/experimental/continuum-jev/src/index.ts)
 
 <a id="continuummemory-index--log-only"></a>
 
@@ -2036,7 +2036,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 'tool/catalog-resolved': ToolCatalogResolvedEventData
 ```
 
-来源：[`packages/core/agent-loop/src/types.ts:71`](../packages/core/agent-loop/src/types.ts)
+来源：[`packages/core/agent-loop/src/types.ts:72`](../packages/core/agent-loop/src/types.ts)
 
 <a id="toolexecute-deadline--log-only"></a>
 
@@ -2078,7 +2078,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 'tool/execution-plan': ToolExecutionPlanEventData
 ```
 
-来源：[`packages/core/agent-loop/src/types.ts:85`](../packages/core/agent-loop/src/types.ts)
+来源：[`packages/core/agent-loop/src/types.ts:86`](../packages/core/agent-loop/src/types.ts)
 
 <a id="toolpipeline-error--log-only"></a>
 
@@ -2411,7 +2411,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 }
 ```
 
-来源：[`packages/core/agent-loop/src/types.ts:95`](../packages/core/agent-loop/src/types.ts)
+来源：[`packages/core/agent-loop/src/types.ts:96`](../packages/core/agent-loop/src/types.ts)
 
 ### `user/*`
 
@@ -7497,7 +7497,7 @@ SHA-256: `6487b10ba7542f3c447b1e41a1c6a590b7bfafe0b9b66b49f34028da85bb970f`
 
 SHA-256: `8e864843108a0d21cd2301ab5d0f30774ce699b393eab6ce4574bf9bd2675acb`
 
-来源：[`packages/experimental/continuum-jev/src/index.ts:21`](../packages/experimental/continuum-jev/src/index.ts) · [`packages/experimental/system3/src/decision-kernel.ts:12`](../packages/experimental/system3/src/decision-kernel.ts)
+来源：[`packages/experimental/continuum-jev/src/index.ts:22`](../packages/experimental/continuum-jev/src/index.ts) · [`packages/experimental/system3/src/decision-kernel.ts:12`](../packages/experimental/system3/src/decision-kernel.ts)
 
 以下类型之一：
 
@@ -7515,7 +7515,7 @@ SHA-256: `8e864843108a0d21cd2301ab5d0f30774ce699b393eab6ce4574bf9bd2675acb`
 
 SHA-256: `2bd4d155e0d70fb47ca6b81a759c522059e8488a5ea533a62403ab6c5ca373d2`
 
-来源：[`packages/experimental/continuum-jev/src/index.ts:27`](../packages/experimental/continuum-jev/src/index.ts)
+来源：[`packages/experimental/continuum-jev/src/index.ts:28`](../packages/experimental/continuum-jev/src/index.ts)
 
 以下类型之一：
 
@@ -7532,7 +7532,7 @@ SHA-256: `2bd4d155e0d70fb47ca6b81a759c522059e8488a5ea533a62403ab6c5ca373d2`
 
 SHA-256: `2f5a5cee50e9541ffc01b6cf5c3fb490d566d31f934618686036f4b0f714b070`
 
-来源：[`packages/experimental/continuum-jev/src/index.ts:345`](../packages/experimental/continuum-jev/src/index.ts)
+来源：[`packages/experimental/continuum-jev/src/index.ts:350`](../packages/experimental/continuum-jev/src/index.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -7570,7 +7570,7 @@ SHA-256: `2f5a5cee50e9541ffc01b6cf5c3fb490d566d31f934618686036f4b0f714b070`
 
 SHA-256: `06664c0cff6c57bd47611d2b5e2b0b60be362bef0ca3cc0c4e3454f25938d3b1`
 
-来源：[`packages/experimental/continuum-jev/src/index.ts:30`](../packages/experimental/continuum-jev/src/index.ts)
+来源：[`packages/experimental/continuum-jev/src/index.ts:31`](../packages/experimental/continuum-jev/src/index.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -7593,7 +7593,7 @@ SHA-256: `06664c0cff6c57bd47611d2b5e2b0b60be362bef0ca3cc0c4e3454f25938d3b1`
 
 SHA-256: `356a3ab873426cc36e9fc074019dbc2a026ac4e0e581afdd03d54a6fc3f1cb22`
 
-来源：[`packages/experimental/continuum-jev/src/index.ts:288`](../packages/experimental/continuum-jev/src/index.ts)
+来源：[`packages/experimental/continuum-jev/src/index.ts:293`](../packages/experimental/continuum-jev/src/index.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -7617,7 +7617,7 @@ SHA-256: `356a3ab873426cc36e9fc074019dbc2a026ac4e0e581afdd03d54a6fc3f1cb22`
 
 SHA-256: `4ddb0d7566e6e8d734a70f6fde5ecf31353ee8f6b260b858e4cc5abcda91d132`
 
-来源：[`packages/experimental/continuum-jev/src/index.ts:195`](../packages/experimental/continuum-jev/src/index.ts)
+来源：[`packages/experimental/continuum-jev/src/index.ts:200`](../packages/experimental/continuum-jev/src/index.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -7651,7 +7651,7 @@ SHA-256: `4ddb0d7566e6e8d734a70f6fde5ecf31353ee8f6b260b858e4cc5abcda91d132`
 
 SHA-256: `cfd25744094d2310920781b3300d0a782f90e918740f5f79838e0a013618db24`
 
-来源：[`packages/experimental/continuum-jev/src/index.ts:244`](../packages/experimental/continuum-jev/src/index.ts)
+来源：[`packages/experimental/continuum-jev/src/index.ts:249`](../packages/experimental/continuum-jev/src/index.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -7677,7 +7677,7 @@ SHA-256: `625be6de904fd0dfa549730f68adfa68508050ae7b2b41194d946c73f4cf12b4`
 
 SHA-256: `feec3344fa97e499c0fce35bcd10f597e9b92ad498336eab741062ea90b62d91`
 
-来源：[`packages/experimental/continuum-jev/src/index.ts:262`](../packages/experimental/continuum-jev/src/index.ts)
+来源：[`packages/experimental/continuum-jev/src/index.ts:267`](../packages/experimental/continuum-jev/src/index.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -7699,7 +7699,7 @@ SHA-256: `feec3344fa97e499c0fce35bcd10f597e9b92ad498336eab741062ea90b62d91`
 
 SHA-256: `3651a7f1d68099fdb0190e7b83c590f74801cf16a8473b1df6fe6a9b6c12103f`
 
-来源：[`packages/context/continuum/src/context.ts:51`](../packages/context/continuum/src/context.ts)
+来源：[`packages/context/continuum/src/context.ts:54`](../packages/context/continuum/src/context.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -8935,7 +8935,7 @@ SHA-256: `eed029093648395f77393f78b9907731064dcc9d6e337e8f78a41429c73c8e90`
 
 SHA-256: `667782f187c26743906b658564b9a0d026c193538338bb77389a3d43a97fe821`
 
-来源：[`packages/context/continuum/src/retrieval.ts:60`](../packages/context/continuum/src/retrieval.ts)
+来源：[`packages/context/continuum/src/retrieval.ts:62`](../packages/context/continuum/src/retrieval.ts)
 
 以下类型之一：
 
@@ -8980,7 +8980,7 @@ SHA-256: `af1fdf3eb5962c94381f6d7bde602da0c8b6560a84f15bd14e42e940a344cb3d`
 
 SHA-256: `0ef0ebc7c51cc70fd9f50e79f796f35c7c596a0bb14b0d82d7b70fcfa77ad9ee`
 
-来源：[`packages/context/continuum/src/retrieval.ts:63`](../packages/context/continuum/src/retrieval.ts)
+来源：[`packages/context/continuum/src/retrieval.ts:65`](../packages/context/continuum/src/retrieval.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -9850,7 +9850,7 @@ SHA-256: `0a37fe23eaf52e43b165f5b61e63a6a9f240c6453005fdc8adbde148a15b668e`
 
 SHA-256: `aa31f0de827715b4b3a726287b151e45fafca1cf3d4a4e5217e776fcfaa5e2b6`
 
-来源：[`packages/experimental/continuum-jev/src/index.ts:57`](../packages/experimental/continuum-jev/src/index.ts)
+来源：[`packages/experimental/continuum-jev/src/index.ts:58`](../packages/experimental/continuum-jev/src/index.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -12372,7 +12372,7 @@ SHA-256: `6de60ff8583f0ab928a4b3f477226c6fe4d15db24705573e21e6677e2a2c1c38`
 
 SHA-256: `619af1c5f22dad8f7c90b5a32c8dc6d41e3136c61dc325ec0c89ffe93edff5ea`
 
-来源：[`packages/experimental/continuum-jev/src/index.ts:906`](../packages/experimental/continuum-jev/src/index.ts)
+来源：[`packages/experimental/continuum-jev/src/index.ts:912`](../packages/experimental/continuum-jev/src/index.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -12673,7 +12673,7 @@ SHA-256: `e6226bc2995024e39b857084980b936bc653e3f26fe4758d8a3d81b196bb18c0`
 
 SHA-256: `82fe43422f880a9858b855551161bc3fc04b8bcad777543519102886405dfe97`
 
-来源：[`packages/core/agent-loop/src/types.ts:23`](../packages/core/agent-loop/src/types.ts)
+来源：[`packages/core/agent-loop/src/types.ts:24`](../packages/core/agent-loop/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -12757,7 +12757,7 @@ SHA-256: `efd046e1bdd26edec87dad34184022457425ba71ca7a2b103ff0fa3c1594473a`
 
 SHA-256: `8e05d884cfe10c63fd2f24b15c5fa6bd3c792eb3ac138dcbcbaba65a0470a3d8`
 
-来源：[`packages/core/agent-loop/src/types.ts:33`](../packages/core/agent-loop/src/types.ts)
+来源：[`packages/core/agent-loop/src/types.ts:34`](../packages/core/agent-loop/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -12784,7 +12784,7 @@ SHA-256: `05596f96643a450d6df55640824a4e66477ee93a73a236f7533faae1f348744d`
 
 SHA-256: `5e669398bbb491a6d6541394029f57e8e1a6baefde807753b1f8e62939cd6b6c`
 
-来源：[`packages/core/agent-loop/src/types.ts:43`](../packages/core/agent-loop/src/types.ts)
+来源：[`packages/core/agent-loop/src/types.ts:44`](../packages/core/agent-loop/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -12944,7 +12944,7 @@ SHA-256: `43e311235aa537df1bacdd92d144df8a952337a76e9ac892cdf670f1a797bad8`
 
 SHA-256: `3cfc3a56502da1f8c6153c2c56657bab4b749056968634dd0991d325ec1c919f`
 
-来源：[`packages/core/tools/src/index.ts:806`](../packages/core/tools/src/index.ts)
+来源：[`packages/core/tools/src/index.ts:812`](../packages/core/tools/src/index.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -15119,7 +15119,7 @@ SHA-256: `25adb2bdad7a2bf81b39c2907706df555404d396fb2014c6634540492158be17`
 
 SHA-256: `ce760a1915b58316d4426f69f1b76d8dea9d307c3655604b7e5809dfc78b9c1a`
 
-来源：[`packages/experimental/continuum-jev/src/index.ts:211`](../packages/experimental/continuum-jev/src/index.ts)
+来源：[`packages/experimental/continuum-jev/src/index.ts:216`](../packages/experimental/continuum-jev/src/index.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|
@@ -17632,7 +17632,7 @@ SHA-256: `2dd3848cc4631204812bc2456cfb8169565effd131a0989ebdeacbb26afd3c49`
 
 SHA-256: `0dbc20d0cadfd96279d582bfaabd9883030515eec89d8361213fe6f0031c54d6`
 
-来源：[`packages/core/agent-loop/src/types.ts:95`](../packages/core/agent-loop/src/types.ts)
+来源：[`packages/core/agent-loop/src/types.ts:96`](../packages/core/agent-loop/src/types.ts)
 
 | 属性 | 存在性 | 类型 |
 |---|---|---|

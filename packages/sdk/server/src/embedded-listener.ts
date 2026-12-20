@@ -67,7 +67,7 @@ export async function listenEmbeddedSdk(ctx: Context, options: EmbeddedSdkListen
       if (method === 'shutdown') throw new Error('embedded SDK does not own the host')
       if (method === 'initialize') {
         const fixed = options.initialize
-        if (params?.provider !== fixed.provider || params.model !== fixed.model || params.cwd !== fixed.cwd
+        if (params.provider !== fixed.provider || params.model !== fixed.model || params.cwd !== fixed.cwd
           || params.reasoningEffort !== fixed.reasoningEffort || params.maxTokens !== fixed.maxTokens) {
           throw new Error('embedded SDK initialization does not match the fixed deployment route')
         }
@@ -78,7 +78,7 @@ export async function listenEmbeddedSdk(ctx: Context, options: EmbeddedSdkListen
       }
       if (method === 'embedded/reserve-root') {
         if (!initialized || options.reserveRoot === undefined) throw new Error('embedded SDK cannot reserve roots')
-        if (typeof params?.sessionId !== 'string') throw new TypeError('SDK root reservation requires a Session ID')
+        if (typeof params.sessionId !== 'string') throw new TypeError('SDK root reservation requires a Session ID')
         await options.reserveRoot(SessionId(params.sessionId))
         return {}
       }
@@ -105,7 +105,7 @@ export async function listenEmbeddedSdk(ctx: Context, options: EmbeddedSdkListen
       })
       current?.socket.destroy()
       await Promise.all([closed, current?.disposed])
-      if (failure !== undefined) throw failure
+      if (failure !== undefined) throw failure instanceof Error ? failure : new Error('SDK listener failed', { cause: failure })
     })()
     return closing
   }

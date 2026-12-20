@@ -364,7 +364,9 @@ export class DeepSeekSearchProvider implements WebSearchProvider {
   /** Read an error body's human detail without masking cancellation. */
   private async errorDetail(response: Response, signal?: AbortSignal): Promise<string> {
     try {
-      const parsed = await response.json() as AnthropicError & { error?: { code?: unknown } }
+      const parsed = await response.json() as Omit<AnthropicError, 'error'> & {
+        error?: string | { message?: string; code?: unknown } | null
+      }
       const detail = typeof parsed.error === 'string'
         ? parsed.error
         : parsed.error?.message ?? parsed.message

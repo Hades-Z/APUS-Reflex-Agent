@@ -3,24 +3,39 @@ import { createReadStream } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
+/** One literal text from an L1 taxonomy field and the configuration file and category node that define it. */
 export interface L1LabelOwner {
+  /** Configuration file name containing the category node. */
   readonly config: string
+  /** Category node identifier whose field supplies the literal. */
   readonly tagId: string
+  /** Taxonomy field that contains the literal text. */
   readonly field: 'id' | 'label' | 'description' | 'path'
+  /** Exact field text matched in the trajectory. */
   readonly text: string
 }
 
+/** A matched L1 taxonomy literal together with the trajectory file that contains it. */
 export interface L1LabelHit extends L1LabelOwner {
+  /** Trajectory file path containing the literal. */
   readonly file: string
 }
 
+/** Summary of a literal-only L1 label scan over trajectory files. */
 export interface L1LeakageReport {
+  /** Number of trajectory files scanned. */
   readonly fileCount: number
+  /** Number of distinct taxonomy literal strings searched for. */
   readonly literalCount: number
+  /** Literal matches found, with each distinct text reported once for its owning taxonomy fields. */
   readonly hits: readonly L1LabelHit[]
 }
 
-/** Read every node, including inactive categories and every path level. */
+/**
+ * Read every node, including inactive categories and every path level.
+ * @param configRoot - Directory containing L1 taxonomy JSON configuration files.
+ * @returns Map from literal text to every taxonomy field owner that defines it.
+ */
 export async function collectL1Labels(configRoot: string): Promise<ReadonlyMap<string, readonly L1LabelOwner[]>> {
   const labels = new Map<string, L1LabelOwner[]>()
   for (const entry of await readdir(configRoot, { withFileTypes: true })) {
@@ -60,7 +75,13 @@ function literalPattern(labels: ReadonlyMap<string, readonly L1LabelOwner[]>): R
   return values.length === 0 ? undefined : new RegExp(values.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gu')
 }
 
-/** Scan literal UTF-8 text without printing or rewriting any trajectory content. */
+/**
+ * Scan literal UTF-8 text without printing or rewriting any trajectory content.
+ * @param configRoot - Directory containing L1 taxonomy JSON configuration files.
+ * @param trajectoryRoots - Directories whose files are scanned recursively as UTF-8 text.
+ * @param chunkSize - UTF-8 read chunk size in bytes; matches spanning chunk boundaries are retained.
+ * @returns The scanned file count, distinct literal count, and literal hits found.
+ */
 export async function scanL1LabelLeakage(
   configRoot: string,
   trajectoryRoots: readonly string[],
@@ -77,7 +98,7 @@ export async function scanL1LabelLeakage(
       if (labels.size === 0) return { fileCount, literalCount, hits }
       let tail = ''
       for await (const chunk of createReadStream(file, { encoding: 'utf8', highWaterMark: chunkSize })) {
-        const data = tail + chunk
+        const data = tail + String(chunk)
         const pattern = literalPattern(labels)
         if (pattern === undefined) break
         for (const match of data.matchAll(pattern)) {

@@ -737,6 +737,31 @@ export interface ToolResultPruneConfig {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-compaction-tool-result-pruner -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-continuum-normalization -->
+<a id="deepseek-aidsh-continuum-normalization"></a>
+
+## `@deepseek-ai/dsh-continuum-normalization`
+
+- `inject`: `subprocess`
+- `source`: [`packages/context/continuum-normalization/src/index.ts:19`](../packages/context/continuum-normalization/src/index.ts)
+
+```ts config-catalog
+/** Deployment settings for a trusted Python interpreter with the worker package installed. */
+export interface Config {
+  /** Python executable that imports the installed Continuum worker in isolated mode. */
+  readonly python: string
+  /** Complete request and response envelope size limit. */
+  readonly maxFrameBytes: number
+  /** Maximum total query and document windows in one request. */
+  readonly maxGrams: number
+  /** Maximum time for starting and using the worker, in milliseconds. */
+  readonly timeoutMs: number
+  /** Maximum number of compensation candidates without comparable tags. */
+  readonly untaggedLimit: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-continuum-normalization -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-cordis-host-runner -->
 <a id="deepseek-aidsh-cordis-host-runner"></a>
 
@@ -954,6 +979,8 @@ export interface Config {
    * with the question count, so parallel groups answer sooner. Omission sends every decision as one request.
    */
   readonly questionsPerRequest?: number
+  /** Limit simultaneous provider decisions across groups and callers of this instance. Omission keeps direct dispatch. */
+  readonly maxConcurrentRequests?: number
   /**
    * Chat-template switches for the chat-completions dialect, sent verbatim as `chat_template_kwargs`. A reasoning
    * model that thinks before answering spends its budget before reaching the verdict; a deployment whose model can be
@@ -1066,7 +1093,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-continuum-jev`
 
 - `refs`: [`System3DataClass`](../packages/experimental/system3-policy/src/index.ts) · [`System3PrivacyPolicy`](../packages/experimental/system3-policy/src/index.ts)
-- `source`: [`packages/experimental/continuum-jev/src/index.ts:231`](../packages/experimental/continuum-jev/src/index.ts)
+- `source`: [`packages/experimental/continuum-jev/src/index.ts:318`](../packages/experimental/continuum-jev/src/index.ts)
 
 ```ts config-catalog
 /** Profile settings resolve the same explicit configuration used by direct consumers. */
@@ -1074,7 +1101,7 @@ export type ContinuumJevProfileConfig = ContinuumJevConfig
 
 /** Resolved settings for a bounded relevance batch; privacy admission precedes network dispatch. */
 export interface ContinuumJevConfig {
-  /** Off skips scoring, shadow records advice, and active applies the relevance order. */
+  /** Off skips scoring, shadow records advice, and active applies the scores its selection keeps. */
   readonly mode: ContinuumJevMode
   /** Provider dispatch deadline in milliseconds; Session durability uses its own I/O barrier. */
   readonly timeoutMs: number
@@ -1082,23 +1109,37 @@ export interface ContinuumJevConfig {
   readonly maxRequestBytes: number
   /** Every Jev transport is treated as network and requires explicit approval. */
   readonly privacyPolicy: System3PrivacyPolicy
+  /** Network providers separately approved to compare quoted evidence; ordinary route policy still applies. */
+  readonly comparisonRemoteIds?: readonly string[]
   /** Deployment classification of the query and every candidate; null or empty denies dispatch. */
   readonly sessionDataClasses: readonly System3DataClass[] | null
-  /** How Reflex relevance applies to the candidates. Omitted means `rank`. */
+  /** Active uses `rank` or `threshold`; off and shadow default to `rank`. */
   readonly selection?: ContinuumJevSelection
-  /** Lowest relevance probability `threshold` selection keeps, from 0 to 1. Omitted means 0.7. */
+  /** Require the relevance floor and prefer complementary scored excerpts within the existing budget. Off by default. */
+  readonly evidenceSelection?: boolean
+  /** Lowest probability for `threshold` or evidence selection, from 0 to 1. Omitted means 0.7. */
   readonly minRelevance?: number
-  /**
-   * With `threshold` selection, more candidates than this are first routed: Reflex picks the tags the input needs and
-   * only candidates carrying one of them, or no tag, are judged. Omitted means 16.
-   */
+  /** Candidate count above which category matching controls eligibility. Omitted means 16. */
   readonly routeAbove?: number
+  /** Keep positive lexical matches eligible when L1 does not confirm them. Off by default. */
+  readonly protectLexicalRecall?: boolean
   /** Lowest probability, from 0 to 1, at which routing picks a tag. Omitted means 0.5. */
   readonly minRouteProbability?: number
-  /** Index tags compaction admission judges each message against. Omitted means {@link DEFAULT_MEMORY_TAGS}. */
+  /** Inline legacy tags. Profiles without inline tags or `tagsPath` load the packaged taxonomy. */
   readonly tags?: readonly ContinuumMemoryTag[]
+  /** Optional path to a deployment-owned versioned taxonomy. Cannot be used with inline tags. */
+  readonly tagsPath?: string
+  /** Optional secondary taxonomy for explicit preparation; never used to judge a query. */
+  readonly prepareTagsPath?: string
   /** Lowest tag probability, from 0 to 1, that assigns a tag; a message with no assigned tag is not indexed. Omitted means 0.5. */
   readonly minTagProbability?: number
+  /**
+   * Candidate count at most sent to Reflex relevance (K1), from 1 to 16.
+   * Omitted means the protocol limit when the caller supplies no limits.
+   */
+  readonly maxRerankCandidates?: number
+  /** Candidate count at most selected from scored candidates (K2), at most K1. Omitted means K1, so every scored candidate is kept. */
+  readonly maxCandidates?: number
   /**
    * UTF-16 code units of a compacted message each tag question quotes; a longer message is quoted as its head and tail
    * around an omission marker. Omitted means 600. The indexed original in L2 is never cut.
@@ -1119,19 +1160,21 @@ export interface ContinuumJevConfig {
 export type ContinuumJevMode = 'off' | 'shadow' | 'active'
 
 /**
- * `rank` orders every supplied candidate by relevance. `threshold` keeps only candidates whose relevance reaches
- * `minRelevance`; without a Reflex answer it keeps only candidates that share a query term.
+ * `rank` orders bounded candidates by relevance. `threshold` applies `minRelevance` before selection.
+ * Active mode excludes candidates without settled judgements under both policies.
  */
 export type ContinuumJevSelection = 'rank' | 'threshold'
 
-/** One L1 index tag: a stable ID and the subject a message must state a fact about to carry it. */
+/** One stable L1 label and the description used in Jev questions. */
 export interface ContinuumMemoryTag {
-  /** Stable tag ID written to L1 index entries. */
+  /** Stable category identifier stored on memory records. */
   readonly id: string
-  /** Short name the routing question shows for the tag. */
+  /** Category name shown in classification questions. */
   readonly label: string
-  /** English noun phrase completing "states a fact about the user or someone in their life concerning …". */
+  /** Defines what belongs in the category for Jev. */
   readonly description: string
+  /** Use a bounded excerpt of form controls and values when classifying interface observations. */
+  readonly evidenceFocus?: 'interface-properties'
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-experimental-continuum-jev -->
@@ -3214,7 +3257,7 @@ export interface Config {
 
 - `inject`: `agents`
 - `refs`: `Readable` (`node:stream`) · `Writable` (`node:stream`)
-- `source`: [`packages/sdk/server/src/index.ts:26`](../packages/sdk/server/src/index.ts)
+- `source`: [`packages/sdk/server/src/index.ts:28`](../packages/sdk/server/src/index.ts)
 
 ```ts config-catalog
 /** JSON-RPC deployment config plus runtime-only test hooks. */
@@ -3235,6 +3278,12 @@ export interface JsonRpcConfig {
   debugHistoryMaxBytes?: number
   /** Maximum concurrent replays; additional callers wait. Default 4. */
   debugHistoryMaxConcurrent?: number
+  /**
+   * Approval override applied to every Session this server creates or resumes.
+   * Unattended backends set `'never'` so sandbox widening is rejected instead
+   * of waiting on a human answerer; unset keeps the composition default.
+   */
+  approvalPolicy?: 'ask' | 'never'
   /** Transport input override; production uses `process.stdin`. */
   input?: Readable
   /** Transport output override; production uses `process.stdout`. */
@@ -3410,6 +3459,102 @@ export interface Config {
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-session-reference -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-session-telemetry-autoeval -->
+<a id="deepseek-aidsh-session-telemetry-autoeval"></a>
+
+## `@deepseek-ai/dsh-session-telemetry-autoeval`
+
+- `inject`: `sessions`
+- `refs`: [`KvFacet`](../packages/storage/storage/src/index.ts) · [`KvUnit`](../packages/storage/storage/src/index.ts)
+- `source`: [`packages/session/session-telemetry-autoeval/src/index.ts:40`](../packages/session/session-telemetry-autoeval/src/index.ts)
+
+```ts config-catalog
+/** Runtime dependencies of the registered Session sender. */
+export interface AutoEvalMonitorOptions {
+  /** Storage facet that opens one dedicated KV unit for each run's outbox. */
+  readonly kv: KvFacet
+  /** Optional KV unit whose `runs` records retain delivery bindings and terminal checkpoints for startup recovery. */
+  readonly deliveryIndex?: KvUnit
+  /** Storage and batch limits applied when opening each run's outbox. */
+  readonly limits: MonitorOutboxLimits
+  /** Caps pending writes, the registration prefix and retained recovery statuses before capture queues more records. */
+  readonly pendingHandoffs: number
+  /** Native-only runs whose records must not enter the external evaluation queue. */
+  readonly excludedBenchmarks?: readonly string[]
+  /** Maximum UTF-8 bytes of one compaction summary adapter request captured for delivery; unset disables capture. */
+  readonly summaryRequestBytes?: number
+  /** Maximum on-disk Session bytes opened during automatic startup recovery. */
+  readonly maxStartupRecoverySessionBytes?: number
+  /** Opt-in automatic send and receipt confirmation settings; unset leaves delivery to explicit callers. */
+  readonly automaticDelivery?: {
+    /** Maximum send attempts per batch, receipt lookups per confirmation pass, and recovery send attempts before waiting to retry. */
+    readonly maxAttempts: number
+    /** Delay between attempts; a failed automatic batch or recovery retry waits for the longer of this and `attemptTimeoutMs`. */
+    readonly retryDelayMs: number
+    /** Timeout of one send or receipt lookup attempt. */
+    readonly attemptTimeoutMs: number
+    /** Reads one receipt query for the accepted position; unset skips closure confirmation. */
+    readonly lookup?: (query: NativeReceiptQuery, signal: AbortSignal) => Promise<unknown>
+  }
+  /** Sends one ordered batch to the sink and returns its durable intake receipt. */
+  readonly send: (entries: readonly MonitorEnvelope[], signal: AbortSignal) => Promise<unknown>
+}
+
+/** Queue limits apply to stored events; batch limits include the encoded JSON array. */
+export interface MonitorOutboxLimits {
+  /** Maximum UTF-8 bytes of queued events retained in the outbox, counted as the sum of each event's encoded JSON. */
+  readonly maxBytes: number
+  /** Maximum number of events in one send batch. */
+  readonly batchItems: number
+  /** Maximum UTF-8 bytes per JSON batch, including brackets and separators. */
+  readonly batchBytes?: number
+  /** Optional maximum number of events retained in the outbox. */
+  readonly maxItems?: number
+}
+
+/** Query parameters accepted by the AutoEval receipt endpoint. */
+export type NativeReceiptQuery = {
+  /** Last delivery position accepted by the receiver that the receipt query confirms. */
+  readonly through: number
+} & (
+  | {
+    /** Run identity for an ordinary run receipt query. */
+    readonly run_id: string
+  }
+  | {
+    /** Evaluation identity for a case-scoped receipt query. */
+    readonly evaluation_id: string
+    /** Case identity paired with `evaluation_id` for a case-scoped receipt query. */
+    readonly case_id: string
+  }
+)
+
+/** A source event followed by its stable run-wide delivery sequence. */
+export interface MonitorEnvelope extends MonitorSourceEnvelope {
+  /** Stable 1-based position of this event in the run's durable delivery queue. */
+  readonly delivery_seq: number
+}
+
+/** Existing AutoEval source identity and JSON event fields. */
+export interface MonitorSourceEnvelope extends Readonly<Record<string, unknown>> {
+  /** Registered run that owns the queued source event. */
+  readonly run_id: string
+  /** `'session'` when a manual Web turn appends to its root Session trace; omitted for ordinary runs. */
+  readonly trace_scope?: 'session'
+  /** Preceding registered Web delivery on the same Session; `null` for the first ordered run, omitted outside Web session traces. */
+  readonly previous_run_id?: string | null
+  /** Session whose event produced this record, or `<root>:service` for run lifecycle records. */
+  readonly source_session_id: string
+  /** Source event sequence within `source_session_id`; 0 for `run/start` and 1 for `run/end` lifecycle records. */
+  readonly seq: number
+  /** First source sequence this run covers for `source_session_id`; 0 for `<root>:service` lifecycle records. */
+  readonly first_seq: number
+  /** Whether this is the run's terminal record and no later source event may follow it. */
+  readonly final: boolean
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-session-telemetry-autoeval -->
 
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-session-telemetry-otel -->
 <a id="deepseek-aidsh-session-telemetry-otel"></a>
@@ -4745,7 +4890,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-tools`
 
 - `inject`: `systemPrompt`
-- `source`: [`packages/core/tools/src/index.ts:778`](../packages/core/tools/src/index.ts)
+- `source`: [`packages/core/tools/src/index.ts:784`](../packages/core/tools/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config: how the registered tools are presented to the model. */
@@ -4833,7 +4978,7 @@ export type ApprovalPolicy = 'ask' | 'never'
 
 ## `@deepseek-ai/dsh-web`
 
-- `source`: [`packages/web/web/src/index.ts:57`](../packages/web/web/src/index.ts)
+- `source`: [`packages/web/web/src/index.ts:58`](../packages/web/web/src/index.ts)
 
 ```ts config-catalog
 /**
@@ -5268,6 +5413,7 @@ export interface Config {
 | `@deepseek-ai/dsh-session-format-v2-to-v3` | — | [`packages/session/session-format-v2-to-v3/src/index.ts`](../packages/session/session-format-v2-to-v3/src/index.ts) |
 | `@deepseek-ai/dsh-session-format-v3-to-v4` | — | [`packages/session/session-format-v3-to-v4/src/index.ts`](../packages/session/session-format-v3-to-v4/src/index.ts) |
 | `@deepseek-ai/dsh-session-format-v4-to-v5` | — | [`packages/session/session-format-v4-to-v5/src/index.ts`](../packages/session/session-format-v4-to-v5/src/index.ts) |
+| `@deepseek-ai/dsh-session-format-v5-to-v6` | — | [`packages/session/session-format-v5-to-v6/src/index.ts`](../packages/session/session-format-v5-to-v6/src/index.ts) |
 | `@deepseek-ai/dsh-session-snapshot` | — | [`packages/test-support/session-snapshot/src/index.ts`](../packages/test-support/session-snapshot/src/index.ts) |
 | `@deepseek-ai/dsh-session-telemetry` | — | [`packages/session/session-telemetry/src/index.ts`](../packages/session/session-telemetry/src/index.ts) |
 | `@deepseek-ai/dsh-session-title-llm` | — | [`packages/session/session-title-llm/src/index.ts`](../packages/session/session-title-llm/src/index.ts) |

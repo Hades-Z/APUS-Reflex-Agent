@@ -471,8 +471,9 @@ it('mirrors journal commits into read-only business-Session receipts and records
   const receipts = a.session.snapshotEvents().flatMap(event =>
     event.type === 'continuum/task-receipt' ? [event.data] : [])
   expect(receipts).toHaveLength(1)
+  expect(receipts[0]?.requestId).toMatch(/^input:/u)
   expect(receipts[0]).toMatchObject({
-    version: 1, taskId: 'release-task', revision: 1, workspace, requestId: expect.stringMatching(/^input:/),
+    version: 1, taskId: 'release-task', revision: 1, workspace,
   })
   const page = JSON.parse(await h.ctx.continuumTasks.read(a)) as TaskPage
   expect(page.entries.map(entry => entry.text)).toEqual(['Receipt input.'])

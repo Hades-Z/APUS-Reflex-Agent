@@ -272,7 +272,7 @@ describe('SessionProjectionCache write policy', () => {
     // Hold the first scheduled pass open, then drive many more mandatory requests.
     const releases: (() => void)[] = []
     const write = cache.write.bind(cache)
-    vi.spyOn(cache, 'write').mockImplementation(async (target: Session) => {
+    const writeSpy = vi.spyOn(cache, 'write').mockImplementation(async (target: Session) => {
       await new Promise<void>((resolve) => { releases.push(resolve) })
       await write(target)
     })
@@ -291,7 +291,7 @@ describe('SessionProjectionCache write policy', () => {
       expect((await storedRows(root, id))?.['cache-test/marks']?.val).toEqual({ marks: ['m19'] })
     }, { timeout: 2_000 })
     // 21 requests produced at most the open pass plus one fused follow-up.
-    expect(cache.write).toHaveBeenCalledTimes(2)
+    expect(writeSpy).toHaveBeenCalledTimes(2)
   })
 
   it('reuses the previous detached row for units that did not advance', async () => {

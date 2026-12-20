@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { SessionSeq, type RequestHistory, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { ContinuumRequestHistory } from './request-history.ts'
+import { memorySources } from './memory-sources.ts'
 // Type-only import: registers the `goal` Session projection state this reader consults.
 import type {} from '@deepseek-ai/dsh-goal/types'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -409,6 +411,9 @@ export function installContinuumMemoryContext(
   return () => { void dispose() }
 }
 
+type RecallHistory = RequestHistory & Partial<Pick<ContinuumRequestHistory,
+  'clearRecall' | 'restrictHistory' | 'guardRecall' | 'replacesPriorRecall'>>
+
 /**
  * Install the lifecycle-aware consumer. The controller owns switch state,
  * authorization, and invalidation; an absent controller leaves messages intact.
@@ -465,8 +470,8 @@ export function installContinuumMemoryControllerContext(
       if (decision.kind === 'reject') { note.decide('step-rejected'); return decision }
       const previous = prior.get(agent.session)
       prior.delete(agent.session)
-      const history = ctx.get('requestHistory')
-      if (config.evidenceRecall && history && 'clearRecall' in history && typeof history.clearRecall === 'function') {
+      const history = ctx.get('requestHistory') as RecallHistory | undefined
+      if (config.evidenceRecall && history && typeof history.clearRecall === 'function') {
         history.clearRecall(agent.session)
       }
       const controller = controllerOf(agent)
@@ -483,11 +488,11 @@ export function installContinuumMemoryControllerContext(
       if (ticket === undefined) { note.decide('unavailable'); return decision }
       const enforce = config.conflict?.queryMode === 'active' || config.conflict?.writeMode === 'active'
       const cutoff = enforce ? knownThrough(query.text) : undefined
-      const restrict = history !== undefined && 'restrictHistory' in history && typeof history.restrictHistory === 'function'
+      const restrict = history !== undefined && typeof history.restrictHistory === 'function'
         ? history.restrictHistory.bind(history) : undefined
       const stillAuthorized = readGuard(controller, ticket, isActive, principalOf, agent)
       const guardCurrent = (id: string, required: readonly string[] = []) => {
-        if ((enforce || config.evidenceRecall) && history !== undefined && 'guardRecall' in history && typeof history.guardRecall === 'function') {
+        if ((enforce || config.evidenceRecall) && history !== undefined && typeof history.guardRecall === 'function') {
           history.guardRecall(agent.session, id, required, { turn, step, ...(config.evidenceRecall ? { isCurrent: stillAuthorized } : {}) })
         }
       }
@@ -505,7 +510,7 @@ export function installContinuumMemoryControllerContext(
           return { kind: 'reject', reason: 'No source has a verified time within the requested history.' }
         }
         const allowed = new Set(prefix.flatMap(record => record.sourceRefs.map(ref => Number(ref.eventSeq))))
-        restrictRecall = id => restrict(agent.session, turn, step, allowed, id)
+        restrictRecall = (id) => { restrict(agent.session, turn, step, allowed, id) }
         restrictRecall()
       }
       const selector = selectorOf()
@@ -574,7 +579,7 @@ export function installContinuumMemoryControllerContext(
           for (const excluded of result.facts.excluded) {
             const candidate = records[excluded.inputRank - 1]
             if (candidate !== undefined && candidate.id === excluded.record.recordId
-              && candidate.record.revision === excluded.record.revision && excluded.matchedMessageId !== undefined) {
+              && candidate.record.revision === excluded.record.revision) {
               recent.set(candidate.record, excluded.matchedMessageId)
             }
           }
@@ -805,8 +810,8 @@ export function installContinuumMemoryControllerContext(
         && bounded.workingSet.candidates.length + recent.size > 1
         && (config.conflict?.queryMode !== 'active' || qualifiedIds !== undefined)) {
         const selected = bounded.workingSet.candidates
-        const history = ctx.get('requestHistory')
-        const protect = history !== undefined && 'guardRecall' in history && typeof history.guardRecall === 'function'
+        const history = ctx.get('requestHistory') as RecallHistory | undefined
+        const protect = history !== undefined && typeof history.guardRecall === 'function'
           ? history.guardRecall.bind(history) : undefined
         const result = await compareQuery(agent, query.text, note.recallId, selected, isCurrent, signal,
           protect === undefined ? new Map() : recent)
@@ -898,13 +903,15 @@ function readGuard(
   }
 }
 
-type VerifiedReadbacks = ReadonlyMap<SessionSeq, { start: number; end: number } | undefined>
+type VerifiedReadback = { text: string; span?: { start: number; end: number } }
+type VerifiedReadbacks = ReadonlyMap<SessionSeq, VerifiedReadback>
 
 /** A history lookup may prioritize a source, never supply record text or read authority. */
 function localReadbacks(session: Session, messages: readonly Message[], messageId: string, limit: number): VerifiedReadbacks {
-  const result = new Map<SessionSeq, { start: number; end: number } | undefined>()
+  const result = new Map<SessionSeq, VerifiedReadback>()
   const start = messages.findLastIndex(message => message.role === 'user' && message.source.kind === 'user')
   if (start < 0 || messages[start]?.id !== messageId) return result
+  const users = memorySources(session).users
   const results = new Map<string, string>()
   for (let i = messages.length - 1; i > start && result.size < limit; i--) {
     const message = messages[i]
@@ -927,8 +934,8 @@ function localReadbacks(session: Session, messages: readonly Message[], messageI
             const offset = Number(match[2])
             const snippet = match[3]
             if (!Number.isSafeInteger(seq) || seq >= session.seq || !Number.isSafeInteger(offset) || !snippet) continue
-            const event = session.eventAt(SessionSeq(seq))
-            if (event?.type !== 'user/message' || event.data.source.kind !== 'user'
+            const event = users.get(SessionSeq(seq))
+            if (event === undefined || event.data.source.kind !== 'user'
               || event.data.content.some(block => block.type !== 'text')) continue
             // The search tool measures UTF-16 offsets before collapsing whitespace, including the role prefix.
             const source = event.data.content.flatMap(block => block.type === 'text' && block.text ? [block.text] : []).join('\n')
@@ -943,20 +950,20 @@ function localReadbacks(session: Session, messages: readonly Message[], messageI
                 || !snippet.startsWith(rendered.slice(offset, start + query.length).replace(/\s+/gu, ' '))) continue
               const anchor = start - prefix.length - (source.length - source.trimStart().length)
               if (anchor < 0 || anchor + query.length > source.trim().length) continue
-              result.set(event.seq, { start: anchor, end: anchor + query.length })
+              result.set(event.seq, { text: messageText(event.data.content), span: { start: anchor, end: anchor + query.length } })
             } else if ('event' in args && args.event === seq && offset === 0 && snippet === rendered.replace(/\s+/gu, ' ')) {
-              result.set(event.seq, undefined)
+              result.set(event.seq, { text: messageText(event.data.content) })
             }
             if (result.size === limit) break
           }
         } else {
           const seq = 'event' in args ? args.event : undefined
           if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0 || seq >= session.seq) continue
-          const event = session.eventAt(SessionSeq(seq))
-          if (event?.type !== 'user/message' || event.data.source.kind !== 'user') continue
+          const event = users.get(SessionSeq(seq))
+          if (event === undefined || event.data.source.kind !== 'user') continue
           const source = messageText(event.data.content)
           if (source && !result.has(event.seq) && output.startsWith(`Source event #${seq}, characters 0–`)
-            && output.slice(output.indexOf('\n\n') + 2).startsWith(`#${seq} User: ${source}\n\n[end of source event]`)) result.set(event.seq, undefined)
+            && output.slice(output.indexOf('\n\n') + 2).startsWith(`#${seq} User: ${source}\n\n[end of source event]`)) result.set(event.seq, { text: source })
         }
       }
       results.clear()
@@ -973,13 +980,12 @@ function verifiedReadbacks(
   const records = new Map<SessionSeq, MemoryRecord>()
   for (const record of controller.authorizedCorpus(ticket) ?? []) {
     const ref = record.sourceRefs[0]
-    if (ref.sessionId !== session.id || record.sourceRefs.length !== 1 || !readbacks.has(ref.eventSeq)) continue
+    if (ref.sessionId !== session.id || record.sourceRefs.length !== 1) continue
     if (!hybrid && !controller.isIndexedSource(ticket, record)) continue
-    const event = session.eventAt(ref.eventSeq)
-    if (event?.type !== 'user/message' || event.data.source.kind !== 'user' || messageText(event.data.content) !== record.content) continue
+    if (readbacks.get(ref.eventSeq)?.text !== record.content) continue
     records.set(ref.eventSeq, record)
   }
-  return [...readbacks].flatMap(([seq, span]) => {
+  return [...readbacks].flatMap(([seq, { span }]) => {
     const record = records.get(seq)
     const candidate = record && rankedMemoryCandidate(record, 0, maxBytes, span)
     return candidate ? [candidate] : []
@@ -1024,9 +1030,8 @@ function prioritizeEvidence(
   if (readbacks?.size) {
     for (const candidate of available) {
       const source = candidate.record.sourceRefs[0]
-      if (source.sessionId !== session.id || candidate.record.sourceRefs.length !== 1 || !readbacks.has(source.eventSeq)) continue
-      const event = session.eventAt(source.eventSeq)
-      if (event?.type !== 'user/message' || messageText(event.data.content) !== candidate.record.content) continue
+      if (source.sessionId !== session.id || candidate.record.sourceRefs.length !== 1) continue
+      if (readbacks.get(source.eventSeq)?.text !== candidate.record.content) continue
       retained.push(candidate)
       byId.delete(candidate.id)
       if (retained.length === limit - 1) return [...retained, ...byId.values()]
@@ -1038,7 +1043,7 @@ function prioritizeEvidence(
       || candidate.excerptStart !== old.excerptStart || candidate.excerptEnd !== old.excerptEnd || candidate.excerpt !== old.excerpt
       || candidate.record.sourceRefs.length !== old.record.sourceRefs.length
       || !candidate.record.sourceRefs.every((ref, index) => ref.sessionId === old.record.sourceRefs[index]?.sessionId
-        && ref.eventSeq === old.record.sourceRefs[index]?.eventSeq)) continue
+        && ref.eventSeq === old.record.sourceRefs[index].eventSeq)) continue
     retained.push(candidate)
     byId.delete(candidate.id)
     if (retained.length === limit - 1) break
@@ -1644,13 +1649,13 @@ function recallComparisonMessages(
   messages: readonly UserMessage[],
   position: { readonly turn: number; readonly step: number },
 ): readonly UserMessage[] {
-  const history = session === undefined ? undefined : ctx.get('requestHistory') as RequestHistory | undefined
-  const replacesRecall = history !== undefined && 'replacesPriorRecall' in history
-    && typeof history.replacesPriorRecall === 'function' && history.replacesPriorRecall() === true
+  const history = session === undefined ? undefined : ctx.get('requestHistory') as RecallHistory | undefined
+  const replacesRecall = history !== undefined
+    && typeof history.replacesPriorRecall === 'function' && history.replacesPriorRecall()
   const visible = new Map<string, UserMessage>()
   const add = (message: UserMessage): void => {
     // A previous recall cannot prove that its contents will survive the new injection.
-    if (replacesRecall && message.source?.kind === 'continuum-memory') return
+    if (replacesRecall && message.source.kind === 'continuum-memory') return
     const id = String(message.id)
     if (!visible.has(id)) visible.set(id, message)
   }

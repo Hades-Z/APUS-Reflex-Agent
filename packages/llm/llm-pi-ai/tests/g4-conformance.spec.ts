@@ -19,7 +19,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm'
 import * as LlmPiAi from '@deepseek-ai/dsh-llm-pi-ai'
 import { assemble } from './assemble.ts'
 import { closeMockServers, mockServer, textEvents } from './mock-server.ts'
@@ -130,15 +130,15 @@ describe('G4 conformance replay', () => {
         const requestedEffort = view.header?.config?.reasoningEffort
         expect(sent?.reasoning_effort)
           .toBe(requestedEffort === 'off' ? undefined : requestedEffort)
-        const nativeCalls = view.messages.flatMap(message =>
-          Array.isArray(message.content)
-            ? message.content.filter(block => block.type === 'tool-call')
-              .map(block => [block.id, block.name,
-                typeof block.arguments === 'string' ? JSON.parse(block.arguments) : block.arguments])
-            : [])
+        const decode = (value: string): unknown => JSON.parse(value)
+        const nativeCalls = view.messages.flatMap((message) => {
+          const blocks: readonly ContentBlock[] = Array.isArray(message.content) ? message.content : []
+          return blocks.filter(block => block.type === 'tool-call')
+            .map(block => [block.id, block.name, typeof block.arguments === 'string' ? decode(block.arguments) : block.arguments])
+        })
         const sentCalls = (sent?.messages ?? []).flatMap(message =>
           (message.tool_calls ?? []).map(call =>
-            [call.id, call.function.name, JSON.parse(call.function.arguments)]))
+            [call.id, call.function.name, decode(call.function.arguments)]))
         expect(sentCalls).toEqual(nativeCalls)
         const nativeResults = view.messages.filter(message => message.role === 'tool')
           .map(message => message.toolCallId)

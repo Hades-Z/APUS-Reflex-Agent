@@ -250,7 +250,7 @@ describe.skipIf(process.platform === 'win32')('real Loader composition of task r
     try {
 
       const text = await (async (): Promise<string> => {
-        const decision = await agentEvents(context!, agent).waterfall(
+        const decision = await agentEvents(context, agent).waterfall(
           'agent/pre-step',
           { messages: [], turn: 1, step: 2, signal: new AbortController().signal },
           async () => ({ kind: 'enter' as const, messages: [] }),

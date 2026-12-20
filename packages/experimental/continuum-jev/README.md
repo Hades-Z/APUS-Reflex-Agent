@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-APUS Reflex Agent Full and Lite include this profile layer with active Session memory by default. Each committed human message in the `workspace` scope can become a verbatim record; execution facts are offered to the existing Reflex admitter for verification. Each turn recalls bounded records, and `history_read` reads compacted originals back. Remote judgement is enabled only for the existing `system-one` Provider and `workspace` data class under the controlled policy; credentials, provider readiness, durable preparation, network and response checks still apply. Explicitly disabling memory, turning Reflex off, or selecting `local-only` remains effective. Active recall injects no records when Reflex is unavailable; memory-write rules are unchanged.
+APUS Reflex Agent Full and Lite enable Session memory by default. Committed human messages in `workspace` can become verbatim records; Reflex verifies proposed execution facts. Turns recall bounded records, and `history_read` retrieves compacted originals. Remote judgement requires the controlled `system-one` provider, `workspace` data, credentials, a ready provider, durable preparation and network and response checks. Disabling memory or Reflex or selecting `local-only` still takes effect. If Reflex is unavailable, active recall injects nothing; write rules remain unchanged.
 
 ## Table of Contents
 

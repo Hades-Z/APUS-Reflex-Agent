@@ -401,19 +401,26 @@ export class SessionProjectionCache extends Service {
     }
     state.inFlight = true
     try {
+      state.queued = false
       do {
-        state.queued = false
         const cause = state.trigger
         try {
           await this.write(session)
         } catch (error) {
           this.ctx.logger.warn(`session projection cache: ${cause} write for "${session.id}" failed (cache stays stale): ${String(error)}`)
         }
-      } while (state.queued)
+      } while (this.takeQueued(state))
     } finally {
       state.inFlight = false
       if (retire) this.dirty.delete(session)
     }
+  }
+
+  /** Read and clear one follow-up request after a pass; a request made during its write sets it again. */
+  private takeQueued(state: DirtyState): boolean {
+    const queued = state.queued
+    state.queued = false
+    return queued
   }
 
   /** The live bookkeeping for one session, created on first touch. */

@@ -44,7 +44,7 @@ export function historicalRecords(records: readonly MemoryRecord[], owner: Sessi
 export function verifiedStatementDate(record: MemoryRecord, ref: MemorySourceRef): string | undefined {
   const times = record.sourceTimes?.filter(t => t.source.sessionId === ref.sessionId && t.source.eventSeq === ref.eventSeq)
   const time = times?.length === 1 ? times[0]?.statementTime : undefined
-  if (!time?.value || time.precision === 'unknown' || time.zone !== 'unspecified') return undefined
+  if (!time?.value || time.precision === 'unknown' || !Object.is(time.zone, 'unspecified')) return undefined
   if (time.value.length !== (time.precision === 'minute' ? 16 : 10) || knownThrough(`as of ${time.value}`) !== time.value) return undefined
   const raw = time.raw.replace(/ \([A-Za-z]+\)/u, '').replaceAll('/', '-').replace(' ', 'T')
   if (raw !== time.value) return undefined

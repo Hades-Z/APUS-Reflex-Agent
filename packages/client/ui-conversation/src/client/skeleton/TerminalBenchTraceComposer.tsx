@@ -9,7 +9,7 @@ import css from './InputBar.module.css'
 interface Props extends PropsLocale<'conversation'> {
   active: boolean
   client: TerminalBenchTraceClient
-  close(): void
+  close: () => void
 }
 
 /** Compose one free execution in the ordinary input area without involving the chat draft. */
@@ -89,10 +89,10 @@ export function TerminalBenchTraceComposer({ active, client, close, t }: Props) 
       <textarea
         ref={input} className={css.terminalBenchInput} aria-label={t('terminalBenchTrace.query')}
         placeholder={t('terminalBenchTrace.placeholder')} value={query} readOnly={locked} rows={3}
-        onChange={event => { setQuery(event.target.value); setCandidates([]) }}
+        onChange={(event) => { setQuery(event.target.value); setCandidates([]) }}
         onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
           if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
-            || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+            || event.nativeEvent.isComposing || Reflect.get(event.nativeEvent, 'keyCode') === 229) return
           event.preventDefault()
           if (!event.repeat) void submit()
         }}

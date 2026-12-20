@@ -1,62 +1,38 @@
-# 评测部署：链路先通，再跑题
+# Verify one evaluation before running a batch
 
-一天真实部署的教训。症状常是"答错""缺分""Langfuse 无轨迹"，原因几乎都在链路上。
+English | [中文](evaluation-deployment.zh.md)
 
-## 四条通道，四个 token
+Follow one authorized case through acceptance, execution, tracing and scoring. Acceptance does not establish that the model answered, and receiving some events does not establish that a score was saved. Keep the original run identifiers rather than resubmitting to locate a missing receipt.
 
-| 通道 | 发送方 | 接收方校验 |
+## Check four request paths
+
+| Path | Sender | Receiver and credential |
 |---|---|---|
-| `/v1/events` | APUS | Hub `AUTOEVAL_CALLBACK_TOKEN` |
-| `…/backend-result` | APUS | 流水线 `PIPELINE_API_TOKEN` |
-| `/v1/evaluations/<id>/results` | 流水线 | Hub `AUTOEVAL_CALLBACK_TOKEN` |
-| `/v1/runs` | 流水线 | APUS `DSH_SERVICE_TOKEN` |
+| `/v1/events` | APUS | Hub: `AUTOEVAL_CALLBACK_TOKEN` |
+| `…/backend-result` | APUS | Pipeline: `PIPELINE_API_TOKEN` |
+| `/v1/evaluations/<id>/results` | Pipeline | Hub: `AUTOEVAL_CALLBACK_TOKEN` |
+| `/v1/runs` | Pipeline | APUS: `DSH_SERVICE_TOKEN` |
 
-部署前一次比对四对哈希，别逐个撞 401。`AUTOEVAL_CALLBACK_TOKEN` 两侧同名同值，但**不等于** `PIPELINE_API_TOKEN`。
+Check each destination and compare the sender and receiver credentials without disclosing them. Both Hub requests use the same callback credential, not the pipeline credential. A 401 response to an unauthenticated request establishes reachability, not authorization or delivery.
 
-## Langfuse 地址
+## Read traces and scores separately
 
-`LANGFUSE_BASE_URL` 写 Docker 主机名（`langfuse-langfuse-web-1`）跨网络必超时。容器内请求返回 **401** 才叫通。写错不报错，只在写 Score 时留 `ConnectTimeout`。
+Check that the calling container can reach `LANGFUSE_BASE_URL`. Separate Docker networks may not resolve each other’s hostnames, and a wrong address may cause a `ConnectTimeout` only when writing scores. On an event-backed Langfuse v4 deployment, page through `/api/public/v2/observations` by trace ID and check the score and its owner via `/api/public/v3/scores`. If necessary, check `events_full` and `scores` in ClickHouse. A 404 from an older endpoint does not establish that a trace is missing.
 
-## 轨迹与 Score 是两条路
+If events are missing from a closed trace, preserve the record and investigate. Never fabricate events or change the verdict. If a rerun is necessary after a fix, obtain authorization and use a new execution identity.
 
-要分别读回。Langfuse v4 只能查 ClickHouse（`events_full`、`scores`）。**轨迹已收口后事件缺失不可补发**，只能改对配置重跑。
+## Preserve budgets and arm settings
 
-## 重建容器会重置变量
+Check startup arguments, environment files and mounts before recreating a container. Omitting `DSH_MAX_RUN_REQUEST_BYTES` once reduced the limit from 64 MiB to the 4 MiB default. Eight jobs reported `HarnessAcceptanceUnconfirmed` rather than a direct 413 response. After recreation, verify `/v1/capabilities`, the four request paths, `DSH_PATCHES` and the files actually loaded.
 
-`--env-file` 没写的全回默认。漏 `DSH_MAX_RUN_REQUEST_BYTES` → 上限 64 MiB 变 4 MiB → 8 个 job 全报 `HarnessAcceptanceUnconfirmed`（不是 413）。
+The single-request limit must not exceed the smaller of `DSH_MAX_READING_RUN_BYTES` and `DSH_MAX_PENDING_RUN_BYTES`. Each limit is at most 1 GiB. Compare `pendingHandoffs`, budgets, timeouts and concurrency across arms. Record intentional differences; do not attribute configuration effects to the memory switch.
 
-重建后核四项：`/v1/capabilities` 上限、四对 token、`DSH_PATCHES`、实际 bundle 文件名。
+## Verify loaded code and diagnostics
 
-三个预算须满足 `run ≤ min(reading, pending)`，各自 ≤ 1 GiB。
+Follow imports from `mount.js`. Editing `lib/types/index.js` does not change code already bundled into `lib/types-<hash>.js`. For hashed artifacts in read-only directories, align the import and mount paths. Verify interfaces and dependencies before mounting under a previous filename. Build and test in the remote Node 24 environment; local Node 20 lacks the required Zstandard support.
 
-## 两臂参数必须同值
+If the adapter retains only the last 400 lines of standard error, container logs may omit runtime errors. Check existing Session events, state files or the configured `DSH_DIAG_*_FILE`. Trigger an expected failure in isolation to verify that diagnostics are readable. `status().pending` counts events awaiting delivery, not available write slots. Diagnostics must not affect the verdict.
 
-`pendingHandoffs`、预算、超时都一样，否则差异可能来自参数。`diff` 后只剩功能开关三行才算合格。
+## End monitoring
 
-## 诊断写到能读到的地方
-
-运行时 stderr 进 400 行环形缓冲，**不进容器日志**。写 Session 事件（`ignorable: true`）、状态文件、或 `DSH_DIAG_*_FILE`。诊断只读，不得改判定。
-
-## 插桩前确认加载哪个文件
-
-`lib/types/index.js`（tsc）与 `lib/types-<hash>.js`（tsdown）是两份，`mount.js` 用后者。改错＝补丁从不触发。插桩后要制造一次失败确认真出现。
-
-## 产物换名用旧名挂载
-
-tsdown 按哈希改名，新名在只读根建不了挂载点。按旧名覆盖，`mount.js` 不用改。
-
-本机 Node 20 缺 zstd，构建设试都在远端 Node 24 容器跑。
-
-## 轮询要能主动结束
-
-`… && break` 查旧变量会睡到超时。拿到结果就杀后台任务。
-
----
-
-## 我自己踩的坑
-
-- **先猜后验**：先怀疑超时、并发、内存，全错。真正线索是打印运行时内部状态。
-- **改错文件两次**：插桩打在 `types/index.js`，实际加载 `types-B9oiX5vj.js`，白跑两轮 4000 轮重放。
-- **重建容器丢预算**：同一个错误犯两次，都是没按清单核对。
-- **用错计数器**：`status().pending` 是待投递事件数，不是写入槽位，误判三轮。
-- **两臂参数不同值**：一度只改 off 臂 patch，差异不可归因。
+Check the latest receipt on each poll. Once the result is final, stop only the monitor created for this check, not the real job. If the outcome is unknown, keep checking the original identity within the existing wait budget.

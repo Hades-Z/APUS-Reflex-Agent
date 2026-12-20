@@ -120,7 +120,7 @@ it('does not allow the current question after the pressure summary fails', async
     })).rejects.toThrow(/no durable receipt/)
     await expect(sdk.handleRequest('debug/session/replay-history', params))
       .resolves.toMatchObject({ canPrompt: false, sourcePersistence: 'durable' })
-    adapter.stream = ReplayAdapter.prototype.stream
+    adapter.stream = ReplayAdapter.prototype.stream.bind(adapter)
     const resumed = await sdk.handleRequest('debug/session/replay-history', params)
     expect(resumed).toMatchObject({ canPrompt: true, replayedMessages: 8, replayedTurns: 8 })
     const { events } = await (await ctx.sessionPersistence.open(sessionId, 'read')).read()
@@ -130,7 +130,7 @@ it('does not allow the current question after the pressure summary fails', async
     expect(events.filter(event => event.type === 'compaction/end')
       .some(event => event.data.error?.includes('summary provider unavailable'))).toBe(true)
     expect(events.some(event => event.type === 'debug/history-replay')).toBe(true)
-    expect(adapter.requests.every(request => JSON.stringify(request.messages).includes('Current question') === false)).toBe(true)
+    expect(adapter.requests.every(request => !JSON.stringify(request.messages).includes('Current question'))).toBe(true)
   })
 })
 

@@ -48,7 +48,7 @@ export async function processService() {
   const server = createServer((request, response) => {
     void (async () => {
       const chunks: Buffer[] = []
-      for await (const chunk of request) chunks.push(Buffer.from(chunk))
+      for await (const chunk of request) chunks.push(Buffer.from(chunk as Uint8Array))
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
       requests.push({ path: request.url ?? '', body })
       const id = String(body.call_id)
@@ -79,10 +79,10 @@ export async function processService() {
         jobs.set(id, job)
         writeFileSync(job.stdoutPath, '')
         writeFileSync(job.stderrPath, '')
-        child.stdout!.on('data', (data: Buffer) => {
+        child.stdout.on('data', (data: Buffer) => {
           job.stdout = Buffer.concat([job.stdout, data]); writeFileSync(job.stdoutPath, job.stdout)
         })
-        child.stderr!.on('data', (data: Buffer) => {
+        child.stderr.on('data', (data: Buffer) => {
           job.stderr = Buffer.concat([job.stderr, data]); writeFileSync(job.stderrPath, job.stderr)
         })
         child.once('error', () => { job.status = 'killed'; settle() })
@@ -92,7 +92,7 @@ export async function processService() {
           job.signal = signal
           settle()
         })
-        if (!body.stdin_pipe) child.stdin!.end(typeof body.stdin === 'string' ? body.stdin : undefined)
+        if (!body.stdin_pipe) child.stdin.end(typeof body.stdin === 'string' ? body.stdin : undefined)
         if (droppedSpawnResponses > 0) { droppedSpawnResponses--; request.destroy(); return }
       }
       if (body.op === 'read' && transientReadFailures > 0) {
@@ -145,7 +145,7 @@ export async function processService() {
     async close() {
       for (const job of jobs.values()) if (job.status === 'running') job.child.kill('SIGKILL')
       await Promise.all([...jobs.values()].map(job => job.done))
-      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+      await new Promise<void>((resolve, reject) => server.close((error) => { if (error) reject(error); else resolve() }))
       rmSync(directory, { recursive: true, force: true })
     },
   }

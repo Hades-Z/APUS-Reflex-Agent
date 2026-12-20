@@ -79,8 +79,8 @@ describe('retry-policy budget', () => {
     expect(result.isError).toBe(false)
     const records = session.snapshotEvents().filter((event: SessionEvent) => event.type === 'tool/retry-started')
     expect(records).toHaveLength(2)
-    expect(records.map((event) => (event.data as { attempt: number }).attempt)).toEqual([2, 3])
-    expect(records.map((event) => (event.data as { priorErrorCode: string }).priorErrorCode)).toEqual(['TRANSIENT', 'TRANSIENT'])
+    expect(records.map(event => (event.data as { attempt: number }).attempt)).toEqual([2, 3])
+    expect(records.map(event => (event.data as { priorErrorCode: string }).priorErrorCode)).toEqual(['TRANSIENT', 'TRANSIENT'])
     expect((records[0]?.data as { maxAttempts: number }).maxAttempts).toBe(3)
   })
 
@@ -92,7 +92,7 @@ describe('retry-policy budget', () => {
       callId: ToolCallId('c1'), name: 'always-fails', arguments: {}, signal: testSignal, agent,
     })
     expect(result.isError).toBe(true)
-    expect(eventTypes(session).filter((type) => type === 'tool/retry-started')).toHaveLength(2)
+    expect(eventTypes(session).filter(type => type === 'tool/retry-started')).toHaveLength(2)
   })
 
   it('a single-attempt budget never retries and records nothing', async () => {

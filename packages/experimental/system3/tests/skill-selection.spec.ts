@@ -57,7 +57,9 @@ function webSkillCandidateLimit(): number {
   const path = fileURLToPath(new URL('../../../../deploy/system3/runtime.patch.yml', import.meta.url))
   const entry = (loadOptionalPatches('test', path) ?? []).flatMap(patch => patch.insert ?? [])
     .find(candidate => candidate.id === 'system3')
-  const limit: unknown = entry?.config?.skillSelection?.maxCandidates
+  const config: unknown = entry?.config
+  const skillSelection = typeof config === 'object' && config !== null && 'skillSelection' in config ? config.skillSelection : undefined
+  const limit: unknown = typeof skillSelection === 'object' && skillSelection !== null && 'maxCandidates' in skillSelection ? skillSelection.maxCandidates : undefined
   if (typeof limit !== 'number') throw new Error('Web System3 skillSelection.maxCandidates must be numeric')
   return limit
 }

@@ -41772,7 +41772,7 @@
         "packages/experimental/continuum-jev/src/index.ts#ContinuumMemoryDecisionPolicy"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:30"
+        "packages/experimental/continuum-jev/src/index.ts:31"
       ]
     },
     {
@@ -49049,7 +49049,7 @@
       },
       "names": [],
       "sources": [
-        "packages/core/agent-loop/src/types.ts:95"
+        "packages/core/agent-loop/src/types.ts:96"
       ]
     },
     {
@@ -49438,7 +49438,7 @@
         "packages/context/continuum/src/retrieval.ts#MemoryDroppedRecord"
       ],
       "sources": [
-        "packages/context/continuum/src/retrieval.ts:63"
+        "packages/context/continuum/src/retrieval.ts:65"
       ]
     },
     {
@@ -65339,7 +65339,7 @@
         "packages/experimental/continuum-jev/src/index.ts#ContinuumJevSelection"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:27"
+        "packages/experimental/continuum-jev/src/index.ts:28"
       ]
     },
     {
@@ -67125,7 +67125,7 @@
         "packages/experimental/continuum-jev/src/index.ts#ContinuumMemoryAdmissionReceipt"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:345"
+        "packages/experimental/continuum-jev/src/index.ts:350"
       ]
     },
     {
@@ -73742,7 +73742,7 @@
         "packages/experimental/continuum-jev/src/index.ts#ContinuumMemoryDecisionReceipt"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:288"
+        "packages/experimental/continuum-jev/src/index.ts:293"
       ]
     },
     {
@@ -73802,7 +73802,7 @@
         "packages/context/continuum/src/context.ts#ContinuumMemorySource"
       ],
       "sources": [
-        "packages/context/continuum/src/context.ts:51"
+        "packages/context/continuum/src/context.ts:54"
       ]
     },
     {
@@ -76533,7 +76533,7 @@
         "packages/core/tools/src/index.ts#ToolRestriction"
       ],
       "sources": [
-        "packages/core/tools/src/index.ts:806"
+        "packages/core/tools/src/index.ts:812"
       ]
     },
     {
@@ -84808,7 +84808,7 @@
         "packages/experimental/continuum-jev/src/index.ts#ContinuumMemoryEvaluation"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:195"
+        "packages/experimental/continuum-jev/src/index.ts:200"
       ]
     },
     {
@@ -90097,7 +90097,7 @@
         "packages/core/agent-loop/src/types.ts#ToolExecutionPlanEventData"
       ],
       "sources": [
-        "packages/core/agent-loop/src/types.ts:43"
+        "packages/core/agent-loop/src/types.ts:44"
       ]
     },
     {
@@ -91454,7 +91454,7 @@
         "packages/experimental/continuum-jev/src/index.ts#TaxonomyBatchReceipt"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:906"
+        "packages/experimental/continuum-jev/src/index.ts:912"
       ]
     },
     {
@@ -93096,7 +93096,7 @@
         "packages/context/continuum/src/retrieval.ts#MemoryDropReason"
       ],
       "sources": [
-        "packages/context/continuum/src/retrieval.ts:60"
+        "packages/context/continuum/src/retrieval.ts:62"
       ]
     },
     {
@@ -107314,7 +107314,7 @@
         "packages/core/agent-loop/src/types.ts#ToolCatalogResolvedEventData"
       ],
       "sources": [
-        "packages/core/agent-loop/src/types.ts:23"
+        "packages/core/agent-loop/src/types.ts:24"
       ]
     },
     {
@@ -117379,7 +117379,7 @@
         "packages/core/agent-loop/src/types.ts#ToolExecutionPlanCall"
       ],
       "sources": [
-        "packages/core/agent-loop/src/types.ts:33"
+        "packages/core/agent-loop/src/types.ts:34"
       ]
     },
     {
@@ -117551,7 +117551,7 @@
         "packages/experimental/system3/src/decision-kernel.ts#System3DecisionMode"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:21",
+        "packages/experimental/continuum-jev/src/index.ts:22",
         "packages/experimental/system3/src/decision-kernel.ts:12"
       ]
     },
@@ -135232,7 +135232,7 @@
         "packages/experimental/continuum-jev/src/index.ts#MemorySelectionLimits"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:57"
+        "packages/experimental/continuum-jev/src/index.ts:58"
       ]
     },
     {
@@ -151585,7 +151585,7 @@
       },
       "names": [],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:211"
+        "packages/experimental/continuum-jev/src/index.ts:216"
       ]
     },
     {
@@ -152231,7 +152231,7 @@
         "packages/experimental/continuum-jev/src/index.ts#ContinuumMemoryQuestionBinding"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:244"
+        "packages/experimental/continuum-jev/src/index.ts:249"
       ]
     },
     {
@@ -183317,7 +183317,7 @@
         "packages/experimental/continuum-jev/src/index.ts#ContinuumMemoryRouting"
       ],
       "sources": [
-        "packages/experimental/continuum-jev/src/index.ts:262"
+        "packages/experimental/continuum-jev/src/index.ts:267"
       ]
     }
   ]

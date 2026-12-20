@@ -13,6 +13,14 @@ const config = {
   routeAbove: 1,
 } satisfies ContinuumJevConfig
 
+
+type TaxonomyFixtureNode = { id: string; label: string; description: string; path: string[]; parentId?: string; evidenceFocus?: string }
+type TaxonomyFixture = { nodes: TaxonomyFixtureNode[]; evidencePolicy?: string }
+
+async function readTaxonomy(path: string): Promise<TaxonomyFixture> {
+  return JSON.parse(await readFile(path, 'utf8')) as TaxonomyFixture
+}
+
 async function withTaxonomy<T>(run: (tagsPath: string) => Promise<T>): Promise<T> {
   const root = await mkdtemp(join(tmpdir(), 'dsh-taxonomy-test-'))
   const path = join(root, 'tags.json')
@@ -47,7 +55,7 @@ const candidate = { id: MemoryId('eligible'), label: 'memory', score: 1, excerpt
 describe('versioned L1 taxonomy', () => {
   it.each(['user-and-task', undefined])('pins the write criteria to the taxonomy file (%s)', evidencePolicy => withTaxonomy(async (tagsPath) => {
     if (evidencePolicy !== undefined) {
-      const taxonomy = JSON.parse(await readFile(tagsPath, 'utf8'))
+      const taxonomy = await readTaxonomy(tagsPath)
       await writeFile(tagsPath, JSON.stringify({ ...taxonomy, evidencePolicy }))
     }
     const provider = fake()
@@ -72,15 +80,15 @@ describe('versioned L1 taxonomy', () => {
     const selected = await selectContinuumMemory(queryProvider, { ...config, tagsPath }, {
       query: phrase, candidates: [candidate, { ...candidate, id: MemoryId('other') }],
     })
-    expect(provider.calls[0]?.questions.m0t0).toMatchObject({ instructions: expect.stringContaining(phrase) })
-    expect(queryProvider.calls[0]?.questions.r0).toMatchObject({ instructions: expect.stringContaining(phrase) })
+    expect(provider.calls[0]?.questions.m0t0?.instructions).toContain(phrase)
+    expect(queryProvider.calls[0]?.questions.r0?.instructions).toContain(phrase)
     expect(admitted.admittedTags).toEqual([['topic-22']])
     expect(selected.evaluation.routing?.tags).toEqual(['topic-22'])
   }))
 
   it('checks a child even when its parent scores low, then adds the configured parent ID', () => withTaxonomy(async (tagsPath) => {
-    const taxonomy = JSON.parse(await readFile(tagsPath, 'utf8'))
-    taxonomy.nodes[22] = { ...taxonomy.nodes[22], parentId: 'topic-0', path: ['Topic 0', 'Topic 22'], evidenceFocus: 'interface-properties' }
+    const taxonomy = await readTaxonomy(tagsPath)
+    taxonomy.nodes[22] = { ...taxonomy.nodes[22]!, parentId: 'topic-0', path: ['Topic 0', 'Topic 22'], evidenceFocus: 'interface-properties' }
     await writeFile(tagsPath, JSON.stringify(taxonomy))
     const provider = fake()
     const phrase = 'unlisted-state-314159'
@@ -94,7 +102,7 @@ describe('versioned L1 taxonomy', () => {
   }))
 
   it('rejects an unrecognized write evidence policy without asking Jev', () => withTaxonomy(async (tagsPath) => {
-    const taxonomy = JSON.parse(await readFile(tagsPath, 'utf8'))
+    const taxonomy = await readTaxonomy(tagsPath)
     await writeFile(tagsPath, JSON.stringify({ ...taxonomy, evidencePolicy: 'unrecognized' }))
     const provider = fake()
     await expect(admitContinuumMemory(provider, { ...config, tagsPath }, { candidates: [] }))

@@ -21,7 +21,7 @@ afterEach(async () => {
   }))
   await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose()))
   await Promise.all(servers.splice(0).map(server => new Promise<void>((resolve) => {
-    server.close(() => resolve())
+    server.close(() => { resolve() })
   })))
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
@@ -219,12 +219,16 @@ describe.skipIf(process.platform === 'win32')('remote filesystem', () => {
     const results = await Promise.all(Array.from({ length: 6 }, (_, index) => new Promise<Record<string, unknown>>((resolve, reject) => {
       const command = probeCommand({ op: 'write', path, content: String(index), expectedVersion: String(info.version) })
       const child = execFile('sh', ['-c', command], (error, stdout) => {
-        if (error) reject(error)
+        if (error) reject(error instanceof Error ? error : new Error('Probe command failed', { cause: error }))
         else {
-          try { resolve(JSON.parse(stdout) as Record<string, unknown>) } catch (error) { reject(error) }
+          try {
+            resolve(JSON.parse(stdout) as Record<string, unknown>)
+          } catch (error) {
+            reject(error instanceof Error ? error : new Error(String(error)))
+          }
         }
       })
-      children.push({ child, done: new Promise<void>(resolve => child.once('close', () => resolve())) })
+      children.push({ child, done: new Promise<void>(resolve => child.once('close', () => { resolve() })) })
     })))
     expect(results.filter(result => result.ok === true)).toHaveLength(1)
     expect(results.filter(result => result.code === 'FS_STALE_VERSION')).toHaveLength(5)

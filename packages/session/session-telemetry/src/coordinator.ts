@@ -174,7 +174,7 @@ export class SessionTelemetryCoordinator {
         const parent = session.header.parentSession
         if (parent !== undefined && session.header.origin === 'subagent' && !session.restoredFromLog) {
           const live = ctx.sessions.get(parent)
-          const registry = ctx.get('sessionRunContext') as SessionRunContextRegistry | undefined
+          const registry = ctx.get('sessionRunContext')
           if (live !== undefined) registry?.inherit(session, live)
         }
         this.adopt(session)
@@ -285,7 +285,7 @@ export class SessionTelemetryCoordinator {
    * @returns the exported copy, subject to the mounted redaction policy.
    */
   projectEvent(session: Session, event: SessionEvent, historySource?: boolean): SessionTelemetryRecord {
-    const runRegistry = this.ctx.get('sessionRunContext') as SessionRunContextRegistry | undefined
+    const runRegistry = this.ctx.get('sessionRunContext')
     return this.projectLedgerEvent(session, event, runRegistry?.of(session), runRegistry?.rootOf(session),
       historySource ?? runRegistry?.isReplaySource(session))
   }

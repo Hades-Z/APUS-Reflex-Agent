@@ -66,6 +66,10 @@ export class AssistantStreamAttempt {
     this.assembler.push(timed.chunk)
     if (!this.generatedOutput) {
       switch (timed.chunk.type) {
+        case 'block-start':
+        case 'finish':
+        case 'usage':
+          break
         case 'text-delta':
         case 'reasoning-delta':
           this.generatedOutput = timed.chunk.text.length > 0

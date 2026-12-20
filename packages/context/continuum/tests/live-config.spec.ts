@@ -102,8 +102,9 @@ it('keeps lexical recall when the Loader profile does not require a selector', a
   agent.followup(user('What is the release code?'))
   await agent.whenIdle()
   expect(adapter.requests).toHaveLength(2)
+  const recallSource: unknown = expect.objectContaining({ kind: 'continuum-memory' })
   expect(adapter.requests[1]?.messages).toEqual(expect.arrayContaining([
-    expect.objectContaining({ source: expect.objectContaining({ kind: 'continuum-memory' }) }),
+    expect.objectContaining({ source: recallSource }),
   ]))
 })
 

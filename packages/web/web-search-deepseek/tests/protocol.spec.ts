@@ -101,7 +101,10 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await new Promise<void>((resolve, reject) => {
-    server.close((error) => { error === undefined ? resolve() : reject(error) })
+    server.close((error) => {
+      if (error === undefined) resolve()
+      else reject(error)
+    })
   })
 })
 
@@ -182,7 +185,7 @@ describe('search protocol dialects', () => {
       const one = provider({ baseURL: failingOrigin })
       await expect(one.search({ query: QUERY })).rejects.toMatchObject({ code: 'WEB_PROVIDER_ERROR' })
     } finally {
-      await new Promise<void>((resolve) => { failing.close(() => resolve()) })
+      await new Promise<void>((resolve) => { failing.close(() => { resolve() }) })
     }
   })
 
@@ -205,7 +208,7 @@ describe('search protocol dialects', () => {
       const one = provider({ baseURL: silentOrigin, protocol: 'openai-responses' })
       await expect(one.search({ query: QUERY })).rejects.toThrow(/without running a search/u)
     } finally {
-      await new Promise<void>((resolve) => { silent.close(() => resolve()) })
+      await new Promise<void>((resolve) => { silent.close(() => { resolve() }) })
     }
   })
 })

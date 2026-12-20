@@ -495,7 +495,7 @@ describe('hybrid create indexing', () => {
       await h.service.whenSettled(writer)
       expect(await h.ctx.sessions.flush(writer.session)).toBe(true)
     }
-    await vi.waitFor(() => expect(h.selector.comparisons.map(call => call.step)).toEqual(['scope', 'relation']))
+    await vi.waitFor(() => { expect(h.selector.comparisons.map(call => call.step)).toEqual(['scope', 'relation']) })
     const question = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Which ink do I prefer now?' }] })
     const decision = await agentEvents(h.ctx, h.agent).waterfall('agent/pre-step', {
       messages: [question], turn: 1, step: 1, signal: new AbortController().signal,
@@ -844,7 +844,7 @@ describe('hybrid create indexing', () => {
       { payload_json: string } | undefined
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
     db.close()
-    const trace = JSON.parse(traceRow?.payload_json ?? '{}')
+    const trace = JSON.parse(traceRow?.payload_json ?? '{}') as { recallId: string; excludedRecords: readonly object[] }
     expect(trace).toMatchObject({
       retrievalFacts: {
         snapshotVersion: 2,
@@ -898,7 +898,10 @@ describe('hybrid create indexing', () => {
     const row = db.prepare('SELECT payload_json FROM bm25_recall_traces WHERE user_id = ?').get('user-a') as
       { payload_json: string } | undefined
     db.close()
-    const trace = JSON.parse(row?.payload_json ?? '{}')
+    const trace = JSON.parse(row?.payload_json ?? '{}') as {
+      retrievalFacts: { handoff: readonly object[]; excluded: { recordId: string }[] }
+      excludedRecords: readonly object[]
+    }
     expect(trace.retrievalFacts.handoff).toContainEqual(expect.objectContaining({ recordId: 'record-a', fusedRank: 1 }))
     expect(trace.retrievalFacts.excluded.filter((entry: { recordId: string }) => entry.recordId === 'record-a')).toEqual([])
     expect(trace.excludedRecords).toContainEqual(expect.objectContaining({ recordId: 'record-z', revision: 1 }))
@@ -1122,7 +1125,7 @@ describe('hybrid create indexing', () => {
     let checkpoint = db.prepare('SELECT status, payload_json FROM bm25_checkpoints').get() as
       { status: string; payload_json: string }
     expect(checkpoint.status).toBe('failed')
-    expect(JSON.parse(checkpoint.payload_json).unexamined).toEqual([{ start: 1, end: 9, reason: 'max-grams' }])
+    expect((JSON.parse(checkpoint.payload_json) as { unexamined: readonly object[] }).unexamined).toEqual([{ start: 1, end: 9, reason: 'max-grams' }])
     db.close()
     await first.ctx.fiber.dispose()
     contexts.splice(contexts.indexOf(first.ctx), 1)

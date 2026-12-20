@@ -122,8 +122,8 @@ function canonicalJson(value: unknown): string {
     const record = value as Record<string, unknown>
     return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`
   }
-  const encoded = JSON.stringify(value)
-  if (encoded === undefined) throw new TypeError('history timeline is not JSON serializable')
+  const encoded: unknown = JSON.stringify(value)
+  if (typeof encoded !== 'string') throw new TypeError('history timeline is not JSON serializable')
   return encoded
 }
 
@@ -148,7 +148,7 @@ function timelineText(value: unknown): string {
 
 function parseStatementTime(value: unknown): SessionHistoryStatementTime | null {
   if (value === null) return null
-  const record = timelineRecord(value, ['raw', 'precision', 'granularity', 'zone', ...(typeof value === 'object' && value !== null && 'value' in value ? ['value'] : [])])
+  const record = timelineRecord(value, ['raw', 'precision', 'granularity', 'zone', ...(typeof value === 'object' && 'value' in value ? ['value'] : [])])
   const raw = timelineText(record.raw)
   if (record.granularity !== 'session' || record.zone !== 'unspecified'
     || (record.precision !== 'minute' && record.precision !== 'day' && record.precision !== 'unknown')) {
@@ -296,7 +296,7 @@ type ReplaySourceTime = {
  */
 export function historySourceTimes(replayId: string, messages: readonly StandardHistoryMessage[], timeline: SessionHistoryTimeline): {
   observe(event: SessionEvent): void
-  lookup(seq: SessionSeq): ReplaySourceTime | undefined
+  readonly lookup: (seq: SessionSeq) => ReplaySourceTime | undefined
 } {
   const byId = new Map<string, ReplaySourceTime>()
   const bySeq = new Map<SessionSeq, ReplaySourceTime>()
@@ -380,8 +380,9 @@ export class HistoryReplayWriter {
         turn.push(entry)
         if (entry.type !== 'turn/end') continue
         let through: SessionSeq | undefined
-        await admitTurn(async () => {
+        await admitTurn(() => {
           for (const source of turn) through = publish(source).seq
+          return Promise.resolve()
         })
         if (through === undefined) throw new Error('replay turn was not appended')
         // The checkpoint drains admission; it must never run inside that same admission.

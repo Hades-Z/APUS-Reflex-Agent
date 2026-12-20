@@ -51,7 +51,10 @@ export class RuntimeFactsRegistry {
     this.artifact = readArtifactIdentity(process.env, process.argv[1])
   }
 
-  /** @returns Artifact identity verified at boot, without exposing the local paths. */
+  /**
+   * Return the artifact identity verified when this profile started, or the unverified identity.
+   * @returns Artifact identity verified at boot, without exposing the local paths.
+   */
   artifactIdentity(): RuntimeArtifactIdentity {
     return { ...this.artifact }
   }

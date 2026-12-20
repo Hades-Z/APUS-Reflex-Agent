@@ -32,6 +32,7 @@ import {
 } from './context.ts'
 import { MemoryAccess, classifyStatement, memoryDomain, memoryPublication, sessionOnly, type MemoryPublication } from './sharing.ts'
 import { ContinuumRequestHistory } from './request-history.ts'
+import { isIndexableSourceEvent, memorySources, observeMemorySource } from './memory-sources.ts'
 import { assistantQuestionSeq, canReadAssistantExcerpt, executionRecordContent, MAX_EXECUTION_RECORD_CHARS } from './source-excerpt.ts'
 import { rankedMemoryCandidate, retrieveMemoryWorkingSet, type MemoryCandidate, type MemoryCandidatePool } from './retrieval.ts'
 import { compareAndSettle, comparisonStatement, makePairs, writeAlternatives, type ComparisonStatement } from './conflict.ts'
@@ -321,7 +322,9 @@ export interface ContinuumMemoryService {
    * @returns a promise that settles after replay admissions have settled.
    */
   admitReplayedHistory(agent: Agent, scope?: ReplayAdmissionScope, write?: () => Promise<void>, signal?: AbortSignal): Promise<void>
-  /** Whether the service can own both source publication and admission of a fresh replay turn. */
+  /** Check whether the current mode and admitter support concurrent replay admission.
+   * @returns Whether the service can publish and admit a fresh replay turn.
+   */
   supportsReplayTurnAdmission?(): boolean
   /**
    * Admit and persist one source-backed record in the Agent's Session.
@@ -362,13 +365,31 @@ export interface ContinuumMemoryService {
    * @returns one result per input key; unresolved results never substitute another revision.
    */
   resolveRecordKeys(agent: Agent, keys: readonly RecordKey[], signal: AbortSignal): Promise<readonly ContinuumRecordResolution[]>
-  /** Build the metadata and seven-window draft from one pinned SQLite snapshot. */
+  /** Build the metadata and seven-window draft from one pinned SQLite snapshot.
+   * @param agent - Agent whose Session owns the recall.
+   * @param ticket - Current read authorization for the requesting principal and scopes.
+   * @param query - Text used to retrieve matching records.
+   * @param turn - Turn requesting the draft.
+   * @param step - Step within that turn.
+   * @param signal - Cancellation for this recall.
+   * @param readbacks - Optional candidates to recheck against the source and index snapshot.
+   * @returns A draft for category selection, or undefined if no authorized draft is available.
+   */
   beginHybridRecall(agent: Agent, ticket: ContinuumMemoryReadTicket, query: string, turn: number, step: number,
     signal: AbortSignal, readbacks?: readonly MemoryCandidate[]): Promise<ContinuumHybridDraftStage | undefined>
-  /** Complete the same draft with settled L1 categories, gate, fuse and project exact excerpts. */
+  /** Filter and combine candidates from the draft, then project exact excerpts.
+   * @param agent - Agent whose Session and readable scopes must still match the draft.
+   * @param stage - Draft and request captured by beginHybridRecall.
+   * @param categories - Settled L1 categories, if classification ran.
+   * @param signal - Cancellation for this recall.
+   * @returns Bounded candidates, route evidence and the selection plan for the same draft.
+   */
   completeHybridRecall(agent: Agent, stage: ContinuumHybridDraftStage, categories: L1QueryCategories | undefined,
     signal: AbortSignal): Promise<ContinuumHybridCompletion>
-  /** Persist bounded hybrid route facts without extending the V5 Session events. */
+  /** Record bounded hybrid route facts separately from the Session log.
+   * @param agent - Agent that performed the recall.
+   * @param input - Recall ID, snapshot version and serialized route facts.
+   */
   recordHybridRecall(agent: Agent, input: {
     readonly recallId: string
     readonly snapshotVersion: number
@@ -449,20 +470,16 @@ function isHybridRanker(ranker: ContinuumTextRanker | undefined): ranker is Cont
     && 'rankStored' in ranker && typeof ranker.rankStored === 'function' && 'fuse' in ranker && typeof ranker.fuse === 'function'
 }
 
-/** Only original human, model and tool messages may found a hybrid record. */
-function isIndexableSourceEvent(event: SessionEvent): boolean {
-  if (event.type === 'user/message') return event.data.source.kind === 'user'
-  if (event.type === 'assistant/message') return event.data.interrupted !== true && event.data.message.source.kind === 'model'
-  if (event.type === 'tool/result') return event.data.message.source.kind === 'tool'
-  return false
+function isCancelled(signal: AbortSignal): boolean {
+  return signal.aborted
 }
 
 /** Verify derivation references and text without upgrading old availability into a current read claim. */
-function attachmentEvidenceMatches(record: MemoryRecord, events: ReadonlyMap<SessionId, readonly SessionEvent[]>): boolean {
+function attachmentEvidenceMatches(record: MemoryRecord, users: ReadonlyMap<SessionId, ReadonlyMap<SessionSeq, SessionEvent<'user/message'>>>): boolean {
   for (const evidence of record.attachmentDerivations ?? []) {
     if (!record.content.includes(evidence.text)) return false
-    const source = events.get(evidence.source.sessionId)?.find(event => event.seq === evidence.source.eventSeq)
-    if (source?.type !== 'user/message') return false
+    const source = users.get(evidence.source.sessionId)?.get(evidence.source.eventSeq)
+    if (source === undefined) return false
     const file = source.data.content.find(block => block.type === 'file' && block.attachment.attachmentId === evidence.attachmentId)
     if (file?.type !== 'file' || file.attachment.bytes !== evidence.bytes) return false
   }
@@ -684,7 +701,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       this.comparisonStore ??= openConflictStore(backend)
       const store = await this.comparisonStore
       const peers = new Set((await store.lookupPeers(this.conflictRecordIdentity(anchor))).map(item => item.peer))
-      if (!current() || signal.aborted || peers.size === 0) return undefined
+      if (!current() || isCancelled(signal) || peers.size === 0) return undefined
       const known = new Set(selected.map(candidate => candidate.id))
       const eligible = authorized.filter(record => !known.has(record.id) && record.scope === anchor.scope
         && record.sourceRefs.every(ref => ref.sessionId === agent.session.id) && peers.has(this.conflictRecordIdentity(record)))
@@ -694,7 +711,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       }, query)
       return ranks.candidates.find(candidate => candidate.score > 0)
     } catch (_error: unknown) {
-      if (!signal.aborted) this.ctx.logger.warn('Continuum could not verify a linked recall candidate.')
+      if (!isCancelled(signal)) this.ctx.logger.warn('Continuum could not verify a linked recall candidate.')
       return undefined
     }
   }
@@ -867,7 +884,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     if (comparison?.singleWriter && (comparison.writeMode === 'shadow' || comparison.writeMode === 'active')) {
       this.conflictWrites = new ConflictWrites(comparison.maxPendingComparisons ?? 32, comparison.writeConcurrency ?? 1,
         (_session, item, signal) => this.compareWrittenRecord(item.agent, item.event, item.snapshot, signal),
-        () => ctx.logger.warn('The memory comparison worker failed.'))
+        () => { ctx.logger.warn('The memory comparison worker failed.') })
     }
     ctx.effect(() => async () => {
       this.comparisonLifetime.abort()
@@ -880,7 +897,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     })
     const scoped = config.sharing === 'session' || config.sharing === 'scoped'
     const evidenceRecall = scoped || config.evidenceRecall === true || config.evidenceCoverageMode === 'active'
-    if (ctx.get('requestHistory') === undefined) new ContinuumRequestHistory(ctx, this, { ...config, evidenceRecall })
+    if (ctx.get('requestHistory') === undefined) new ContinuumRequestHistory(ctx, this, {
+      evidenceRecall, evidenceCoverageMode: config.evidenceCoverageMode, conflict: config.conflict,
+      ...(config.historyRetainTokens === undefined ? {} : { historyRetainTokens: config.historyRetainTokens }),
+    })
     if (scoped) ctx.on('tools/pre-execute', async (exec, next) => {
       // A grant covers individual records, not the complete log of their source Session.
       if (exec.name !== 'history_read' && exec.name !== 'history_search') return next()
@@ -955,7 +975,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       this.disposedAgents.add(agent)
     })
     ctx.on('session/event', (session, event) => {
-      if (String(event.type) === 'debug/history-replay-intent' && this.config.sharing === 'scoped') {
+      observeMemorySource(session, event)
+      const type: string = event.type
+      if (type === 'debug/history-replay-intent' && this.config.sharing === 'scoped') {
         this.accesses.set(session, new MemoryAccess(this.config, session.id, true))
         this.invalidateReaders()
       }
@@ -976,7 +998,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       // defer admission until the source append has completed.
       queueMicrotask(() => {
         try {
-          this.admitUserMessage(session, event, undefined, undefined, (agent, classify) => this.queueUserClassification(agent, classify))
+          this.admitUserMessage(session, event, undefined, undefined, (agent, classify) => {
+            this.queueUserClassification(agent, classify)
+          })
         } catch (error: unknown) {
           this.ctx.logger.warn(`continuum memory admission failed: ${String(error)}`)
         }
@@ -1221,13 +1245,14 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           }
           step.candidatesPublished = this.writeExecutionCandidates(
             agent, session, step.writeId, triggerRef, window, 'candidates_ready', undefined,
-            executionCandidateFacts(session, step.candidates), [], step.sourceScan,
+            executionCandidateFacts(session, step.sourceScan), [], step.sourceScan,
           )
           if (++candidatesPublished % 256 === 0) sample?.('execution_candidates_progress', candidatesPublished, scannedSteps)
         }
         if (sample !== undefined) dispatchAt = performance.now()
         await Promise.all(eligible.map(async (step) => {
-          if (signal.aborted || step.opened.signal.aborted) return
+          const cancelled = () => signal.aborted || step.opened.signal.aborted
+          if (cancelled()) return
           const resumed = this.indexOnlyJudgement(agent, step)
           if (resumed !== undefined) {
             step.judge = () => Promise.resolve(resumed)
@@ -1237,14 +1262,14 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           try {
             const judged = await judgeExecution(agent, {
               candidates: step.candidates,
-              isCurrent: () => !signal.aborted && !step.opened.signal.aborted
+              isCurrent: () => !cancelled()
                 && !this.disposedAgents.has(agent) && this.state().enabled,
               writeId: step.writeId,
               ...(step.recoveryEvents === undefined ? {} : { recoveryEvents: step.recoveryEvents }),
             }, signal)
             step.judge = () => Promise.resolve(judged)
           } catch (error: unknown) {
-            if (signal.aborted || step.opened.signal.aborted) judgementsCancelled += 1
+            if (cancelled()) judgementsCancelled += 1
             else judgementsRejected += 1
             step.judge = () => Promise.reject(error instanceof Error ? error : new Error(String(error)))
           }
@@ -1369,7 +1394,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       // maxPool bounds one route and one read, not the complete nine-route candidate union.
       sources.push(...await store.readSources(this.readable(agent.session), keys.slice(offset, offset + chunkSize)))
     }
-    const events = new Map<SessionId, readonly SessionEvent[]>()
+    const users = new Map<SessionId, ReadonlyMap<SessionSeq, SessionEvent<'user/message'>>>()
+    const projections = new Map<SessionId, MemoryRecordStore>()
+    const failedSessions = new Set<SessionId>()
     const pending: MemorySourceRef[] = []
     const seenRefs = new Set<string>()
     for (const source of sources) {
@@ -1377,31 +1404,39 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       if (seenRefs.has(refKey)) continue
       seenRefs.add(refKey)
       const live = source.sessionId === agent.session.id ? agent.session : this.agentsBySession.get(source.sessionId)?.session
-      if (live !== undefined) events.set(source.sessionId, live.snapshotEvents())
-      else pending.push({ sessionId: source.sessionId, eventSeq: source.eventSeq })
+      if (live === undefined) pending.push({ sessionId: source.sessionId, eventSeq: source.eventSeq })
+      else if (!users.has(source.sessionId)) {
+        const facts = memorySources(live)
+        users.set(live.id, new Map(facts.users))
+        try {
+          projections.set(live.id, facts.restore(live.id))
+        } catch {
+          failedSessions.add(live.id)
+        }
+      }
     }
-    const failedSessions = new Set<SessionId>()
     if (pending.length > 0) {
       const persistence = this.ctx.get('sessionPersistence')
       if (persistence === undefined) {
         for (const ref of pending) failedSessions.add(ref.sessionId)
       } else {
         try {
-          await readMemorySourceEvents(persistence, pending, signal, (sessionId, log) => { events.set(sessionId, log) })
+          await readMemorySourceEvents(persistence, pending, signal, (sessionId, log) => {
+            const messages = new Map<SessionSeq, SessionEvent<'user/message'>>()
+            for (const event of log) if (event.type === 'user/message') messages.set(event.seq, event)
+            users.set(sessionId, messages)
+            try {
+              projections.set(sessionId, foldMemoryRecordEvents(log, new MemoryRecordStore(), undefined, sessionId))
+            } catch {
+              failedSessions.add(sessionId)
+            }
+          })
         } catch {
           for (const ref of pending) failedSessions.add(ref.sessionId)
         }
       }
     }
     signal.throwIfAborted()
-    const projections = new Map<SessionId, MemoryRecordStore>()
-    for (const [sessionId, log] of events) {
-      try {
-        projections.set(sessionId, foldMemoryRecordEvents(log, new MemoryRecordStore(), undefined, sessionId))
-      } catch {
-        failedSessions.add(sessionId)
-      }
-    }
     return keys.map((key): ContinuumRecordResolution => {
       const matchedSources = sources.filter(source => keyId(source.key) === keyId(key))
       if (matchedSources.length === 0) return { key, unresolved: 'missing-source' }
@@ -1414,7 +1449,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           ref.sessionId === source.sessionId && ref.eventSeq === source.eventSeq))
         if (this.access(agent.session) && (record.sourceRefs.length !== matchedSources.length
           || record.sourceRefs.some(ref => ref.sessionId !== source.sessionId))) continue
-        if (complete && attachmentEvidenceMatches(record, events)) return { key, record }
+        if (complete && attachmentEvidenceMatches(record, users)) return { key, record }
       }
       return {
         key,
@@ -1458,8 +1493,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       const offered = readbacks.slice(0, limits.maxRerankCandidates - 1).filter((candidate) => {
         const record = candidate.record
         if (candidate.id !== record.id || !authorized.includes(record) || record.sourceRefs.length !== 1) return false
-        const source = agent.session.eventAt(record.sourceRefs[0].eventSeq)
-        return source?.type === 'user/message' && source.data.source.kind === 'user' && memorySourceText(source) === record.content
+        const source = memorySources(agent.session).users.get(record.sourceRefs[0].eventSeq)
+        return source?.data.source.kind === 'user' && memorySourceText(source) === record.content
           && candidate.excerptStart >= 0 && candidate.excerptEnd <= record.content.length && candidate.excerpt.length > 0
           && record.content.slice(candidate.excerptStart, candidate.excerptEnd) === candidate.excerpt
       })
@@ -1676,7 +1711,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const records = ticket === undefined ? undefined : projection.controller.authorizedCorpus(ticket)
     if (ticket === undefined || records === undefined || this.disposedAgents.has(agent)) throw new Error('Continuum memory is not available')
     const session = agent.session
-    const sources = new Map(session.snapshotEvents().map(event => [event.seq, event]))
+    const sources = new Map(memorySources(session).users)
     const result = { taxonomy, eligible: records.length, alreadyComplete: 0, completed: 0, missingSource: 0, failed: 0, pending: 0 }
     let attempted = 0
     for (const record of records.toReversed()) {
@@ -1689,7 +1724,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       const source = record.sourceRefs.find((ref) => {
         if (ref.sessionId !== session.id) return false
         const event = sources.get(ref.eventSeq)
-        return event?.type === 'user/message' && event.data.source.kind === 'user' && memorySourceText(event) === record.content
+        return event?.data.source.kind === 'user' && memorySourceText(event) === record.content
       })
       if (source === undefined) { result.missingSource += 1; continue }
       if (attempted >= maxRecords) { result.pending += 1; continue }
@@ -1990,7 +2025,11 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const bytes = await readFile(manifestPath)
     const manifestDigest = createHash('sha256').update(bytes).digest('hex')
     if (manifestDigest !== expectedDigest) throw new Bm25StoreError('recovery manifest digest does not match deployment', 'corrupt')
-    const manifest = RecoveryManifestSchema(JSON.parse(bytes.toString('utf8')))
+    const parsed: unknown = JSON.parse(bytes.toString('utf8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Bm25StoreError('recovery manifest must be an object', 'corrupt')
+    }
+    const manifest = RecoveryManifestSchema(parsed)
     if (manifest.userPartition !== userPartition) {
       throw new Bm25StoreError('recovery manifest belongs to another user', 'version-mismatch')
     }
@@ -2060,7 +2099,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         const logical = entry.scopes.filter(scope => this.config.scopes.includes(scope))
         const access = this.config.sharing && this.config.sharing !== 'legacy'
           ? new MemoryAccess(this.config, SessionId(entry.sessionId), entry.caseId !== undefined
-            || log.some(event => String(event.type).startsWith('debug/history-replay'))) : undefined
+            || log.some(event => event.type.startsWith('debug/history-replay'))) : undefined
         const allowed = new Set(access?.readable(logical) ?? logical)
         for (const scope of allowed) restoredScopes.add(scope)
         const records = folded.snapshot().filter(record => record.status === 'active' && allowed.has(record.scope))
@@ -2189,16 +2228,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const sources = record.sourceRefs.map((ref) => {
       const session = ref.sessionId === agent.session.id ? agent.session : this.agentsBySession.get(ref.sessionId)?.session
       if (session === undefined) throw new Error('Continuum hybrid source Session is not authorized or open')
-      let opened: { readonly turn: number; readonly step: number } | undefined
-      let found: SessionEvent | undefined
-      let foundOpen = opened
-      for (const event of session.snapshotEvents()) {
-        if (event.seq > ref.eventSeq) break
-        if (event.type === 'step/start') opened = { turn: event.data.turn, step: event.data.step }
-        if (event.seq === ref.eventSeq) { found = event; foundOpen = opened; break }
-        if (event.type === 'step/end') opened = undefined
-      }
-      if (found === undefined || !isIndexableSourceEvent(found)) throw new Error('Continuum hybrid source is missing or not an original message')
+      const found = memorySources(session).positions.get(ref.eventSeq)
+      if (found === undefined) throw new Error('Continuum hybrid source is missing or not an original message')
+      const foundOpen = found.opened
       const rootSessionId = this.rootSessionFor(session)
       return {
         sessionId: ref.sessionId, eventSeq: ref.eventSeq, time: found.time,
@@ -2229,7 +2261,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     if (!this.config.sharing || this.config.sharing === 'legacy') return undefined
     let access = this.accesses.get(session)
     if (!access) {
-      const replay = session.snapshotEvents().some(event => String(event.type).startsWith('debug/history-replay'))
+      const replay = memorySources(session).replay
       access = new MemoryAccess(this.config, session.id, replay)
       this.accesses.set(session, access)
     }
@@ -2249,8 +2281,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     if (!access) return record
     if (record.sourceRefs.some(ref => ref.sessionId !== session.id)) throw new Error('Memory sources must belong to the writing session')
     const source = record.sourceRefs[0]
-    const event = session.eventAt(source.eventSeq)
-    const direct = event?.type === 'user/message' && event.seq === source.eventSeq && event.data.source.kind === 'user'
+    const event = memorySources(session).users.get(source.eventSeq)
+    const direct = event?.data.source.kind === 'user' && event.seq === source.eventSeq
       && record.sourceRefs.length === 1 && memorySourceText(event) === record.content
     const inferred: MemoryPublication = origin === 'execution' || record.kind === 'task'
       ? { subject: 'execution', audience: 'session' }
@@ -2273,10 +2305,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       return existing
     }
     const tags = new ContinuumL1Index()
-    // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-    const store = foldMemoryRecordEvents(
-      agent.session.snapshotEvents(), new MemoryRecordStore(), undefined, agent.session.id, entry => tags.add(entry),
-    )
+    const store = memorySources(agent.session).restore(agent.session.id, (entry) => { tags.add(entry) })
     const authority = this.access(agent.session) === undefined ? undefined : {
       resolve: (requested: ContinuumMemoryReadTicket['principal']) => {
         const access = this.access(agent.session)
@@ -2605,7 +2634,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       return
     }
     const candidates = sourceScan().candidates
-    const offered: MemoryWriteCandidateFact[] = executionCandidateFacts(session, candidates)
+    const offered: MemoryWriteCandidateFact[] = executionCandidateFacts(session, sourceScan())
     if (candidates.length === 0) {
       candidatesEvent('skipped', 'no-candidates', [], [])
       finish({ turn: opened.turn, step: opened.step, outcome: 'skipped', reason: 'no-new-facts', candidateRecords: 0 }, empty)
@@ -3154,11 +3183,11 @@ function writeResultOf(
 
 /** Normalize the execution candidates offered by either live or replay admission. */
 function executionCandidateFacts(
-  session: Session, candidates: readonly ContinuumExecutionCandidate[],
+  session: Session, scan: ReturnType<typeof scanExecutionWindow>,
 ): MemoryWriteCandidateFact[] {
-  return candidates.map((candidate) => {
+  return scan.candidates.map((candidate) => {
     const seq = SessionSeq(candidate.seq)
-    const sourceChars = sourceTextLength(session, seq) ?? candidate.content.length
+    const sourceChars = scan.lengths.get(candidate.seq) ?? candidate.content.length
     return {
       candidateId: candidate.id,
       sourceRefs: [sourceRefOf(session.id, seq)],
@@ -3174,6 +3203,7 @@ function executionCandidateFacts(
 /** Match history readbacks against calls in the already supplied, contiguous step window. */
 function scanExecutionWindow(events: readonly SessionEvent[], start: number, end: number) {
   const scan = executionSourceScan(events, start, end)
+  const lengths = new Map<number, number>()
   const readbacks = new Set<number>()
   const offset = Number(events[0]?.seq ?? 0)
   // A shared archive is read-only even when the tool runtime omitted sourceEventSeqs.
@@ -3181,6 +3211,7 @@ function scanExecutionWindow(events: readonly SessionEvent[], start: number, end
     && event.seq >= start && event.seq < end ? [event.data.callId] : []))
   for (const { seq } of scan.candidates) {
     const result = events[seq - offset]
+    if (result?.seq === seq) lengths.set(seq, sourceTextLength(result))
     if (result?.type !== 'tool/result' || result.seq !== seq) continue
     if (archiveCalls.has(result.data.message.toolCallId)) { readbacks.add(seq); continue }
     if (result.sourceEventSeqs?.length !== 1) continue
@@ -3191,13 +3222,11 @@ function scanExecutionWindow(events: readonly SessionEvent[], start: number, end
       && call.data.step === result.data.step && call.data.callId === result.data.message.toolCallId
       && (call.data.name === 'history_read' || call.data.name === 'history_search')) readbacks.add(seq)
   }
-  return { ...scan, readbacks }
+  return { ...scan, readbacks, lengths }
 }
 
-/** Complete text length of the event that carries one execution candidate, or undefined when absent. */
-function sourceTextLength(session: Session, seq: SessionSeq): number | undefined {
-  const event = session.eventAt(seq)
-  if (event === undefined) return undefined
+/** Complete text length before the execution scan truncates the candidate. */
+function sourceTextLength(event: SessionEvent): number {
   const content = event.type === 'assistant/message'
     ? event.data.message.content
     : event.type === 'tool/result' ? event.data.message.content : []

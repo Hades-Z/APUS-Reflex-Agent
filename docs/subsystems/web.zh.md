@@ -24,6 +24,14 @@ Web 访问 seam 是一个[能力 seam](../../.agents/notes/implemented/architect
 interface WebSearchRequest {
   readonly query: string
   /**
+   * Tool call this search runs for, when the caller knows it.
+   *
+   * The seam records a provider-selection fact per execution; without the call
+   * id that fact cannot be attached to the tool call that caused it, and a
+   * parallel batch shows N selections beside N calls instead of inside them.
+   */
+  readonly callId?: string
+  /**
    * Upper bound on returned sources; the seam truncates to it. Omitted = no
    * bound. `dsh-tool-web` always sets it. A provider whose API supports a
    * result-count control (Exa's `numResults`) should apply it at the request
@@ -78,6 +86,8 @@ interface WebSearchSource {
  * belong outside safe retrieval.
  */
 interface WebFetchRequest {
+  /** Tool call this retrieval runs for, when the caller knows it. */
+  readonly callId?: string
   readonly url: string
 }
 ```
@@ -126,38 +136,49 @@ type WebFetchBody =
 
 ## 提供方选择记录
 
-所选提供方结算后，每次 `search()` 或 `fetch()` 调用都会向发起方 agent 的会话追加一个仅记录日志的 `web/provider-selected` 事件。没有发起方的调用不记录任何内容，追加失败也不会改变调用的结果或错误。事件记录能力、实际运行的注册 id、选择方式、两段耗时、结果，以及 seam 级回退链。它不携带 surface 元数据，也从不进入模型历史；操作结果或抛出的 `WebError` 仍是权威。
+所选提供方结算后，每次 `search()` 或 `fetch()` 调用都会向发起方 agent 的会话追加一个仅记录日志的 `tool/provider-selected` 事件。没有发起方的调用不记录任何内容，追加失败也不会改变调用的结果或错误。事件记录能力、实际运行的提供方 ID、选择方式、总耗时、结果，以及调用方提供的工具调用 ID。只有 LSP 记录单独的选择耗时与回退候选。它不携带 surface 元数据，也从不进入模型历史；操作结果或抛出的 `WebError` 仍是权威。
 
 ```ts type-equiv
-/** How execution-time selection chose the web provider that ran. */
-type WebProviderSelectionMode = 'configured' | 'auto-single'
+/** How a capability resolved its provider. */
+type ToolProviderSelectionMode =
+  | 'configured'
+  | 'auto-single'
+  | 'extension-route'
 ```
 
 ```ts type-equiv
 /**
- * One successful execution-time web provider selection, appended after the
- * selected provider settles. `providerId` is the registered id that actually
- * ran, `selectionMode` records whether an explicit id won or the sole usable
- * provider auto-selected, and `fallbackChain` is always empty because this
- * seam never falls back (provider-internal retries are not visible here).
- * Log-only: `deriveMessages()` ignores it; the operation's result or thrown
- * {@link WebError} stays authoritative.
+ * Log-only record that one `web` execution resolved a provider.
+ *
+ * The tool layer records what the model asked; this records which provider the
+ * seam ran it through and whether it settled. The two answer different
+ * questions, so the seam keeps its own fact rather than leaving a reader to
+ * infer selection from the tool call.
  */
-interface WebProviderSelectedEventData {
-  /** Capability whose call selected the provider. */
-  readonly capability: 'search' | 'fetch'
+interface ToolProviderSelectedEventData {
+  /** Capability that ran: a search fan-out, a URL retrieval, or a language query. */
+  readonly capability: ToolProviderSelectedCapability
+  /** Tool call this execution served, when the caller supplied one. */
+  readonly callId?: string
+  /** Lsp query operation whose provider was selected; lsp records only. */
+  readonly operation?: string
   /** Registered id of the provider that ran. */
   readonly providerId: string
-  /** How selection chose the provider. */
-  readonly selectionMode: WebProviderSelectionMode
-  /** Milliseconds from entering selection until the provider was chosen. */
-  readonly selectionMs: number
-  /** Milliseconds from provider dispatch to settlement, success or failure. */
+  /** How selection chose it: an explicit config id, the single usable provider, or the file's extension. */
+  readonly selectionMode: ToolProviderSelectionMode
+  /** Milliseconds from entering the seam to settling, success or failure. */
   readonly latencyMs: number
-  /** Whether the provider operation resolved or threw. */
+  /** Whether the provider call resolved or threw. */
   readonly outcome: 'completed' | 'failed'
-  /** Seam-level fallback candidates, in order; always empty because the seam selects exactly one provider. */
-  readonly fallbackChain: readonly string[]
+  /** Language id the lsp seam derived from the extension mapping; lsp only. */
+  readonly languageId?: string
+  /** Milliseconds from entering lsp selection until the route was chosen; lsp only. */
+  readonly selectionMs?: number
+  /**
+   * Seam-level fallback candidates the lsp route considered, in order; lsp only.
+   * Empty means the seam had exactly one candidate, which is its normal state.
+   */
+  readonly fallbackChain?: readonly string[]
 }
 ```
 
@@ -218,12 +239,19 @@ registerSearchProvider(provider: WebSearchProvider): () => void
 registerFetchProvider(provider: WebFetchProvider): () => void
 
 /**
+ * Which search provider a call made now would use, or `undefined` when none
+ * can serve it. Exposes the same resolution `search()` performs, so a caller
+ * observing an execution can name the provider without re-deriving the
+ * selection rules or reaching into private state.
+ * @returns the resolved provider id, or `undefined` when selection would throw.
+ */
+resolvedSearchProviderId(): string | undefined
+
+/**
  * Run one search through the selected provider. Resolves the provider at call
  * time with the selection rules above; throws {@link WebError} when the
  * capability cannot run. The seam enforces `request.maxResults` on the result:
  * if the provider over-returns, `sources[]` is truncated and `truncated` set.
- * Appends one log-only `web/provider-selected` record to the initiating
- * Agent's session; a missing initiator or failed append changes nothing.
  * @param request - the query and optional result limit.
  * @param signal - optional cancellation signal forwarded to the provider.
  * @returns the provider's results, capped to `request.maxResults`.
@@ -234,8 +262,6 @@ async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearch
  * Retrieve one URL through the selected provider. Resolves the provider at
  * call time with the selection rules above; throws {@link WebError} when the
  * capability cannot run. A non-2xx response is a result, not a throw.
- * Appends one log-only `web/provider-selected` record to the initiating
- * Agent's session; a missing initiator or failed append changes nothing.
  * @param request - the URL plus retrieval options.
  * @param signal - optional cancellation signal forwarded to the provider.
  * @returns the retrieval outcome; non-2xx responses resolve descriptively.

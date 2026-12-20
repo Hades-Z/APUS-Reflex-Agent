@@ -5,16 +5,20 @@ description: "Rank Continuum's independent L1 candidates with a managed local Py
 
 # Continuum normalization
 
+English | [中文](README.zh.md)
+
 ## Summary
 
 Mount this provider to add an independent L1 classification route to Continuum without changing its legacy lexical retrieval. The provider runs the [Python ranking worker](../../../python/continuum-normalization/README.md) locally. The worker receives only the active corpus allowed by the current read; it does not call a model.
 
-## Table of contents
+## Table of Contents
 
 - [Configuration](#configuration)
 - [Model Experience](#model-experience)
 - [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
+- [Dev Note](#dev-note)
 
+<a id="configuration"></a>
 ## Configuration
 
 Mount `@deepseek-ai/dsh-continuum-normalization` in a profile with a local `subprocess` provider, Continuum, and a taxonomy-aware Jev selector. `python` names a deployment-controlled executable with `dsh-continuum-normalization` installed. One worker serves the profile; cancellation or a broken protocol stops the process, and a later request can start a fresh one. The provider does not log the corpus.
@@ -27,6 +31,7 @@ Mount `@deepseek-ai/dsh-continuum-normalization` in a profile with a local `subp
 | `timeoutMs` | `3000` | Time to start the worker and settle one request. |
 | `untaggedLimit` | `2` | Maximum compensation candidates without comparable tags; `0` disables compensation. |
 
+<a id="model-experience"></a>
 ## Model Experience
 
 ### L1 candidate ranking
@@ -45,4 +50,11 @@ Mounting the provider adds no text to the system prompt. The per-query recall ca
 
 ## Known Limitations and Deferred Work
 
-The provider accepts one request at a time. A busy worker, timeout, or corpus beyond the configured bounds leaves the independent route unavailable. The provider does not truncate the corpus or substitute another tokenizer. It needs no invariant companion because the caller owns candidate membership and the process owns its protocol state.
+<a id="known-limitations-and-deferred-work"></a>
+
+- The provider accepts one request at a time. A busy worker, timeout, or corpus beyond the configured bounds leaves the independent route unavailable. The provider does not truncate the corpus or substitute another tokenizer. It needs no invariant companion because the caller owns candidate membership and the process owns its protocol state.
+
+<a id="dev-note"></a>
+### Dev Note
+
+None.

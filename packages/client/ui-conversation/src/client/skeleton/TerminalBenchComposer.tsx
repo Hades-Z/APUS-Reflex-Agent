@@ -7,7 +7,7 @@ import css from './InputBar.module.css'
 interface Props extends PropsLocale<'conversation'> {
   active: boolean
   client: TerminalBenchClient
-  close(): void
+  close: () => void
 }
 
 /**
@@ -51,7 +51,7 @@ export function TerminalBenchComposer({ active, client, close, t }: Props) {
         } else {
           setError('status')
         }
-      } catch (error: unknown) {
+      } catch {
         if (!controller.signal.aborted) setError('status')
       }
     }
@@ -76,7 +76,7 @@ export function TerminalBenchComposer({ active, client, close, t }: Props) {
         request.current = current
       }
       setReceipt(await client.submit(query, current.id))
-    } catch (error: unknown) {
+    } catch {
       setError('submit')
     } finally {
       inFlight.current = false
@@ -92,7 +92,7 @@ export function TerminalBenchComposer({ active, client, close, t }: Props) {
   }
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
-      || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+      || event.nativeEvent.isComposing || Reflect.get(event.nativeEvent, 'keyCode') === 229) return
     event.preventDefault()
     if (!event.repeat) void submit()
   }
@@ -106,7 +106,7 @@ export function TerminalBenchComposer({ active, client, close, t }: Props) {
         value={query}
         readOnly={locked}
         rows={3}
-        onChange={event => { setQuery(event.target.value) }}
+        onChange={(event) => { setQuery(event.target.value) }}
         onKeyDown={onKeyDown}
       />
       <div className={css.terminalBenchActions}>

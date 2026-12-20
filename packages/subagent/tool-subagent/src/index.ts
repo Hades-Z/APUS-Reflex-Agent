@@ -544,12 +544,12 @@ export function apply(ctx: Context, config: Config, session?: Session): void {
               // of the arguments live in the executed tool event.
               ...hasDelegationModelRequest(modelRequest)
                 ? {
-                    requested: {
-                      ...args.provider === undefined ? {} : { provider: args.provider },
-                      ...args.model === undefined ? {} : { model: args.model },
-                      ...args.reasoning_effort === undefined ? {} : { reasoning_effort: args.reasoning_effort },
-                    },
-                  }
+                  requested: {
+                    ...args.provider === undefined ? {} : { provider: args.provider },
+                    ...args.model === undefined ? {} : { model: args.model },
+                    ...args.reasoning_effort === undefined ? {} : { reasoning_effort: args.reasoning_effort },
+                  },
+                }
                 : {},
               // Omission records that no child options were forwarded and the
               // provider's own defaults resolve the route, which is unobservable here.

@@ -112,6 +112,8 @@ const targetHeader = sessionFormatV5ToV6.migrateHeader(sourceHeader)
 
 ## 已知限制与后续工作
 
+<a id="known-limitations-and-deferred-work"></a>
+
 - **转换器覆盖范围** — 若 V5 源的正文无法被本边原样转发，会失败而不发布后继、不改动源文件。后续修复可以放宽接受的源，同时保持其 V6 输出兼容。
 - **已安装词汇** — 还原只解释已安装 Session 包认识的事件类型；其他必需类型会被拒绝，未知的可忽略载荷保持不透明。
 - **生产方接入** — 放宽后的多路召回载荷由 V6 写入器准入；发出 `hybrid`、新路线/索引标识或 `queued` 索引状态的生产方在本边之外。

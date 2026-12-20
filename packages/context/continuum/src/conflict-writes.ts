@@ -146,12 +146,9 @@ export class ConflictWrites<Owner extends object, Item> {
     const abort = new AbortController()
     entry.abort = abort
     this.running += 1
-    let result: Promise<void>
-    try {
-      result = Promise.resolve(this.run(owner, entry.item, abort.signal))
-    } catch (error: unknown) {
-      result = Promise.reject(error)
-    }
+    const result = new Promise<void>((resolve) => {
+      resolve(this.run(owner, entry.item, abort.signal))
+    })
     const tracked = result.then(
       () => undefined,
       (error: unknown) => { this.report(error) },

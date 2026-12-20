@@ -71,6 +71,7 @@ export function recordMemoryRecallDecision(recorder: MemoryRetrievalRecorder, de
  * never fails or delays the read.
  * @param recorder - Session that owns the log and a warning sink for contained append failures.
  * @param trace - retrieval facts gathered by the read and its injection stage.
+ * @returns Whether the retrieval events were recorded, including when no injection set existed; false when an append failed.
  */
 export function recordMemoryRetrieval(recorder: MemoryRetrievalRecorder, trace: MemoryRetrievalTrace): boolean {
   try {

@@ -163,16 +163,18 @@ export async function buildRequestView(ctx: Context, query: RequestViewQuery): P
     )
   }
   const derivedMessages = rebuilt.deriveMessages()
-  const historyProjection = facts.events.findLast((event) => {
-    const data: object = event.data
-    return String(event.type) === 'continuum/history-projection'
+  // The optional history provider registers its event outside this package's compilation unit.
+  const recorded: readonly { readonly type: string; readonly data: unknown }[] = facts.events
+  const historyProjection = recorded.findLast((event) => {
+    const { data } = event
+    return event.type === 'continuum/history-projection' && typeof data === 'object' && data !== null
       && 'turn' in data && data.turn === facts.dispatch.data.turn
       && 'step' in data && data.step === facts.dispatch.data.step
   })
   let retained: Set<string> | undefined
   if (historyProjection !== undefined) {
-    const data: object = historyProjection.data
-    const ids = 'retainedMessageIds' in data ? data.retainedMessageIds : undefined
+    const { data } = historyProjection
+    const ids = typeof data === 'object' && data !== null && 'retainedMessageIds' in data ? data.retainedMessageIds : undefined
     if (!Array.isArray(ids) || !ids.every((id: unknown): id is string => typeof id === 'string')) {
       throw new RequestViewUnsupportedError('the recorded history projection cannot identify the dispatched messages')
     }

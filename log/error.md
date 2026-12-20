@@ -239,7 +239,7 @@ super(`session "${sessionId}" already exists`);
 | 30 `fin-saccr-rwa`；completed；通过 | 5 条记录、52 次注入；`129` 搜索 401、`157` 抓取失败，但官方通过；最终请求有 52 条记忆 | 没有已证正确性缺口；一次通过不能归因于记忆或 Jev，搜索错误也不是必然失败原因。 |
 | 31 `data-anonymization`；completed；未通过 | 9 条记录、64 次注入；`1892` 请求达 64 条记忆；同 seed 字节一致及自建探针通过 | 真实 Jev 驱动的 Reflex 可能减少历史呈现；自建探针不覆盖所有身份合并、有效日期和策略语义。 |
 | 32 `ctr-optimization`；completed；未通过 | 注入 107 次；107 次工具调用无工具级错误；`2897/2919` 使用 raw、IP 过滤和 high-dwell 代理指标 | 真实 Jev 不知道官方 genuine-user 标签；代理 CTR 达标不能替代官方因果与流量判定。 |
-| 33 `bun-sourcemap-leak`；completed；未通过 | 2 条记录、19 次注入；`199` 写前未读后修正；`438` 的中间 `InvalidSourceMap` 后续修改；`491` 自检通过 | 不能把已修复的中间错误当作最终缺陷；真实 Jev 没有任意运行时应用的完整 provenance policy 验证能力。 |
+| 33 `bun-sourcemap-leak`；completed；未通过 | 2 条记录、19 次注入；`199` 写前未读后修正；`438` 的中间 `InvalidSourceMap` 后续修改；`491` 自检通过 | 不能把已修复的中间错误当作最终缺陷；真实 Jev 没有任意运行时应用的完整验证运行时来源策略的能力。 |
 
 ## 七、待验证项与未做事项
 

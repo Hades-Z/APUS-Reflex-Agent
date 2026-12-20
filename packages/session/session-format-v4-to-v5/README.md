@@ -95,16 +95,29 @@ Every check delegates to the V4 edge rather than restating it. The only V5-speci
 <a id="model-experience"></a>
 ## Model Experience
 
-This package does not touch model requests, prompts, tool schemas, or model-visible text. It converts persisted history before Session restoration, so a migrated Session derives exactly the messages its V4 source already contained.
+### Session restoration
+
+#### What the model sees
+
+`sessionFormatV4ToV5` preserves the messages derived from the Session. It adds no prompts or tool schemas.
+
+#### Token effect
+
+Restoring the same V4 history adds no tokens to the model request.
+
+#### KV Cache effect
+
+Header promotion does not change the model-visible prefix. Cache reuse depends on the consuming application.
+
+## Known Limitations and Deferred Work
 
 <a id="known-limitations-and-deferred-work"></a>
-## Known Limitations and Deferred Work
 
 - **Removed provider-selection names** — the `lsp/provider-selected` and `web/provider-selected` catalog entries stay uninterpreted. A V5 reader treats them as unknown historical records; this edge does not rename them into `tool/provider-selected`, because no released writer produced them and inventing a payload mapping would attribute fields that the old names never guaranteed.
 - **Converter coverage** — a V4 source whose body this edge cannot forward unchanged fails without publishing a successor or changing the source. Later fixes may widen accepted sources while their V5 output stays compatible.
 - **Installed vocabulary** — restoration interprets only event types the installed Session package knows; other required types are refused and unknown ignorable payloads stay opaque.
 
 <a id="dev-note"></a>
-## Dev Note
+### Dev Note
 
 None.

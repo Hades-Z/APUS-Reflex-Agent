@@ -76,15 +76,7 @@ function rootSession(ctx: Context, agentId: string): string {
  * default.
  */
 function serviceEndpoint(ctx: Context, owner: string, configured: string): string {
-  const events = ctx.get('sessions')?.get(SessionId(owner))?.ownEvents()
-  if (events === undefined) return configured
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]
-    if (event?.type !== 'exec/endpoint') continue
-    const endpoint = event.data.endpoint
-    if (typeof endpoint === 'string' && endpoint.length > 0) return endpoint
-  }
-  return configured
+  return ctx.get('sessions')?.get(SessionId(owner))?.executionEndpoint ?? configured
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -141,7 +133,7 @@ function checkedAnswer(value: unknown, request: ProbeRequest): ProbeAnswer {
       if (!version() || typeof value.before !== 'string' || typeof value.after !== 'string') throw invalid()
       break
   }
-  return value as ProbeAnswer
+  return value
 }
 
 /** Filesystem provider that runs every operation in the task container its request names. */
@@ -203,7 +195,7 @@ export class RemoteFileSystem extends FileSystem {
     const answer = await this._call(agentId, { op: 'stat', path }, signal)
     if (answer.exists === false) return undefined
     return {
-      version: FsVersion(String(answer.version ?? '')),
+      version: FsVersion(answer.version ?? ''),
       type: answer.type === 'symlink' ? 'other' : answer.type ?? 'other',
       ...typeof answer.size === 'number' ? { size: answer.size } : {},
     }
@@ -221,7 +213,7 @@ export class RemoteFileSystem extends FileSystem {
     )
     if (answer.exists === false) return undefined
     return {
-      version: FsVersion(String(answer.version ?? '')),
+      version: FsVersion(answer.version ?? ''),
       type: answer.type ?? 'other',
       ...typeof answer.size === 'number' ? { size: answer.size } : {},
     }
@@ -269,7 +261,7 @@ export class RemoteFileSystem extends FileSystem {
   ): Promise<Uint8Array> {
     const { agentId, path } = decode(target)
     const answer = await this._call(agentId, { op: 'bytes', path, maxBytes }, signal)
-    return Buffer.from(String(answer.base64 ?? ''), 'base64')
+    return Buffer.from(answer.base64 ?? '', 'base64')
   }
 
   override async readByteRange(
@@ -279,7 +271,7 @@ export class RemoteFileSystem extends FileSystem {
     const answer = await this._call(
       agentId, { op: 'range', path, offset: range.offset, length: range.length }, signal,
     )
-    return Buffer.from(String(answer.base64 ?? ''), 'base64')
+    return Buffer.from(answer.base64 ?? '', 'base64')
   }
 
   override async listDir(target: FsTarget, signal?: AbortSignal): Promise<FsDirEntry[]> {
@@ -311,7 +303,7 @@ export class RemoteFileSystem extends FileSystem {
     const answer = await this._call(agentId, request, signal)
     return {
       operation: answer.operation === 'create' ? 'create' : 'update',
-      version: FsVersion(String(answer.version ?? '')),
+      version: FsVersion(answer.version ?? ''),
       before: typeof answer.before === 'string' ? answer.before : null,
       after: content.replace(/\r\n/g, '\n'),
     }
@@ -330,9 +322,9 @@ export class RemoteFileSystem extends FileSystem {
     }
     const answer = await this._call(agentId, request, signal)
     return {
-      version: FsVersion(String(answer.version ?? '')),
-      before: String(answer.before ?? ''),
-      after: String(answer.after ?? ''),
+      version: FsVersion(answer.version ?? ''),
+      before: answer.before ?? '',
+      after: answer.after ?? '',
     }
   }
 

@@ -518,12 +518,10 @@ describe('HarnessSdkJsonRpcServer', () => {
       expect(body.messages[0]?.role).toBe('user')
       expect(body.messages.at(-1)?.role).toBe('user')
       expect(llmServer.headers[0]?.['x-api-key']).toBe('test-key')
-      expect(transport.notifications).toContainEqual(expect.objectContaining({
-        method: 'session.event',
-        params: expect.objectContaining({ event: expect.objectContaining({
-          type: 'user/message', data: expect.objectContaining({ source: { kind: 'user', entrypoint: 'sdk' } }),
-        }) }),
-      }))
+      const userData: unknown = expect.objectContaining({ source: { kind: 'user', entrypoint: 'sdk' } })
+      const userEvent: unknown = expect.objectContaining({ type: 'user/message', data: userData })
+      const userParams: unknown = expect.objectContaining({ event: userEvent })
+      expect(transport.notifications).toContainEqual(expect.objectContaining({ method: 'session.event', params: userParams }))
       await vi.waitFor(() => {
         expect(transport.notifications.findLast(n => n.method === 'session.status')).toEqual({
           method: 'session.status',
@@ -556,8 +554,9 @@ describe('HarnessSdkJsonRpcServer', () => {
       const mainSession = ctx.sessions.get(SessionId('main'))
       const declared = mainSession?.ownEvents().filter(event => event.type === 'exec/endpoint') ?? []
       expect(declared).toHaveLength(1)
+      const requestIdMatcher: unknown = expect.any(String)
       expect(declared[0]?.data).toEqual({
-        endpoint: 'http://locomo-pipeline:8080', requestId: expect.any(String),
+        endpoint: 'http://locomo-pipeline:8080', requestId: requestIdMatcher,
       })
       await expect(server.handleRequest('session/prompt', {
         sessionId: 'main',
@@ -2149,8 +2148,8 @@ describe('HarnessSdkJsonRpcServer', () => {
         const sessionId = String(options.sessionId)
         const begin = Promise.withResolvers<undefined>()
         const gate = Promise.withResolvers<undefined>()
-        started.set(sessionId, () => begin.resolve(undefined))
-        gates.set(sessionId, () => gate.resolve(undefined))
+        started.set(sessionId, () => { begin.resolve(undefined) })
+        gates.set(sessionId, () => { gate.resolve(undefined) })
         begin.resolve(undefined)
         yield { type: 'block-start', index: 0, blockType: 'text' }
         await Promise.race([

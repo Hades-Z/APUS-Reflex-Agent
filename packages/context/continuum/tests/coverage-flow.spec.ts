@@ -72,7 +72,7 @@ it('offers the verified statement date even without a coverage pass, not a date 
     sourceTimes: [{ source, role: 'user', sourceSessionIndex: 1, messageIndex: 0, rawMessageIndex: 0,
       statementTime: { raw: '2026/01/08', value: '2026-01-08', precision: 'day', granularity: 'session', zone: 'unspecified' } }],
   }))
-  const select = h.selector.select
+  const select = h.selector.select.bind(h.selector)
   const batches: (readonly object[])[] = []
   h.selector.select = async (agent, input, signal) => {
     batches.push(input.candidates)

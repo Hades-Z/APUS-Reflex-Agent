@@ -124,7 +124,8 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
         } } } }, { delivery_seq: 2, event: { type: 'turn/start' } },
         { delivery_seq: 3, event: { type: 'turn/end' } }, { delivery_seq: 4, event: { type: 'run/end' } },
       ])
-      expect(reports).not.toContainEqual(expect.objectContaining({ trace_scope: expect.anything() }))
+      expect(reports.every(item => typeof item === 'object' && item !== null
+        && (!('trace_scope' in item) || item.trace_scope === undefined || item.trace_scope === null))).toBe(true)
       expect(reports.every(item => typeof item === 'object' && item !== null && !('previous_run_id' in item))).toBe(true)
       expect(queries).toBe(1)
 
@@ -147,7 +148,7 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
             if (missingSource) await vi.waitFor(() => { expect(backend.status('restart-run')?.acceptedThrough).toBe(2) })
           }
           const stop = vi.spyOn(backend, 'finish').mockRejectedValueOnce(new Error('interrupted before terminal checkpoint'))
-          const enqueue = DurableMonitorOutbox.prototype.enqueue
+          const enqueue = Object.getOwnPropertyDescriptor(DurableMonitorOutbox.prototype, 'enqueue')?.value as DurableMonitorOutbox['enqueue']
           const failedType = stage === 'before-first-source' ? 'turn/start' : 'user/message'
           const skip = vi.spyOn(DurableMonitorOutbox.prototype, 'enqueue').mockImplementation(function (this: DurableMonitorOutbox, event) {
             const payload = event.event as { type?: string }
@@ -163,9 +164,14 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
             await ctx.sessions.flush(pending)
             await vi.waitFor(() => { expect(stop).toHaveBeenCalledWith('restart-run', 'succeeded') })
             if (missingSource) {
-              await vi.waitFor(() => { expect(skip).toHaveBeenCalledWith(expect.objectContaining({
-                run_id: 'restart-run', event: expect.objectContaining({ type: failedType }),
-              }), expect.any(Function)) })
+              await vi.waitFor(() => {
+                expect(skip.mock.calls.some(([source, relieve]) =>
+                  source.run_id === 'restart-run'
+                  && typeof source.event === 'object' && source.event !== null
+                  && 'type' in source.event && source.event.type === failedType
+                  && typeof relieve === 'function',
+                )).toBe(true)
+              })
             } else {
               await vi.waitFor(() => { expect(backend.status('restart-run')?.pending).toBe(4) })
             }
@@ -179,7 +185,7 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
           pending.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
         }
         if (stage === 'before-enqueue') {
-          const enqueue = DurableMonitorOutbox.prototype.enqueue
+          const enqueue = Object.getOwnPropertyDescriptor(DurableMonitorOutbox.prototype, 'enqueue')?.value as DurableMonitorOutbox['enqueue']
           const stop = vi.spyOn(DurableMonitorOutbox.prototype, 'enqueue').mockImplementation(function (this: DurableMonitorOutbox, event) {
             if (event.run_id === 'restart-run' && event.final) {
               originalTerminal = event

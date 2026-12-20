@@ -7,6 +7,7 @@
  */
 
 import { Context, Service } from '@deepseek-ai/cordis'
+import type { Session } from '@deepseek-ai/dsh-session'
 import z from '@deepseek-ai/schemastery'
 import type {
   ToolProviderSelectedEventData,
@@ -224,7 +225,8 @@ export class WebRuntime extends Service {
  */
 function recordProviderSelection(ctx: Context, data: ToolProviderSelectedEventData): void {
   try {
-    ctx.get('agents')?.currentInitiator()?.session.append('tool/provider-selected', data)
+    const registry = ctx.get('agents') as { currentInitiator(): { session: Session } | undefined } | undefined
+    registry?.currentInitiator()?.session.append('tool/provider-selected', data)
   } catch (error) {
     ctx.logger.warn(`web provider selection record failed: ${String(error)}`)
   }

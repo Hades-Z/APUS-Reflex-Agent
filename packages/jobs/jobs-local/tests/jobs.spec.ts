@@ -209,7 +209,7 @@ describe('LocalJobRegistry.start', () => {
     const work = producer({ owner })
     const id = ctx.jobs.start(work.spec)
     try {
-      const received = owner.session.snapshotEvents().filter(event => String(event.type) === 'job/registered')
+      const received = owner.session.snapshotEvents().filter(event => event.type === 'job/registered')
       expect(received).toEqual([expect.objectContaining({
         ignorable: true,
         data: { jobId: id, owner: owner.id, kind: 'bash', label: work.spec.label },
@@ -227,7 +227,7 @@ describe('LocalJobRegistry.start', () => {
     const work = producer({ owner })
     const error = new Error('starter failed')
     expect(() => ctx.jobs.start({ ...work.spec, run: () => { throw error } })).toThrow(error)
-    expect(owner.session.snapshotEvents().some(event => String(event.type) === 'job/registered')).toBe(false)
+    expect(owner.session.snapshotEvents().some(event => event.type === 'job/registered')).toBe(false)
   })
 
   it('publishes live registration before a receipt observer can stop the job', async () => {

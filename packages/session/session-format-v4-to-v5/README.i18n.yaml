@@ -42,11 +42,23 @@
   en: e056c27cc06a62d7
   zh: b8900795746871e5
 /deepseek-ai-dsh-session-format-v4-to-v5/model-experience:
-  en: 7c9aa4a681f7607a
-  zh: 0136a423d6e9546a
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-session-format-v4-to-v5/model-experience/session-restoration:
+  en: d479123f6a4eb277
+  zh: 2c82b8f7ac60a7aa
+/deepseek-ai-dsh-session-format-v4-to-v5/model-experience/session-restoration/what-the-model-sees:
+  en: ccc1652699649b8a
+  zh: c04f34223760a024
+/deepseek-ai-dsh-session-format-v4-to-v5/model-experience/session-restoration/token-effect:
+  en: 6ed52fa7f40746f9
+  zh: 6f2c6db473269001
+/deepseek-ai-dsh-session-format-v4-to-v5/model-experience/session-restoration/kv-cache-effect:
+  en: 533bb98ffa8d4e95
+  zh: f0e9be91c2e0eb26
 /deepseek-ai-dsh-session-format-v4-to-v5/known-limitations-and-deferred-work:
-  en: 19b9d45adb404aac
-  zh: 7c27b2d5f9b18d84
-/deepseek-ai-dsh-session-format-v4-to-v5/dev-note:
-  en: b75c8458928b72b9
-  zh: 003ba4e17b4b5269
+  en: f4747d0a2f15ffcb
+  zh: d9129b795937ea63
+/deepseek-ai-dsh-session-format-v4-to-v5/known-limitations-and-deferred-work/dev-note:
+  en: 0a1253c6f7b5e8b9
+  zh: 9f56528562c7c914

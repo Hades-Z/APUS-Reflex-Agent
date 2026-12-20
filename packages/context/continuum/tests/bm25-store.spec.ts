@@ -286,7 +286,7 @@ describe('ContinuumMemoryIndexStore writes', () => {
       { status: string; payload_json: string }
     db.close()
     expect(checkpoint.status).toBe('failed')
-    expect(JSON.parse(checkpoint.payload_json).unexamined).toEqual([{ start: 2, end: 7, reason: 'max-grams' }])
+    expect((JSON.parse(checkpoint.payload_json) as { unexamined: readonly object[] }).unexamined).toEqual([{ start: 2, end: 7, reason: 'max-grams' }])
   })
 
   it('hashes user, scope, kind, ordered sources, body and attachments into the dedup key', () => {
@@ -683,8 +683,8 @@ describe('ContinuumMemoryIndexStore bounds', () => {
     const snapshot = await store.readSnapshot(scopes)
     const expected = snapshot.postings.filter(posting => posting.order === 2).filter(posting => terms.includes(posting.term))
     expect(rows).toHaveLength(expected.length)
-    expect(new Set(rows.map(row => `${row.scope}:${String(row.key.recordId)}:${row.term}`)))
-      .toEqual(new Set(expected.map(row => `${row.scope}:${String(row.key.recordId)}:${row.term}`)))
+    expect(new Set(rows.map(row => `${row.scope}:${row.key.recordId}:${row.term}`)))
+      .toEqual(new Set(expected.map(row => `${row.scope}:${row.key.recordId}:${row.term}`)))
   })
 
   it('keeps user partitions isolated inside one database', async () => {

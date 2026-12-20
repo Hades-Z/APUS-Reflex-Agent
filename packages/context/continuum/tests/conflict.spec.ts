@@ -13,8 +13,8 @@ const material = {
   isCurrent: () => true,
 } satisfies Omit<ComparisonInput, 'step' | 'prepare'>
 
-function journal(): ComparisonJournal {
-  return { prepare: vi.fn(async () => 'receipt-key'), stop: vi.fn(async () => true), settle: vi.fn(async () => true) }
+function journal() {
+  return { prepare: vi.fn(async () => 'receipt-key'), stop: vi.fn(async () => true), settle: vi.fn(async () => true) } satisfies ComparisonJournal
 }
 
 it('rejects a comparison result without preparation and does not commit it', async () => {

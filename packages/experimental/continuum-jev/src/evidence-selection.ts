@@ -42,6 +42,7 @@ function termsOf(text: string): Set<string> {
 }
 
 /**
+ * Extract distinct topic terms from a query or record while ignoring a leading source date header.
  * @param text - A query or a record with an optional date header.
  * @returns Distinct words and numbers from the body, excluding the header.
  */

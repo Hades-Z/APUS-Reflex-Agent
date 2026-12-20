@@ -189,7 +189,6 @@ interface SkillLoadedEventData {
   readonly name: string
   /** Provider that supplied the winning candidate and the loaded body. */
   readonly provider: string
-  /** Discovery source of the winning candidate. */
   /**
    * Discovery source of the winning candidate. Persisted as an open string:
    * `SkillSource` is `known literals | (string & {})`, and the persistence
@@ -229,6 +228,13 @@ interface SkillLookupOptions {
   readonly cwd?: string | undefined
   /** Abort discovery or loading work for the current caller. */
   readonly signal?: AbortSignal | undefined
+  /**
+   * Opaque identity of the agent the lookup acts for, passed through to
+   * providers unchanged. A provider whose roots live in another execution
+   * world (a task container) uses it to pick that world; a provider reading
+   * Host directories ignores it. The registry never interprets this value.
+   */
+  readonly agentId?: string | undefined
 }
 ```
 

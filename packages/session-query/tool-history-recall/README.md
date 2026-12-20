@@ -9,9 +9,9 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Use `dsh-tool-history-recall` to recover conversation that compaction replaced or a request view did not adopt. `history_read` pages through one checkpoint's original span or one authorized source event's readable message; `history_search` scans readable messages in the current Session by default and limits itself to one checkpoint when `checkpoint` is supplied. Both only read the existing log and create no second source of truth. Original attachment bytes remain in attachment storage; text summaries and OCR do not replace them.
+Recover omitted conversation from the existing log. `history_read` pages through checkpoint originals or an authorized source message. `history_search` scans readable messages in the current Session by default; `checkpoint` restricts it to one checkpoint. Neither tool rewrites history.
 
-`history_read` checks attachment references on the displayed page through the current storage provider. It reports `readable` when the provider verifies the bytes, `missing` when it cannot find the object, `unsupported` when no provider can check it, or `unverified` when the check fails. The page does not include file bytes or derive text. The page can reserve part of its character budget for the checks; continuation offsets still address the original transcript. `history_search` does not open attachments.
+`history_read` reports attachment checks as `readable`, `missing`, `unsupported` or `unverified` within the page budget. Offsets refer to the original transcript. It returns neither file bytes nor derived text. Summaries and OCR never replace stored bytes. `history_search` never opens attachments.
 
 ## Table of Contents
 

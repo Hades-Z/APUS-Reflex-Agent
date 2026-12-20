@@ -6,20 +6,20 @@
   en: ab2d8086c0849cb8
   zh: 144de6352680e3fd
 /continuum-normalization:
-  en: b959adb6aad04eb0
-  zh: 599cfb2596725941
+  en: 829a8c44dd293d16
+  zh: 0801be0a875cf2d6
 /continuum-normalization/summary:
   en: 8a7e2e778257b2f7
-  zh: 0cb92541eb0597a1
+  zh: 7de4f37b791540d1
 /continuum-normalization/table-of-contents:
-  en: e5bda4ac40d233ac
-  zh: 687daa29d01a93d6
+  en: 589c639fd7b2c315
+  zh: 297dc40e58786daa
 /continuum-normalization/configuration:
-  en: d9f22463085b8e5f
-  zh: 810cdc7e5d38822b
+  en: 6df42836bbfde5c1
+  zh: 5cc997fc1e0072b3
 /continuum-normalization/model-experience:
   en: 215e7ba838619b7b
-  zh: 215e7ba838619b7b
+  zh: a311da3843709f90
 /continuum-normalization/model-experience/l1-candidate-ranking:
   en: c1133d5834174afd
   zh: fe10ef980476164d
@@ -33,5 +33,8 @@
   en: 5dd355df8a2f3831
   zh: f2e2a665cebfba46
 /continuum-normalization/known-limitations-and-deferred-work:
-  en: fac9d9fb68d7c61e
-  zh: d9b6d60ed7e3dc51
+  en: 226e086d6194c61f
+  zh: 4fa9e2a3139a641b
+/continuum-normalization/known-limitations-and-deferred-work/dev-note:
+  en: 0a1253c6f7b5e8b9
+  zh: 9f56528562c7c914

@@ -311,7 +311,9 @@ describe('Continuum evidence decisions', () => {
     const candidates = [{ ...first, excerpt: 'I bought clay for $17.' }, { ...second, excerpt: 'I might buy a $50 kiln.' }]
     const result = await selectContinuumMemory(provider, { ...activeConfig, evidenceSelection: true }, { query, candidates })
     const question = provider.calls[0]?.questions.m0
-    expect(question).toMatchObject({ criteria: { true: expect.stringContaining('one completed purchase with an amount') } })
+    expect(question?.type).toBe('noul')
+    if (question?.type !== 'noul') throw new Error('expected a noul question')
+    expect(question.criteria?.true).toContain('one completed purchase with an amount')
     expect(question?.instructions).toContain('Candidate m0: «I bought clay for $17.»')
     expect(result.selectedIds).toEqual(['a'])
     expect(result.evaluation.policy?.minRelevance).toBe(0.7)
@@ -332,7 +334,10 @@ describe('Continuum evidence decisions', () => {
   ])('uses the requested unit of evidence for %s', async (query, rule) => {
     const provider = fake()
     await selectContinuumMemory(provider, { ...activeConfig, evidenceSelection: true }, { ...input, query })
-    expect(provider.calls[0]?.questions.m0).toMatchObject({ criteria: { true: expect.stringContaining(rule) } })
+    const question = provider.calls[0]?.questions.m0
+    expect(question?.type).toBe('noul')
+    if (question?.type !== 'noul') throw new Error('expected a noul question')
+    expect(question.criteria?.true).toContain(rule)
   })
 
   it('spends each relevance slot on a distinct excerpt before repeating one, without inventing a score', async () => {

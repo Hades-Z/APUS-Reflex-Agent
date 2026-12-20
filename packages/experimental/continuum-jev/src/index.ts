@@ -545,7 +545,7 @@ class ContinuumJevPlugin extends Service {
     const selector: ContinuumMemorySelector = {
       assessCoverage,
       comparisonIdentity: () => {
-        const provider = ctx.get('jev')?.providerInfo?.()
+        const provider = ctx.get('jev')?.providerInfo()
         return provider && JSON.stringify([provider.id, provider.model])
       },
       compareEvidence: async (_agent, input, signal): Promise<ComparisonResult> => {
@@ -1078,7 +1078,7 @@ export async function selectContinuumMemory(
           ? surviving.toSorted((left, right) => right.score - left.score) : surviving
       } else {
         let hybridPooled = false
-        if (canExpand && identity !== undefined && input.expandL1 !== undefined) {
+        if (identity !== undefined && input.expandL1 !== undefined && canExpand) {
           const expanded = await input.expandL1({ taxonomy: identity, tags: picked })
           signal?.throwIfAborted()
           if (input.isCurrent?.() === false) return fallback('invalidated', 'invalidated')

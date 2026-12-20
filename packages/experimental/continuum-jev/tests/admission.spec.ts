@@ -333,7 +333,6 @@ describe('Continuum threshold selection', () => {
 })
 
 describe('Continuum Reflex admitter service', () => {
-  const legacyIdentity = { version: 'legacy-natural-upper-2', sha256: expect.stringMatching(/^[0-9a-f]{64}$/u) }
   async function mount(mode: ContinuumJevConfig['mode'], options: { jev?: ContinuumJev; persistence?: boolean; bundledTaxonomy?: boolean } = {}) {
     const ctx = new Context()
     contexts.push(ctx)
@@ -410,9 +409,11 @@ describe('Continuum Reflex admitter service', () => {
     expect(provider.calls.map(call => Object.keys(call.questions).length)).toEqual([16, 8])
     const receipts = session.snapshotEvents().flatMap(event => event.type === 'continuum/memory-admission' ? [event] : [])
     expect(admission.admitted).toEqual([
-      { id: 'x:0', tags: ['社会关系'], taxonomy: legacyIdentity, judgementSeq: receipts[1]?.seq },
-      { id: 'x:2', tags: ['社会关系'], taxonomy: legacyIdentity, judgementSeq: receipts[3]?.seq },
+      { id: 'x:0', tags: ['社会关系'], taxonomy: receipts[1]?.data.taxonomy, judgementSeq: receipts[1]?.seq },
+      { id: 'x:2', tags: ['社会关系'], taxonomy: receipts[3]?.data.taxonomy, judgementSeq: receipts[3]?.seq },
     ])
+    expect(admission.admitted[0]?.taxonomy?.version).toBe('legacy-natural-upper-2')
+    expect(admission.admitted[0]?.taxonomy?.sha256).toMatch(/^[0-9a-f]{64}$/u)
     expect(receipts.map(event => event.data.phase)).toEqual(['prepared', 'settled', 'prepared', 'settled'])
     expect(receipts[1]?.data.preparedSeq).toBe(receipts[0]?.seq)
     expect(receipts.map(event => [event.data.batchIndex, event.data.batchSize, event.data.batchTotal]))
@@ -439,9 +440,10 @@ describe('Continuum Reflex admitter service', () => {
     const receipts = events.filter(event => event.type === 'continuum/memory-admission')
     expect(receipts.map(event => event.data.phase)).toEqual(['prepared', 'prepared', 'settled'])
     expect(receipts[2]?.data).toMatchObject({
-      taxonomy: { version: 'library-top-level-2', sha256: expect.stringMatching(/^[0-9a-f]{64}$/u) },
+      taxonomy: { version: 'library-top-level-2' },
       batches: [{ preparedSeq: receipts[0]?.seq }], preparedSeq: receipts[1]?.seq,
     })
+    expect(receipts[2]?.data.taxonomy?.sha256).toMatch(/^[0-9a-f]{64}$/u)
     expect(result.admitted).toEqual([{
       id: 'source-1', tags: ['library:reference'], taxonomy: receipts[2]?.data.taxonomy, judgementSeq: receipts[2]?.seq,
     }])
@@ -479,14 +481,23 @@ describe('Continuum Reflex admitter service', () => {
     }
     const attempt = admitter.judgeExecution!(agent, input, interrupted.signal)
     if (preparedOnly) await expect(attempt).rejects.toBe(stop)
-    else await expect(attempt).resolves.toMatchObject([{ id: 'source-1', tags: ['社会关系'], taxonomy: legacyIdentity, judgementSeq: expect.any(Number) }])
+    else {
+      const judged = await attempt
+      expect(judged).toMatchObject([{ id: 'source-1', tags: ['社会关系'] }])
+      expect(judged[0]?.taxonomy?.version).toBe('legacy-natural-upper-2')
+      expect(judged[0]?.taxonomy?.sha256).toMatch(/^[0-9a-f]{64}$/u)
+      expect(judged[0]?.judgementSeq).toEqual(expect.any(Number))
+    }
     expect(await ctx.sessions.flush(agent.session)).toBe(true)
     await using handle = await ctx.sessionPersistence.open(agent.session.id, 'read')
     const { events } = await handle.read()
     const prior = events.filter(event => event.type === 'continuum/memory-admission')
     expect(prior.map(event => event.data.phase)).toEqual(preparedOnly ? ['prepared'] : ['prepared', 'settled'])
-    await expect(admitter.judgeExecution!(agent, { ...input, recoveryEvents: events }, new AbortController().signal))
-      .resolves.toMatchObject([{ id: 'source-1', tags: ['社会关系'], taxonomy: legacyIdentity, judgementSeq: expect.any(Number) }])
+    const recovered = await admitter.judgeExecution!(agent, { ...input, recoveryEvents: events }, new AbortController().signal)
+    expect(recovered).toMatchObject([{ id: 'source-1', tags: ['社会关系'] }])
+    expect(recovered[0]?.taxonomy?.version).toBe('legacy-natural-upper-2')
+    expect(recovered[0]?.taxonomy?.sha256).toMatch(/^[0-9a-f]{64}$/u)
+    expect(recovered[0]?.judgementSeq).toEqual(expect.any(Number))
     expect(decide).toHaveBeenCalledTimes(preparedOnly ? 2 : 1)
     const final = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-admission')
     expect(final.map(event => event.data.phase)).toEqual(['prepared', 'settled'])

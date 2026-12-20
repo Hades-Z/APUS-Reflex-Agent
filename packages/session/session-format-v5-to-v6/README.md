@@ -112,6 +112,8 @@ No direct effect; restored history determines cache identity in its consumer.
 
 ## Known Limitations and Deferred Work
 
+<a id="known-limitations-and-deferred-work"></a>
+
 - **Converter coverage** — a V5 source whose body this edge cannot forward unchanged fails without publishing a successor or changing the source. Later fixes may widen accepted sources while their V6 output stays compatible.
 - **Installed vocabulary** — restoration interprets only event types the installed Session package knows; other required types are refused and unknown ignorable payloads stay opaque.
 - **Producer adoption** — the widened multi-route recall payloads are admitted by the V6 writer; producers that emit `hybrid`, new route/index identifiers, or `queued` index status live outside this edge.

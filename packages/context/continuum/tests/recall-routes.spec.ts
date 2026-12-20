@@ -412,12 +412,12 @@ describe('recall route orchestration', () => {
   })
 
   it('validates K1, K2 and route capacity before any work', () => {
-    expect(() => assertHybridLimits(limits({ maxCandidates: 9, maxRerankCandidates: 8 }))).toThrow(TypeError)
-    expect(() => assertHybridLimits(limits({ maxRerankCandidates: 17, maxPool: 32 }))).toThrow(TypeError)
-    expect(() => assertHybridLimits(limits({ maxRerankCandidates: 8, maxPool: 4 }))).toThrow(TypeError)
-    expect(() => assertHybridLimits(limits({ maxCandidates: 0 }))).toThrow(TypeError)
-    expect(() => assertHybridLimits(limits({ bm25B: 1.5 }))).toThrow(TypeError)
-    expect(() => assertHybridLimits(limits({ maxRerankCandidates: 16, maxCandidates: 8, maxPool: 16 }))).not.toThrow()
+    expect(() => { assertHybridLimits(limits({ maxCandidates: 9, maxRerankCandidates: 8 })) }).toThrow(TypeError)
+    expect(() => { assertHybridLimits(limits({ maxRerankCandidates: 17, maxPool: 32 })) }).toThrow(TypeError)
+    expect(() => { assertHybridLimits(limits({ maxRerankCandidates: 8, maxPool: 4 })) }).toThrow(TypeError)
+    expect(() => { assertHybridLimits(limits({ maxCandidates: 0 })) }).toThrow(TypeError)
+    expect(() => { assertHybridLimits(limits({ bm25B: 1.5 })) }).toThrow(TypeError)
+    expect(() => { assertHybridLimits(limits({ maxRerankCandidates: 16, maxCandidates: 8, maxPool: 16 })) }).not.toThrow()
   })
 
   it('propagates cancellation instead of returning a partial plan', async () => {

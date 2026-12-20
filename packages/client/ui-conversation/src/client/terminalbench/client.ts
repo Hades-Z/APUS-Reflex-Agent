@@ -11,7 +11,11 @@ function field(data: unknown, key: string): unknown {
     : undefined
 }
 
-/** @param signal - Lifetime of the Web client's discovery request. @returns The enabled dataset, if any. */
+/**
+ * Read the enabled TerminalBench dataset version without starting a job.
+ * @param signal - Lifetime of the Web client's discovery request.
+ * @returns The enabled dataset, if any.
+ */
 export async function getTerminalBenchVersion(signal: AbortSignal): Promise<string | undefined> {
   const response = await fetch(ROUTE, { signal, credentials: 'same-origin' })
   if (response.status !== 200) return undefined
@@ -20,6 +24,7 @@ export async function getTerminalBenchVersion(signal: AbortSignal): Promise<stri
 }
 
 /**
+ * Submit official question text to the optional TerminalBench evaluation route.
  * @param query - Official question text without chat parsing or expansion.
  * @param requestId - Stable request id reused when the client cannot confirm receipt.
  * @returns The accepted job and its assigned Web session. Acceptance does not imply the session is readable yet.
@@ -39,7 +44,12 @@ export async function submitTerminalBench(query: string, requestId: string): Pro
   return { jobId, sessionId: sessionId as SessionId }
 }
 
-/** @param jobId - Accepted job id. @param signal - Lifetime of this lookup. @returns The session readiness state. */
+/**
+ * Read an accepted job's session readiness without starting it again.
+ * @param jobId - Accepted job id.
+ * @param signal - Lifetime of this lookup.
+ * @returns The session readiness state.
+ */
 export async function getTerminalBenchStatus(jobId: string, signal: AbortSignal): Promise<TerminalBenchStatus> {
   const response = await fetch(`${ROUTE}?${new URLSearchParams({ jobId })}`, {
     signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]), credentials: 'same-origin',

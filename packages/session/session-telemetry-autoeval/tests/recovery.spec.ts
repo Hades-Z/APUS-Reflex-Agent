@@ -129,7 +129,7 @@ it.each([8, 1, 2])('recovers a bound replay question from its durable turn with 
     try {
       if (delayedStartup) recovery.backend.restorePendingDelivery()
       else await recovery.backend.recoverDelivery(id, identity.runId, true)
-      await vi.waitFor(() => expect(recovery.backend.status(identity.runId)).toMatchObject({ acceptedThrough: 5, pending: 0 }))
+      await vi.waitFor(() => { expect(recovery.backend.status(identity.runId)).toMatchObject({ acceptedThrough: 5, pending: 0 }) })
       expect(sent.map(e => e.delivery_seq)).toEqual([1, 2, 3, 4, 5])
       expect(sent).toMatchObject(['run/start', 'turn/start', 'user/message', 'turn/end', 'run/end'].map(type => ({ event: { type } })))
       expect(sent.at(-1)).toMatchObject({ final: true, event: { data: { status: 'succeeded' } } })
@@ -253,9 +253,11 @@ it('retries the same uncertain batch after cooling down and confirms a delayed c
     session.append('turn/start', { turn: 1 })
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     await backend.finish('retry-run', 'succeeded')
-    await vi.waitFor(() => expect(backend.status('retry-run')).toMatchObject({
-      phase: 'closed', acceptedThrough: 4, storedThrough: 4, pending: 0,
-    }), { timeout: 2500 })
+    await vi.waitFor(() => {
+      expect(backend.status('retry-run')).toMatchObject({
+        phase: 'closed', acceptedThrough: 4, storedThrough: 4, pending: 0,
+      })
+    }, { timeout: 2500 })
     expect(sent[0]).toEqual(sent[1])
     expect(sent[1]).toEqual(sent[2])
     expect(sent.slice(2).flat().map(e => e.delivery_seq)).toEqual([1, 2, 3, 4])
@@ -300,7 +302,7 @@ it.each([{ maxItems: 1, maxBytes: 8192 }, { maxItems: 12, maxBytes: 1200 }])(
       const attachedDuringPressure = backend['runs'].get('pressure')?.withdraw !== undefined
       await finishing
       expect(attachedDuringPressure).toBe(false)
-      await vi.waitFor(() => expect(backend.status('pressure')).toMatchObject({ pending: 0, acceptedThrough: 10 }))
+      await vi.waitFor(() => { expect(backend.status('pressure')).toMatchObject({ pending: 0, acceptedThrough: 10 }) })
       expect(sent.map(e => e.delivery_seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
       expect(sent).toMatchObject([
         'run/start', 'turn/start', 'turn/end', 'turn/start', 'turn/end', 'turn/start', 'turn/end', 'turn/start', 'turn/end', 'run/end',

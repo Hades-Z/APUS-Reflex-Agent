@@ -206,7 +206,7 @@ export function apply(ctx: Context, config: Config): void {
       const execution = goalToolExecution(ctx, exec)
       const { value, sourceSeq } = ctx.goals.readCurrent(execution.agent)
       if (sourceSeq !== null) {
-        const source = execution.agent.session.eventAt(sourceSeq)
+        const source = execution.events[sourceSeq]
         if (source !== undefined) exec.recordSessionRead?.(source)
       }
       return Promise.resolve(goalValue(value))

@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-The `guard/` group keeps the agent loop productive by watching for two common failure patterns. `repeat-tool-reminder` notices when the model repeats the exact same tool call and reminds it to change approach or finish, so a stuck loop stops burning time and tokens. `timeout-policy` puts a time limit on tool calls that declare one, so a hung call returns a clear timed-out error to the model instead of stalling the session. `retry-policy` retries a failed call only when its tool declares the body replayable, recording each retried attempt. All three ship enabled in the `dsh` base bundle; a composition can tune or remove them.
+Three plugins help the agent loop recover from tool failures. `repeat-tool-reminder` prompts the model to change course or finish after identical calls. `timeout-policy` returns a timeout error for calls that declare and exceed a time limit. `retry-policy` retries failed calls only when the tool declares its body replayable, recording each retry. The `dsh` base bundle enables all three; a composition can tune or remove them.
 
 ## Table of Contents
 

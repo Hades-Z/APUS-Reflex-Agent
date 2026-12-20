@@ -13,6 +13,7 @@ export abstract class RequestHistory extends Service {
    * Project one already-derived history into the request's view.
    * @param session - source Session; existing events and message objects must remain unchanged.
    * @param messages - messages derived from its current native history, in existing order.
+   * @param position - current turn and step the request belongs to; providers may key per-step projection data by it.
    * @returns the messages this request uses, in their original relative order.
    */
   abstract project(

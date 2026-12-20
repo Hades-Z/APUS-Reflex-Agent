@@ -29,7 +29,7 @@ const AGENT_LOOP_REQUEST_PREFIX_ENDS_SYMBOL = 'dsh.llm.agent-loop-request-prefix
 function agentLoopRequests(): WeakSet<GenerateOptions> {
   const key = Symbol.for(AGENT_LOOP_REQUESTS_SYMBOL)
   const existing: unknown = Reflect.get(globalThis, key)
-  if (existing instanceof WeakSet) return existing as WeakSet<GenerateOptions>
+  if (existing instanceof WeakSet) return existing
   const value = new WeakSet<GenerateOptions>()
   Reflect.set(globalThis, key, value)
   return value

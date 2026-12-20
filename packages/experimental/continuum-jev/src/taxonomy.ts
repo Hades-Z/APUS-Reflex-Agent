@@ -94,5 +94,7 @@ export function loadTaxonomy(path: string | URL): TaxonomySnapshot {
     tags: Object.freeze(enabled), evidencePolicy, parentIds })
 }
 
+/** Packaged legacy taxonomy with the original eight personal-agent categories, loaded at module initialization. */
 export const legacyTaxonomy = loadTaxonomy(new URL('../config/l1-memory-tags-legacy.json', import.meta.url))
+/** URL of the packaged default L1 taxonomy file, loaded on demand when the bundled taxonomy is selected. */
 export const bundledTaxonomy = new URL('../config/l1-memory-tags.json', import.meta.url)
