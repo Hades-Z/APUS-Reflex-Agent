@@ -18,10 +18,12 @@ export interface MonitorEnvelope extends MonitorSourceEnvelope {
   readonly delivery_seq: number
 }
 
-/** Maximum encoded queued bytes, events in one send, and optional queued item count. */
+/** Queue limits apply to stored events; batch limits include the encoded JSON array. */
 export interface MonitorOutboxLimits {
   readonly maxBytes: number
   readonly batchItems: number
+  /** Maximum UTF-8 bytes per JSON batch, including brackets and separators. */
+  readonly batchBytes?: number
   readonly maxItems?: number
 }
 
@@ -254,6 +256,7 @@ export class DurableMonitorOutbox {
    */
   static async open(unit: KvUnit, runId: string, limits: MonitorOutboxLimits): Promise<DurableMonitorOutbox> {
     if (!runId.trim() || !integer(limits.maxBytes) || limits.maxBytes < 1 || !integer(limits.batchItems) || limits.batchItems < 1
+      || (limits.batchBytes !== undefined && (!integer(limits.batchBytes) || limits.batchBytes < 1))
       || (limits.maxItems !== undefined && (!integer(limits.maxItems) || limits.maxItems < 1))) {
       throw new TypeError('invalid monitor outbox identity or limits')
     }
@@ -275,10 +278,21 @@ export class DurableMonitorOutbox {
   /**
    * Store an event before it becomes eligible for delivery.
    * @param source - native event envelope; the queue assigns delivery sequence.
+   * @param relieve - a serial writer may await delivery outside the update lock when earlier shards occupy the budget.
    * @returns whether this call persisted a new event rather than repeating a known one.
    */
-  enqueue(source: MonitorSourceEnvelope): Promise<boolean> {
+  async enqueue(source: MonitorSourceEnvelope, relieve?: () => Promise<void>): Promise<boolean> {
     const event: unknown = JSON.parse(JSON.stringify(source))
+    for (;;) {
+      const persisted = await this.tryEnqueue(event, relieve !== undefined)
+      if (persisted !== undefined) return persisted
+      if (relieve === undefined) throw new Error('monitor outbox has no capacity handler')
+      await relieve()
+    }
+  }
+
+  /** Undefined means an earlier durable shard must leave before this event can fit. */
+  private tryEnqueue(event: unknown, canWait: boolean): Promise<boolean | undefined> {
     return this.update(async () => {
       const state = this.state
       if (!envelope(event, state.runId) || 'delivery_seq' in event) throw new Error('invalid monitor event identity')
@@ -308,18 +322,27 @@ export class DurableMonitorOutbox {
       if (event.seq !== (seen === undefined ? event.first_seq : seen.seq + 1)) throw new Error('monitor source sequence has a gap')
       const delivery_seq = state.acceptedThrough + Math.max(state.pending.length, state.eventCount ?? 0) + 1
       let queued = { ...event, delivery_seq }
-      let queuedBytes = (state.queuedBytes ?? 0) + bytes(queued)
-      if (queuedBytes > this.limits.maxBytes && 'summary_request_view' in queued) {
+      const queuedCount = Math.max(state.pending.length, state.eventCount ?? 0) + 1
+      const tooMany = this.limits.maxItems !== undefined && queuedCount > this.limits.maxItems
+      const itemLimit = (this.limits.batchBytes ?? Infinity) - 2 // Array brackets.
+      const occupied = state.queuedBytes ?? 0
+      let size = bytes(queued)
+      if ((size > itemLimit || size + (canWait ? 0 : occupied) > this.limits.maxBytes) && 'summary_request_view' in queued) {
         const { summary_request_view: _, ...base } = queued
         queued = base
-        queuedBytes = (state.queuedBytes ?? 0) + bytes(queued)
+        size = bytes(queued)
       }
+      if (size > itemLimit) {
+        await this.commit({ ...state, phase: 'degraded' })
+        throw new Error('monitor event exceeds the batch limit')
+      }
+      const queuedBytes = occupied + size
+      if (canWait && queuedCount > 1 && size <= this.limits.maxBytes && (queuedBytes > this.limits.maxBytes || tooMany)) return undefined
       if (queuedBytes > this.limits.maxBytes) {
         await this.commit({ ...state, phase: 'degraded' })
         throw new Error('monitor outbox byte limit reached')
       }
-      const queuedCount = Math.max(state.pending.length, state.eventCount ?? 0) + 1
-      if (this.limits.maxItems !== undefined && queuedCount > this.limits.maxItems) {
+      if (tooMany) {
         await this.commit({ ...state, phase: 'degraded' })
         throw new Error('monitor outbox item limit reached')
       }
@@ -364,12 +387,18 @@ export class DurableMonitorOutbox {
       const start = this.state.acceptedThrough + 1
       const count = this.state.inFlightCount || Math.min(this.limits.batchItems, this.state.eventCount ?? 0)
       const pending: MonitorEnvelope[] = []
+      let encoded = 2 // Array brackets; each event after the first adds a comma.
       for (let seq = start; seq < start + count; seq += 1) {
         const stored = await this.unit.getRecord('events', String(seq))
-        if (stored === undefined) break
+        if (stored === undefined) throw new Error('monitor outbox queue records do not cover its delivery cursor')
+        if (this.limits.batchBytes !== undefined) encoded += bytes(stored as MonitorEnvelope) + (pending.length ? 1 : 0)
+        if (count > this.limits.batchItems || encoded > (this.limits.batchBytes ?? Infinity)) {
+          if (this.state.inFlightCount === 0 && pending.length > 0) break
+          await this.commit({ ...this.state, phase: 'degraded' })
+          throw new Error('monitor outbox cannot resend within the configured batch limit')
+        }
         pending.push(stored as MonitorEnvelope)
       }
-      if (pending.length !== count) throw new Error('monitor outbox queue records do not cover its delivery cursor')
       if (pending.length > 0) await this.commit({ ...this.state, phase: 'delivering', inFlightCount: pending.length })
       return pending
     })

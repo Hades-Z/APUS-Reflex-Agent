@@ -165,7 +165,7 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
             if (missingSource) {
               await vi.waitFor(() => { expect(skip).toHaveBeenCalledWith(expect.objectContaining({
                 run_id: 'restart-run', event: expect.objectContaining({ type: failedType }),
-              })) })
+              }), expect.any(Function)) })
             } else {
               await vi.waitFor(() => { expect(backend.status('restart-run')?.pending).toBe(4) })
             }

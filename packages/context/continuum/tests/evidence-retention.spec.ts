@@ -1,0 +1,317 @@
+import { Context } from '@deepseek-ai/cordis'
+import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
+import { createUserMessage, createAssistantMessage, createToolResultMessage, ToolCallId, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { describe, expect, it, onTestFinished } from 'vitest'
+import {
+  ContinuumMemoryController, ContinuumRequestHistory, MemoryId, MemoryRecordStore,
+  installContinuumMemoryControllerContext, type ContinuumMemorySelector,
+} from '../src/index.ts'
+import { thresholdEvidence } from './threshold-evidence.ts'
+
+function question(text: string) {
+  return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+}
+
+function harness(overrides?: {
+  ignoreThreshold?: boolean
+  resolve?: () => string
+  pool?: number
+  source?: string
+  skipIndex?: boolean
+  secondary?: string
+}) {
+  const ctx = new Context()
+  onTestFinished(() => ctx.fiber.dispose())
+  const session = Session.create(SessionId('retention'))
+  const agent = { session } as Agent
+  const records = new MemoryRecordStore()
+  const resolve = overrides?.resolve
+  const controller = new ContinuumMemoryController(records, { enabled: true, mode: 'active', reflexMounted: true },
+    resolve ? { authority: {
+      resolve: () => ({ scopes: ['workspace'], userPartition: resolve() }),
+      visible: () => records.snapshot(),
+    } } : {})
+  const config = {
+    maxCandidates: 2, maxPool: overrides?.pool ?? 8, maxRerankCandidates: 2,
+    maxExcerptBytes: 200, maxTotalBytes: 1024, evidenceRecall: true, requireSelector: true, trace: true,
+  }
+  const projection = new ContinuumRequestHistory(ctx, controller, { ...config, historyRetainTokens: 1 })
+  const input = question('Which taxes did I pay?')
+  const original = session.append('user/message', question(overrides?.source ?? 'I paid property taxes in March.'), { surfaceOp: 'append' })
+  const other = overrides?.secondary && session.append('user/message', question(overrides.secondary), { surfaceOp: 'append' })
+  session.append('turn/start', { turn: 1 })
+  session.append('user/message', input, { surfaceOp: 'append' })
+  function add(id: string, content: string, seq?: SessionSeq) {
+    const record = records.create({
+      id: MemoryId(id), scope: 'workspace', kind: 'fact', content,
+      sourceRefs: [{ sessionId: session.id, eventSeq: seq ?? (id === 'rent' ? original.seq : SessionSeq(records.snapshot().length + 1)) }],
+    })
+    if (id !== 'rent' || !overrides?.skipIndex) controller.observe(record)
+  }
+  add('rent', overrides?.source ?? 'I paid property taxes in March.')
+  let fail = false
+  const selector: ContinuumMemorySelector = {
+    select: async (_, { candidates, limits }) => {
+      const baselineIds = candidates.map(candidate => candidate.id)
+      if (fail) return { mode: 'active', baselineIds, selectedIds: [], outcome: 'unknown', failure: 'http' }
+      const selectedIds = baselineIds.slice(0, limits?.maxRerankCandidates)
+      const evaluation = thresholdEvidence(selectedIds)
+      const policy = overrides?.ignoreThreshold
+        ? { selection: 'rank', minRelevance: 0.9, evidenceSelection: true as const }
+        : evaluation.policy!
+      return { mode: 'active', baselineIds, selectedIds, outcome: 'jev', evaluation: { ...evaluation, policy } }
+    },
+  }
+  installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['workspace'] }), config, () => selector)
+  async function step(step: number, messages: UserMessage[] = []) {
+    const result = await agentEvents(ctx, agent).waterfall('agent/pre-step', {
+      messages, turn: 1, step, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages }))
+    if (result.kind !== 'enter') throw new Error('Expected an entered step')
+    for (const message of result.messages) session.append('user/message', message, { surfaceOp: 'append' })
+    return projection.project(session, session.deriveMessages(), { turn: 1, step })
+      .flatMap(message => message.source.kind === 'continuum-memory' ? [...message.source.recordIds] : [])
+  }
+  return { step, add, original, other, session, controller, projection, fail: () => { fail = true } }
+}
+
+describe('authorized evidence across steps', () => {
+  it('lets the next decision recheck a prior fact alongside a new candidate, not the previous answer', async () => {
+    const h = harness()
+    expect(await h.step(1)).toEqual(['rent'])
+    h.add('a', 'Which taxes did I pay for retail sales?')
+    h.add('b', 'Which taxes did I pay for the import?')
+    const next = await h.step(2)
+    expect(next).toHaveLength(2)
+    expect(next).toContain('rent')
+    expect(h.session.snapshotEvents().findLast(event => event.type === 'continuum/memory-recall-decision')?.data.selectionFacts)
+      .toMatchObject({ selectorResult: { selectedIds: next }, actualSelectedCount: 2 })
+    h.controller.deactivate(MemoryId('rent'), 1)
+    expect(h.projection.project(h.session, h.session.deriveMessages(), { turn: 1, step: 2 })
+      .some(message => message.source.kind === 'continuum-memory')).toBe(false)
+    expect(await h.step(3)).not.toContain('rent')
+  })
+
+  it('renders the completed hybrid excerpt that received the judgement, not the same-ID draft', async () => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    const session = Session.create(SessionId('excerpt'))
+    const records = new MemoryRecordStore()
+    const controller = new ContinuumMemoryController(records, { enabled: true, mode: 'active', reflexMounted: true })
+    const record = records.create({
+      id: MemoryId('invoice'), kind: 'fact', scope: 'workspace', content: 'Estimate: 40. Paid: 25.',
+      sourceRefs: [{ sessionId: session.id, eventSeq: SessionSeq(1) }],
+    })
+    const key = { recordId: record.id, revision: record.revision }
+    const draft = {
+      snapshotVersion: 1, directRoutes: [], metadataRoute: { routeId: 'metadata' as const, rows: [] },
+      candidateKeys: [key], unranked: [], budgetDrops: [], unsettled: [],
+    }
+    const gateEvidence = { triggered: false, status: 'not-triggered' as const, selectedTagIds: [], excludedKeys: [] }
+    const limits = {
+      maxPool: 2, maxRerankCandidates: 2, maxCandidates: 1, routeAbove: 2, rrfK: 60, bm25K1: 1.2, bm25B: 0.75,
+      maxQueryTermsPerStatement: 500, queryCacheEntries: 0, maxPostingRows: 100, maxSourceSpansPerTerm: 1, protectLexicalRecall: true,
+    }
+    const provider = {
+      async beginHybridRecall() {
+        return {
+          draft, tags: [], activeRecords: 1,
+          request: { selector: { scopes: ['workspace'], userPartition: 'u', algorithmVersion: 'test', indexPath: 'test' },
+            query: 'What was paid?', metadata: [], limits },
+          candidates: [{ id: record.id, record, score: 1, excerptStart: 0, excerptEnd: 13, excerpt: 'Estimate: 40.' }],
+        }
+      },
+      async completeHybridRecall() {
+        const fused = { ...key, fusedRank: 1, fusedScore: 2, routeContributions: { l1: 2 } }
+        return {
+          plan: { ...draft, l1Route: { routeId: 'l1' as const, rows: [] }, fusedCases: [fused], gateEvidence, routes: [],
+            routeRanks: new Map(), jevCandidates: [fused], capacityDrops: [], active: true },
+          candidates: [{ ...fused, id: record.id, record, score: 2, excerptStart: 14, excerptEnd: 23, excerpt: 'Paid: 25.',
+            lexicalHit: true, routeFacts: { routeRanks: {}, matchedTerms: ['paid'], sourceSpans: [] } }],
+          dropped: [], evidence: { status: 'ranked' as const, offered: 1, matched: 1, compensated: 0, rows: [] },
+          gateEvidence, candidateKeys: [key], active: true,
+        }
+      },
+      async recordHybridRecall() {},
+    }
+    const selector: ContinuumMemorySelector = {
+      select: async (_, input) => {
+        const result = await input.expandL1?.({ taxonomy: { version: 'v1', sha256: 'a'.repeat(64) }, tags: ['payments'] })
+        expect(result?.candidates[0]?.excerpt).toBe('Paid: 25.')
+        const ids = [record.id]
+        return { mode: 'active', baselineIds: ids, selectedIds: ids, outcome: 'jev', evaluation: thresholdEvidence(ids) }
+      },
+    }
+    installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['workspace'] }), {
+      ...limits, candidatePool: 'hybrid', maxExcerptBytes: 13, maxTotalBytes: 1024,
+    }, () => selector, undefined, undefined, undefined, () => provider)
+    const messages = [question('What was paid?')]
+    const result = await agentEvents(ctx, { session } as Agent).waterfall('agent/pre-step', {
+      messages, turn: 1, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages }))
+    expect(result.kind).toBe('enter')
+    const rendered = result.kind === 'enter' ? JSON.stringify(result.messages[1]?.content) : ''
+    expect(rendered).toContain('Paid: 25.')
+    expect(rendered).not.toContain('Estimate: 40.')
+    expect(session.snapshotEvents().findLast(event => event.type === 'continuum/memory-recall-decision')?.data.selectionFacts)
+      .toMatchObject({ selected: [{ record: { recordId: 'invoice', fusedRank: 1 }, excerptStart: 14, excerptEnd: 23 }] })
+  })
+
+  it('rejects a below-floor proposal even if an evidence selector returned it in rank mode', async () => {
+    const h = harness({ ignoreThreshold: true })
+    expect(await h.step(1)).toEqual([])
+  })
+
+  it.each(['history_read', 'history_search', 'unrelated'])('rechecks local evidence from %s without trusting arbitrary tool text', async (name) => {
+    const h = harness()
+    h.add('a', 'Which taxes did I pay for retail sales?')
+    h.add('b', 'Which taxes did I pay for the import?')
+    expect(await h.step(1)).not.toContain('rent')
+    const id = ToolCallId('read-original')
+    const seq = h.original.seq
+    h.session.append('assistant/message', {
+      turn: 1, step: 1, stream: [], message: createAssistantMessage({ source: { provider: 'test', model: 'test' },
+        content: [{ type: 'tool-call', id, name, arguments: JSON.stringify({ event: seq }) }] }),
+    }, { surfaceOp: 'append' })
+    const text = name === 'history_search'
+      ? `- event #${seq} offset 0: …#${seq} User: I paid property taxes in March.…`
+      : `Source event #${seq}, characters 0–39 of 39:\n\n#${seq} User: I paid property taxes in March.\n\n[end of source event]`
+    h.session.append('tool/result', {
+      turn: 1, step: 1, message: createToolResultMessage({ callId: id, content: [{ type: 'text', text }], isError: false }),
+    }, { surfaceOp: 'append' })
+    expect((await h.step(2)).includes('rent')).toBe(name !== 'unrelated')
+  })
+
+  it.each([
+    ['partial', 'property taxes', 'property taxes', 16, true],
+    ['wrong offset', 'property taxes', 'property taxes', 15, false],
+    ['wrong query', 'other source', 'property taxes', 16, false],
+    ['fabricated', 'property taxes', 'property taxes in May', 16, false],
+    ['mismatched source', 'property taxes', '#999 User: I paid property taxes in March.', 0, false],
+  ] as const)('checks the actual source offset before using a %s history_search excerpt', async (_, query, excerpt, offset, expected) => {
+    const h = harness()
+    h.add('a', 'Which taxes did I pay for retail sales?')
+    h.add('b', 'Which taxes did I pay for the import?')
+    expect(await h.step(1)).not.toContain('rent')
+    const id = ToolCallId('partial-search')
+    const seq = h.original.seq
+    h.session.append('assistant/message', {
+      turn: 1, step: 1, stream: [], message: createAssistantMessage({ source: { provider: 'test', model: 'test' },
+        content: [{ type: 'tool-call', id, name: 'history_search', arguments: JSON.stringify({ query }) }] }),
+    }, { surfaceOp: 'append' })
+    const text = `- event #${seq} offset ${offset}: …${excerpt}…\n\n(scanned 4 message(s), matched 1)`
+    h.session.append('tool/result', {
+      turn: 1, step: 1, message: createToolResultMessage({ callId: id, content: [{ type: 'text', text }], isError: false }),
+    }, { surfaceOp: 'append' })
+    expect((await h.step(2)).includes('rent')).toBe(expected)
+  })
+
+  it.each(['outside', 'no-term', 'unindexed', 'foreign', 'failed', 'changed-question'] as const)(
+    'reassigns an existing slot to a verified readback only after checking its source (%s)', async (scenario) => {
+      const source = scenario === 'no-term' ? 'The city charged me a property levy.' : 'I paid property taxes in March.'
+      const h = harness({ pool: 2, source, skipIndex: scenario === 'unindexed' })
+      h.add('a', 'Which taxes did I pay for retail sales?')
+      h.add('b', 'Which taxes did I pay for the import?')
+      expect(await h.step(1)).toEqual(['a', 'b'])
+      const id = ToolCallId('history-ref')
+      const args = { query: 'property', ...(scenario === 'foreign' ? { session_id: 'another' } : {}) }
+      h.session.append('assistant/message', {
+        turn: 1, step: 1, stream: [], message: createAssistantMessage({ source: { provider: 'test', model: 'test' },
+          content: [{ type: 'tool-call', id, name: 'history_search', arguments: JSON.stringify(args) }] }),
+      }, { surfaceOp: 'append' })
+      const seq = h.original.seq
+      const text = `- event #${seq} offset 0: …#${seq} User: ${source}…`
+      h.session.append('tool/result', {
+        turn: 1, step: 1, message: createToolResultMessage({ callId: id, content: [{ type: 'text', text }], isError: scenario === 'failed' }),
+      }, { surfaceOp: 'append' })
+      const next = await h.step(2, scenario === 'changed-question' ? [question('Which taxes did I pay?')] : [])
+      const allowed = scenario === 'outside' || scenario === 'no-term'
+      expect(next).toHaveLength(2)
+      expect(next.includes('rent')).toBe(allowed)
+      expect(next).toContain('a')
+      if (allowed) {
+        expect(h.session.snapshotEvents().findLast(event => event.type === 'continuum/memory-recall-decision')?.data.selectionFacts)
+          .toMatchObject({ selectorResult: { selectedIds: next, baselineIds: next } })
+        h.controller.deactivate(MemoryId('rent'), 1)
+        expect(await h.step(3)).not.toContain('rent')
+      }
+    },
+  )
+
+  it.each(['already-in-pool', 'outside-pool'])('rechecks the exact far-side search hit, not the record prefix (%s)', async (scenario) => {
+    const lead = scenario === 'already-in-pool' ? 'I paid taxes. ' : ''
+    const source = `${lead}${'Details. '.repeat(64)}I paid the property levy:\n  $36 in cash.`
+    const h = harness({ source, pool: 2 })
+    await h.step(1)
+    const id = ToolCallId('far-side')
+    const seq = h.original.seq
+    h.session.append('assistant/message', {
+      turn: 1, step: 1, stream: [], message: createAssistantMessage({ source: { provider: 'test', model: 'test' },
+        content: [{ type: 'tool-call', id, name: 'history_search', arguments: JSON.stringify({ query: 'levy' }) }] }),
+    }, { surfaceOp: 'append' })
+    const offset = `#${seq} User: ${source}`.indexOf('property')
+    const text = `- event #${seq} offset ${offset}: …property levy: $36 in cash.…`
+    h.session.append('tool/result', {
+      turn: 1, step: 1, message: createToolResultMessage({ callId: id, content: [{ type: 'text', text }], isError: false }),
+    }, { surfaceOp: 'append' })
+    expect(await h.step(2)).toContain('rent')
+    const view = h.projection.project(h.session, h.session.deriveMessages(), { turn: 1, step: 2 })
+    const recall = view.find(message => message.source.kind === 'continuum-memory')
+    expect(JSON.stringify(recall?.content)).toContain('property levy:\\n  $36')
+  })
+
+  it('keeps a new direct hit when a single assistant message contains several history calls', async () => {
+    const secondary = 'An excise duty was $4.'
+    const h = harness({ pool: 4, source: 'My property levy is $20.', secondary })
+    h.add('a', 'Which taxes did I pay for retail sales?')
+    if (!h.other) throw new Error('Expected the secondary source')
+    h.add('duty', secondary, h.other.seq)
+    const queries = [[h.original.seq, 'My property levy is $20.'], [h.other.seq, secondary]] as const
+    const calls = queries.map(([seq, query]) => ({ type: 'tool-call' as const, id: ToolCallId(`lookup-${seq}`),
+      name: 'history_search', arguments: JSON.stringify({ query }) }))
+    h.session.append('assistant/message', {
+      turn: 1, step: 1, stream: [], message: createAssistantMessage({ source: { provider: 'test', model: 'test' }, content: calls }),
+    }, { surfaceOp: 'append' })
+    for (const [seq, original] of queries) {
+      h.session.append('tool/result', {
+        turn: 1, step: 1, message: createToolResultMessage({ callId: ToolCallId(`lookup-${seq}`), isError: false,
+          content: [{ type: 'text', text: `- event #${seq} offset 0: …#${seq} User: ${original}…` }] }),
+      }, { surfaceOp: 'append' })
+    }
+    expect(await h.step(2)).toContain('a')
+  })
+
+  it('checks the resolved reader identity again at projection time', async () => {
+    let reader = 'reader-1'
+    const h = harness({ resolve: () => reader })
+    expect(await h.step(1)).toEqual(['rent'])
+    reader = 'reader-2'
+    expect(h.projection.project(h.session, h.session.deriveMessages(), { turn: 1, step: 1 })
+      .some(message => message.source.kind === 'continuum-memory')).toBe(false)
+  })
+
+  it('does not preserve priority for another user message, even when the text is identical', async () => {
+    const h = harness()
+    expect(await h.step(1)).toEqual(['rent'])
+    h.add('a', 'Which taxes did I pay for retail sales?')
+    h.add('b', 'Which taxes did I pay for the import?')
+    expect(await h.step(2, [question('Which taxes did I pay?')])).not.toContain('rent')
+  })
+
+  it('invalidates the binding on a new attempt at the same step', async () => {
+    const h = harness()
+    expect(await h.step(1)).toEqual(['rent'])
+    h.fail()
+    expect(await h.step(1)).toEqual([])
+  })
+
+  it('does not carry the previous memory block into an empty selection', async () => {
+    const h = harness()
+    expect(await h.step(1)).toEqual(['rent'])
+    h.fail()
+    expect(await h.step(2)).toEqual([])
+    expect(h.session.snapshotEvents().findLast(event => event.type === 'continuum/memory-recall-decision')?.data)
+      .toMatchObject({ reason: 'selection-empty', selectionFacts: { selected: [] } })
+  })
+})

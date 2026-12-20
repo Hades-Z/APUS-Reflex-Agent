@@ -155,6 +155,7 @@
         # user message becomes a record the retrieval side can return.
         admission: !!js 'process.env.CONTINUUM_MEMORY_ADMISSION || "user-message"'
         candidatePool: lexical
+        sharing: session
         maxPool: 200
         # The schema default is an empty list, and admission returns early
         # without a scope — nothing is stored even with `user-message` set.

@@ -381,6 +381,12 @@ class _RequestConflict(ValueError):
     """A caller reused one accepted request identity for different work."""
 
 
+def _summary_digest(reference: dict[str, Any], summary: dict[str, Any] | None) -> str:
+    """Bind the compact callback result to the exact immutable result body."""
+    encoded = json.dumps([reference["sha256"], summary], ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 class _RecordStore:
     """Immutable per-run records, with a small index mapping keys to files.
 
@@ -476,6 +482,32 @@ class _RecordStore:
             entries[key] = reference
             self._write_index()
             return dict(reference)
+
+    def verified_summary(
+        self, run_id: str, reference: dict[str, Any] | None, callback: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Verify an existing successful callback without materializing the entire history."""
+        if not isinstance(reference, dict) or not isinstance(callback, dict):
+            return None
+        summary = callback.get("result")
+        key = self.key("result", run_id)
+        if (
+            callback.get("run_id") != run_id or callback.get("status") != "succeeded"
+            or not isinstance(summary, dict) or summary.get("finish_reason") != "completed"
+            or reference.get("key") != key or reference.get("file") != f"{key}.json"
+            or not isinstance(reference.get("sha256"), str)
+            or reference.get("summary_sha256") != _summary_digest(reference, summary)
+        ):
+            return None
+        # Keep the same digest requirement as get(), with bounded scratch space.
+        digest = hashlib.sha256()
+        try:
+            with (self._directory / reference["file"]).open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+        except OSError:
+            return None
+        return dict(summary) if digest.hexdigest() == reference["sha256"] else None
 
     def get(self, reference: dict[str, Any] | None) -> tuple[Any, bool]:
         """Read one record back, verifying it matches the indexed digest.
@@ -1117,17 +1149,23 @@ class HarnessService:
                     undelivered_inline.append(body)
                 else:
                     undelivered_refs.append({"delivery_seq": body.get("delivery_seq"), **reference})
-            result_inline = run.result
-            result_reference = None
-            if run.result is not None and store is not None:
+            # The immutable result is written once. Later receipt updates must
+            # never overwrite its full history with the compact polling result.
+            result_reference = run.result_record
+            result_inline = run.result if result_reference is None else None
+            if result_inline is not None and store is not None:
                 try:
-                    result_reference = store.put(_RecordStore.key("result", run.run_id), run.result)
+                    result_reference = store.put(_RecordStore.key("result", run.run_id), result_inline)
                 except OSError as error:
                     run.delivery_error = f"result storage failed: {type(error).__name__}"
-                    result_reference = None
                 else:
                     result_inline = None
-            run.result_record = result_reference
+            if result_reference is not None and run.result is not None:
+                summary = self._callback_result(run.result)
+                result_reference = {
+                    **result_reference,
+                    "summary_sha256": _summary_digest(result_reference, summary),
+                }
             callback_reference = run.result_report_record
             if run.result_report is not None and store is not None:
                 encoded_report = json.dumps(run.result_report, ensure_ascii=False, allow_nan=False)
@@ -1218,6 +1256,11 @@ class HarnessService:
                     raise
             try:
                 pending.replace(directory / "state.json")
+                # Publish the smaller in-memory form only after its durable
+                # reference is reachable through the run's state file.
+                run.result_record = result_reference
+                if result_reference is not None and run.result is not None:
+                    run.result = summary
             finally:
                 pending.unlink(missing_ok=True)
 
@@ -1293,19 +1336,6 @@ class HarnessService:
                     undelivered.append(body)
                 else:
                     unverified_reports += 1
-            result, result_usable = (
-                store.get(data.get("result_record")) if store is not None else (None, False)
-            )
-            if not result_usable and isinstance(data.get("result"), dict):
-                # A state written before result bodies moved into records still
-                # carries the body inline; it is read as-is and rewritten as a
-                # record on the next persist, never regenerated.
-                result = data["result"]
-            delivery_error = data.get("delivery_error")
-            if data.get("result_record") is not None and not result_usable:
-                delivery_error = "result record missing or digest mismatch"
-            elif unverified_reports:
-                delivery_error = f"{unverified_reports} queued report record(s) unverified"
             callback_reference = data.get("result_report_record")
             callback_body = data.get("result_report")
             callback_unverified = False
@@ -1316,7 +1346,25 @@ class HarnessService:
                 callback_unverified = not verified or not isinstance(callback_body, dict)
                 if callback_unverified:
                     callback_body = None
-                    delivery_error = "result callback record missing or digest mismatch"
+            result_reference = data.get("result_record")
+            result = None
+            if (store is not None and data["done"] and data.get("terminal_status") == "succeeded"
+                    and callback_reference is not None and not callback_unverified):
+                result = store.verified_summary(path.parent.name, result_reference, callback_body)
+            result_usable = result is not None
+            if not result_usable and store is not None:
+                result, result_usable = store.get(result_reference)
+            if not result_usable and isinstance(data.get("result"), dict):
+                # Migrate legacy inline bodies without replacing a full record with a summary.
+                result = data["result"]
+                result_reference = None
+            delivery_error = data.get("delivery_error")
+            if callback_unverified:
+                delivery_error = "result callback record missing or digest mismatch"
+            elif data.get("result_record") is not None and not result_usable:
+                delivery_error = "result record missing or digest mismatch"
+            elif unverified_reports:
+                delivery_error = f"{unverified_reports} queued report record(s) unverified"
             run = _Run(
                 run_id=path.parent.name,
                 task_id=data["task_id"],
@@ -1359,7 +1407,7 @@ class HarnessService:
                 result_report=callback_body,
                 result_report_record=callback_reference,
                 result=result if isinstance(result, dict) else data["result"],
-                result_record=data.get("result_record"),
+                result_record=result_reference,
                 records=data.get("records") or {},
                 error=data["error"],
                 delivery_error=delivery_error,
@@ -2982,9 +3030,18 @@ class HarnessService:
             run = self._runs.get(run_id)
         if run is None:
             return None
-        result = run.result or {}
+        with run.delivery_condition:
+            result = run.result or {}
+            result_reference = run.result_record if include_events else None
         if include_events:
-            detail = result
+            if result_reference is not None:
+                store = self._record_store(run.run_id)
+                body, verified = store.get(result_reference) if store else (None, False)
+                if not verified or not isinstance(body, dict):
+                    raise RuntimeError("result record missing or digest mismatch")
+                detail = body
+            else:
+                detail = result
         else:
             detail = {
                 key: value

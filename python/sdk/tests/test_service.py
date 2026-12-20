@@ -1097,6 +1097,68 @@ def test_result_callback_does_not_repeat_the_full_event_history() -> None:
         service.close()
 
 
+def test_finished_result_releases_history_and_cold_reads_exact_events(tmp_path, monkeypatch):
+    from deepseek_harness.service import _RecordStore
+
+    harness = _FakeHarness()
+    harness.gate.set()
+    harness.events = [{"type": "tool/result", "seq": 1, "data": {"text": "内容" * 8192}}]
+    callbacks = []
+
+    class Receiver:
+        def post(self, url, payload, timeout):
+            callbacks.append(payload)
+
+    def refuse_execution(_):
+        raise AssertionError("读取已完成任务不应再次执行")
+
+    config = DeepSeekHarnessConfig(dsh_home=str(tmp_path))
+    service = HarnessService(config, harness_factory=lambda _: harness, result_callback=Receiver())
+    try:
+        rid = service.start_run({
+            "request_id": "one-request", "session_id": "one-session", "instruction": "once",
+            "callback_url": "http://benchmark.invalid/jobs/one/backend-result",
+        })
+        _wait_for(lambda: service.run_state(rid)["delivery_state"]["result"] == "delivered",
+                  "delivered result")
+        assert len(callbacks) == 1
+        assert callbacks[0]["result"] == {
+            "session_id": "one-session", "final_response": "done", "finish_reason": "completed",
+        }
+        run = service._runs[rid]
+        assert run.result == callbacks[0]["result"]
+        full = service.run_state(rid, include_events=True)
+        assert full["events"] == harness.events
+        assert full["notifications"][0]["method"] == "session.event"
+        assert "events" not in run.result
+    finally:
+        service.close()
+
+    # A restart and ordinary status polls need only the verified compact result.
+    read_full = []
+    original_get = _RecordStore.get
+
+    def counted_get(self, reference):
+        if reference and reference["key"] == _RecordStore.key("result", rid):
+            read_full.append(reference["key"])
+        return original_get(self, reference)
+
+    monkeypatch.setattr(_RecordStore, "get", counted_get)
+    recovered = HarnessService(config, harness_factory=refuse_execution, result_callback=Receiver())
+    try:
+        recovered._await_recovery(timeout=5)
+        assert recovered.run_state(rid)["final_response"] == "done"
+        assert not read_full
+        detail = recovered.run_state(rid, include_events=True)
+        assert detail["events"] == full["events"]
+        assert detail["notifications"] == full["notifications"]
+        assert len(read_full) == 1
+        assert recovered._runs[rid].result == callbacks[0]["result"]
+        assert len(callbacks) == 1
+    finally:
+        recovered.close()
+
+
 def test_pending_legacy_result_is_compacted_on_recovery_without_rerunning(
     tmp_path, monkeypatch
 ) -> None:

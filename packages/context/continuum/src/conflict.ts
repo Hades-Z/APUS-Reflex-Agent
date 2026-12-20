@@ -4,13 +4,15 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { memorySourceText } from './persistence.ts'
 import type { MemoryRecord } from './records.ts'
 import { memorySearchTerms } from './memory-index.ts'
+import { memoryDomain, memoryPublication } from './sharing.ts'
+import { verifiedStatementDate } from './conflict-cutoff.ts'
 
 /** Rank comparison opportunities, not the evidence itself. Every pair includes a selected record.
  * @param query - current question, used only to prioritize shared terms.
  * @param selected - authorized records fitting the final selection budget.
  * @param recent - records already represented in the current request.
  * @param limit - maximum number of comparisons for this request.
- * @returns distinct same-session pairs, directed in original event order.
+ * @returns Same-session pairs in event order or authorized peer statements in stable source order.
  */
 export function makePairs(
   query: string, selected: readonly MemoryRecord[], recent: readonly MemoryRecord[], limit: number,
@@ -29,10 +31,21 @@ export function makePairs(
   for (const [index, a] of records.entries()) {
     if (!selected.includes(a.record)) break
     for (const b of records.slice(index + 1)) {
-      if (a.ref.sessionId !== b.ref.sessionId || a.record.scope !== b.record.scope) continue
+      const local = a.ref.sessionId === b.ref.sessionId
+      const publication = memoryPublication(a.record)
+      if (memoryDomain(a.record) !== memoryDomain(b.record) || (!local && (!publication || publication.audience === 'session'))) continue
       let weight = 0
       for (const term of a.terms) if (b.terms.has(term)) weight += term.length
-      const pair: [MemoryRecord, MemoryRecord] = a.ref.eventSeq < b.ref.eventSeq ? [a.record, b.record] : [b.record, a.record]
+      // Source event numbers only order statements inside one Session. Across Sessions the
+      // question and original time evidence decide applicability, never a local sequence.
+      const aTime = verifiedStatementDate(a.record, a.ref)
+      const bTime = verifiedStatementDate(b.record, b.ref)
+      const precision = Math.min(aTime?.length ?? 0, bTime?.length ?? 0)
+      const left = aTime?.slice(0, precision)
+      const right = bTime?.slice(0, precision)
+      const first = local ? a.ref.eventSeq < b.ref.eventSeq
+        : left && right && left !== right ? left < right : a.ref.sessionId < b.ref.sessionId
+      const pair: [MemoryRecord, MemoryRecord] = first ? [a.record, b.record] : [b.record, a.record]
       ranked.push({ pair, weight })
     }
   }
@@ -163,8 +176,7 @@ export function comparisonStatement(record: MemoryRecord, source: SessionEvent):
   if (text.length === 0 || text !== record.content) return undefined
   const observed = record.sourceTimes?.find(item => item.source.sessionId === ref.sessionId && item.source.eventSeq === ref.eventSeq)
   if (observed?.role !== undefined && observed.role !== role) return undefined
-  const time = observed?.statementTime
-  const value = time?.precision === 'unknown' ? undefined : time?.value
+  const value = verifiedStatementDate(record, ref)
   return { text, role, ...(value === undefined ? {} : { time: value }) }
 }
 

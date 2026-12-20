@@ -60,6 +60,11 @@ export interface ContinuumMemoryReadTicket {
  */
 export class ContinuumMemoryController {
   private generation = 0
+  private readonly issued = new WeakSet<ContinuumMemoryReadTicket>()
+  private readonly authority?: {
+    resolve(principal: ContinuumMemoryPrincipal): ContinuumMemoryPrincipal | undefined
+    visible(): readonly MemoryRecord[]
+  } | undefined
   private readonly index: MemoryRecordIndex | undefined
   private switchConfig: ContinuumMemorySwitch
 
@@ -76,8 +81,9 @@ export class ContinuumMemoryController {
   constructor(
     private readonly store: MemoryRecordStore,
     config: ContinuumMemorySwitch,
-    options: { readonly legacyIndex?: boolean } = {},
+    options: { readonly legacyIndex?: boolean; readonly authority?: ContinuumMemoryController['authority'] } = {},
   ) {
+    this.authority = options.authority
     this.index = options.legacyIndex === false ? undefined : new MemoryRecordIndex()
     if (this.index !== undefined) {
       // A cold start folds the whole record log into the index. The counts are
@@ -123,10 +129,14 @@ export class ContinuumMemoryController {
    */
   beginRead(principal: ContinuumMemoryPrincipal): ContinuumMemoryReadTicket | undefined {
     if (!this.state().enabled) return undefined
-    return { generation: this.generation, principal: {
-      scopes: [...principal.scopes],
-      ...(principal.userPartition === undefined ? {} : { userPartition: principal.userPartition }),
-    } }
+    const resolved = this.authority ? this.authority.resolve(principal) : principal
+    if (!resolved) return undefined
+    const ticket = Object.freeze({ generation: this.generation, principal: Object.freeze({
+      scopes: Object.freeze([...resolved.scopes]),
+      ...(resolved.userPartition === undefined ? {} : { userPartition: resolved.userPartition }),
+    }) })
+    this.issued.add(ticket)
+    return ticket
   }
 
   /** Retrieve only active records in scopes visible to the ticket.
@@ -148,10 +158,20 @@ export class ContinuumMemoryController {
   readWithReport(ticket: ContinuumMemoryReadTicket, config: MemoryRetrievalConfig, query: string): MemoryRetrievalOutcome | undefined {
     if (!this.isCurrent(ticket)) return undefined
     const authorized = new Set(ticket.principal.scopes)
-    const visible = { snapshot: () => this.store.snapshot().filter(record => authorized.has(record.scope)) }
+    const visible = { snapshot: () => (this.authority?.visible() ?? this.store.snapshot()).filter(record => authorized.has(record.scope)) }
     return retrieveMemoryWorkingSetWithReport(visible, {
-      ...config, ...(this.index === undefined ? {} : { index: this.index }),
+      ...config, ...(this.index === undefined || this.authority ? {} : { index: this.index }),
     }, query)
+  }
+
+  /** Verify a local history readback against this controller's own committed lexical index.
+   * @param ticket - Current scope authorization issued by this controller.
+   * @param record - Original immutable projection, not a record inferred from tool output.
+   * @returns False for foreign tickets, unindexed records, stale revisions and hybrid stores.
+   */
+  isIndexedSource(ticket: ContinuumMemoryReadTicket, record: MemoryRecord): boolean {
+    return this.issued.has(ticket) && this.isCurrent(ticket) && ticket.principal.scopes.includes(record.scope)
+      && record.status === 'active' && this.store.get(record.id) === record && this.index?.containsRevision(record) === true
   }
 
   /** Return the full active corpus available to a current read, before any candidate limit.
@@ -161,7 +181,7 @@ export class ContinuumMemoryController {
   authorizedCorpus(ticket: ContinuumMemoryReadTicket): readonly MemoryRecord[] | undefined {
     if (!this.isCurrent(ticket)) return undefined
     const scopes = new Set(ticket.principal.scopes)
-    return this.store.snapshot().filter(record => record.status === 'active' && scopes.has(record.scope))
+    return (this.authority?.visible() ?? this.store.snapshot()).filter(record => record.status === 'active' && scopes.has(record.scope))
   }
 
   /** Build a current authorized summary navigation view without model calls.
@@ -194,7 +214,12 @@ export class ContinuumMemoryController {
    * @returns Whether the ticket remains current.
    */
   isCurrent(ticket: ContinuumMemoryReadTicket): boolean {
-    return ticket.generation === this.generation && this.state().enabled
+    return ticket.generation === this.generation && this.state().enabled && (!this.authority || this.issued.has(ticket))
+  }
+
+  /** Invalidate pending results when an authorized source is withdrawn or its identity changes. */
+  invalidate(): void {
+    this.generation += 1
   }
 
   /** Record a committed snapshot in the disposable derived index.
@@ -256,7 +281,8 @@ export class ContinuumMemoryController {
   private summaryView(ticket: ContinuumMemoryReadTicket, config: ContinuumSummaryTreeConfig) {
     if (!this.isCurrent(ticket)) return undefined
     const authorized = new Set(ticket.principal.scopes)
-    return buildContinuumSummaryView(this.store.snapshot().filter(record => authorized.has(record.scope)), config)
+    const records = this.authority?.visible() ?? this.store.snapshot()
+    return buildContinuumSummaryView(records.filter(record => authorized.has(record.scope)), config)
   }
 
   /** Deactivate a record and invalidate all in-flight projections.

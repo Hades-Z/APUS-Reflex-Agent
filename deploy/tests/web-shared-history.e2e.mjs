@@ -14,6 +14,7 @@ const prompt = '第一次下水合练，教练说连续游 400 米，去之前�
 const hairCare = '暖棕色染了三周发尾发干，朋友让用紫色洗发水，手头的护发素还能用吗？'
 const unrelated = '请回复 ZORPQUUXXYZ。'
 const requests = new Map()
+const tools = new Map()
 const endpoint = createServer(async (req, res) => {
   const blocks = []
   for await (const bytes of req) blocks.push(bytes)
@@ -21,7 +22,10 @@ const endpoint = createServer(async (req, res) => {
   const text = (body.messages ?? []).map(message => JSON.stringify(message.content)).join('\n')
   const title = text.includes('Generate the session title from this JSON array of human messages:')
   const key = [prompt, hairCare, unrelated].find(value => text.includes(value))
-  if (!title && key !== undefined && !requests.has(key)) requests.set(key, text)
+  if (!title && key !== undefined && !requests.has(key)) {
+    tools.set(key, body.tools?.some(tool => tool.name === 'search_shared_history') ?? false)
+    requests.set(key, text)
+  }
   const frames = [
     { type: 'message_start', message: { id: randomUUID(), model: 'deepseek-v4-flash', usage: { input_tokens: 50, output_tokens: 0 } } },
     { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
@@ -57,12 +61,12 @@ async function until(read, description) {
 try {
   const url = await until(() => log.includes('APUS_SHARED_HISTORY_LOADED=479')
     && /http:\/\/127\.0\.0\.1:19501\/\?token=[A-Za-z0-9_-]+/u.exec(log)?.[0], 'Web 候选未加载共享历史')
-  assert.equal((await fetch(`${origin}/`, { redirect: 'manual' })).status, 401)
-  const grant = await fetch(url, { redirect: 'manual' })
+  assert.equal((await fetch(`${origin}/`, { redirect: 'manual', headers: { connection: 'close' } })).status, 401)
+  const grant = await fetch(url, { redirect: 'manual', headers: { connection: 'close' } })
   assert.equal(grant.status, 303)
   const cookie = grant.headers.get('set-cookie').split(';', 1)[0]
   async function rpc(method, request) {
-    const res = await fetch(`${origin}/api/${method}`, { method: 'POST', headers: { 'content-type': 'application/json', cookie },
+    const res = await fetch(`${origin}/api/${method}`, { method: 'POST', headers: { 'content-type': 'application/json', cookie, connection: 'close' },
       body: JSON.stringify({ type: 'client-request', rpcId: randomUUID(), method, payload: { args: { request } } }) })
     assert.equal(res.status, 200, method)
     const { result } = await res.json()
@@ -86,7 +90,10 @@ try {
   }
   assert.ok(!hairRequest.includes('tool_result'), '补入护发历史不应依赖工具结果')
   assert.ok(!(await firstRequest(unrelated)).includes('共享历史摘录'), '无匹配问题不应注入共享历史')
-  console.log('通过：两个相关 Web 请求在首轮包含原文；无匹配请求不注入')
+  for (const question of [prompt, hairCare, unrelated]) {
+    assert.equal(tools.get(question), true, '已登录 Web 会话即使没有自动摘录，也应该保留共享搜索工具')
+  }
+  console.log('通过：三个 Web 请求均可查询归档，两个匹配问题在首轮包含原文，无匹配问题不注入')
 } finally {
   if (child.exitCode === null) {
     const exit = new Promise(resolve => child.once('exit', resolve))

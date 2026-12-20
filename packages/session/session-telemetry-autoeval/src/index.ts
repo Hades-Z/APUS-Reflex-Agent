@@ -68,6 +68,8 @@ function turnStatus(kind: SessionEvent<'turn/end'>['data']['reason']['kind']): T
   return kind === 'completed' ? 'succeeded' : kind === 'aborted' ? 'cancelled' : 'failed'
 }
 
+class RecoveryCapacityError extends Error {}
+
 interface TerminalDelivery {
   readonly status: TerminalStatus
   readonly time: number
@@ -95,7 +97,7 @@ interface ActiveRun {
   readonly childStarts: Map<string, number>
   readonly outbox: DurableMonitorOutbox
   readonly unit: KvUnit
-  readonly withdraw: () => void
+  withdraw: (() => void) | undefined
   writes: Promise<void>
   /** Writes handed over and not yet settled. */
   pending: number
@@ -107,7 +109,8 @@ interface ActiveRun {
   messageBound?: true
   unwatch?: () => void
   pump?: Promise<void>
-  autoPaused?: true
+  /** One abortable cooldown between bounded retry windows; it never owns a Session. */
+  cooldown?: Promise<void>
   ended: boolean
 }
 
@@ -252,7 +255,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       this.requestDrain(identity.runId)
     } catch (error: unknown) {
       if (registration !== undefined) {
-        registration.withdraw()
+        registration.withdraw?.()
         this.runs.delete(identity.runId)
         await registration.writes
       }
@@ -393,7 +396,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       this.runs.set(identity.runId, run)
       return () => {
         if (this.runs.get(identity.runId) !== run || run.ended) return
-        run.withdraw()
+        run.withdraw?.()
         run.unwatch?.()
         // Keep the delivery handle until backend shutdown; the run may still have pending events.
       }
@@ -455,7 +458,11 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
   async bindReplayTurn(session: Session, identity: NativeRunIdentity, messageId: string): Promise<void> {
     const run = this.unboundRun(session, identity, true)
     await run.writes
+    this.unboundRun(session, identity, true)
     await run.outbox.claimReplayPrompt()
+    await this.options.deliveryIndex?.putRecord('runs', this.deliveryKey(identity.runId), {
+      runId: identity.runId, root: run.root, binding: { messageId, firstSeq: run.firstSeq },
+    })
     this.bindTurn(session, identity, messageId, true)
   }
 
@@ -500,7 +507,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       if (!outbox.hasFinalEvent()) {
         const terminal = await this.recoverTerminalDelivery(root, identity, outbox)
         if (terminal !== undefined) {
-          await outbox.enqueue(this.lifecycle(identity, root, 1, true, 'run/end', { status: terminal.status }, terminal.time))
+          await this.enqueueRecovered(outbox, this.lifecycle(identity, root, 1, true, 'run/end', { status: terminal.status }, terminal.time))
         } else if (completedOnly) {
           await unit.close()
           this.reservedIds.delete(runId)
@@ -623,7 +630,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
           || record.attributes['event.type'] !== event.type || record.attributes['monitor.source_phase'] !== undefined) {
           throw new Error('native monitor recovery source cannot be verified after redaction')
         }
-        await outbox.enqueue(await this.ledgerReport(identity, root, root, event.seq, firstSeq, event.type, record))
+        await this.enqueueRecovered(outbox, await this.ledgerReport(identity, root, root, event.seq, firstSeq, event.type, record))
         offset += 1
       }
     }
@@ -743,8 +750,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       const event = await this.ledgerReport(
         run.identity, run.root, next.source, next.seq, next.firstSeq, next.type, next.record,
       )
-      await run.outbox.enqueue(summary === undefined ? event : { ...event, summary_request_view: summary })
-      this.requestDrain(run.identity.runId)
+      await this.enqueueLive(run, summary === undefined ? event : { ...event, summary_request_view: summary })
     }).catch((error: unknown) => {
       run.error ??= error instanceof Error ? error : new Error(String(error))
     }).finally(() => {
@@ -759,7 +765,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
    */
   private drainQueue(run: ActiveRun): void {
     run.draining = false
-    if (this.closed || run.ended || run.error !== undefined) {
+    if (this.closed || run.error !== undefined) {
       run.queue.length = 0
       return
     }
@@ -787,22 +793,40 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     if (this.excludedRuns.has(runId)) return
     const run = this.runs.get(runId)
     if (run === undefined || run.ended) throw new Error('native monitor run is not open')
-    // Records accepted before the terminal turn are still this run's history:
-    // drain the queue first, then close, or they would be silently dropped.
+    // Stop capture before waiting for capacity. Already accepted records belong to the run, not the Session.
+    run.ended = true
+    try {
+      run.unwatch?.()
+    } finally {
+      delete run.unwatch
+      const withdraw = run.withdraw
+      run.withdraw = undefined
+      withdraw?.()
+    }
     while ((run.queue.length > 0 || run.pending > 0) && run.error === undefined) {
       this.drainQueue(run)
       const settled = run.writes
       await settled
       if (run.queue.length === 0 && run.pending === 0) break
     }
-    run.ended = true
-    run.unwatch?.()
-    run.withdraw()
     await run.writes
     if (run.error !== undefined) throw run.error
     const terminal = { status, time: Date.now() }
     await this.options.deliveryIndex?.putRecord('runs', this.deliveryKey(runId), { runId, root: run.root, terminal })
-    await run.outbox.enqueue(this.lifecycle(run.identity, run.root, 1, true, 'run/end', { status }, terminal.time))
+    await this.enqueueLive(run, this.lifecycle(run.identity, run.root, 1, true, 'run/end', { status }, terminal.time))
+  }
+
+  /** Only a registered automatic sender can drain earlier shards without re-entering the writer. */
+  private async enqueueLive(run: ActiveRun, event: MonitorSourceEnvelope): Promise<void> {
+    const runId = run.identity.runId
+    const relieve = this.options.automaticDelivery === undefined || run.deliveryHeld ? undefined : async () => {
+      this.assertOpen()
+      if (this.runs.get(runId) !== run) throw new Error('native monitor lost delivery ownership')
+      this.requestDrain(runId)
+      await (run.cooldown ?? run.pump)
+      this.assertOpen()
+    }
+    await run.outbox.enqueue(event, relieve)
     this.requestDrain(runId)
   }
 
@@ -876,9 +900,10 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     await this.recoveryTask
     for (const run of this.runs.values()) {
       run.unwatch?.()
-      run.withdraw()
+      run.withdraw?.()
       await run.writes
       await run.pump
+      await run.cooldown
       await run.unit.close()
     }
     this.runs.clear()
@@ -895,8 +920,19 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
   }
 
   private async restoreIndexedDelivery(index: KvUnit): Promise<void> {
-    for (const key of await index.listRecordKeys('runs')) {
-      if (this.closed) return
+    let keys = await index.listRecordKeys('runs')
+    const options = this.options.automaticDelivery
+    while (!this.closed && keys.length > 0) {
+      keys = await this.restoreDeliveryPass(index, keys)
+      if (!options || !keys.length || this.closed) return
+      await delay(Math.max(options.attemptTimeoutMs, options.retryDelayMs), undefined, { signal: this.stopping.signal })
+    }
+  }
+
+  private async restoreDeliveryPass(index: KvUnit, keys: readonly string[]): Promise<string[]> {
+    const deferred: string[] = []
+    for (const key of keys) {
+      if (this.closed) break
       try {
         const entry = await index.getRecord('runs', key)
         if (typeof entry !== 'object' || entry === null || !('root' in entry) || typeof entry.root !== 'string'
@@ -908,7 +944,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
         const maxBytes = this.options.maxStartupRecoverySessionBytes
         if (maxBytes !== undefined) {
           const size = (await this.host.get('sessionPersistence')?.stat(root))?.sizeBytes
-          if (this.closed) return
+          if (this.closed) break
           if (size === undefined || size > maxBytes) {
             this.host.logger.warn('native monitor deferred startup delivery recovery for a Session with unavailable or oversized log',
               entry.runId, size, maxBytes)
@@ -918,7 +954,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
         await this.recoverDelivery(root, entry.runId, true)
         const run = this.runs.get(entry.runId)
         await run?.pump
-        if (run !== undefined && run.pump === undefined && this.runs.get(entry.runId) === run) {
+        if (run !== undefined && run.pump === undefined && run.cooldown === undefined && this.runs.get(entry.runId) === run) {
           const status = run.outbox.status()
           if (status.phase === 'closed') await index.deleteRecord('runs', key)
           this.recoveredStatuses.set(entry.runId, { root: entry.root, status })
@@ -931,20 +967,23 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
           this.reservedIds.delete(entry.runId)
         }
       } catch (error: unknown) {
-        if (this.closed) return
+        if (this.closed) break
+        if (error instanceof RecoveryCapacityError) deferred.push(key)
         this.host.logger.warn('could not resume a native monitor delivery', error instanceof Error ? error.name : 'Error')
       }
     }
+    return deferred
   }
 
   private requestDrain(runId: string): void {
     const run = this.runs.get(runId)
     const options = this.options.automaticDelivery
-    if (this.closed || options === undefined || run === undefined || run.pump !== undefined || run.autoPaused || run.deliveryHeld) return
+    if (this.closed || options === undefined || run === undefined || run.pump !== undefined
+      || run.cooldown !== undefined || run.deliveryHeld) return
     run.pump = this.drainAutomatically(run, options).catch((error: unknown) => {
       if (!this.stopping.signal.aborted) {
-        run.autoPaused = true
-        this.host.logger.warn(`native monitor automatic delivery paused: ${String(error)}`)
+        this.retryLater(run, options)
+        this.host.logger.warn('native monitor automatic delivery deferred', error instanceof Error ? error.name : 'Error')
       }
     }).finally(() => {
       delete run.pump
@@ -952,17 +991,44 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     })
   }
 
+  /** A failed lane must not hold up the startup scan of other durable deliveries. */
+  private retryLater(run: ActiveRun, options: NonNullable<AutoEvalMonitorOptions['automaticDelivery']>): void {
+    if (this.closed || run.cooldown !== undefined) return
+    const wait = Math.max(options.attemptTimeoutMs, options.retryDelayMs)
+    run.cooldown = delay(wait, undefined, { signal: this.stopping.signal }).then(() => {
+      delete run.cooldown
+      if (this.runs.get(run.identity.runId) === run) this.requestDrain(run.identity.runId)
+    }, () => { delete run.cooldown })
+  }
+
+  /** Recovery owns the queue exclusively until it can publish the run. Only an approved prefix may drain. */
+  private async enqueueRecovered(outbox: DurableMonitorOutbox, event: MonitorSourceEnvelope): Promise<void> {
+    const options = this.options.automaticDelivery
+    await outbox.enqueue(event, options === undefined ? undefined : async () => {
+      for (let attempt = 0; attempt < options.maxAttempts; attempt++) {
+        this.assertOpen()
+        if (attempt > 0) await delay(options.retryDelayMs, undefined, { signal: this.stopping.signal })
+        if (await this.sendAutomaticBatch(outbox, options.attemptTimeoutMs)) return
+      }
+      throw new RecoveryCapacityError('native monitor recovery is waiting for durable acceptance')
+    })
+  }
+
+  private sendAutomaticBatch(outbox: DurableMonitorOutbox, timeoutMs: number): Promise<boolean> {
+    const signal = AbortSignal.any([this.stopping.signal, AbortSignal.timeout(timeoutMs)])
+    return outbox.deliverNext((batch, active) => this.untilAborted(() => this.options.send(batch, active), active), signal)
+  }
+
   private async drainAutomatically(run: ActiveRun, options: NonNullable<AutoEvalMonitorOptions['automaticDelivery']>): Promise<void> {
     const stop = this.stopping.signal
     let failures = 0
     while (!stop.aborted && run.outbox.status().pending > 0) {
-      const signal = AbortSignal.any([stop, AbortSignal.timeout(options.attemptTimeoutMs)])
-      if (await run.outbox.deliverNext((batch, active) => this.untilAborted(() => this.options.send(batch, active), active), signal)) {
+      if (await this.sendAutomaticBatch(run.outbox, options.attemptTimeoutMs)) {
         failures = 0
         continue
       }
       if (++failures >= options.maxAttempts) {
-        run.autoPaused = true
+        this.retryLater(run, options)
         return
       }
       await delay(options.retryDelayMs, undefined, { signal: stop })
@@ -981,7 +1047,10 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       }
       if (attempt + 1 < options.maxAttempts) await delay(options.retryDelayMs, undefined, { signal: stop })
     }
-    if (!stop.aborted) await run.outbox.markClosureDegraded(through)
+    if (!stop.aborted) {
+      await run.outbox.markClosureDegraded(through)
+      if (run.outbox.status().phase !== 'closed') this.retryLater(run, options)
+    }
   }
 
   private async untilAborted(work: () => Promise<unknown>, signal: AbortSignal): Promise<unknown> {

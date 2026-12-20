@@ -5,6 +5,7 @@
  */
 
 export * from './records.ts'
+export { classifyStatement, memoryPublication, type MemorySubject, type MemoryAudience, type MemoryPublication } from './sharing.ts'
 export * from './persistence.ts'
 export * from './retrieval.ts'
 export * from './memory-index.ts'

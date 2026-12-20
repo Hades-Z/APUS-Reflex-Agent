@@ -410,6 +410,7 @@ describe('Continuum execution admission', () => {
     const cases = [
       { name: 'history_read', hasCallReference: true }, { name: 'history_search', hasCallReference: true },
       { name: 'verify_budget', hasCallReference: true }, { name: 'history_read', hasCallReference: false },
+      { name: 'search_shared_history', hasCallReference: true }, { name: 'search_shared_history', hasCallReference: false },
     ]
     for (const [index, { name, hasCallReference }] of cases.entries()) {
       const callId = ToolCallId(`budget-${index}`)
@@ -421,10 +422,11 @@ describe('Continuum execution admission', () => {
     session.append('step/end', { turn: 1, step: 1 })
     await ctx.continuumMemory.whenSettled(agent)
     const events = session.snapshotEvents()
-    expect(events.filter(event => event.type === 'tool/result')).toHaveLength(4)
+    expect(events.filter(event => event.type === 'tool/result')).toHaveLength(6)
     const result = events.find(event => event.type === 'continuum/memory-write-result')
     expect(result?.data.candidateResults.map(({ status, reason }) => [status, reason])).toEqual([
       ['rejected', 'history-readback'], ['rejected', 'history-readback'], ['record_accepted', undefined], ['record_accepted', undefined],
+      ['rejected', 'history-readback'], ['rejected', 'history-readback'],
     ])
     expect(events.filter(event => event.type === 'continuum/memory-record')).toHaveLength(2)
   })

@@ -151,6 +151,10 @@
         # user message becomes a record the retrieval side can return.
         admission: !!js 'process.env.CONTINUUM_MEMORY_ADMISSION || "user-message"'
         candidatePool: hybrid
+        # One native Session contains all historical segments of a single independent task.
+        sharing: session
+        evidenceRecall: true
+        protectLexicalRecall: true
         userPartition: !!js 'process.env.CONTINUUM_MEMORY_USER_PARTITION?.trim()'
         indexPath: !!js 'process.env.CONTINUUM_MEMORY_INDEX_PATH?.trim()'
         maxRerankCandidates: 16
@@ -179,6 +183,8 @@
         # which records the model sees.
         mode: !!js 'process.env.CONTINUUM_JEV_MODE || "active"'
         selection: rank
+        evidenceSelection: true
+        minRelevance: !!js 'Number(process.env.CONTINUUM_MIN_RELEVANCE ?? 0.7)'
         tagsPath: !!js 'process.env.CONTINUUM_MEMORY_TAGS_PATH || "/workspace/packages/experimental/continuum-jev/config/l1-memory-tags-interface-children.json"'
         protectLexicalRecall: true
         timeoutMs: 180000

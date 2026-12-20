@@ -71,6 +71,9 @@
       config:
         mode: !!js 'process.env.CONTINUUM_MEMORY_MODE || "active"'
         selection: rank
+        evidenceSelection: true
+        protectLexicalRecall: true
+        minRelevance: !!js 'Number(process.env.CONTINUUM_MIN_RELEVANCE ?? 0.7)'
         privacyPolicy:
           mode: controlled
           approvedRemoteIds: [system-one]
@@ -85,6 +88,15 @@
         admission: !!js 'process.env.CONTINUUM_MEMORY_ADMISSION || "user-message"'
         executionAdmission: verified
         candidatePool: lexical
+        # Shared Web instances have no implicit personal partition. The host may supply
+        # one only when the entire service instance belongs to one authenticated user.
+        sharing: !!js 'process.env.CONTINUUM_MEMORY_SHARING || "session"'
+        userPartition: !!js 'process.env.CONTINUUM_MEMORY_USER_PARTITION?.trim()'
+        projectGrant: !!js 'process.env.CONTINUUM_MEMORY_PROJECT_GRANT?.trim()'
+        taskGrant: !!js 'process.env.CONTINUUM_MEMORY_TASK_GRANT?.trim()'
+        sharedGrant: !!js 'process.env.CONTINUUM_MEMORY_SHARED_GRANT?.trim()'
+        evidenceRecall: true
+        protectLexicalRecall: true
         scopes: !!js 'JSON.parse(process.env.CONTINUUM_MEMORY_SCOPES || "[\"workspace\"]")'
         maxCandidates: 8
         maxPool: 200

@@ -70,7 +70,7 @@ it.each([
   }
 })
 
-it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['openjev', 'invalidate'], ['openjev', 'missing'], ['openjev', 'mismatch'], ['openjev', 'read-error'], ['openjev', 'flush-error'], ['openjev', 'unload-prepared'], ['openjev', 'unload-inflight']] as const)('prepares %s evidence durably with %s', async (protocol, scenario) => {
+it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['typesafe', 'http-error'], ['openjev', 'invalidate'], ['openjev', 'missing'], ['openjev', 'mismatch'], ['openjev', 'read-error'], ['openjev', 'flush-error'], ['openjev', 'unload-prepared'], ['openjev', 'unload-inflight']] as const)('prepares %s evidence durably with %s', async (protocol, scenario) => {
   const invalidate = scenario === 'invalidate'
   const pendingInvalidation = invalidate || scenario === 'unload-prepared'
   const httpEntered = Promise.withResolvers<undefined>()
@@ -103,6 +103,11 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['openjev', 'invalidate'], [
         await releaseHttp.promise
       }
       response.setHeader('content-type', 'application/json')
+      if (scenario === 'http-error') {
+        response.statusCode = 502
+        response.end(JSON.stringify({ message: 'private upstream detail' }))
+        return
+      }
       response.end(JSON.stringify({ model: 'fixture-model', answers: {
         m0: { type: 'noul', noul: 0.05 }, m1: { type: 'noul', noul: 0.95 },
       } }))
@@ -129,7 +134,8 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['openjev', 'invalidate'], [
         endpoint: `http://127.0.0.1:${address.port}`, providerId: 'fixture-provider', model: 'fixture-model', protocol, effort: 'high',
       } },
       { id: 'continuum-jev', name: 'cordis:relevance', config: {
-        mode: 'active', selection: 'threshold', timeoutMs: 5000, maxRequestBytes: 32768, sessionDataClasses: ['workspace'],
+        mode: 'active', selection: scenario === 'evidence' ? 'rank' : 'threshold', evidenceSelection: scenario === 'evidence',
+        timeoutMs: 5000, maxRequestBytes: 32768, sessionDataClasses: ['workspace'],
         privacyPolicy: { mode: 'controlled', approvedRemoteIds: ['fixture-provider'], approvedRemoteDataClasses: ['workspace'] },
       } },
       { id: 'continuum-memory', name: 'cordis:memory', config: {
@@ -198,7 +204,19 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['openjev', 'invalidate'], [
     flush?.mockRestore()
     open?.mockRestore()
     expect(failures).toEqual([])
-    if (scenario !== 'rank') {
+    if (scenario === 'http-error') {
+      expect(requests).toHaveLength(1)
+      expect(adapter.requests[1]?.messages.filter(message => message.source?.kind === 'continuum-memory')).toEqual([])
+      await ctx.sessions.flush(agent.session)
+      await using persisted = await ctx.sessionPersistence.open(sessionId, 'read')
+      const receipt = (await persisted.read()).events.findLast(event => event.type === 'continuum/memory-decision')
+      expect(receipt?.data).toMatchObject({ selectedIds: [], failure: 'http', evaluation: {
+        phase: 'settled', reason: 'provider-error', failureStage: 'relevance', httpStatus: 502,
+      } })
+      expect(JSON.stringify(receipt)).not.toContain('private upstream detail')
+      return
+    }
+    if (scenario !== 'rank' && scenario !== 'evidence') {
       expect(requests).toHaveLength(scenario === 'unload-inflight' ? 1 : 0)
       const recalls = adapter.requests[1]?.messages.filter(message => message.source?.kind === 'continuum-memory') ?? []
       expect(recalls).toEqual([])
@@ -221,6 +239,7 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['openjev', 'invalidate'], [
     expect(receipts.map(event => event.data.evaluation?.phase)).toEqual(['prepared', 'settled'])
     expect(receipts[1]?.data.evaluation?.preparedSeq).toBe(receipts[0]?.seq)
     expect(receipts[1]?.data.selectedIds).toEqual(['b'])
+    if (scenario === 'evidence') expect(receipts[1]?.data.evaluation?.policy).toMatchObject({ selection: 'rank', evidenceSelection: true })
     await ctx.sessions.flush(agent.session)
     await using persisted = await ctx.sessionPersistence.open(sessionId, 'read')
     const replay = await persisted.read()

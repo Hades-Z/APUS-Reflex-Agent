@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
-import type { RequestHistory, Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type RequestHistory, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 // Type-only import: registers the `goal` Session projection state this reader consults.
 import type {} from '@deepseek-ai/dsh-goal/types'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, Message, UserMessage } from '@deepseek-ai/dsh-llm'
 import { MemoryId, type MemoryRecord, type MemoryRecordStore } from './records.ts'
 import {
   budgetMemoryWorkingSetWithDrops, rankedMemoryCandidate, renderMemoryWorkingSet, retrieveMemoryWorkingSet,
@@ -21,7 +21,7 @@ import {
   type MemoryIndexEntry, type MemorySelectionRecord, type MemoryTaxonomyIdentity,
 } from './persistence.ts'
 import { recordMemoryRecallDecision, recordMemoryRetrieval, type MemoryRetrievalRecorder } from './retrieval-events.ts'
-import type { ContinuumMemoryController, ContinuumMemoryPrincipal } from './policy.ts'
+import type { ContinuumMemoryController, ContinuumMemoryPrincipal, ContinuumMemoryReadTicket } from './policy.ts'
 import type { ContinuumTextRanker, L1QueryCategories, L1RouteEvidence } from './l1.ts'
 import type { L1GateEvidence, RecordKey } from './bm25-types.ts'
 import type { ContinuumHybridCompletion, ContinuumHybridDraftStage, ContinuumMemoryService } from './service.ts'
@@ -77,6 +77,8 @@ export interface ContinuumMemoryContextConfig extends MemoryRetrievalConfig {
    * `maxTotalBytes`. Omitted means `maxCandidates`.
    */
   readonly maxPool?: number | undefined
+  /** Revalidate evidence across steps of the same human question. */
+  readonly evidenceRecall?: boolean | undefined
   /** Maximum fused candidates sent to Jev; omitted keeps the selector's default K1. */
   readonly maxRerankCandidates?: number | undefined
   /** Admission mode recorded with selector decisions. Omitted means `explicit`. */
@@ -163,7 +165,7 @@ export interface ContinuumMemorySelection {
   readonly evaluation?: {
     readonly strategy: string
     readonly phase: string
-    readonly policy?: { readonly selection: string; readonly minRelevance: number }
+    readonly policy?: { readonly selection: string; readonly minRelevance: number; readonly evidenceSelection?: boolean }
     readonly l1Route?: L1RouteEvidence
     readonly routing?: { readonly taxonomy?: MemoryTaxonomyIdentity; readonly tags: readonly string[] }
     readonly rankedIds?: readonly string[]
@@ -420,6 +422,18 @@ export function installContinuumMemoryControllerContext(
   compareQuery?: QueryComparison,
   linkRecall?: LinkRecall,
 ): () => void {
+  const prior = new WeakMap<Session, {
+    turn: number
+    step: number
+    question: string
+    messageId: string
+    recall: string
+    controller: ContinuumMemoryController
+    selector: ContinuumMemorySelector
+    ticket: ContinuumMemoryReadTicket
+    limits: string
+    candidates: readonly MemoryCandidate[]
+  }>()
   let active = true
   const budget = retrievalBudget(config)
   const isActive = (): boolean => active
@@ -431,6 +445,12 @@ export function installContinuumMemoryControllerContext(
     try {
       if (!isActive()) { note.decide('consumer-inactive'); return decision }
       if (decision.kind === 'reject') { note.decide('step-rejected'); return decision }
+      const previous = prior.get(agent.session)
+      prior.delete(agent.session)
+      const history = ctx.get('requestHistory')
+      if (config.evidenceRecall && history && 'clearRecall' in history && typeof history.clearRecall === 'function') {
+        history.clearRecall(agent.session)
+      }
       const controller = controllerOf(agent)
       // No controller means this profile left the feature off: there is no
       // recall judgement to record, so the log stays free of Continuum facts
@@ -445,12 +465,12 @@ export function installContinuumMemoryControllerContext(
       if (ticket === undefined) { note.decide('unavailable'); return decision }
       const enforce = config.conflict?.queryMode === 'active' || config.conflict?.writeMode === 'active'
       const cutoff = enforce ? knownThrough(query.text) : undefined
-      const history = ctx.get('requestHistory')
       const restrict = history !== undefined && 'restrictHistory' in history && typeof history.restrictHistory === 'function'
         ? history.restrictHistory.bind(history) : undefined
+      const stillAuthorized = readGuard(controller, ticket, isActive, principalOf, agent)
       const guardCurrent = (id: string, required: readonly string[] = []) => {
-        if (enforce && history !== undefined && 'guardRecall' in history && typeof history.guardRecall === 'function') {
-          history.guardRecall(agent.session, id, required, { turn, step })
+        if ((enforce || config.evidenceRecall) && history !== undefined && 'guardRecall' in history && typeof history.guardRecall === 'function') {
+          history.guardRecall(agent.session, id, required, { turn, step, ...(config.evidenceRecall ? { isCurrent: stillAuthorized } : {}) })
         }
       }
       let prefix: readonly MemoryRecord[] | undefined
@@ -480,14 +500,25 @@ export function installContinuumMemoryControllerContext(
       const requestedLimits = selector === undefined ? budget : {
         ...budget, maxCandidates: config.maxPool ?? config.maxCandidates, maxTotalBytes: Number.MAX_SAFE_INTEGER,
       }
+      const source = composition.facts.selectedSource
+      const messageId = query.source === 'latest-user-message' && source && 'messageId' in source ? source.messageId : undefined
+      const continuing = config.evidenceRecall && messageId && step > 1 && !prefix
+        && controller.state().mode === 'active' && selector ? agent.session.deriveMessages() : []
+      const limit = config.maxRerankCandidates ?? config.maxCandidates
+      const readbacks = continuing.length && messageId && limit > 1
+        ? localReadbacks(agent.session, continuing, messageId, limit - 1) : undefined
       const readStartedAt = Date.now()
-      const hybridStage = hybrid === undefined ? undefined : await hybrid.beginHybridRecall(agent, ticket, query.text, turn, step, signal)
+      const sources = readbacks?.size ? verifiedReadbacks(agent.session, controller, ticket, readbacks,
+        requestedLimits.maxExcerptBytes, hybrid !== undefined) : []
+      const hybridStage = hybrid === undefined ? undefined
+        : await hybrid.beginHybridRecall(agent, ticket, query.text, turn, step, signal, sources)
       const historicalPrefix = prefix
-      const outcome = historicalPrefix !== undefined
+      const draft = historicalPrefix !== undefined
         ? retrieveMemoryWorkingSetWithReport({ snapshot: () => historicalPrefix }, requestedLimits, query.text)
         : hybrid === undefined ? controller.readWithReport(ticket, requestedLimits, query.text)
           : hybridDraftOutcome(hybridStage ?? { candidates: [], activeRecords: 0 }, query.text)
-      if (outcome === undefined || !controller.isCurrent(ticket)) { note.decide('stale'); return decision }
+      if (draft === undefined || !controller.isCurrent(ticket)) { note.decide('stale'); return decision }
+      const outcome = hybrid || !sources.length ? draft : includeReadbacks(draft, sources, requestedLimits.maxCandidates)
       let { workingSet } = outcome
       const { report, facts } = outcome
       let retrievalFacts = retrievalSourceFacts(facts, requestedLimits, ticket.principal.scopes, readStartedAt,
@@ -534,7 +565,15 @@ export function installContinuumMemoryControllerContext(
       }
       const freshness = filter(workingSet.candidates)
       const ranker = selector === undefined ? undefined : ctx.get('continuumTextRanker')
-      const fresh = freshness.kept
+      const limits = config.evidenceRecall ? JSON.stringify(retrievalLimits(config)) + ':' + String(config.maxRerankCandidates) : ''
+      const retained = previous && previous.controller === controller && previous.limits === limits
+        && previous.turn === turn && previous.step + 1 === step && previous.messageId === messageId
+        && previous.question === query.text && sameService(selector, previous.selector)
+        && controller.isCurrent(previous.ticket) && sameReader(previous.ticket.principal, ticket.principal)
+        && continuing.some(message => message.source.kind === 'continuum-memory' && message.id === previous.recall)
+        ? previous.candidates : []
+      const prioritize = (available: readonly MemoryCandidate[]) => prioritizeEvidence(available, retained, limit, agent.session, readbacks)
+      const fresh = prioritize(freshness.kept)
       const alreadyPresentRecords = freshness.facts.alreadyPresentCount
       // “检索事件是否真的写进了日志”决定回执能否省略查询依据。只看 trace 开关，
       // 会把一次被吞掉的 append 当成已记录，读者从此看不到这次召回的查询全文。
@@ -656,7 +695,7 @@ export function installContinuumMemoryControllerContext(
               candidateKeys: completed.candidateKeys, active: false,
             }
           }
-          const freshL1 = filter(completed.candidates).kept
+          const freshL1 = prioritize(filter(completed.candidates).kept)
           for (const candidate of freshL1) added.set(String(candidate.id), candidate)
           return {
             candidates: freshL1.map(forSelector), evidence: completed.evidence,
@@ -667,11 +706,12 @@ export function installContinuumMemoryControllerContext(
           const expanded = await rankL1Corpus(ranker, authorizedCorpus, categories, query.text, config,
             id => captured?.get(id) ?? { tags: [] }, l1IdsOf(agent, categories), signal)
           if (!isActive() || !controller.isCurrent(ticket)) return { candidates: [], evidence: expanded.evidence }
-          const freshL1 = filter(expanded.candidates).kept
+          const freshL1 = prioritize(filter(expanded.candidates).kept)
           for (const candidate of freshL1) added.set(String(candidate.id), candidate)
           return { candidates: freshL1.map(forSelector), evidence: expanded.evidence }
         }
-      const isCurrent = (): boolean => isActive() && controller.isCurrent(ticket) && sameService(selectorOf(), selector)
+      const isCurrent = (): boolean => (config.evidenceRecall ? stillAuthorized() : isActive() && controller.isCurrent(ticket))
+        && sameService(selectorOf(), selector)
       const selectionStartedAt = Date.now()
       const selection = await selector.select(agent, {
         query: query.text,
@@ -693,12 +733,13 @@ export function installContinuumMemoryControllerContext(
       signal.throwIfAborted()
       if (!isActive()) { note.decide('consumer-inactive', { report }); return decision }
       if (!controller.isCurrent(ticket)) { note.decide('stale', { report }); return decision }
-      const byId = new Map([...added, ...fresh.map(candidate => [String(candidate.id), candidate] as const)])
+      // A completed hybrid pool replaces the draft. The legacy L1 merge keeps the original lexical excerpts.
+      const byId = hybridStage !== undefined && added.size > 0 && selection.mode === 'active'
+        ? added : new Map([...added, ...fresh.map(candidate => [String(candidate.id), candidate] as const)])
       const proposedIds = [...new Set(selection.selectedIds)]
       const configuredMode = selectorSettings?.mode ?? (config.requireSelector === true ? controller.state().mode : selection.mode)
-      // The mounted selector's own policy decides which settled evidence qualifies: `threshold` keeps scores at or
-      // above `minRelevance`, `rank` keeps every candidate it actually scored. A proposal without that evidence is
-      // never applied in active mode, so an unscored or unjudged candidate cannot stand in for a real selection.
+      // Threshold and evidence selection both require the settled score to reach minRelevance.
+      // Plain rank mode keeps every actually scored candidate; missing or unjudged records never qualify.
       const qualifiedIds = configuredMode === 'active' || selection.mode === 'active'
         ? settledSelections(selection) : undefined
       const uniqueIds = qualifiedIds === undefined ? proposedIds : proposedIds.filter(id => qualifiedIds.has(id))
@@ -762,8 +803,14 @@ export function installContinuumMemoryControllerContext(
           report, alreadyPresentRecords, selectionFacts: factsOfSelection, retrievalTraced,
         }); return decision
       }
-      if (compareQuery !== undefined && !isCurrent()) { note.decide('stale', { report }); return decision }
+      if ((compareQuery !== undefined || config.evidenceRecall) && !isCurrent()) { note.decide('stale', { report }); return decision }
       const message = recallMessage(budgeted.workingSet)
+      if (config.evidenceRecall && messageId && !prefix && qualifiedIds !== undefined && selection.failure === undefined) {
+        prior.set(agent.session, {
+          controller, selector, ticket, turn, step, messageId, limits, question: query.text, recall: String(message.id),
+          candidates: budgeted.workingSet.candidates,
+        })
+      }
       guardCurrent(String(message.id), requiredIds)
       restrictRecall?.(String(message.id))
       note.decide('injected', {
@@ -782,6 +829,171 @@ export function installContinuumMemoryControllerContext(
     stop()
   })
   return () => { void dispose() }
+}
+
+function sameReader(left: ContinuumMemoryPrincipal, right: ContinuumMemoryPrincipal): boolean {
+  return left.userPartition === right.userPartition && left.scopes.length === right.scopes.length
+    && left.scopes.every(scope => right.scopes.includes(scope))
+}
+
+/** Keep only authorization handles alive through projection, not the whole pre-step candidate pool. */
+function readGuard(
+  controller: ContinuumMemoryController, ticket: ContinuumMemoryReadTicket, active: () => boolean,
+  principalOf: ContinuumMemoryPrincipalOf, agent: Agent,
+): () => boolean {
+  return () => {
+    if (!active() || !controller.isCurrent(ticket)) return false
+    const current = controller.beginRead(principalOf(agent))?.principal
+    return current !== undefined && sameReader(ticket.principal, current)
+  }
+}
+
+type VerifiedReadbacks = ReadonlyMap<SessionSeq, { start: number; end: number } | undefined>
+
+/** A history lookup may prioritize a source, never supply record text or read authority. */
+function localReadbacks(session: Session, messages: readonly Message[], messageId: string, limit: number): VerifiedReadbacks {
+  const result = new Map<SessionSeq, { start: number; end: number } | undefined>()
+  const start = messages.findLastIndex(message => message.role === 'user' && message.source.kind === 'user')
+  if (start < 0 || messages[start]?.id !== messageId) return result
+  const results = new Map<string, string>()
+  for (let i = messages.length - 1; i > start && result.size < limit; i--) {
+    const message = messages[i]
+    if (message?.role === 'tool' && !message.isError) {
+      results.set(message.toolCallId, messageText(message.content))
+    } else if (message?.role === 'assistant') {
+      for (const call of message.content) {
+        if (result.size >= limit) break
+        if (call.type !== 'tool-call' || (call.name !== 'history_search' && call.name !== 'history_read')) continue
+        const output = results.get(call.id)
+        if (!output) continue
+        let args: unknown
+        try { args = JSON.parse(call.arguments) } catch { continue }
+        if (!args || typeof args !== 'object' || ('session_id' in args && args.session_id !== session.id)) continue
+        if ('checkpoint' in args) continue
+        if (call.name === 'history_search') {
+          const query = 'query' in args && typeof args.query === 'string' ? args.query.trim().toLowerCase() : ''
+          for (const match of output.matchAll(/^- event #(\d+) offset (\d+): …(.+)…$/gmu)) {
+            const seq = Number(match[1])
+            const offset = Number(match[2])
+            const snippet = match[3]
+            if (!Number.isSafeInteger(seq) || seq >= session.seq || !Number.isSafeInteger(offset) || !snippet) continue
+            const event = session.eventAt(SessionSeq(seq))
+            if (event?.type !== 'user/message' || event.data.source.kind !== 'user'
+              || event.data.content.some(block => block.type !== 'text')) continue
+            // The search tool measures UTF-16 offsets before collapsing whitespace, including the role prefix.
+            const source = event.data.content.flatMap(block => block.type === 'text' && block.text ? [block.text] : []).join('\n')
+            const prefix = `#${seq} User: `
+            const rendered = prefix + source
+            if (!source || !rendered.slice(offset).replace(/\s+/gu, ' ').startsWith(snippet)) continue
+            if (result.has(event.seq)) continue
+            if (query) {
+              const folded = rendered.toLowerCase()
+              const start = folded.indexOf(query, Math.max(offset, prefix.length))
+              if (folded.length !== rendered.length || start < 0
+                || !snippet.startsWith(rendered.slice(offset, start + query.length).replace(/\s+/gu, ' '))) continue
+              const anchor = start - prefix.length - (source.length - source.trimStart().length)
+              if (anchor < 0 || anchor + query.length > source.trim().length) continue
+              result.set(event.seq, { start: anchor, end: anchor + query.length })
+            } else if ('event' in args && args.event === seq && offset === 0 && snippet === rendered.replace(/\s+/gu, ' ')) {
+              result.set(event.seq, undefined)
+            }
+            if (result.size === limit) break
+          }
+        } else {
+          const seq = 'event' in args ? args.event : undefined
+          if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0 || seq >= session.seq) continue
+          const event = session.eventAt(SessionSeq(seq))
+          if (event?.type !== 'user/message' || event.data.source.kind !== 'user') continue
+          const source = messageText(event.data.content)
+          if (source && !result.has(event.seq) && output.startsWith(`Source event #${seq}, characters 0–`)
+            && output.slice(output.indexOf('\n\n') + 2).startsWith(`#${seq} User: ${source}\n\n[end of source event]`)) result.set(event.seq, undefined)
+        }
+      }
+      results.clear()
+    }
+  }
+  return result
+}
+
+/** Offer local facts only from the current authorized projection. Hybrid reads verify SQLite membership separately. */
+function verifiedReadbacks(
+  session: Session, controller: ContinuumMemoryController, ticket: ContinuumMemoryReadTicket,
+  readbacks: VerifiedReadbacks, maxBytes: number, hybrid: boolean,
+): MemoryCandidate[] {
+  const records = new Map<SessionSeq, MemoryRecord>()
+  for (const record of controller.authorizedCorpus(ticket) ?? []) {
+    const ref = record.sourceRefs[0]
+    if (ref.sessionId !== session.id || record.sourceRefs.length !== 1 || !readbacks.has(ref.eventSeq)) continue
+    if (!hybrid && !controller.isIndexedSource(ticket, record)) continue
+    const event = session.eventAt(ref.eventSeq)
+    if (event?.type !== 'user/message' || event.data.source.kind !== 'user' || messageText(event.data.content) !== record.content) continue
+    records.set(ref.eventSeq, record)
+  }
+  return [...readbacks].flatMap(([seq, span]) => {
+    const record = records.get(seq)
+    const candidate = record && rankedMemoryCandidate(record, 0, maxBytes, span)
+    return candidate ? [candidate] : []
+  })
+}
+
+/** Reserve bounded slots without inventing lexical hits. Keep the original search ranking in the report. */
+function includeReadbacks(draft: MemoryRetrievalOutcome, readbacks: readonly MemoryCandidate[], capacity: number): MemoryRetrievalOutcome {
+  const { facts } = draft
+  const ids = new Set(facts.candidates.map(row => row.id))
+  const added = readbacks.filter(row => !ids.has(row.id)).slice(0, Math.max(0, capacity - 1))
+  const restored = new Set(added.map(row => row.id))
+  const anchors = new Map(readbacks.map(candidate => [candidate.record, candidate]))
+  const normal = facts.candidates.slice(0, capacity - added.length).map((candidate) => {
+    const anchored = anchors.get(candidate.record)
+    return anchored ? { ...anchored, score: candidate.score } : candidate
+  })
+  const handoff = [...added.map(row => ({ ...row, score: facts.participants.find(p => p.record === row.record)?.score ?? 0 })), ...normal]
+  const excluded = [...facts.excluded.filter(row => !restored.has(row.id)),
+    ...facts.candidates.slice(capacity - added.length).map(row => ({ id: row.id, reason: 'candidate-limit' as const }))]
+  const prefiltered = facts.prefiltered.filter(row => !restored.has(row.id))
+  const members = new Set(facts.participants.map(item => item.record.id))
+  const participants = [...facts.participants, ...added.filter(row => !members.has(row.id))
+    .map(({ record }) => ({ record, score: 0, matchedTerms: [] }))]
+  const workingSet = renderMemoryWorkingSet(draft.workingSet.query, handoff)
+  return {
+    workingSet, facts: { ...facts, participants, candidates: handoff, handoff, excluded, prefiltered },
+    report: { ...draft.report, bytes: workingSet.bytes,
+      candidateRecords: draft.report.candidateRecords + facts.prefiltered.length - prefiltered.length,
+      droppedRecords: excluded.length, dropped: excluded.slice(0, MAX_RECORDED_RECORDS) },
+  }
+}
+
+/** Keep a slot for new evidence. Only current, already authorized candidates can be offered for a fresh judgement. */
+function prioritizeEvidence(
+  available: readonly MemoryCandidate[], previous: readonly MemoryCandidate[], limit: number,
+  session: Session, readbacks?: VerifiedReadbacks,
+): readonly MemoryCandidate[] {
+  if ((!previous.length && !readbacks?.size) || limit < 2) return available
+  const byId = new Map(available.map(candidate => [candidate.id, candidate]))
+  const retained: MemoryCandidate[] = []
+  if (readbacks?.size) {
+    for (const candidate of available) {
+      const source = candidate.record.sourceRefs[0]
+      if (source.sessionId !== session.id || candidate.record.sourceRefs.length !== 1 || !readbacks.has(source.eventSeq)) continue
+      const event = session.eventAt(source.eventSeq)
+      if (event?.type !== 'user/message' || messageText(event.data.content) !== candidate.record.content) continue
+      retained.push(candidate)
+      byId.delete(candidate.id)
+      if (retained.length === limit - 1) return [...retained, ...byId.values()]
+    }
+  }
+  for (const old of previous) {
+    const candidate = byId.get(old.id)
+    if (!candidate || candidate.record.revision !== old.record.revision || candidate.record.scope !== old.record.scope
+      || candidate.excerptStart !== old.excerptStart || candidate.excerptEnd !== old.excerptEnd || candidate.excerpt !== old.excerpt
+      || candidate.record.sourceRefs.length !== old.record.sourceRefs.length
+      || !candidate.record.sourceRefs.every((ref, index) => ref.sessionId === old.record.sourceRefs[index]?.sessionId
+        && ref.eventSeq === old.record.sourceRefs[index]?.eventSeq)) continue
+    retained.push(candidate)
+    byId.delete(candidate.id)
+    if (retained.length === limit - 1) break
+  }
+  return retained.length ? [...retained, ...byId.values()] : available
 }
 
 async function rankL1Corpus(
@@ -1104,8 +1316,8 @@ function selectionFactsOf(
 /**
  * Candidate ids backed by settled relevance evidence from the mounted selector.
  *
- * The receipt's own `policy.selection` decides the rule. `threshold` keeps a scored candidate at or above
- * `minRelevance`; `rank` keeps every candidate that received a usable score. In both modes a candidate listed in
+ * Threshold or evidence selection requires a score at or above `minRelevance`; plain rank accepts any valid score.
+ * In all modes a candidate listed in
  * `unscoredIds`, lacking its own settled answer, or carrying a score outside [0,1] is not evidence of a selection, so
  * an empty set means nothing was proven rather than "everything qualified".
  * @param selection - selector result the pre-step applied.
@@ -1118,7 +1330,7 @@ function settledSelections(selection: ContinuumMemorySelection): ReadonlySet<str
   if (selection.mode !== 'active' || selection.outcome !== 'jev' || evidence?.strategy !== 'batch-relevance'
     || evidence.phase !== 'settled' || (policy?.selection !== 'threshold' && policy?.selection !== 'rank')
     || !Array.isArray(evidence.unscoredIds)) return ids
-  const threshold = policy.selection === 'threshold'
+  const threshold = policy.selection === 'threshold' || policy.evidenceSelection === true
   if (threshold && (!Number.isFinite(policy.minRelevance) || policy.minRelevance < 0 || policy.minRelevance > 1)) {
     return ids
   }
@@ -1330,7 +1542,7 @@ function retrievalSourceFacts(
     // One lexical channel: the current pipeline has no second route, so the list never invents one.
     routes: facts.candidatePool === 'hybrid' ? [] : [{
       routeId: 'lexical',
-      method: 'deterministic substring match over kind, scope and content',
+      method: config.evidenceRecall ? 'query terms and verified source context' : 'deterministic substring match over kind, scope and content',
       query: facts.candidatePool === 'all' ? 'all active records' : 'query terms from the recall query',
       ...(scopes === undefined ? {} : { scopes: [...scopes] }),
       index: indexUsed ? 'disposable_lexical_index' : 'none',
@@ -1338,14 +1550,16 @@ function retrievalSourceFacts(
     retrievalPolicy: {
       matchRule: facts.candidatePool === 'hybrid'
         ? 'SQLite-backed metadata and seven-window draft before L1 completion'
-        : 'a query term substring of the lowercased kind, scope or content counts as one hit',
+        : config.evidenceRecall ? 'match subject terms and variants; source peers do not add lexical hits'
+          : 'a query term substring of the lowercased kind, scope or content counts as one hit',
       candidatePool: facts.candidatePool,
       maxCandidates: config.maxCandidates,
       maxExcerptBytes: config.maxExcerptBytes,
       maxTotalBytes: config.maxTotalBytes,
       orderRule: facts.candidatePool === 'hybrid'
         ? 'draft candidate order; P4 RRF and the mounted selector determine final order'
-        : 'score descending; positive ties by record id; zero-score records newest first',
+        : config.evidenceRecall ? 'query evidence and source diversity before capacity; direct term count and record ID break ties'
+          : 'score descending; positive ties by record id; zero-score records newest first',
     },
     excluded: [
       ...facts.prefiltered.map(record => ({ recordId: String(record.id), reason: 'index-prefilter' as const })),

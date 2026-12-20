@@ -122,6 +122,13 @@ describe('Continuum request history', () => {
     appendTurn(session, 1, 'source', 'answer', 'old recall')
     appendTurn(session, 2, 'new question', 'answer')
     const config = { historyRetainTokens: 100, conflict: { queryMode: 'active' as const } }
+    const ctx2 = new Context()
+    contexts.push(ctx2)
+    const cold = new ContinuumRequestHistory(ctx2, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, {
+      historyRetainTokens: 100, evidenceRecall: true,
+    })
+    expect(cold.project(session, session.deriveMessages(), { turn: 2, step: 1 })
+      .some(message => message.source.kind === 'continuum-memory')).toBe(false)
     const projection = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, config)
     const messages = session.deriveMessages()
     const view = projection.project(session, messages, { turn: 2, step: 1 })
@@ -193,6 +200,34 @@ describe('Continuum request history', () => {
     expect(history.project(session, [query, call, left!, recall, right!], position)).toEqual([query, recall])
     expect(history.project(session, [query, call, left!, repeated], position)).toEqual([query])
     expect(history.project(session, [query, call], position)).toEqual([query])
+  })
+
+  it('keeps the newest identical history lookup as a complete pair without hiding different evidence', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('duplicate-history-search'))
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, {
+      historyRetainTokens: 4096, evidenceRecall: true,
+    })
+    const input = user('Which tickets did I buy?')
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', input, { surfaceOp: 'append' })
+    function lookup(name: string, id: string, text: string) {
+      const callId = ToolCallId(id)
+      return [createAssistantMessage({
+        source: { provider: 'test', model: 'test' },
+        content: [{ type: 'tool-call', id: callId, name, arguments: '{"query":"tickets"}' }],
+      }), createToolResultMessage({ callId, content: [{ type: 'text', text }], isError: false })]
+    }
+    const older = lookup('history_search', 'a', 'Train tickets')
+    const other = lookup('history_search', 'b', 'Concert tickets')
+    const unrelated = lookup('buy', 'c', 'Train tickets')
+    const newer = lookup('history_search', 'd', 'Train tickets')
+    const native = [input, ...older, ...other, ...unrelated, ...newer]
+    const view = history.project(session, native, { turn: 1, step: 5 })
+    expect(view).toEqual([input, ...other, ...unrelated, ...newer])
+    expect(native).toHaveLength(9)
   })
 
   it('allows an exact capacity fit and rejects one token less', async () => {

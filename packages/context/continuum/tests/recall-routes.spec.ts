@@ -135,6 +135,66 @@ describe('recall route orchestration', () => {
     expect(preferHybridPeer({ ...plan, active: false }, key('a'), [key('d')], config).jevCandidates).toEqual(plan.jevCandidates)
   })
 
+  it('offers single-word and same-segment evidence to the hybrid selector without widening its authorized snapshot', async () => {
+    const fact = (id: string, seq: number, content: string, segment: number, scope = 'workspace'): MemoryRecord => {
+      const source = { sessionId, eventSeq: SessionSeq(seq) }
+      return {
+        ...record(id, content), scope, sourceRefs: [source],
+        sourceTimes: [{ source, role: 'user', sourceSessionIndex: segment, messageIndex: seq, rawMessageIndex: seq, statementTime: null }],
+      }
+    }
+    const anchor = fact('seed', 5, 'My parrot is called Kiwi.', 2)
+    const peer = fact('detail', 34, `${'context '.repeat(80)}Kiwi has red feathers.`, 2)
+    const authorized = [anchor, peer, fact('other', 7, 'Kiwi is green.', 3), fact('denied', 4, 'parrot', 2, 'private')]
+    const subject = 'What colour is my parrot?'
+    const options = {
+      ...request({ query: `Current Date: 2026/01/03 (Sat) 00:42\n${subject}` }), selector: { ...selector, currentSessionId: sessionId }, authorized,
+    }
+    const spy = calls()
+    const initial = draftWith(route('metadata'))
+    const rank = ranker({ draft: initial, calls: spy, fusion: routes => ({
+      fusedCases: routes.flatMap(route => route.rows.map(row => fused(row.key.recordId, row.score))), unranked: [],
+    }) })
+    const signal = new AbortController().signal
+    const result = await buildHybridDraft(rank, options, signal)
+    expect(spy.rankStored[0]?.query).toBe(subject)
+    expect(result.candidateKeys).toEqual([key('seed'), key('detail')])
+    expect(result.metadataRoute.rows.map(row => row.matchedTerms)).toEqual([['parrot'], []])
+    expect(result.directRoutes.flatMap(route => route.rows)).toEqual([])
+    const plan = await completeHybridRecall(rank, result, { ...options, tags: [] }, signal)
+    const candidates = toMemoryCandidates(plan, recordsOf(...authorized), { maxExcerptBytes: 48 }).candidates
+    expect(candidates.map(item => item.id)).toEqual(['seed', 'detail'])
+    expect(candidates[1]?.excerpt).toContain('Kiwi has red feathers.')
+    expect(candidates[1]?.lexicalHit).toBe(false)
+    const unsettled = draftWith(route('metadata'), [], { unsettled: [{ reason: 'max-posting-rows' }] })
+    expect((await buildHybridDraft(ranker({ draft: unsettled }), options, signal)).candidateKeys).toEqual([])
+  })
+
+  it('reserves a slot for a verified prior readback without replacing the first hit or bypassing fusion', async () => {
+    const saved = record('readback', 'Previously verified source.')
+    const readback = { id: saved.id, record: saved, score: 0, excerpt: saved.content, excerptStart: 0, excerptEnd: saved.content.length }
+    const options = completion({ authorized: [saved], limits: limits({ maxRerankCandidates: 2, maxCandidates: 2 }),
+      readbacks: [readback], selector: { ...selector, currentSessionId: sessionId } })
+    const draft = draftWith(route('metadata', row('readback', 1)), directRoutes([row('first', 4), row('second', 3)]))
+    const run = (ids: string[]) => completeHybridRecall(ranker({ fusion: () => ({
+      fusedCases: ids.map((id, i) => fused(id, 3 - i)), unranked: [],
+    }) }), draft, options, new AbortController().signal)
+    const plan = await run(['first', 'second', 'readback'])
+    expect(plan.jevCandidates.map(c => c.recordId)).toEqual(['first', 'readback'])
+    expect(plan.capacityDrops).toEqual([key('second')])
+    expect((await run(['first', 'second'])).jevCandidates.map(c => c.recordId)).toEqual(['first', 'second'])
+  })
+
+  it('offers a sole direct match once when every route is constant for that revision', async () => {
+    const draft = draftWith(route('metadata', row('only', 1)), directRoutes([row('only', 3)]))
+    const spy = calls()
+    const rank = ranker({ draft, calls: spy })
+    const signal = new AbortController().signal
+    const plan = await completeHybridRecall(rank, draft, { ...completion(), authorized: [record('only')] }, signal)
+    expect(spy.fuse[0]?.routes.filter(entry => entry.rows.length).map(entry => entry.routeId)).toEqual(['2'])
+    expect(plan.routeRanks.get(JSON.stringify(['only', 1]))?.routeRanks).toEqual({ metadata: 1, '2': 1 })
+  })
+
   it('pins one snapshot version and asks for metadata only in the draft stage', async () => {
     const spy = calls()
     const draft = draftWith(route('metadata', row('a', 3)))

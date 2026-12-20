@@ -1,4 +1,5 @@
 import type { MemoryId, MemoryRecord } from './records.ts'
+import { memoryPublication } from './sharing.ts'
 
 /** Result of a complete or bounded derived-index rebuild. */
 export interface MemoryIndexRebuildResult {
@@ -102,6 +103,16 @@ export class MemoryRecordIndex {
     return memorySearchTerms(recordSearchText(record))
   }
 
+  /** Check candidate membership without admitting a queued or superseded source revision.
+   * @param record - Exact source snapshot from the authorized read.
+   * @returns True if the index holds the active revision and no replacement is pending.
+   */
+  containsRevision(record: MemoryRecord): boolean {
+    const row = this.indexed.get(record.id)
+    return !this.pending.has(record.id) && row?.status === 'active' && row.revision === record.revision
+      && row.scope === record.scope && row.content === record.content
+  }
+
   /** Number of snapshots waiting for a bounded rebuild.
    * @returns Pending snapshot count.
    */
@@ -154,8 +165,12 @@ export function memorySearchTerms(value: string): readonly string[] {
   return [...new Set(value.toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(term => term.length > 1))]
 }
 
-function recordSearchText(record: MemoryRecord): string {
-  return `${record.kind} ${record.scope} ${record.content}`
+/** Use identical searchable fields for index postings and the direct read. Authorization keys are never search terms.
+ * @param record - Source-backed memory record.
+ * @returns Body only for classified records and the legacy fields for unclassified scopes.
+ */
+export function recordSearchText(record: MemoryRecord): string {
+  return memoryPublication(record) ? record.content : `${record.kind} ${record.scope} ${record.content}`
 }
 
 function addRecord(postings: Map<string, Set<MemoryId>>, record: MemoryRecord): void {

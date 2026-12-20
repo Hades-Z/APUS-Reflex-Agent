@@ -34,6 +34,44 @@ function source(seq: number, final = false) {
   return { run_id: 'run-1', source_session_id: 'root', first_seq: 0, seq, final, event: { body: `source ${seq}` } }
 }
 
+it('limits the UTF-8 JSON array exactly and refuses to split an uncertain send after reopen', async () => {
+  const root = await fixture()
+  const events = [0, 1, 2].map(seq => ({ ...source(seq), event: { body: '历史记录' } }))
+  const expected = events.slice(0, 2).map((event, i) => ({ ...event, delivery_seq: i + 1 }))
+  const batchBytes = Buffer.byteLength(JSON.stringify(expected))
+  const caps = { ...limits, batchBytes }
+  const writer = await open(root, caps)
+  for (const event of events) await writer.outbox.enqueue(event)
+  const attempts: (readonly MonitorEnvelope[])[] = []
+  await writer.outbox.deliverNext(async (batch) => { attempts.push(batch); return undefined }, signal)
+  expect(attempts).toEqual([expected])
+  await writer.close()
+  const smaller = { ...caps, batchBytes: batchBytes - 1 }
+  const reopened = await open(root, smaller)
+  await expect(reopened.outbox.deliverNext(async (batch) => {
+    attempts.push(batch)
+    return ack(batch.length)
+  }, signal)).rejects.toThrow(/batch limit/)
+  expect(attempts).toHaveLength(1)
+  await reopened.close()
+  const restored = await open(root, caps)
+  await restored.outbox.deliverNext(async (batch) => { attempts.push(batch); return ack(batch.length) }, signal)
+  expect(attempts).toEqual([expected, expected])
+  expect(restored.outbox.status()).toMatchObject({ acceptedThrough: 2, pending: 1 })
+  const fresh = await open(await fixture(), smaller)
+  for (const event of events) await fresh.outbox.enqueue(event)
+  await fresh.outbox.deliverNext(async batch => ack(batch.length), signal)
+  expect(fresh.outbox.status()).toMatchObject({ acceptedThrough: 1, pending: 2 })
+})
+
+it('refuses an indivisible request that exceeds the batch limit before advancing the source', async () => {
+  const caps = { ...limits, batchBytes: 200 }
+  const { outbox } = await open(await fixture(), caps)
+  await expect(outbox.enqueue({ ...source(0), request_view: { body: '完整'.repeat(100) } })).rejects.toThrow(/batch limit/)
+  expect(outbox.status()).toMatchObject({ pending: 0, phase: 'degraded' })
+  expect(await outbox.enqueue(source(0))).toBe(true)
+})
+
 it('persists uncertain sends and retries the same batch after reopen', async () => {
   const root = await fixture()
   const writer = await open(root)

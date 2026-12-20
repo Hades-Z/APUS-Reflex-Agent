@@ -177,9 +177,13 @@ it('loads active Continuum defaults and the system-one Provider in the Web runti
   const h = await fixture('lite', false, true, true)
   const { ctx } = await h.open()
   const entries = [...ctx.loader.entries()]
+  expect(effectiveConfig(entries.find(entry => entry.options.id === 'continuum-jev'))).toMatchObject({
+    evidenceSelection: true, protectLexicalRecall: true,
+  })
   expect(effectiveConfig(entries.find(entry => entry.options.id === 'continuum-memory'))).toMatchObject({
     enabled: true,
     mode: 'active',
+    sharing: 'session', evidenceRecall: true,
     admission: 'user-message',
     executionAdmission: 'verified',
     candidatePool: 'lexical',
@@ -242,6 +246,7 @@ it('loads evaluation Continuum defaults through the product Loader', async () =>
     admission: 'user-message',
     executionAdmission: 'verified',
     candidatePool: 'hybrid',
+    sharing: 'session', evidenceRecall: true, protectLexicalRecall: true,
     maxPool: 200,
     scopes: ['workspace'],
   })

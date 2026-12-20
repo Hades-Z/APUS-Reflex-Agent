@@ -30,6 +30,16 @@ function isCompleteToolGroup(group: readonly Message[]): boolean {
     && results.every(result => result.role === 'tool' && unanswered.delete(result.toolCallId))
 }
 
+/** Only identical, successful, read-only history calls can replace one another as an entire pair. */
+function historyPairKey(group: readonly Message[]): string | undefined {
+  const [assistant, result] = group
+  if (group.length !== 2 || assistant?.role !== 'assistant' || assistant.content.length !== 1
+    || result?.role !== 'tool' || result.isError || !result.content.every(block => block.type === 'text')) return undefined
+  const call = assistant.content[0]
+  if (call?.type !== 'tool-call' || (call.name !== 'history_read' && call.name !== 'history_search')) return undefined
+  return JSON.stringify([call.name, call.arguments, result.content])
+}
+
 /** Price an assembled request when the optional meter service is absent. */
 function estimateRequestWithoutMeter(request: GenerateOptions): number {
   const header = canonicalHeader({
@@ -44,7 +54,13 @@ function estimateRequestWithoutMeter(request: GenerateOptions): number {
 export class ContinuumRequestHistory extends RequestHistory {
   private readonly meter: TokenMeter | undefined
   private readonly limits = new WeakMap<Session, { turn: number; step: number; allowed: ReadonlySet<number>; recall?: string }>()
-  private readonly dependencies = new WeakMap<Session, { id: string; required: readonly string[]; turn?: number; step?: number }>()
+  private readonly dependencies = new WeakMap<Session, {
+    id: string
+    required: readonly string[]
+    turn?: number
+    step?: number
+    isCurrent?: () => boolean
+  }>()
 
   /** Restrict this step to the pre-authorized historical source positions.
    * @param session - actual native Session.
@@ -57,13 +73,21 @@ export class ContinuumRequestHistory extends RequestHistory {
     this.limits.set(session, { turn, step, allowed, ...(recall === undefined ? {} : { recall }) })
   }
 
+  /** Forget a previous attempt's authority before another pre-step can return an empty or failed result.
+   * @param session - native Session of the new attempt.
+   */
+  clearRecall(session: Session): void {
+    this.dependencies.delete(session)
+  }
+
   /** Require retained, human-authored sources for this recall only.
    * @param session - native session owning the recall and its evidence.
    * @param messageId - exact ID of the new recall message.
    * @param requiredIds - original statements which must survive projection together.
-   * @param position - owning step, if registered from the live recall hook.
+   * @param position - owning step and optional read authority checked again at projection.
    */
-  guardRecall(session: Session, messageId: string, requiredIds: readonly string[], position?: { turn: number; step: number }): void {
+  guardRecall(session: Session, messageId: string, requiredIds: readonly string[],
+    position?: { turn: number; step: number; isCurrent?: () => boolean }): void {
     this.dependencies.set(session, { id: messageId, required: [...new Set(requiredIds)], ...position })
   }
 
@@ -72,6 +96,7 @@ export class ContinuumRequestHistory extends RequestHistory {
     private readonly memory: { state(): ContinuumMemorySwitchDecision },
     private readonly config: {
       readonly historyRetainTokens?: number
+      readonly evidenceRecall?: boolean | undefined
       readonly conflict?: { readonly queryMode?: 'off' | 'shadow' | 'active'; readonly writeMode?: 'off' | 'shadow' | 'active' } | undefined
     },
   ) {
@@ -118,7 +143,9 @@ export class ContinuumRequestHistory extends RequestHistory {
     position: { readonly turn: number; readonly step: number },
   ): Message[] {
     const state = this.memory.state()
-    if (!state.enabled || state.mode !== 'active') return [...messages]
+    if (!state.enabled || state.mode !== 'active') {
+      return this.config.evidenceRecall ? messages.filter(message => message.source.kind !== 'continuum-memory') : [...messages]
+    }
     const retainTokens = this.config.historyRetainTokens
     if (retainTokens === undefined || !Number.isSafeInteger(retainTokens) || retainTokens < 1) {
       throw new Error('Continuum active request history requires a positive historyRetainTokens budget')
@@ -163,6 +190,9 @@ export class ContinuumRequestHistory extends RequestHistory {
     if (latestRecall !== undefined && (restricted === undefined || restricted.recall === latestRecall)) mandatory.add(latestRecall)
 
     const recent = new Set<string>()
+    const lookups = new Set<string>()
+    const lastInput = this.config.evidenceRecall
+      ? messages.findLastIndex(message => message.role === 'user' && message.source.kind === 'user' && mandatory.has(String(message.id))) : -1
     let remaining = retainTokens
     for (let end = messages.length; end > 0;) {
       let start = end - 1
@@ -182,6 +212,13 @@ export class ContinuumRequestHistory extends RequestHistory {
       if (message.role === 'tool') {
         // Dropping a broken group preserves the order and IDs of every surviving message.
         if (!isCompleteToolGroup(group)) continue
+        if (lastInput !== -1 && start > lastInput) {
+          const key = historyPairKey(group)
+          if (key !== undefined) {
+            if (lookups.has(key)) continue
+            lookups.add(key)
+          }
+        }
       } else {
         if (message.role === 'assistant' && toolCallIds(message).length > 0) continue
         if (mandatory.has(String(message.id))) continue
@@ -194,9 +231,10 @@ export class ContinuumRequestHistory extends RequestHistory {
       remaining -= cost
     }
     const dependency = this.dependencies.get(session)
-    const guarded = this.config.conflict?.queryMode === 'active' || this.config.conflict?.writeMode === 'active'
+    const guarded = this.config.evidenceRecall || this.config.conflict?.queryMode === 'active' || this.config.conflict?.writeMode === 'active'
     if (guarded && latestRecall !== undefined && (dependency?.id !== latestRecall
-      || dependency.turn !== position.turn || dependency.step !== position.step)) mandatory.delete(latestRecall)
+      || dependency.turn !== position.turn || dependency.step !== position.step
+      || dependency.isCurrent?.() === false)) mandatory.delete(latestRecall)
     if (latestRecall !== undefined && dependency?.id === latestRecall) {
       const retained = new Set(messages.flatMap(message => message.role === 'user' && message.source.kind === 'user'
         && (mandatory.has(String(message.id)) || recent.has(String(message.id))) ? [String(message.id)] : []))

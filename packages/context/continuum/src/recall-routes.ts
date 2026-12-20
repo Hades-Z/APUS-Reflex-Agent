@@ -7,12 +7,17 @@ import type {
 import type { ContinuumHybridTextRanker, L1QueryCategories } from './l1.ts'
 import type { MemoryRecord } from './records.ts'
 import { rankedMemoryCandidate, type MemoryCandidate } from './retrieval.ts'
+import { evidenceMatches, evidenceSpan, evidenceTerms, rankEvidence, searchSubject, withSourcePeers } from './evidence-recall.ts'
 
 /** One recall request shared by the draft and completion stages. */
 export interface HybridRecallRequest {
   readonly selector: SnapshotSelector
   readonly query: string
   readonly metadata: CandidateGroups['metadata']
+  /** Live, authorized source projection. It never crosses the SQLite worker boundary. */
+  readonly authorized?: readonly MemoryRecord[] | undefined
+  /** Current-session excerpts verified against the original message and the pinned index. */
+  readonly readbacks?: readonly MemoryCandidate[]
   readonly limits: HybridRankingLimits
 }
 
@@ -87,10 +92,58 @@ export async function buildHybridDraft(
 ): Promise<HybridDraft> {
   assertHybridLimits(request.limits)
   signal.throwIfAborted()
-  const draft = await ranker.rankStored(request.selector, request.query, { metadata: request.metadata }, request.limits, signal)
+  const query = request.authorized === undefined ? request.query : searchSubject(request.query)
+  const draft = await ranker.rankStored(request.selector, query, { metadata: request.metadata }, request.limits, signal)
   signal.throwIfAborted()
   assertSnapshotVersion(draft.snapshotVersion)
-  return draft
+  if (!request.authorized || draft.unsettled.length || !request.selector.currentSessionId) return draft
+  const records = request.authorized.filter(record => record.status === 'active' && request.selector.scopes.includes(record.scope)
+    && record.sourceRefs.every(ref => ref.sessionId === request.selector.currentSessionId))
+  return supplementMetadata(draft, records, request)
+}
+
+/** Combine live source cues with metadata without replacing BM25 window scores or inventing a lexical hit. */
+function supplementMetadata(draft: HybridDraft, records: readonly MemoryRecord[], request: HybridRecallRequest): HybridDraft {
+  const terms = evidenceTerms(request.query)
+  const matches = records.flatMap((record) => {
+    const matchedTerms = evidenceMatches(record, terms)
+    return matchedTerms.length ? [{ record, matchedTerms, score: matchedTerms.length }] : []
+  })
+  const readbacks = request.readbacks?.filter(item => records.includes(item.record) && item.id === item.record.id) ?? []
+  if (!matches.length && !readbacks.length) return draft
+  const { maxPool, rrfK } = request.limits
+  const evidence = withSourcePeers(rankEvidence(matches, request.query), records, terms, maxPool, request.query)
+  const rows = new Map<string, RankedRouteRow>()
+  const put = (row: RankedRouteRow) => {
+    const id = keyOf(row.key)
+    if (rows.has(id)) return
+    const rank = rows.size + 1
+    rows.set(id, { ...row, rank, score: 1 / (rrfK + rank) })
+  }
+  // Only reserve space for source readbacks; they still pass through ordinary gating and scoring.
+  for (const item of readbacks.slice(0, maxPool - 1)) {
+    const direct = matches.find(m => m.record === item.record)
+    put({ key: { recordId: item.id, revision: item.record.revision }, rank: 0, score: 0,
+      matchedTerms: direct?.matchedTerms ?? [], sourceSpans: [{ start: item.excerptStart, end: item.excerptEnd }] })
+  }
+  // Alternate the two orders so explicit source conditions still have seats in a full metadata route.
+  for (let i = 0; i < Math.max(evidence.length, draft.metadataRoute.rows.length); i++) {
+    const original = draft.metadataRoute.rows[i]
+    if (original) put(original)
+    const item = evidence[i]
+    if (!item) continue
+    const { record, matchedTerms } = item
+    const key = { recordId: String(record.id), revision: record.revision }
+    const span = evidenceSpan(item)
+    put({ key, rank: 0, score: 0, matchedTerms, sourceSpans: span ? [span] : [] })
+  }
+  const kept = [...rows.values()].slice(0, maxPool)
+  const keys = new Map(kept.map(row => [keyOf(row.key), row.key]))
+  const budgetDrops = [...draft.budgetDrops]
+  for (const row of [...rows.values()].slice(maxPool)) budgetDrops.push({ routeId: 'metadata', key: row.key, reason: 'route-capacity' })
+  const unranked = draft.unranked.filter(row => !keys.has(keyOf(row.key)))
+  for (const key of draft.candidateKeys) keys.set(keyOf(key), key)
+  return { ...draft, metadataRoute: { routeId: 'metadata', rows: kept }, candidateKeys: [...keys.values()], budgetDrops, unranked }
 }
 
 /**
@@ -131,7 +184,8 @@ export async function completeHybridRecall(
       untaggedLimit: ranker.untaggedLimit,
       status: 'settled',
     }
-    const completed = await ranker.rankStored(selector, completion.query, { metadata: [], l1: group }, completion.limits, signal)
+    const query = completion.authorized === undefined ? completion.query : searchSubject(completion.query)
+    const completed = await ranker.rankStored(selector, query, { metadata: [], l1: group }, completion.limits, signal)
     signal.throwIfAborted()
     if (completed.snapshotVersion !== draft.snapshotVersion) throw new TypeError('hybrid recall must use one snapshot version')
     l1Route = completed.l1Route ?? { routeId: 'l1', rows: [] }
@@ -170,14 +224,33 @@ export async function completeHybridRecall(
     })
   }
 
-  const fusion = await ranker.fuse(selector, gate.routes, completion.limits, signal)
+  // The fusion provider suppresses a constant route's repeated contribution. Count a sole shared hit exactly once.
+  const firstDirect = completion.authorized && directRoutes.find(route => route.rows.length)?.rows[0]
+  const single = firstDirect && gate.routes.every(route => route.rows.every(row => keyOf(row.key) === keyOf(firstDirect.key)))
+  const fusionInput = single
+    ? gate.routes.map(route => route.rows[0] === firstDirect ? route : { ...route, rows: [] })
+    : gate.routes
+  const fusion = await ranker.fuse(selector, fusionInput, completion.limits, signal)
   signal.throwIfAborted()
   const ordered = dedupeFused([...fusion.fusedCases]
     .filter(item => Number.isFinite(item.fusedScore) && item.fusedScore > 0)
-    .sort(compareFused))
+    .sort(compareFused)).map((item) => {
+    if (completion.authorized === undefined || item.matchSpan !== undefined) return item
+    const contributing = gate.routes.filter(route => (item.routeContributions[route.routeId] ?? 0) > 0)
+      .flatMap(route => route.rows.filter(row => keyOf(row.key) === keyOf(item) && row.sourceSpans.length > 0))
+      .sort((a, b) => a.rank - b.rank)
+    const matchSpan = contributing[0]?.sourceSpans[0]
+    return matchSpan ? { ...item, matchSpan } : item
+  })
   const k1 = completion.limits.maxRerankCandidates
-  const jevCandidates = ordered.slice(0, k1)
-  const capacityDrops = ordered.slice(k1).map(({ recordId, revision }) => ({ recordId, revision }))
+  // A verified readback can advance only inside this snapshot's gated, positive fusion.
+  // Preserve the best direct result and never manufacture a score or a second binding.
+  const readbackKeys = new Set(completion.readbacks?.map(item => keyOf({ recordId: item.id, revision: item.record.revision })))
+  const priority = readbackKeys.size && ordered.length > k1
+    ? ordered.filter((row, index) => index === 0 || readbackKeys.has(keyOf(row))) : []
+  const pool = priority.length > 1 ? [...priority, ...ordered.filter(row => !priority.includes(row))] : ordered
+  const jevCandidates = pool.slice(0, k1)
+  const capacityDrops = pool.slice(k1).map(({ recordId, revision }) => ({ recordId, revision }))
   const routeRanks = factsByKey(gate.routes)
   return freezePlan({
     snapshotVersion: draft.snapshotVersion, directRoutes, metadataRoute, l1Route: gatedL1,
@@ -332,12 +405,12 @@ export function toMemoryCandidates(
       dropped.push({ key: { recordId: fused.recordId, revision: fused.revision }, reason: 'stale-record' })
       continue
     }
+    const facts = plan.routeRanks.get(key) ?? { routeRanks: {}, matchedTerms: [], sourceSpans: [] }
     const candidate = rankedMemoryCandidate(record, fused.fusedScore, config.maxExcerptBytes, fused.matchSpan)
     if (candidate === undefined) {
       dropped.push({ key: { recordId: fused.recordId, revision: fused.revision }, reason: 'excerpt-budget' })
       continue
     }
-    const facts = plan.routeRanks.get(key) ?? { routeRanks: {}, matchedTerms: [], sourceSpans: [] }
     candidates.push(Object.freeze({
       ...candidate,
       snapshotVersion: plan.snapshotVersion,

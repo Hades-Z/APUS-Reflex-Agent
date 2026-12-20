@@ -93,6 +93,8 @@ export interface Config {
    * with the question count, so parallel groups answer sooner. Omission sends every decision as one request.
    */
   readonly questionsPerRequest?: number
+  /** Limit simultaneous provider decisions across groups and callers of this instance. Omission keeps direct dispatch. */
+  readonly maxConcurrentRequests?: number
   /**
    * Chat-template switches for the chat-completions dialect, sent verbatim as `chat_template_kwargs`. A reasoning
    * model that thinks before answering spends its budget before reaching the verdict; a deployment whose model can be
@@ -129,6 +131,7 @@ export default class Jev extends TypertRemoteService {
     http2: z.boolean().default(false),
     resetAfterFailures: z.number().step(1).min(1),
     questionsPerRequest: z.number().step(1).min(1).max(MAX_JEV_QUESTIONS),
+    maxConcurrentRequests: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
     chatTemplateKwargs: z.dict(z.union([z.string(), z.number(), z.boolean()])).volatile(),
   })
 
@@ -139,6 +142,10 @@ export default class Jev extends TypertRemoteService {
   private readonly configuredProvider: () => SystemOneProvider | undefined
   private readonly capabilityReaders = new Map<ReflexCapabilityId, () => ReflexCapabilityState>()
   private readonly questionsPerRequest: number | undefined
+  private readonly maxConcurrentRequests: number | undefined
+  private readonly waiting = new Set<() => void>()
+  private readonly lifetime = new AbortController()
+  private activeRequests = 0
   private readonly enabled: () => boolean
 
   constructor(ctx: Context, config: Config) {
@@ -148,6 +155,8 @@ export default class Jev extends TypertRemoteService {
     this.defaultProviderId = () => config.defaultProviderId?.get() ?? providerId
     this.defaultEffort = () => config.effort.get()
     this.questionsPerRequest = config.questionsPerRequest
+    this.maxConcurrentRequests = config.maxConcurrentRequests
+    if (this.maxConcurrentRequests !== undefined) ctx.effect(() => () => this.lifetime.abort())
     this.enabled = () => config.enabled.get()
     let announced = this.enabled()
     ctx.on('loader/volatile-update', () => {
@@ -317,6 +326,54 @@ export default class Jev extends TypertRemoteService {
     }
   }
 
+  /** Queue whole groups before the provider starts its timer. Caller cancellation also covers the queue. */
+  private async dispatchGroup(
+    provider: JevProvider,
+    spec: JevSpec,
+    signal?: AbortSignal,
+    siblings?: AbortController,
+  ): Promise<JevResponse> {
+    const limit = this.maxConcurrentRequests
+    if (limit === undefined) return provider.decide(spec, signal)
+    const stop = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal
+    stop.throwIfAborted()
+    if (this.activeRequests < limit) {
+      this.activeRequests++
+    } else {
+      // At most one full wave of maximally split decisions may wait behind the active requests.
+      if (this.waiting.size >= limit * MAX_JEV_QUESTIONS) {
+        throw new JevProviderError({ code: 'rate-limited', message: 'Jev request queue is full' })
+      }
+      await new Promise<void>((resolve, reject) => {
+        const resume = () => {
+          stop.removeEventListener('abort', cancel)
+          resolve()
+        }
+        const cancel = () => {
+          this.waiting.delete(resume)
+          reject(stop.reason)
+        }
+        this.waiting.add(resume)
+        stop.addEventListener('abort', cancel, { once: true })
+      })
+    }
+    try {
+      stop.throwIfAborted()
+      return await provider.decide(spec, stop)
+    } catch (error) {
+      // Withdraw siblings before handing the same slot to a queued request.
+      siblings?.abort(error)
+      throw error
+    } finally {
+      const next = this.waiting.values().next()
+      if (next.done) this.activeRequests--
+      else {
+        this.waiting.delete(next.value)
+        next.value()
+      }
+    }
+  }
+
   /**
    * Send one resolved decision, split into parallel requests of at most `questionsPerRequest` questions when configured.
    * The first failing group cancels the others and its error is the decision's error.
@@ -328,14 +385,14 @@ export default class Jev extends TypertRemoteService {
   private async send(provider: JevProvider, spec: JevSpec, signal: AbortSignal | undefined): Promise<JevResponse> {
     const keys = Object.keys(spec.questions)
     const size = this.questionsPerRequest
-    if (size === undefined || keys.length <= size) return await provider.decide(spec, signal)
+    if (size === undefined || keys.length <= size) return this.dispatchGroup(provider, spec, signal)
     const groups = Array.from({ length: Math.ceil(keys.length / size) }, (_, index) => keys.slice(index * size, (index + 1) * size))
     const sibling = new AbortController()
     const groupSignal = signal === undefined ? sibling.signal : AbortSignal.any([signal, sibling.signal])
     const responses = await Promise.all(groups.map(async (group) => {
       try {
         const questions = Object.fromEntries(Object.entries(spec.questions).filter(([key]) => group.includes(key)))
-        return await provider.decide({ ...spec, questions }, groupSignal)
+        return await this.dispatchGroup(provider, { ...spec, questions }, groupSignal, sibling)
       } catch (error) {
         sibling.abort(error)
         throw error

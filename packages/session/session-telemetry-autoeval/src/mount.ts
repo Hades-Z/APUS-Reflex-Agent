@@ -24,6 +24,8 @@ export interface Config {
   readonly maxQueueBytes: number
   readonly maxQueueItems?: number
   readonly batchItems: number
+  /** Optional maximum UTF-8 bytes of one JSON request body. */
+  readonly batchBytes?: number
   readonly maxAttempts: number
   readonly retryDelayMs: number
   readonly attemptTimeoutMs: number
@@ -38,6 +40,7 @@ export const Config: z<Config> = z.object({
   maxQueueItems: z.number().step(1).min(1).default(8192),
   summaryRequestBytes: z.number().step(1).min(1),
   maxStartupRecoverySessionBytes: z.number().step(1).min(1),
+  batchBytes: z.number().step(1).min(1),
   batchItems: z.number().step(1).min(1).required(), maxAttempts: z.number().step(1).min(1).required(),
   retryDelayMs: z.number().step(1).min(0).required(), attemptTimeoutMs: z.number().step(1).min(1).required(),
   maxResponseBytes: z.number().step(1).min(1).required(),
@@ -63,7 +66,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ...(config.summaryRequestBytes === undefined ? {} : { summaryRequestBytes: config.summaryRequestBytes }),
     ...(config.maxStartupRecoverySessionBytes === undefined
       ? {} : { maxStartupRecoverySessionBytes: config.maxStartupRecoverySessionBytes }),
-    limits: { maxBytes: config.maxQueueBytes, maxItems: config.maxQueueItems ?? 8192, batchItems: config.batchItems },
+    limits: { maxBytes: config.maxQueueBytes, maxItems: config.maxQueueItems ?? 8192, batchItems: config.batchItems,
+      ...(config.batchBytes === undefined ? {} : { batchBytes: config.batchBytes }) },
     automaticDelivery: {
       maxAttempts: config.maxAttempts, retryDelayMs: config.retryDelayMs, attemptTimeoutMs: config.attemptTimeoutMs,
       lookup: sink.lookup,

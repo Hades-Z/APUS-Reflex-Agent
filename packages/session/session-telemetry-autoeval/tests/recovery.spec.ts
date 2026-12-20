@@ -82,6 +82,62 @@ it.each([true, false])('reopens the original delivery from JSONL and checks clos
   }
 })
 
+it.each([8, 1, 2])('recovers a bound replay question from its durable turn with %i queue slots', async (maxItems) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-replay-binding-'))
+  const id = SessionId('replay-root')
+  const identity = { runId: 'replay-run', triggerKind: 'sdk', traceUserId: 'fixture' } as const
+  const sent: MonitorEnvelope[] = []
+  const delayedStartup = maxItems === 2
+  let unavailable = delayedStartup ? 2 : 0
+  async function boot(automatic: boolean) {
+    const ctx = new Context()
+    const storage = new JsonStorageBackend(join(root, 'queue'))
+    const index = await storage.kv.open({ name: 'delivery_index', version: 1, tables: ['runs'], hasGlobal: false, layout: 'per-record' })
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
+    await ctx.plugin(AutoEvalMonitorBackend, {
+      kv: storage.kv, deliveryIndex: index, limits: { maxBytes: 8192, batchItems: 4, maxItems }, pendingHandoffs: 2,
+      ...(automatic ? { automaticDelivery: { maxAttempts: 2, retryDelayMs: 1, attemptTimeoutMs: 200 } } : {}),
+      send: async (batch) => {
+        if (unavailable-- > 0) throw new Error('temporary startup outage')
+        sent.push(...batch)
+        return { status: 'accepted', durable: true, count: batch.length }
+      },
+    })
+    const backend = ctx.sessionTelemetry
+    if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('monitor did not mount')
+    return { ctx, backend, close: async () => { await ctx.fiber.dispose(); await storage.close() } }
+  }
+  try {
+    const writer = await boot(false)
+    try {
+      const session = writer.ctx.sessions.create(id)
+      await using _log = await writer.ctx.sessionPersistence.create(session.header)
+      await writer.backend.beginReplay(session, identity)
+      const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'question' }] })
+      await writer.backend.bindReplayTurn(session, identity, String(message.id))
+      // Simulate losing the in-memory capture and terminal callback after the prompt claim.
+      vi.spyOn(writer.backend, 'emit').mockImplementation(() => {})
+      vi.spyOn(writer.backend, 'finish').mockResolvedValue(undefined)
+      session.append('turn/start', { turn: 1 })
+      session.append('user/message', message, { surfaceOp: 'append' })
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      await writer.ctx.sessions.flush(session)
+      expect(writer.backend.status(identity.runId)?.pending).toBe(1)
+    } finally { await writer.close() }
+    const recovery = await boot(true)
+    try {
+      if (delayedStartup) recovery.backend.restorePendingDelivery()
+      else await recovery.backend.recoverDelivery(id, identity.runId, true)
+      await vi.waitFor(() => expect(recovery.backend.status(identity.runId)).toMatchObject({ acceptedThrough: 5, pending: 0 }))
+      expect(sent.map(e => e.delivery_seq)).toEqual([1, 2, 3, 4, 5])
+      expect(sent).toMatchObject(['run/start', 'turn/start', 'user/message', 'turn/end', 'run/end'].map(type => ({ event: { type } })))
+      expect(sent.at(-1)).toMatchObject({ final: true, event: { data: { status: 'succeeded' } } })
+      expect(recovery.ctx.sessions.list()).toEqual([])
+    } finally { await recovery.close() }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 it.each(['legacy', 'invalid-checkpoint', 'other-message', 'synthetic-end', 'redaction-rejected', 'next-run', 'child-source'] as const)(
   'does not fabricate a terminal event for a checkpoint without proof: %s', async (scenario) => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-native-delivery-no-terminal-'))
@@ -168,6 +224,95 @@ it.each(['legacy', 'invalid-checkpoint', 'other-message', 'synthetic-end', 'reda
       await rm(root, { recursive: true, force: true })
     }
   })
+
+it('retries the same uncertain batch after cooling down and confirms a delayed closure without a restart', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-delivery-retry-'))
+  const ctx = new Context()
+  const storage = new JsonStorageBackend(join(root, 'queue'))
+  const sent: (readonly MonitorEnvelope[])[] = []
+  let checks = 0
+  try {
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
+    await ctx.plugin(AutoEvalMonitorBackend, {
+      kv: storage.kv, limits: { maxBytes: 8192, batchItems: 4 }, pendingHandoffs: 8,
+      automaticDelivery: { maxAttempts: 2, retryDelayMs: 1, attemptTimeoutMs: 100,
+        lookup: async () => ++checks <= 2 ? { state: 'pending' } : { state: 'closed', trace_id: 'trace', through: 4 },
+      },
+      send: async (batch) => {
+        sent.push(batch)
+        if (sent.length <= 2) throw new Error('temporary outage')
+        return { status: 'accepted', durable: true, count: batch.length }
+      },
+    })
+    const backend = ctx.sessionTelemetry
+    if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('monitor did not mount')
+    const session = ctx.sessions.create(SessionId('retry-root'))
+    await using _writer = await ctx.sessionPersistence.create(session.header)
+    await backend.begin(session, { runId: 'retry-run', triggerKind: 'sdk', traceUserId: 'qa' })
+    session.append('turn/start', { turn: 1 })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await backend.finish('retry-run', 'succeeded')
+    await vi.waitFor(() => expect(backend.status('retry-run')).toMatchObject({
+      phase: 'closed', acceptedThrough: 4, storedThrough: 4, pending: 0,
+    }), { timeout: 2500 })
+    expect(sent[0]).toEqual(sent[1])
+    expect(sent[1]).toEqual(sent[2])
+    expect(sent.slice(2).flat().map(e => e.delivery_seq)).toEqual([1, 2, 3, 4])
+    expect(checks).toBe(3)
+  } finally {
+    await ctx.fiber.dispose()
+    await storage.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it.each([{ maxItems: 1, maxBytes: 8192 }, { maxItems: 12, maxBytes: 1200 }])(
+  'waits for durable receipts instead of losing the ledger tail or terminal under $maxBytes bytes and $maxItems items',
+  async (limits) => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-send-pressure-'))
+    const ctx = new Context()
+    const storage = new JsonStorageBackend(join(root, 'queue'))
+    const sent: MonitorEnvelope[] = []
+    let sendAttempts = 0
+    try {
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
+      await ctx.plugin(AutoEvalMonitorBackend, {
+        kv: storage.kv, limits: { ...limits, batchItems: 3 }, pendingHandoffs: 2,
+        automaticDelivery: { maxAttempts: 1, retryDelayMs: 1, attemptTimeoutMs: 100 },
+        send: async (batch) => {
+          if (++sendAttempts === 1) throw new Error('temporary outage')
+          sent.push(...batch)
+          return { status: 'accepted', durable: true, count: batch.length }
+        },
+      })
+      const backend = ctx.sessionTelemetry
+      if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('monitor did not mount')
+      const session = ctx.sessions.create(SessionId('cap-root'))
+      await using _log = await ctx.sessionPersistence.create(session.header)
+      await backend.begin(session, { runId: 'pressure', triggerKind: 'sdk', traceUserId: 'qa' })
+      for (let turn = 1; turn <= 4; turn++) {
+        session.append('turn/start', { turn })
+        session.append('turn/end', { turn, reason: { kind: 'completed' } })
+      }
+      const finishing = backend.finish('pressure', 'succeeded')
+      const attachedDuringPressure = backend['runs'].get('pressure')?.withdraw !== undefined
+      await finishing
+      expect(attachedDuringPressure).toBe(false)
+      await vi.waitFor(() => expect(backend.status('pressure')).toMatchObject({ pending: 0, acceptedThrough: 10 }))
+      expect(sent.map(e => e.delivery_seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+      expect(sent).toMatchObject([
+        'run/start', 'turn/start', 'turn/end', 'turn/start', 'turn/end', 'turn/start', 'turn/end', 'turn/start', 'turn/end', 'run/end',
+      ].map(type => ({ event: { type } })))
+      expect(sent.at(-1)).toMatchObject({ final: true, event: { data: { status: 'succeeded' } } })
+    } finally {
+      await ctx.fiber.dispose()
+      await storage.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
 
 it('pauses automatic sends after the configured failures without blocking ledger completion', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-native-delivery-budget-'))

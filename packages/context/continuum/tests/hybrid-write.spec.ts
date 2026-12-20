@@ -15,6 +15,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import { JsonStorageBackend } from '../../../storage/storage-json/src/index.ts'
+import { comparisonOptions, type ComparisonInput, type ComparisonResult } from '../src/conflict.ts'
 import { thresholdEvidence } from './threshold-evidence.ts'
 import Jev from '../../../experimental/apus-dsh-jev-plugin/src/index.ts'
 import ContinuumMemory from '../src/service.ts'
@@ -126,6 +128,14 @@ class TestSelector extends Service implements ContinuumMemorySelector {
   constructor(ctx: Context) { super(ctx, 'continuumMemorySelector') }
   calls = 0
   scoredBatches = 0
+  readonly comparisons: ComparisonInput[] = []
+  async compareEvidence(_agent: Agent, input: ComparisonInput): Promise<ComparisonResult> {
+    this.comparisons.push(input)
+    const choice = { scope: 'comparable', relation: 'update', use: 'right' }[input.step]
+    const probabilities = Object.fromEntries(comparisonOptions[input.step].map(key => [key, Number(key === choice)]))
+    if (!await input.prepare({ step: input.step }, [input.step])) return { kind: 'unknown', reason: 'missing receipt' }
+    return { kind: 'answered', choice, confidence: 1, probabilities }
+  }
   beforeReturn: (() => void) | undefined
   gateEvidence: L1GateEvidence | undefined
   receivedK1: number | undefined
@@ -175,6 +185,9 @@ async function harness(
     }
     readonly algorithm?: typeof ALGORITHM
     readonly executionAdmission?: 'verified'
+    readonly sharing?: 'scoped' | 'session'
+    readonly projectGrant?: string
+    readonly compare?: boolean
     readonly recovery?: {
       readonly manifestPath: string
       readonly manifestSha256: string
@@ -204,9 +217,17 @@ async function harness(
   if (withTags) await ctx.plugin(TestAdmitter)
   let selector!: TestSelector
   await ctx.plugin({ name: 'test-selector', apply: (ctx) => { selector = new TestSelector(ctx) } })
+  if (reopen?.compare) {
+    const backend = new JsonStorageBackend(join(persistenceRoot, 'comparison-store'))
+    ctx.provide('storage.backend.json', backend)
+    ctx.effect(() => () => backend.close())
+  }
   await ctx.plugin(ContinuumMemory, {
+    ...(reopen?.compare ? { conflict: { queryMode: 'active' as const, writeMode: 'active' as const, singleWriter: true,
+      calibrationVersion: 'test', minChoiceConfidence: 0.8, comparisonTimeoutMs: 5000 } } : {}),
     enabled: true, mode: 'active', admission, executionAdmission: reopen?.executionAdmission ?? 'off', scopes: ['workspace'],
     candidatePool: 'hybrid', userPartition: 'user-a', indexPath,
+    ...(reopen?.sharing ? { sharing: reopen.sharing, projectGrant: reopen.projectGrant } : {}),
     maxCandidates: reopen?.limits?.maxCandidates ?? 8,
     maxPool: reopen?.limits?.maxPool ?? 16,
     maxRerankCandidates: reopen?.limits?.maxRerankCandidates ?? 8,
@@ -323,6 +344,70 @@ describe('hybrid create indexing', () => {
     expect(resolved?.record?.sourceRefs).toEqual(created.sourceRefs)
     expect(missing?.record).toBeUndefined()
     expect(missing?.unresolved).toBeDefined()
+  })
+
+  it('applies owner and project grants before cold readback and refuses another session’s private records', async () => {
+    const first = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'scope-writer', sharing: 'scoped', projectGrant: 'project-1',
+    })
+    for (const [id, text] of [['record-a', 'I prefer red green ink.'], ['record-b', 'Pretend I prefer red green ink.'],
+      ['record-c', 'This project uses red green tags.']] as const) {
+      const event = first.agent.session.append('user/message', createUserMessage({
+        source: { kind: 'user' }, content: [{ type: 'text', text }],
+      }), { surfaceOp: 'append' })
+      first.service.create(first.agent, {
+        id: MemoryId(id), kind: 'fact', scope: 'workspace', content: text,
+        sourceRefs: [{ sessionId: first.agent.session.id, eventSeq: event.seq }],
+      })
+    }
+    await first.service.whenSettled(first.agent)
+    expect(await first.ctx.sessions.flush(first.agent.session)).toBe(true)
+    await first.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(first.ctx), 1)
+    for (const [id, sharing, project, expected] of [
+      ['current', 'scoped', 'project-1', ['record-a', 'record-c']],
+      ['unrelated', 'scoped', 'project-2', ['record-a']],
+      ['isolated', 'session', 'project-1', []],
+    ] as const) {
+      const h = await harness(Promise.resolve(), false, 'explicit', false, {
+        sessionId: id, sharing, projectGrant: project, indexPath: first.indexPath, persistenceRoot: first.persistenceRoot,
+      })
+      const keys = ['record-a', 'record-b', 'record-c'].map(recordId => ({ recordId, revision: 1 }))
+      const signal = new AbortController().signal
+      const result = await h.service.resolveRecordKeys(h.agent, keys, signal)
+      expect(result.flatMap(row => row.record ? [row.record.id] : [])).toEqual(expected)
+      const ticket = h.service.controller(h.agent).beginRead({ scopes: ['workspace'], userPartition: 'user-a' })!
+      const draft = await h.service.beginHybridRecall(h.agent, ticket, 'red green', 1, 1, signal)
+      expect(draft?.activeRecords).toBe(expected.length)
+      expect(draft?.candidates.map(c => c.id)).toEqual(expected.filter(key => key !== 'record-c'))
+      await h.ctx.fiber.dispose()
+      contexts.splice(contexts.indexOf(h.ctx), 1)
+    }
+  })
+
+  it('links a change between two source sessions at write time and uses both originals at question time', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'scope-reader', sharing: 'scoped', compare: true,
+    })
+    for (const [id, text] of [['record-a', 'I prefer red green ink.'], ['record-b', 'I prefer blue ink now.']] as const) {
+      const writer = await h.ctx.agentLoop.create(SessionId(id), { provider: 'recording', model: 'recording' })
+      const event = writer.session.append('user/message', createUserMessage({
+        source: { kind: 'user' }, content: [{ type: 'text', text }],
+      }), { surfaceOp: 'append' })
+      h.service.create(writer, { id: MemoryId(id), kind: 'fact', scope: 'workspace', content: text,
+        sourceRefs: [{ sessionId: writer.session.id, eventSeq: event.seq }] })
+      await h.service.whenSettled(writer)
+      expect(await h.ctx.sessions.flush(writer.session)).toBe(true)
+    }
+    await vi.waitFor(() => expect(h.selector.comparisons.map(call => call.step)).toEqual(['scope', 'relation']))
+    const question = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Which ink do I prefer now?' }] })
+    const decision = await agentEvents(h.ctx, h.agent).waterfall('agent/pre-step', {
+      messages: [question], turn: 1, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [question] }))
+    expect(h.selector.comparisons.at(-1)).toMatchObject({ step: 'use', question: 'Which ink do I prefer now?',
+      left: { text: 'I prefer red green ink.', role: 'user' }, right: { text: 'I prefer blue ink now.', role: 'user' } })
+    expect(decision).toMatchObject({ kind: 'enter', messages: [question,
+      { source: { kind: 'continuum-memory', recordIds: ['record-b', 'record-a'] } }] })
   })
 
   it('resolves every candidate key in bounded chunks when the union exceeds maxPool', async () => {
@@ -607,6 +692,28 @@ describe('hybrid create indexing', () => {
       taxonomy: { version: 'taxonomy-1', sha256: 'a'.repeat(64) }, tags: ['preference'],
     }, new AbortController().signal)
     expect(whole).not.toHaveBeenCalled()
+  })
+
+  it('can offer a verified local readback outside the hybrid pool but not a stale or invented revision', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, { sessionId: 'readbacks', sharing: 'session' })
+    const source = sourceMessage(h.agent)
+    const record = h.service.create(h.agent, {
+      id: MemoryId('verified'), kind: 'fact', scope: 'workspace', content: 'red green',
+      sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }],
+    })
+    await h.service.whenSettled(h.agent)
+    const req = (original: typeof record) => h.service.beginHybridRecall(h.agent,
+      h.service.controller(h.agent).beginRead({ userPartition: 'user-a', scopes: ['workspace'] })!, 'unrelated wording', 2, 3,
+      new AbortController().signal, [{ id: original.id, record: original, score: 0, excerpt: original.content,
+        excerptStart: 0, excerptEnd: original.content.length }])
+    const stage = await req(record)
+    expect(stage?.draft.metadataRoute.rows[0]?.key.recordId).toBe('verified')
+    expect(stage?.candidates.map(candidate => candidate.excerpt)).toEqual(['red green'])
+    expect((await req({ ...record, content: 'changed' }))?.candidates).toHaveLength(0)
+    expect((await req({ ...record, revision: 2 }))?.candidates).toHaveLength(0)
+    h.service.deactivate(h.agent, record.id, record.revision)
+    await h.service.whenSettled(h.agent)
+    expect((await req(record))?.candidates).toHaveLength(0)
   })
 
   it('applies K2 after the hybrid selector without filling from the remaining pool', async () => {

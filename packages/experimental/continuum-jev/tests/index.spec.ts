@@ -3,7 +3,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { ContinuumMemoryController, MemoryId, MemoryRecordStore, installContinuumMemoryControllerContext } from '@deepseek-ai/dsh-continuum'
 import SessionStore, { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import ContinuumJevPlugin, {
-  selectContinuumMemory, recordContinuumMemoryDecision, latestContinuumMemoryDecision,
+  selectContinuumMemory, recordContinuumMemoryDecision, latestContinuumMemoryDecision, admitContinuumMemory,
   type ContinuumJev, type ContinuumJevConfig,
 } from '../src/index.ts'
 import { JevConfigurationError, JevDisabledError, JevProtocolError, type JevRequest } from '@deepseek-ai/dsh-experimental-apus-dsh-jev-plugin'
@@ -288,6 +288,236 @@ describe('Continuum coverage-preserving relevance', () => {
     expect(provider.calls).toEqual([])
     const phases = session.snapshotEvents().flatMap(event => event.type === 'continuum/memory-decision' ? [event.data.evaluation?.phase] : [])
     expect(phases).toEqual(['prepared', 'settled'])
+  })
+})
+
+describe('Continuum evidence decisions', () => {
+  it('spends each relevance slot on a distinct excerpt before repeating one, without inventing a score', async () => {
+    const provider = fake([0.99, 0.88])
+    const policy = { ...activeConfig, selection: 'rank', evidenceSelection: true,
+      maxRerankCandidates: 2, maxCandidates: 2 } satisfies ContinuumJevConfig
+    const duplicate = { ...second, excerpt: first.excerpt }
+    const independent = { ...first, id: MemoryId('c'), excerpt: 'another observation' }
+    const offered = { ...input, candidates: [first, duplicate, independent] }
+    const result = await selectContinuumMemory(provider, policy, offered)
+    expect(result.selectedIds).toEqual(['a', 'c'])
+    expect(result.evaluation.questionBindings?.map(row => row.candidateId)).toEqual(['a', 'c'])
+    expect(result.evaluation.unscoredIds).toEqual(['b'])
+    expect(result.baselineIds).toEqual(['a', 'b', 'c'])
+    expect(provider.calls[0]?.questions.m1?.instructions).toContain(independent.excerpt)
+    expect(provider.calls).toHaveLength(1)
+    const both = await selectContinuumMemory(provider, policy, { ...input, candidates: [first, duplicate] })
+    expect(both.selectedIds).toEqual(['a', 'b'])
+  })
+
+  it('offers independent evidence before a restatement when all eight Web scoring slots are also selection slots', async () => {
+    const statements = [
+      'I paid $15 for the shuttle ticket on Monday.',
+      'As I mentioned, I paid $15 for the shuttle ticket on Monday.',
+      'I paid $15 for the shuttle ticket on Tuesday.',
+      'I paid $19 for the shuttle ticket on Monday.',
+      'I did not pay $15 for the shuttle ticket on Monday.',
+      'Correction: I paid $15 for the shuttle ticket on Monday.',
+      'Ari paid $15 for the shuttle ticket on Monday.',
+      'I paid $15 for the shuttle ticket on Monday with a coupon.',
+      'I paid $23 for lunch on Tuesday.',
+    ]
+    const candidates = statements.map((excerpt, i) => ({ ...first, id: MemoryId(`r${i}`), excerpt }))
+    const offered = { query: 'What did I pay for the shuttle and lunch?', candidates,
+      limits: { candidatePool: 'lexical', maxPool: 200, maxCandidates: 8, maxRerankCandidates: 8,
+        admission: 'user-message', maxExcerptBytes: 2048, maxTotalBytes: 8192 } } as const
+    const policy = { ...activeConfig, selection: 'rank', evidenceSelection: true } satisfies ContinuumJevConfig
+    const provider = fake([0.99, 0.98, 0.97, 0.96, 0.95, 0.94, 0.93, 0.92])
+    const result = await selectContinuumMemory(provider, policy, offered)
+    const expected = ['r0', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8']
+    expect(result.evaluation.questionBindings?.map(row => row.candidateId)).toEqual(expected)
+    expect(result.selectedIds).toEqual(expected)
+    expect(result.evaluation.unscoredIds).toEqual(['r1'])
+    expect(result.baselineIds).toEqual(candidates.map(item => item.id))
+    expect(provider.calls).toHaveLength(1)
+    expect(Object.keys(provider.calls[0]!.questions)).toHaveLength(8)
+    expect(provider.calls[0]?.questions.m7?.instructions).toContain('I paid $23 for lunch on Tuesday.')
+    expect(JSON.stringify(provider.calls[0])).not.toContain('As I mentioned')
+    const disabled = await selectContinuumMemory(provider, { ...policy, evidenceSelection: false }, offered)
+    expect(disabled.selectedIds).toEqual(['r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7'])
+    const shadow = await selectContinuumMemory(provider, { ...policy, mode: 'shadow' }, offered)
+    expect(shadow.selectedIds).toEqual(candidates.map(item => item.id))
+  })
+
+  it('uses a freed slot for a missing topic before background with no query overlap, preserving both sources', async () => {
+    const offered = { query: 'How much did I spend on the shuttle and lunch?', candidates: [
+      { ...first, excerpt: 'I paid €15 for the shuttle.' },
+      { ...first, id: MemoryId('b'), excerpt: 'I spent €15 on the shuttle.' },
+      { ...first, id: MemoryId('c'), excerpt: 'I had a nice break at noon.' },
+      { ...first, id: MemoryId('d'), excerpt: 'My lunch cost €23.' },
+    ] }
+    const policy = { ...activeConfig, selection: 'rank', evidenceSelection: true,
+      maxRerankCandidates: 2, maxCandidates: 2 } satisfies ContinuumJevConfig
+    const provider = fake([0.95, 0.85])
+    const small = await selectContinuumMemory(provider, policy, offered)
+    expect(small.selectedIds).toEqual(['a', 'd'])
+    expect(small.evaluation.questionBindings?.map(row => row.candidateId)).toEqual(['a', 'd'])
+    expect(small.evaluation.unscoredIds?.toSorted()).toEqual(['b', 'c'])
+    const roomy = await selectContinuumMemory(fake([0.95, 0.85, 0.1, 0.83]),
+      { ...policy, maxRerankCandidates: 4, maxCandidates: 4 }, offered)
+    expect(roomy.evaluation.questionBindings?.map(row => row.candidateId)).toEqual(['a', 'b', 'c', 'd'])
+    expect(roomy.selectedIds).toEqual(['a', 'b', 'd'])
+  })
+
+  it('does not spend a freed slot on a matching date header and keeps reversible roles distinct', async () => {
+    const candidates = [
+      'Kira taught Lee a drum rhythm.',
+      'Lee taught Kira a drum rhythm.',
+      'As we said: Lee taught Kira a drum rhythm!',
+      'Session Date: 2024/11/18 (Mon) 12:00\nI bought an umbrella.',
+      'Lee took piano lessons from Morgan.',
+    ].map((excerpt, i) => ({ ...first, id: MemoryId(`topic${i}`), excerpt }))
+    const result = await selectContinuumMemory(fake([0.98, 0.93, 0.77]), {
+      ...activeConfig, selection: 'rank', evidenceSelection: true, maxCandidates: 3, maxRerankCandidates: 3,
+    }, { query: 'Current Date: 2024/11/18 (Mon) 12:00\nQuestion: Who taught Lee drum and piano?\nAnswer:', candidates })
+    expect(result.selectedIds).toEqual(['topic0', 'topic1', 'topic4'])
+    expect(result.evaluation.unscoredIds?.toSorted()).toEqual(['topic2', 'topic3'])
+  })
+
+  it('uses a limited selection for complementary costs rather than another copy of the same expense', async () => {
+    const policy = { ...activeConfig, selection: 'rank', evidenceSelection: true, minRelevance: 0.6,
+      maxRerankCandidates: 4, maxCandidates: 2 } satisfies ContinuumJevConfig
+    const costs = { query: 'How much did I spend on the fare and lunch?', candidates: [
+      { ...first, excerpt: 'I paid 15 euros for the fare to town.' },
+      { ...second, excerpt: 'I paid 15 euros for the fare to town yesterday.' },
+      { ...first, id: MemoryId('c'), excerpt: 'Lunch cost 8 euros.' },
+      { ...first, id: MemoryId('d'), excerpt: 'A new museum opened.' },
+    ] }
+    const provider = fake([0.99, 0.98, 0.72, 0.08])
+    const combined = await selectContinuumMemory(provider, policy, costs)
+    expect(combined.selectedIds).toEqual(['a', 'c'])
+    expect(combined.evaluation.rankedIds).toEqual(['a', 'b', 'c', 'd'])
+    expect(combined.evaluation.questionBindings?.map(row => row.candidateId)).toEqual(['a', 'b', 'c', 'd'])
+    expect(provider.calls).toHaveLength(1)
+    const roomy = await selectContinuumMemory(provider, { ...policy, maxCandidates: 4 }, costs)
+    expect(roomy.selectedIds).toEqual(['a', 'b', 'c'])
+    const legacy = await selectContinuumMemory(provider, { ...policy, evidenceSelection: false }, costs)
+    expect(legacy.selectedIds).toEqual(['a', 'b'])
+  })
+
+  it('protects a strong direct hit from draft order and never bypasses a failed category request', async () => {
+    const policy = { ...activeConfig, evidenceSelection: true, protectLexicalRecall: true } satisfies ContinuumJevConfig
+    const provider = fake()
+    const direct = { ...input, candidates: [{ ...first, score: 1 }, { ...second, score: 10 }],
+      limits: { candidatePool: 'hybrid', maxCandidates: 1, maxRerankCandidates: 1, maxPool: 2, admission: 'user-message',
+        maxTotalBytes: 512, maxExcerptBytes: 128 },
+      expandL1: async () => { throw new Error('No L1 categories to expand') },
+    } satisfies Parameters<typeof selectContinuumMemory>[2]
+    const result = await selectContinuumMemory({ ...provider, decide: async (request) => {
+      if (request.questions.r0) return fake(Array.from({ length: 16 }, () => 0)).decide(request)
+      return fake([0.95]).decide(request)
+    } }, policy, direct)
+    expect(result.selectedIds).toEqual(['b'])
+    expect(result.evaluation.unscoredIds).toEqual(['a'])
+    const failed = await selectContinuumMemory({ ...provider, decide: async request => request.questions.r0
+      ? { kind: 'unknown', spec: provider.resolve(request), failure: { code: 'http', status: 502, message: 'bad gateway' } }
+      : provider.decide(request) }, policy, direct)
+    expect(failed).toMatchObject({ failure: 'http', selectedIds: [], evaluation: { failureStage: 'routing', httpStatus: 502 } })
+    expect(provider.calls).toEqual([])
+  })
+
+  it('scores direct hits after a successful empty route but never treats failure as an empty category', async () => {
+    const policy = { ...activeConfig, selection: 'rank', evidenceSelection: true, protectLexicalRecall: true,
+      routeAbove: 1, tags: [{ id: 'office', label: 'Office', description: 'Office documents' }] } satisfies ContinuumJevConfig
+    const provider = fake()
+    const routed: ContinuumJev = { ...provider, decide: async (request) => {
+      provider.calls.push(request)
+      return fake([request.questions.r0 ? 0.01 : 0.95]).decide(request)
+    } }
+    const offered = { ...input, candidates: [first, { ...second, score: 0 }] }
+    const result = await selectContinuumMemory(routed, policy, offered)
+    expect(result.selectedIds).toEqual(['a'])
+    expect(result.evaluation).toMatchObject({
+      l1Gate: { outcome: 'empty-categories', excludedIds: ['b'] }, questionBindings: [{ key: 'm0', candidateId: 'a' }],
+    })
+    expect(provider.calls.map(request => Object.keys(request.questions))).toEqual([['r0'], ['m0']])
+    const empty = await selectContinuumMemory(routed, policy, {
+      ...input, candidates: offered.candidates.map(item => ({ ...item, score: 0 })),
+    })
+    expect(empty).toMatchObject({ selectedIds: [], evaluation: { emptyReason: 'empty-categories', request: null } })
+    expect(provider.calls).toHaveLength(3)
+    const absent = await selectContinuumMemory(routed, policy, { ...input, candidates: [] })
+    expect(absent.evaluation).toMatchObject({ reason: 'empty', emptyReason: 'no-candidates' })
+    const unavailable = await selectContinuumMemory({ ...provider, decide: async () => { throw new Error('not available') } }, policy, offered)
+    expect(unavailable).toMatchObject({ selectedIds: [], evaluation: { reason: 'provider-error', failureStage: 'routing' } })
+    expect(unavailable.evaluation).not.toHaveProperty('emptyReason')
+  })
+
+  it('keeps the relevance floor in evidence selection and never substitutes an unscored candidate', async () => {
+    const policy = { ...activeConfig, selection: 'rank', evidenceSelection: true, minRelevance: 0.4,
+      maxRerankCandidates: 2, maxCandidates: 2 } satisfies ContinuumJevConfig
+    const offered = { ...input, candidates: [...input.candidates, { ...first, id: MemoryId('unscored') }] }
+    const weak = await selectContinuumMemory(fake([0.003, 0.01]), policy, offered)
+    expect(weak.selectedIds).toEqual([])
+    expect(weak.evaluation).toMatchObject({
+      reason: 'ranked', emptyReason: 'below-min-relevance', unscoredIds: ['unscored'], policy: { evidenceSelection: true },
+    })
+    const settled = await selectContinuumMemory(fake([0.4, 0.39]), policy, offered)
+    expect(settled.selectedIds).toEqual(['a'])
+    expect(settled.evaluation).not.toHaveProperty('emptyReason')
+    const shadow = await selectContinuumMemory(fake([0.1, 0.3]), { ...policy, mode: 'shadow' }, offered)
+    expect(shadow.selectedIds).toEqual(['a', 'b', 'unscored'])
+  })
+
+  it('asks for matching subjects and factual status in the same request without excluding partial evidence or corrections', async () => {
+    const candidates = [
+      'I kept a violin for six years.',
+      'A fiddle arrived from my aunt in June.',
+      'I plan to buy a viola next year.',
+      'You could consider renting a viola for two years.',
+      'Correction: the viola was a gift, not a rental.',
+      'My viola came from a local workshop.',
+    ].map((excerpt, index) => ({ ...first, id: MemoryId(`f${index}`), excerpt }))
+    const offered = { query: 'How long have I owned a viola?', candidates }
+    const provider = fake([0.08, 0.1, 0.2, 0.21, 0.9, 0.82])
+    const policy = { ...activeConfig, evidenceSelection: true }
+    const result = await selectContinuumMemory(provider, policy, offered)
+    expect(provider.calls).toHaveLength(1)
+    const questions = provider.calls[0]!.questions
+    expect(Object.keys(questions)).toHaveLength(6)
+    for (const [index, candidate] of candidates.entries()) {
+      const instructions = questions[`m${index}`]?.instructions
+      expect(instructions).toContain(`Query: «${offered.query}»`)
+      expect(instructions).toContain(`Candidate m${index}: «${candidate.excerpt}»`)
+      expect(instructions).toContain('same person, object or event')
+      expect(instructions).toContain('partial evidence')
+      expect(instructions).toContain('synonyms')
+      expect(instructions).toContain('corrections')
+      expect(instructions).toContain('plans or suggestions')
+      expect(instructions).toContain('completed actions')
+    }
+    expect(result.selectedIds).toEqual(['f4', 'f5'])
+    const legacy = fake()
+    await selectContinuumMemory(legacy, activeConfig, offered)
+    expect(legacy.calls[0]?.questions.m0?.instructions).toContain('It need not answer the query alone')
+  })
+
+  it('attributes an HTTP failure to the actual stage without retaining the provider message', async () => {
+    const provider = fake()
+    const failing: ContinuumJev = { ...provider, decide: async request => ({
+      kind: 'unknown', spec: provider.resolve(request), failure: { code: 'http', status: 503, message: 'private upstream detail' },
+    }) }
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('failed-decision'))
+    for (const [routeAbove, failureStage] of [[1, 'routing'], [2, 'relevance']] as const) {
+      const result = await selectContinuumMemory(failing, { ...activeConfig, routeAbove }, input)
+      recordContinuumMemoryDecision(session, result)
+      const receipt = latestContinuumMemoryDecision(session.snapshotEvents())
+      expect(receipt).toMatchObject({
+        failure: 'http', selectedIds: [], evaluation: { phase: 'settled', reason: 'provider-error', failureStage, httpStatus: 503 },
+      })
+      expect(JSON.stringify(receipt)).not.toContain('private upstream detail')
+    }
+    const admission = await admitContinuumMemory(failing, activeConfig, { candidates: [{ id: first.id, content: first.excerpt }] })
+    expect(admission).toMatchObject({ failure: 'http', failureStage: 'admission', httpStatus: 503 })
+    expect(JSON.stringify(admission)).not.toContain('private upstream detail')
   })
 })
 

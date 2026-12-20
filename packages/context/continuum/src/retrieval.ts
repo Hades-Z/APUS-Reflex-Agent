@@ -1,6 +1,7 @@
 /** Deterministic recall windows with complete model-visible byte accounting. */
 import type { MemoryId, MemoryRecord, MemoryRecordStore } from './records.ts'
-import { memorySearchTerms, type MemoryRecordIndex } from './memory-index.ts'
+import { memorySearchTerms, recordSearchText, type MemoryRecordIndex } from './memory-index.ts'
+import { evidenceMatches, evidenceSpan, evidenceTerms, rankEvidence, withSourcePeers, type EvidenceHit } from './evidence-recall.ts'
 
 /** Limits applied before any candidate can reach Jev or the main model. */
 export interface MemoryRetrievalConfig {
@@ -10,13 +11,15 @@ export interface MemoryRetrievalConfig {
   /** UTF-8 byte limit including the recall heading, metadata and separators. */
   readonly maxTotalBytes: number
   /**
-   * `lexical` offers only records that share a term with the query. `all` also offers the remaining active records,
-   * newest first after every lexical hit, for a selector that judges relevance without shared terms. Omitted means `lexical`.
+   * `lexical` offers direct hits and, when evidence recall is enabled, verified source peers for relevance judgement.
+   * `all` also offers the remaining active records newest first. Omitted means `lexical`.
    * `hybrid` belongs to the SQLite-backed recall pipeline and is rejected by this legacy implementation.
    */
   readonly candidatePool?: MemoryCandidatePool | undefined
   /** Optional disposable inverted index; the record store remains authoritative. */
   readonly index?: MemoryRecordIndex
+  /** Prioritize distinctive subject terms and independent source observations before truncation. */
+  readonly evidenceRecall?: boolean | undefined
 }
 
 /** Which active records retrieval may offer as candidates. */
@@ -26,7 +29,7 @@ export type MemoryCandidatePool = 'lexical' | 'all' | 'hybrid'
 export interface MemoryCandidate {
   readonly id: MemoryId
   readonly record: MemoryRecord
-  /** Number of query terms the record contains; zero only in the `all` pool. */
+  /** Query term hits. An unmatched source peer or an `all` pool fallback has zero hits. */
   readonly score: number
   readonly excerpt: string
   /** Inclusive UTF-16 offset in record.content, not in its source events. */
@@ -136,7 +139,7 @@ const MAX_REPORT_TERMS = 64
  * @param store - read-only record projection containing active and retired snapshots.
  * @param config - candidate and byte limits; metadata is never partially emitted.
  * @param query - user request terms; content hits anchor exact Unicode-safe excerpts.
- * @returns a bounded working set sorted by score and stable ID; records without a matching term follow, newest first.
+ * @returns Bounded recall in lexical or evidence order; the `all` pool appends remaining records newest first.
  */
 export function retrieveMemoryWorkingSet(
   store: Pick<MemoryRecordStore, 'snapshot'>,
@@ -159,25 +162,28 @@ export function retrieveMemoryWorkingSetWithReport(
   query: string,
 ): MemoryRetrievalOutcome {
   assertConfig(config)
-  const terms = memorySearchTerms(query)
+  const terms = config.evidenceRecall ? evidenceTerms(query) : memorySearchTerms(query)
   const all = config.candidatePool === 'all'
   const indexedIds = all || config.index === undefined ? undefined : new Set(config.index.idsForTerms(terms))
   const snapshot = store.snapshot()
-  const visible = snapshot
-    .map((record, order) => ({ record, order }))
-    .filter(({ record }) => record.status === 'active')
-  const indexed = visible.filter(({ record }) => indexedIds === undefined || indexedIds.has(record.id))
-  const scored = indexed.map(({ record, order }) => ({ record, order, ...scoreRecord(record, terms) }))
-  const ranked = scored
-    .filter(item => all || item.score > 0)
-    .sort((a, b) => b.score - a.score || (a.score === 0
-      ? b.order - a.order
-      : Number(a.record.id > b.record.id) - Number(a.record.id < b.record.id)))
+  const visible = snapshot.filter(record => record.status === 'active')
+  const indexed = visible.filter(record => indexedIds === undefined || indexedIds.has(record.id))
+  const scored = indexed.map((record) => {
+    if (!config.evidenceRecall) return { record, ...scoreRecord(record, terms) }
+    const matchedTerms = evidenceMatches(record, terms)
+    return { record, matchedTerms, score: matchedTerms.length }
+  })
+  const matched = scored.filter(item => item.score > 0)
+  const ranked: EvidenceHit[] = config.evidenceRecall ? withSourcePeers(rankEvidence(matched, query),
+    visible.filter(record => config.index?.containsRevision(record) ?? true), terms, config.maxCandidates, query)
+    : matched.sort((a, b) => b.score - a.score || Number(a.record.id > b.record.id) - Number(a.record.id < b.record.id))
+  const supplemental = new Set(ranked.filter(item => item.score === 0).map(item => item.record.id))
+  const unmatched = scored.filter(item => item.score === 0 && !supplemental.has(item.record.id))
+  if (all) for (const item of unmatched.reverse()) ranked.push(item)
   const candidates: MemoryCandidate[] = []
-  // A query with no search terms excludes every record for that reason, not for zero lexical overlap.
   const dropped: MemoryDroppedRecord[] = all || terms.length === 0
     ? []
-    : scored.filter(item => item.score === 0).map(item => ({ id: item.record.id, reason: 'no-query-match' as const }))
+    : unmatched.map(item => ({ id: item.record.id, reason: 'no-query-match' as const }))
   let bytes = utf8Bytes(heading)
   for (const [position, item] of ranked.entries()) {
     if (candidates.length >= config.maxCandidates) {
@@ -189,7 +195,9 @@ export function retrieveMemoryWorkingSetWithReport(
       dropped.push(...ranked.slice(position).map(entry => ({ id: entry.record.id, reason: 'byte-budget' as const })))
       break
     }
-    const content = prepareContent(item.record.content, terms)
+    const content = config.evidenceRecall
+      ? anchoredContent(item.record.content, evidenceSpan(item))
+      : prepareContent(item.record.content, terms)
     let excerptBudget = Math.min(config.maxExcerptBytes, available)
     let admitted = false
     while (excerptBudget > 0) {
@@ -226,13 +234,13 @@ export function retrieveMemoryWorkingSetWithReport(
       candidates: Object.freeze([...candidates]),
       excluded: Object.freeze([...dropped]),
       prefiltered: Object.freeze(indexedIds === undefined ? [] : visible
-        .filter(({ record }) => !indexedIds.has(record.id)).map(({ record }) => record)),
+        .filter(record => !indexedIds.has(record.id) && !supplemental.has(record.id))),
       handoff: Object.freeze([...candidates]),
     }),
     report: Object.freeze({
       candidatePool: all ? 'all' : 'lexical',
       activeRecords: visible.length,
-      candidateRecords: indexed.length,
+      candidateRecords: indexed.length + [...supplemental].filter(id => indexedIds !== undefined && !indexedIds.has(id)).length,
       terms: Object.freeze(terms.slice(0, MAX_REPORT_TERMS)),
       ranked: Object.freeze(ranked.slice(0, MAX_REPORT_RECORDS).map(item => Object.freeze({
         id: item.record.id, score: item.score, matchedTerms: Object.freeze(item.matchedTerms.slice(0, MAX_REPORT_TERMS)),
@@ -328,7 +336,7 @@ function normalizePresentation(value: string | undefined): string {
 
 function scoreRecord(record: MemoryRecord, terms: readonly string[]): { readonly score: number; readonly matchedTerms: readonly string[] } {
   if (terms.length === 0) return { score: 0, matchedTerms: [] }
-  const haystack = `${record.kind} ${record.scope} ${record.content}`.toLowerCase()
+  const haystack = recordSearchText(record).toLowerCase()
   const matchedTerms = terms.filter(term => haystack.includes(term))
   return { score: matchedTerms.length, matchedTerms }
 }
@@ -398,14 +406,19 @@ function excerptRange(content: PreparedContent, maxBytes: number): { start: numb
  */
 export function rankedMemoryCandidate(record: MemoryRecord, score: number, maxBytes: number,
   matchSpan?: { readonly start: number; readonly end: number }): MemoryCandidate | undefined {
-  const prepared = prepareContent(record.content, [])
   if (matchSpan !== undefined && (matchSpan.start < 0 || matchSpan.end <= matchSpan.start
     || matchSpan.end > record.content.length)) return undefined
-  const range = excerptRange(matchSpan === undefined ? prepared : {
-    ...prepared, anchor: lowerBound(prepared.offsets, matchSpan.start + 1) - 1, matchEnd: lowerBound(prepared.offsets, matchSpan.end),
-  }, maxBytes)
+  const range = excerptRange(anchoredContent(record.content, matchSpan), maxBytes)
   return range === undefined ? undefined : {
     id: record.id, record, score, excerpt: record.content.slice(range.start, range.end), excerptStart: range.start, excerptEnd: range.end,
+  }
+}
+
+function anchoredContent(value: string, span?: { readonly start: number; readonly end: number }): PreparedContent {
+  const prepared = prepareContent(value, [])
+  if (!span) return prepared
+  return {
+    ...prepared, anchor: lowerBound(prepared.offsets, span.start + 1) - 1, matchEnd: lowerBound(prepared.offsets, span.end),
   }
 }
 
@@ -427,6 +440,10 @@ function utf8Bytes(value: string): number {
 function assertConfig(config: MemoryRetrievalConfig): void {
   for (const [name, value] of Object.entries(config)) {
     if (name === 'index') continue
+    if (name === 'evidenceRecall') {
+      if (value !== undefined && typeof value !== 'boolean') throw new TypeError('evidenceRecall must be boolean')
+      continue
+    }
     if (name === 'candidatePool') {
       if (value !== undefined && value !== 'lexical' && value !== 'all') throw new TypeError('candidatePool must be lexical or all')
       continue
