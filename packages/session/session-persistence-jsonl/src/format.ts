@@ -465,12 +465,20 @@ export class SessionLogScanner {
    */
   finish(): SessionLogScan {
     this.finished = true
+    return this.snapshot()
+  }
+
+  /**
+   * Check the full current-generation prefix without closing its decoder. Only a complete record boundary can resume.
+   * @returns A detached event array so freezing the published snapshot cannot freeze the live collector.
+   */
+  snapshot(): SessionLogScan {
     const artifact = this.restore.finish()
     assertV6Relationships(artifact, KNOWN_SESSION_EVENT_TYPES)
     return {
       meta: this.meta,
       inheritedEventCount: SessionLogOffset(artifact.inheritedEventCount),
-      events: artifact.events as unknown as SessionEvent[],
+      events: (this.finished ? artifact.events : artifact.events.slice()) as unknown as SessionEvent[],
       committedBytes: this.committedBytes,
     }
   }

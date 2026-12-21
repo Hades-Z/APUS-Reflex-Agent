@@ -100,6 +100,7 @@ export async function apply(ctx, config) {
       cwd,
       stdio: ['ignore', 'inherit', 'inherit'],
       env: {
+        DSH_MAX_RUNTIMES: process.env.DSH_MAX_RUNTIMES,
         PATH: `${dirname(python)}:${process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin'}`, LANG: 'C.UTF-8',
         PYTHONPATH: pythonPath, PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1',
         DSH_DEPLOYMENT_ENV_FILE: envFile, DSH_HOME: join(home, 'http-state'),

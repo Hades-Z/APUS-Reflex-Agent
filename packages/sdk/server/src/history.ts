@@ -366,7 +366,7 @@ export class HistoryReplayWriter {
   async write(
     session: Session,
     events: readonly SessionEvent[],
-    checkpoint: (nextMessageIndex: number, throughSeq: SessionSeq, turn: number) => Promise<void>,
+    checkpoint: (index: number, throughSeq: SessionSeq, turn: number, group?: { first: boolean; last: boolean }) => Promise<void>,
     settleTurn?: (turn: number, nextMessageIndex: number, stepEndSeq: SessionSeq, closedThroughSeq?: SessionSeq) => Promise<boolean>,
     captureSource?: (append: () => SessionEvent) => SessionEvent,
     admitTurn?: (write: () => Promise<void>, afterSeq?: SessionSeq) => Promise<void>,
@@ -403,7 +403,10 @@ export class HistoryReplayWriter {
         }, first === undefined ? undefined : SessionSeq(Number(first.seq) - 1))
         if (!points.length) throw new Error('replay turn was not appended')
         // A progress flush drains admission and would deadlock inside its own admission callback.
-        for (const point of points) await checkpoint(...point)
+        for (const [index, point] of points.entries()) {
+          if (points.length === 1) await checkpoint(...point)
+          else await checkpoint(...point, { first: index === 0, last: index === points.length - 1 })
+        }
         batch.length = 0
         cost = 0
       }

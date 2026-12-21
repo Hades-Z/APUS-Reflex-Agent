@@ -7,8 +7,19 @@ import type { Context } from '@deepseek-ai/cordis'
 import { parseJevResponse, JevProtocolError, validateJevRequest } from './protocol.ts'
 import type { JevAnswer, JevChoiceAnswer, JevChoiceQuestion, JevFailure, JevProvider, JevProviderInfo, JevQuestion, JevRequest, JevResponse, JevUsage } from './types.ts'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import type { JevPositionRequest, JevPositionResponse } from './types.ts'
+import type { JevChoiceBatchRequest, JevChoiceBatchResponse } from './types.ts'
+import type { JevNoulBatchRequest, JevNoulBatchResponse, JevPositionRequest, JevPositionResponse } from './types.ts'
 import { z } from 'zod'
+
+const binaryProbability = z.number().positive().lt(1)
+const nativeReply = z.object({
+  object: z.literal('structured_decision'), model: z.string(),
+  usage: z.object({ input_tokens: z.int().positive(), output_tokens: z.int().nonnegative() }),
+  answers: z.record(z.string(), z.object({
+    type: z.literal('noul'), noul: binaryProbability,
+    probabilities: z.strictObject({ yes: binaryProbability, no: binaryProbability }),
+  })),
+})
 
 const positionsReply = z.object({
   model: z.string(), choices: z.array(z.object({ index: z.literal(0) })).length(1),
@@ -44,6 +55,8 @@ export interface SystemOneProviderOptions {
    * probability. Same decision, different transport.
    */
   readonly protocol?: 'openjev' | 'typesafe' | 'chat-completions'
+  /** Omit effort and account for gateways that expand state per question. */
+  readonly strictStructuredDecision?: boolean
   readonly timeoutMs: number
   /**
    * Room for the chat-completions protocol's answer. A thinking model spends
@@ -105,6 +118,14 @@ export async function resolveJevApiKey(ctx: Context, name: string | undefined): 
   throw failure('missing-credential', `jev provider credential ${name} is not configured`)
 }
 
+/** Serialize the exact native request for admission and transmission, excluding host-only fields.
+ * @param request - Pinned native batch.
+ * @returns Complete JSON body.
+ */
+export function nativeBatchBody({ model, state, questions }: JevNoulBatchRequest | JevChoiceBatchRequest): string {
+  return JSON.stringify({ model, state, questions })
+}
+
 /** Built-in provider for the APUS OpenJev `/v1/systemone` gateway. */
 export class SystemOneProvider implements JevProvider {
   readonly info: JevProviderInfo
@@ -116,6 +137,140 @@ export class SystemOneProvider implements JevProvider {
     this.info = { id: options.id, endpoint: this.options.endpoint, model: options.model }
     this.fetcher = options.fetcher ?? fetch
     if (options.timeoutMs <= 0 || options.timeoutMs > MAX_TIMER_DELAY_MS || !Number.isFinite(options.timeoutMs)) throw new Error(`jev timeoutMs must be a positive finite number no greater than ${MAX_TIMER_DELAY_MS}`)
+  }
+
+  /**
+   * Measure the largest serialized HTTP body of a decision group. Chat questions run sequentially, not concurrently.
+   * @param request - Validated group or marked positions sent by the service.
+   * @returns UTF-8 bytes including the model, rendered question text and JSON escaping, not a token estimate.
+   */
+  inputBytes(request: JevRequest | JevPositionRequest): number {
+    if ('prefill' in request) return Buffer.byteLength(this.positionBody(request))
+    if (this.options.protocol !== 'chat-completions') return Buffer.byteLength(JSON.stringify(this.systemOneBody(request)))
+    return Math.max(...Object.entries(request.questions).map(([name, question]) =>
+      Buffer.byteLength(this.chatBody(request.state, name, question).body)))
+  }
+
+  private positionBody({ instruction, prefill, count }: JevPositionRequest): string {
+    return JSON.stringify({
+      model: this.options.model, temperature: 0, n: 1, max_tokens: 1,
+      messages: [{ role: 'user', content: instruction }, { role: 'assistant', content: prefill }],
+      continue_final_message: true, add_generation_prompt: false, chat_template_kwargs: { enable_thinking: false },
+      vllm_xargs: { jev_score_v1: count },
+    })
+  }
+
+  private chatBody(state: JsonValue, name: string, question: JevQuestion) {
+    const options = question.type === 'choice' ? Object.keys(question.criteria) : undefined
+    if (options !== undefined && options.length > CHOICE_LETTERS.length) {
+      throw new JevProtocolError(`chat-completions protocol supports at most ${CHOICE_LETTERS.length} options; got ${options.length}`)
+    }
+    const prompt = question.type === 'choice' && options !== undefined
+      ? renderChoicePrompt(state, name, question, options)
+      : renderYesNoPrompt(state, name, question)
+    const body = JSON.stringify({
+      model: this.options.model,
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0,
+      max_tokens: this.options.maxAnswerTokens ?? 4096,
+      logprobs: true,
+      top_logprobs: 20,
+      ...this.options.chatTemplateKwargs === undefined ? {} : { chat_template_kwargs: this.options.chatTemplateKwargs },
+    })
+    return { body, options }
+  }
+
+  private systemOneBody(normalized: JevRequest) {
+    if (typeof normalized.state === 'number' || typeof normalized.state === 'boolean') {
+      throw new JevProtocolError('SDK state must be text, an object, an array, or null')
+    }
+    const questions: Questions = {}
+    for (const [name, question] of Object.entries(normalized.questions)) {
+      if (question.type !== 'score') {
+        questions[name] = question
+      } else {
+        const [first, second, ...rest] = question.criteria
+        // oxlint-disable-next-line typescript/no-non-null-assertion -- validateJevRequest requires at least two score criteria.
+        questions[name] = { ...question, criteria: [first!, second!, ...rest] }
+      }
+    }
+    return {
+      state: normalized.state,
+      questions,
+      model: normalized.model ?? this.options.model,
+      ...this.options.protocol === 'typesafe' || this.options.strictStructuredDecision ? {} : { effort: normalized.effort ?? this.options.effort },
+    }
+  }
+
+  /** Whether the configured transport accepts native binary distributions. */
+  get nativeNoulBatch(): boolean { return this.options.protocol === 'openjev' }
+
+  /**
+   * Send one native choice batch for relative option scoring, without ordinary question splitting or retries.
+   * @param request - One choice question per input record, with stable option keys.
+   * @param signal - Cancellation through credential resolution and response validation.
+   * @returns Complete positive option distributions and the shared usage. Missing or zero scores reject the batch.
+   */
+  async scoreChoiceBatch(request: JevChoiceBatchRequest, signal?: AbortSignal): Promise<JevChoiceBatchResponse> {
+    signal?.throwIfAborted()
+    const pinned = structuredClone(request)
+    const normalized = validateJevRequest(pinned)
+    if (!this.nativeNoulBatch || pinned.model !== this.info.model
+      || Object.values(normalized.questions).some(q => q.type !== 'choice' || Object.keys(q.criteria).length < 2)) {
+      throw new JevProtocolError('Native option scoring requires choice questions and the configured OpenJev model')
+    }
+    const raw = await this.batchPost(nativeBatchBody(pinned), 'systemone', signal)
+    try {
+      const parsed = parseJevResponse(raw, pinned)
+      const inputTokens = parsed.usage?.input_tokens
+      const outputTokens = parsed.usage?.output_tokens
+      if (parsed.model !== pinned.model || inputTokens === undefined || !Number.isSafeInteger(inputTokens) || inputTokens <= 0
+        || outputTokens !== 0 || !raw || typeof raw !== 'object' || !('object' in raw) || raw.object !== 'structured_decision') {
+        throw new JevProtocolError('Invalid native model or usage')
+      }
+      const answers: Record<string, JevChoiceAnswer> = {}
+      for (const [id, answer] of Object.entries(parsed.answers)) {
+        if (answer.type !== 'choice' || Object.values(answer.probabilities).some(p => p <= 0)) {
+          throw new JevProtocolError('Incomplete native option scores')
+        }
+        answers[id] = answer
+      }
+      return { model: parsed.model, answers, usage: { inputTokens, outputTokens } }
+    } catch (error) {
+      throw failure('invalid-response', 'Invalid native choice distribution', undefined, error)
+    }
+  }
+
+  /**
+   * Submit all questions as one structured decision, without position markers, splitting or retries.
+   * @param request - Ordered binary questions sharing one state and the configured model.
+   * @param signal - Cancellation, including credential resolution and response reads.
+   * @returns One positive yes/no pair per ID, in request order. Inconsistent replies reject the entire batch.
+   */
+  async scoreNoulBatch(request: JevNoulBatchRequest, signal?: AbortSignal): Promise<JevNoulBatchResponse> {
+    signal?.throwIfAborted()
+    const { model, questions } = request
+    const ids = Object.keys(questions)
+    if (!this.nativeNoulBatch || model !== this.info.model || !ids.length || ids.length > 400
+      || ids.some(id => !id || questions[id]?.type !== 'noul' || !questions[id].instructions?.trim())) {
+      throw new JevProtocolError('A native batch requires 1–400 binary questions and the configured OpenJev model')
+    }
+    const body = nativeBatchBody(request)
+    const raw = await this.batchPost(body, 'systemone', signal)
+    const result = nativeReply.safeParse(raw)
+    if (!result.success || result.data.model !== model || Object.keys(result.data.answers).length !== ids.length) {
+      throw failure('invalid-response', 'Invalid native binary batch')
+    }
+    const { answers, usage } = result.data
+    const scores = ids.map((id) => {
+      const answer = Object.hasOwn(answers, id) ? answers[id] : undefined
+      if (!answer || Math.abs(answer.probabilities.yes + answer.probabilities.no - 1) > 1e-5
+        || Math.abs(answer.probabilities.yes - answer.noul) > 1e-6) {
+        throw failure('invalid-response', 'Incomplete or inconsistent native binary distribution')
+      }
+      return { id, ...answer.probabilities }
+    })
+    return { model, scores, usage: { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens } }
   }
 
   /**
@@ -147,19 +302,7 @@ export class SystemOneProvider implements JevProvider {
     if (this.options.protocol === 'chat-completions') {
       return this.decideByChatCompletions(normalized, signal)
     }
-    if (typeof normalized.state === 'number' || typeof normalized.state === 'boolean') {
-      throw new JevProtocolError('SDK state must be text, an object, an array, or null')
-    }
-    const questions: Questions = {}
-    for (const [name, question] of Object.entries(normalized.questions)) {
-      if (question.type !== 'score') {
-        questions[name] = question
-      } else {
-        const [first, second, ...rest] = question.criteria
-        // oxlint-disable-next-line typescript/no-non-null-assertion -- validateJevRequest requires at least two score criteria.
-        questions[name] = { ...question, criteria: [first!, second!, ...rest] }
-      }
-    }
+    const body = this.systemOneBody(normalized)
     const controller = new AbortController()
     const timer = setTimeout(() => { controller.abort() }, this.options.timeoutMs)
     const combined = signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal])
@@ -187,12 +330,6 @@ export class SystemOneProvider implements JevProvider {
           return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
         },
       })
-      const body = {
-        state: normalized.state,
-        questions,
-        model: normalized.model ?? this.options.model,
-        ...this.options.protocol === 'typesafe' ? {} : { effort: normalized.effort ?? this.options.effort },
-      }
       const raw = await Promise.race([client.systemOne(body, { signal: combined }), cancelled.promise])
       combined.throwIfAborted()
       try {
@@ -282,13 +419,20 @@ export class SystemOneProvider implements JevProvider {
       || !instruction.trim() || instruction.includes(marker) || prefill.split(marker).length !== count + 1) {
       throw new JevProtocolError('Selective scoring requires chat-completions and 1–400 matching assistant markers')
     }
-    const body = JSON.stringify({
-      model: this.options.model, temperature: 0, n: 1, max_tokens: 1,
-      messages: [{ role: 'user', content: instruction }, { role: 'assistant', content: prefill }],
-      continue_final_message: true, add_generation_prompt: false, chat_template_kwargs: { enable_thinking: false },
-      vllm_xargs: { jev_score_v1: count },
-    })
-    if (new TextEncoder().encode(body).byteLength > 131_072) throw new JevProtocolError('Selective scoring request exceeds 131072 bytes')
+    const body = this.positionBody(request)
+    const result = positionsReply.safeParse(await this.batchPost(body, 'chat/completions', signal))
+    if (!result.success || result.data.model !== this.options.model) throw failure('invalid-response', 'Invalid selective scoring response')
+    const { model, jev_scores, usage } = result.data
+    const { positions, yes, no } = jev_scores
+    if (positions.length !== count || yes.length !== count || no.length !== count
+      || positions.some((position, i) => position >= usage.prompt_tokens || position <= (positions[i - 1] ?? 0))) {
+      throw failure('invalid-response', 'Incomplete or misordered selective scores')
+    }
+    return { model, jev_scores, usage: { inputTokens: usage.prompt_tokens, outputTokens: usage.completion_tokens } }
+  }
+
+  private async batchPost(body: string, path: 'chat/completions' | 'systemone', signal?: AbortSignal): Promise<unknown> {
+    if (new TextEncoder().encode(body).byteLength > 131_072) throw new JevProtocolError('Batch request exceeds 131072 bytes')
     const timeout = AbortSignal.timeout(this.options.timeoutMs)
     const stop = signal ? AbortSignal.any([signal, timeout]) : timeout
     const cancelled = Promise.withResolvers<never>()
@@ -297,31 +441,27 @@ export class SystemOneProvider implements JevProvider {
     try {
       const key = await Promise.race([this.options.resolveApiKey?.(), cancelled.promise])
       stop.throwIfAborted()
-      const response = await Promise.race([this.postChat(body, key, stop, 'error'), cancelled.promise])
-      const result = positionsReply.safeParse(await Promise.race([response.json(), cancelled.promise]))
+      const response = await Promise.race([this.post(body, key, stop, 'error', path), cancelled.promise])
+      const raw: unknown = await Promise.race([response.json(), cancelled.promise])
       stop.throwIfAborted()
-      if (!result.success || result.data.model !== this.options.model) throw new JevProtocolError('Invalid selective scoring response')
-      const { model, jev_scores, usage } = result.data
-      const { positions, yes, no } = jev_scores
-      if (positions.length !== count || yes.length !== count || no.length !== count
-        || positions.some((position, i) => position >= usage.prompt_tokens || position <= (positions[i - 1] ?? 0))) {
-        throw new JevProtocolError('Incomplete or misordered selective scores')
-      }
-      return { model, jev_scores, usage: { inputTokens: usage.prompt_tokens, outputTokens: usage.completion_tokens } }
+      return raw
     } catch (error) {
       signal?.throwIfAborted()
-      if (timeout.aborted) throw failure('timeout', 'Jev selective scoring timed out')
+      if (timeout.aborted) throw failure('timeout', 'Jev batch scoring timed out')
       if (error instanceof JevProviderError) throw error
-      if (error instanceof SyntaxError || error instanceof JevProtocolError) throw failure('invalid-response', 'Invalid Jev selective scores')
-      throw failure('transport', 'Jev selective scoring request failed')
+      if (error instanceof SyntaxError || error instanceof JevProtocolError) throw failure('invalid-response', 'Invalid Jev batch scores')
+      throw failure('transport', 'Jev batch scoring request failed')
     } finally {
       stop.removeEventListener('abort', abort)
     }
   }
 
-  private async postChat(body: string, key: string | undefined, signal: AbortSignal, redirect?: RequestRedirect): Promise<Response> {
+  private async post(
+    body: string, key: string | undefined, signal: AbortSignal, redirect?: RequestRedirect,
+    path: 'chat/completions' | 'systemone' = 'chat/completions',
+  ): Promise<Response> {
     const base = this.options.endpoint.replace(/\/v1$/, '')
-    const response = await this.fetcher(`${base}/v1/chat/completions`, {
+    const response = await this.fetcher(`${base}/v1/${path}`, {
       method: 'POST', body, signal, ...redirect === undefined ? {} : { redirect },
       headers: { 'content-type': 'application/json', ...key === undefined ? {} : { authorization: `Bearer ${key}` } },
     })
@@ -340,22 +480,8 @@ export class SystemOneProvider implements JevProvider {
     key: string | undefined,
     signal: AbortSignal,
   ): Promise<{ readonly answer: JevAnswer; readonly usage?: JevUsage }> {
-    const options = question.type === 'choice' ? Object.keys(question.criteria) : undefined
-    if (options !== undefined && options.length > CHOICE_LETTERS.length) {
-      throw new JevProtocolError(`chat-completions protocol supports at most ${CHOICE_LETTERS.length} options; got ${options.length}`)
-    }
-    const prompt = question.type === 'choice' && options !== undefined
-      ? renderChoicePrompt(state, name, question, options)
-      : renderYesNoPrompt(state, name, question)
-    const response = await this.postChat(JSON.stringify({
-      model: this.options.model,
-      messages: [{ role: 'user', content: prompt }],
-      temperature: 0,
-      max_tokens: this.options.maxAnswerTokens ?? 4096,
-      logprobs: true,
-      top_logprobs: 20,
-      ...this.options.chatTemplateKwargs === undefined ? {} : { chat_template_kwargs: this.options.chatTemplateKwargs },
-    }), key, signal)
+    const { body, options } = this.chatBody(state, name, question)
+    const response = await this.post(body, key, signal)
     const payload = await response.json() as ChatCompletionPayload
     const usage = payload.usage === undefined ? undefined : {
       ...payload.usage.prompt_tokens === undefined ? {} : { inputTokens: payload.usage.prompt_tokens },

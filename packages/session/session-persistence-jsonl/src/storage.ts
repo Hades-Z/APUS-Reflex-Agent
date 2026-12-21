@@ -400,6 +400,14 @@ export class JsonlBackendTracker {
   constructor(private readonly name: string) {}
 
   /**
+   * @param id - Session whose active write lease can benefit from incremental readback.
+   * @returns Whether the tracker owns a constructed writer for this Session.
+   */
+  hasWriter(id: SessionId): boolean {
+    return this.writers.get(id) != null
+  }
+
+  /**
    * Claim write ownership and record the created session as pending, making
    * it observable to this process before it materializes. Before
    * materialization this registration is the only guard — session ids do not

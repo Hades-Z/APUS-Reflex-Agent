@@ -6,11 +6,12 @@ import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { parseReflexConnectionInput, testReflexConnection } from './settings.ts'
 import type { ReflexCapabilityId, ReflexCapabilityState, ReflexConnectionInput, ReflexConnectionResult, ReflexStatus } from './types.ts'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
-import { JevProviderError, SystemOneProvider, resolveJevApiKey, normalizeJevEndpoint } from './client.ts'
+import { JevProviderError, SystemOneProvider, nativeBatchBody, resolveJevApiKey, normalizeJevEndpoint } from './client.ts'
 import { createPooledFetch } from './pool.ts'
-import { MAX_JEV_QUESTIONS, validateJevRequest } from './protocol.ts'
+import { JevProtocolError, MAX_JEV_QUESTIONS, validateJevRequest } from './protocol.ts'
 import type { JevFailure, JevOutcome, JevProvider, JevProviderInfo, JevRequest, JevResponse, JevSpec } from './types.ts'
-import type { JevPositionRequest, JevPositionResponse } from './types.ts'
+import type { JevChoiceBatchRequest, JevChoiceBatchResponse } from './types.ts'
+import type { JevNoulBatchRequest, JevNoulBatchResponse, JevPositionRequest, JevPositionResponse } from './types.ts'
 
 export type * from './types.ts'
 export { JevProtocolError, MAX_JEV_CHOICES, MAX_JEV_QUESTIONS, parseJevResponse, validateJevRequest } from './protocol.ts'
@@ -96,6 +97,20 @@ export interface Config {
   readonly questionsPerRequest?: number
   /** Limit simultaneous provider decisions across groups and callers of this instance. Omission keeps direct dispatch. */
   readonly maxConcurrentRequests?: number
+  /** Active requests per session. Omit to retain the shared FIFO for unscoped callers. */
+  readonly maxConcurrentPerSession?: number
+  /** Per-request reservation for the text-only D3 renderer, including its fixed per-question framing. */
+  readonly maxInputTokens?: number
+  /** Combined D3 text reservations for all active requests; requires maxInputTokens. */
+  readonly maxBatchTokens?: number
+  /** Maximum UTF-8 bytes per serialized built-in HTTP request. Protected default: 32 KiB. */
+  readonly maxRequestBytes?: number
+  /** Total input bytes reserved by active requests on this service. Protected default: 64 KiB. */
+  readonly maxInFlightBytes?: number
+  /** Stop built-in calls after a gateway failure until plugin reload. Defaults to four permits when enabled. */
+  readonly stopOnProviderFailure?: boolean
+  /** Use the three-field native request and reserve shared state once per question. */
+  readonly strictStructuredDecision?: boolean
   /**
    * Chat-template switches for the chat-completions dialect, sent verbatim as `chat_template_kwargs`. A reasoning
    * model that thinks before answering spends its budget before reaching the verdict; a deployment whose model can be
@@ -133,6 +148,13 @@ export default class Jev extends TypertRemoteService {
     resetAfterFailures: z.number().step(1).min(1),
     questionsPerRequest: z.number().step(1).min(1).max(MAX_JEV_QUESTIONS),
     maxConcurrentRequests: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
+    maxConcurrentPerSession: z.number().step(1).min(1).max(8),
+    maxInputTokens: z.number().step(1).min(1).max(131_072),
+    maxBatchTokens: z.number().step(1).min(1).max(131_072),
+    maxRequestBytes: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
+    maxInFlightBytes: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
+    stopOnProviderFailure: z.boolean().default(false),
+    strictStructuredDecision: z.boolean().default(false),
     chatTemplateKwargs: z.dict(z.union([z.string(), z.number(), z.boolean()])).volatile(),
   })
 
@@ -144,7 +166,19 @@ export default class Jev extends TypertRemoteService {
   private readonly capabilityReaders = new Map<ReflexCapabilityId, () => ReflexCapabilityState>()
   private readonly questionsPerRequest: number | undefined
   private readonly maxConcurrentRequests: number | undefined
-  private readonly waiting = new Set<() => void>()
+  private readonly stopOnProviderFailure: boolean
+  private readonly strictStructuredDecision: boolean
+  private gatewayStopped = false
+  private readonly maxRequestBytes: number | undefined
+  private readonly maxInFlightBytes: number | undefined
+  private activeBytes = 0
+  private readonly perSession: number | undefined
+  private readonly maxInputTokens: number | undefined
+  private readonly maxBatchTokens: number | undefined
+  private activeTokens = 0
+  private queued = 0
+  private readonly activeBySession = new Map<object, number>()
+  private readonly waiting = new Map<object, Map<() => void, { bytes: number; tokens: number }>>()
   private readonly lifetime = new AbortController()
   private activeRequests = 0
   private readonly enabled: () => boolean
@@ -156,7 +190,28 @@ export default class Jev extends TypertRemoteService {
     this.defaultProviderId = () => config.defaultProviderId?.get() ?? providerId
     this.defaultEffort = () => config.effort.get()
     this.questionsPerRequest = config.questionsPerRequest
-    this.maxConcurrentRequests = config.maxConcurrentRequests
+    this.stopOnProviderFailure = config.stopOnProviderFailure === true
+    this.strictStructuredDecision = config.strictStructuredDecision === true
+    const bounded = this.strictStructuredDecision || this.stopOnProviderFailure
+      || config.maxInFlightBytes !== undefined || config.maxRequestBytes !== undefined
+    this.maxConcurrentRequests = config.maxConcurrentRequests ?? (bounded ? 4 : undefined)
+    this.maxInFlightBytes = config.maxInFlightBytes ?? (bounded ? 65_536 : undefined)
+    this.maxRequestBytes = config.maxRequestBytes ?? (bounded ? Math.min(32_768, this.maxInFlightBytes ?? 32_768) : undefined)
+    if (this.maxInFlightBytes !== undefined && this.maxRequestBytes !== undefined && this.maxRequestBytes > this.maxInFlightBytes) {
+      throw new JevConfigurationError('maxRequestBytes cannot exceed maxInFlightBytes')
+    }
+    this.perSession = config.maxConcurrentPerSession
+    this.maxInputTokens = config.maxInputTokens
+    this.maxBatchTokens = config.maxBatchTokens
+    if (this.perSession !== undefined && this.maxConcurrentRequests === undefined) {
+      throw new JevConfigurationError('Per-session limits require a bounded request pool')
+    }
+    if (this.maxInputTokens !== undefined || this.maxBatchTokens !== undefined) {
+      if (!this.strictStructuredDecision || this.maxInputTokens === undefined || this.maxBatchTokens === undefined
+        || this.maxInputTokens > this.maxBatchTokens || (this.maxConcurrentRequests ?? Infinity) > 8) {
+        throw new JevConfigurationError('D3 requires strict rendering, up to 8 requests and ordered input and batch budgets')
+      }
+    }
     if (this.maxConcurrentRequests !== undefined) ctx.effect(() => () => { this.lifetime.abort() })
     this.enabled = () => config.enabled.get()
     let announced = this.enabled()
@@ -177,7 +232,7 @@ export default class Jev extends TypertRemoteService {
       return new SystemOneProvider({
         id: providerId,
         ...fetcher === undefined ? {} : { fetcher },
-        ...identity, protocol: config.protocol.get(),
+        ...identity, protocol: config.protocol.get(), strictStructuredDecision: this.strictStructuredDecision,
         effort: config.effort.get(), timeoutMs: config.timeoutMs.get(),
         ...chatTemplateKwargs === undefined ? {} : { chatTemplateKwargs },
         ...apiKeyEnv === undefined ? {} : { apiKeyEnv, resolveApiKey: () => resolveJevApiKey(ctx, apiKeyEnv) },
@@ -210,7 +265,8 @@ export default class Jev extends TypertRemoteService {
    *   provider without `ready()` and an unconfigured or unregistered one, whose failure `decide()` still reports.
    */
   isReady(providerId?: string): boolean {
-    return this.isEnabled() && this.lookup(providerId ?? this.defaultProviderId())?.ready?.() !== false
+    const id = providerId ?? this.defaultProviderId()
+    return this.isEnabled() && !(this.gatewayStopped && id === this.builtinProviderId) && this.lookup(id)?.ready?.() !== false
   }
 
   /** Register the runtime owner of one capability's observed status.
@@ -319,12 +375,109 @@ export default class Jev extends TypertRemoteService {
     const provider = this.lookup(providerId ?? this.defaultProviderId())
     if (provider?.warm === undefined) return false
     try {
-      await provider.warm(signal)
+      if (this.maxConcurrentRequests !== undefined && provider.info.id === this.builtinProviderId) {
+        const warm = provider.warm.bind(provider)
+        await this.dispatchProvider(provider, 0, warm, signal)
+      } else await provider.warm(signal)
       return true
     } catch (error) {
       if (signal?.aborted) throw error
       return false
     }
+  }
+
+  /** The default built-in OpenJev provider can submit a single, unsplit binary batch. */
+  get nativeNoulBatch(): boolean {
+    const provider = this.enabled() ? this.lookup(this.defaultProviderId()) : undefined
+    return provider instanceof SystemOneProvider && provider.info.id === this.builtinProviderId && provider.nativeNoulBatch
+  }
+
+  /** Whether native tagging can use the provider's session queues instead of the legacy process queue. */
+  get sessionScheduling(): boolean { return this.perSession !== undefined }
+
+  /** Check an entire candidate batch before recording or sending it. No I/O or reservation occurs.
+   * @param request - Proposed binary questions and state.
+   * @returns Whether the complete request fits even when the queue is otherwise empty.
+   */
+  fitsNoulBatch(request: JevNoulBatchRequest): boolean {
+    return this.fitsNativeBatch(request)
+  }
+
+  private fitsNativeBatch(request: JevNoulBatchRequest | JevChoiceBatchRequest): boolean {
+    try {
+      this.nativeCost(request)
+      return true
+    } catch (error) {
+      if (error instanceof JevProviderError) return false
+      throw error
+    }
+  }
+
+  /** Check native choice inputs against the same limits used for dispatch.
+   * @param request - Candidate native choice request.
+   * @returns False when the intact batch would exceed a limit. No I/O occurs.
+   */
+  fitsChoiceBatch(request: JevChoiceBatchRequest): boolean {
+    return this.fitsNativeBatch(request)
+  }
+
+  private nativeCost(request: JevNoulBatchRequest | JevChoiceBatchRequest) {
+    const bytes = Buffer.byteLength(nativeBatchBody(request))
+    const reserved = this.reserveInput(bytes, request)
+    const count = Object.keys(request.questions).length
+    if (this.maxBatchTokens !== undefined && count > 64) {
+      throw new JevProviderError({ code: 'rate-limited', message: 'D3 permits at most 64 questions per request' })
+    }
+    this.checkCost(reserved, count)
+    return { reserved, count }
+  }
+
+  /**
+   * Reserve one shared permit for a native binary batch, independently of ordinary question splitting.
+   * @param request - One complete set of binary decisions.
+   * @param signal - Caller cancellation, including queue time.
+   * @param session - Local queue owner, never serialized. Omission preserves ordinary scheduling.
+   * @param current - Final permission and source check after queueing.
+   * @returns Validated class probabilities. No fallback is attempted if the provider changes or fails.
+   */
+  async scoreNoulBatch(
+    request: JevNoulBatchRequest, signal?: AbortSignal, session?: object, current?: () => boolean,
+  ): Promise<JevNoulBatchResponse> {
+    return this.dispatchNative(request, (provider, input, stop) => provider.scoreNoulBatch(input, stop), signal, session, current)
+  }
+
+  /**
+   * Score all options under one permit and one HTTP request, including when questionsPerRequest is smaller.
+   * @param request - Native choices, one question per message.
+   * @param signal - Caller cancellation including queue time.
+   * @param session - Local session for fair scheduling; never serialized.
+   * @param current - Source and permission check at dispatch.
+   * @returns Complete per-question distributions with one usage record.
+   */
+  async scoreChoiceBatch(
+    request: JevChoiceBatchRequest, signal?: AbortSignal, session?: object, current?: () => boolean,
+  ): Promise<JevChoiceBatchResponse> {
+    return this.dispatchNative(request, (provider, input, stop) => provider.scoreChoiceBatch(input, stop), signal, session, current)
+  }
+
+  private async dispatchNative<T extends JevNoulBatchRequest | JevChoiceBatchRequest, R>(
+    request: T, send: (provider: SystemOneProvider, input: T, stop?: AbortSignal) => Promise<R>,
+    signal?: AbortSignal, session?: object, current?: () => boolean,
+  ): Promise<R> {
+    signal?.throwIfAborted()
+    const provider = this.provider(this.defaultProviderId())
+    if (!(provider instanceof SystemOneProvider) || provider.info.id !== this.builtinProviderId || !provider.nativeNoulBatch) {
+      throw new JevConfigurationError('Native binary batches require the built-in OpenJev provider')
+    }
+    const pinned = structuredClone(request)
+    const { reserved, count } = this.nativeCost(pinned)
+    return this.dispatchProvider(provider, reserved, (stop) => {
+      if (current?.() === false) throw new JevConfigurationError('The source changed before dispatch')
+      const selected = this.providerInfo()
+      if (!this.nativeNoulBatch || selected?.id !== provider.info.id || selected.endpoint !== provider.info.endpoint
+        || selected.model !== provider.info.model) throw new JevConfigurationError('The native batch provider changed while queued')
+      return send(provider, pinned, stop)
+    }, signal, undefined, session, count)
   }
 
   /**
@@ -340,15 +493,101 @@ export default class Jev extends TypertRemoteService {
       throw new JevConfigurationError('Selective scoring requires the built-in chat provider')
     }
     const pinned = { ...request }
-    return this.dispatch(stop => provider.scorePositions(pinned, stop), signal)
+    const bytes = this.maxRequestBytes === undefined ? 0 : provider.inputBytes(pinned)
+    return this.dispatchProvider(provider, bytes, stop => provider.scorePositions(pinned, stop), signal)
   }
 
-  private dispatchGroup(provider: JevProvider, spec: JevSpec, signal?: AbortSignal, siblings?: AbortController): Promise<JevResponse> {
-    return this.dispatch(stop => provider.decide(spec, stop), signal, siblings)
+  private reserveInput(bytes: number, input: JevRequest): number {
+    if (!this.strictStructuredDecision || !bytes) return bytes
+    const extra = Math.max(0, Object.keys(input.questions).length - 1) * Buffer.byteLength(JSON.stringify(input.state))
+    if (this.maxRequestBytes !== undefined && bytes > this.maxRequestBytes) {
+      throw new JevProviderError({ code: 'rate-limited', message: 'Serialized request exceeds the configured input bytes' })
+    }
+    return extra + bytes
+  }
+
+  private dispatchGroup(
+    provider: JevProvider, spec: JevSpec, signal?: AbortSignal, siblings?: AbortController, session?: object,
+  ): Promise<JevResponse> {
+    const bytes = this.maxRequestBytes !== undefined && provider instanceof SystemOneProvider ? provider.inputBytes(spec) : 0
+    const reserved = this.reserveInput(bytes, spec)
+    return this.dispatchProvider(provider, reserved, stop => provider.decide(spec, stop), signal, siblings, session,
+      Object.keys(spec.questions).length)
+  }
+
+  // Bytes bound the text contribution for byte-level BPE. Reserve extra room for each D3 prompt and its options.
+  private checkCost(bytes: number, count: number): number {
+    const limit = this.strictStructuredDecision ? this.maxInFlightBytes : this.maxRequestBytes
+    if (limit !== undefined && bytes > limit) {
+      throw new JevProviderError({ code: 'rate-limited', message: `Jev input is ${bytes} bytes; the request limit is ${limit}` })
+    }
+    const tokens = this.maxInputTokens === undefined ? 0 : bytes + count * 256
+    if (tokens > (this.maxInputTokens ?? Infinity)) {
+      throw new JevProviderError({ code: 'rate-limited', message: 'Jev input exceeds the per-request token reservation' })
+    }
+    return tokens
+  }
+
+  // Close the gate before the shared permit passes to another group, including a different kind of request.
+  private dispatchProvider<T>(
+    provider: JevProvider, bytes: number, execute: (stop?: AbortSignal) => Promise<T>, signal?: AbortSignal, siblings?: AbortController,
+    session?: object, count = 0,
+  ): Promise<T> {
+    const tokens = this.checkCost(bytes, count)
+    const lane = this.perSession === undefined ? this.waiting : session ?? this.waiting
+    if (!this.stopOnProviderFailure || provider.info.id !== this.builtinProviderId) {
+      return this.dispatch(lane, bytes, tokens, execute, signal, siblings)
+    }
+    const check = () => {
+      if (this.gatewayStopped) throw new JevProviderError({
+        code: 'rate-limited', message: 'Jev requests stopped after a gateway failure. Check the service before reloading the plugin.',
+      })
+    }
+    check()
+    return this.dispatch(lane, bytes, tokens, async (stop) => {
+      check()
+      try {
+        return await execute(stop)
+      } catch (error) {
+        const withdrawn = stop?.aborted && !(stop.reason instanceof Error && stop.reason.name === 'TimeoutError')
+        if (!withdrawn && !(error instanceof JevConfigurationError) && !(error instanceof JevProtocolError)) this.gatewayStopped = true
+        throw error
+      }
+    }, signal, siblings)
+  }
+
+  // Each lane is FIFO. Rotate a granted lane to the tail; a saturated lane cannot block another session.
+  private grantWaiting(): void {
+    while (this.activeRequests < (this.maxConcurrentRequests ?? Infinity) && this.waiting.size) {
+      let granted = false
+      for (const [lane, queue] of this.waiting) {
+        const active = this.activeBySession.get(lane) ?? 0
+        if (lane !== this.waiting && active >= (this.perSession ?? Infinity)) continue
+        const first = queue.entries().next()
+        if (first.done) continue
+        const [resume, { bytes, tokens }] = first.value
+        // Do not let later small requests perpetually consume the space needed by the oldest eligible lane.
+        if (bytes > (this.maxInFlightBytes ?? Infinity) - this.activeBytes
+          || tokens > (this.maxBatchTokens ?? Infinity) - this.activeTokens) return
+        this.waiting.delete(lane)
+        queue.delete(resume)
+        if (queue.size) this.waiting.set(lane, queue)
+        this.queued--
+        this.activeRequests++
+        this.activeBytes += bytes
+        this.activeTokens += tokens
+        this.activeBySession.set(lane, active + 1)
+        resume()
+        granted = true
+        break
+      }
+      if (!granted) break
+    }
   }
 
   /** Queue whole groups before the provider starts its timer. Caller cancellation also covers the queue. */
   private async dispatch<T>(
+    lane: object, bytes: number, tokens: number,
     execute: (stop?: AbortSignal) => Promise<T>,
     signal?: AbortSignal,
     siblings?: AbortController,
@@ -357,40 +596,42 @@ export default class Jev extends TypertRemoteService {
     if (limit === undefined) return execute(signal)
     const stop = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal
     stop.throwIfAborted()
-    if (this.activeRequests < limit) {
-      this.activeRequests++
-    } else {
-      // At most one full wave of maximally split decisions may wait behind the active requests.
-      if (this.waiting.size >= limit * MAX_JEV_QUESTIONS) {
-        throw new JevProviderError({ code: 'rate-limited', message: 'Jev request queue is full' })
-      }
-      await new Promise<void>((resolve, reject) => {
-        const resume = () => {
-          stop.removeEventListener('abort', cancel)
-          resolve()
-        }
-        const cancel = () => {
-          this.waiting.delete(resume)
-          reject(stop.reason instanceof Error ? stop.reason : new Error('Jev request aborted', { cause: stop.reason }))
-        }
-        this.waiting.add(resume)
-        stop.addEventListener('abort', cancel, { once: true })
-      })
+    if (this.queued >= limit * MAX_JEV_QUESTIONS) {
+      throw new JevProviderError({ code: 'rate-limited', message: 'Jev request queue is full' })
     }
+    await new Promise<void>((resolve, reject) => {
+      const queue = this.waiting.get(lane) ?? new Map<() => void, { bytes: number; tokens: number }>()
+      const resume = () => {
+        stop.removeEventListener('abort', cancel)
+        resolve()
+      }
+      const cancel = () => {
+        queue.delete(resume)
+        this.queued--
+        if (!queue.size) this.waiting.delete(lane)
+        reject(stop.reason instanceof Error ? stop.reason : new Error('Jev request aborted', { cause: stop.reason }))
+        this.grantWaiting()
+      }
+      queue.set(resume, { bytes, tokens })
+      this.waiting.set(lane, queue)
+      this.queued++
+      stop.addEventListener('abort', cancel, { once: true })
+      this.grantWaiting()
+    })
     try {
       stop.throwIfAborted()
       return await execute(stop)
     } catch (error) {
-      // Withdraw siblings before handing the same slot to a queued request.
       siblings?.abort(error)
       throw error
     } finally {
-      const next = this.waiting.values().next()
-      if (next.done) this.activeRequests--
-      else {
-        this.waiting.delete(next.value)
-        next.value()
-      }
+      this.activeRequests--
+      this.activeBytes -= bytes
+      this.activeTokens -= tokens
+      const active = this.activeBySession.get(lane) ?? 0
+      if (active > 1) this.activeBySession.set(lane, active - 1)
+      else this.activeBySession.delete(lane)
+      this.grantWaiting()
     }
   }
 
@@ -402,17 +643,17 @@ export default class Jev extends TypertRemoteService {
    * @param signal - Caller cancellation.
    * @returns One response holding every question's answer, with usage counters summed across groups.
    */
-  private async send(provider: JevProvider, spec: JevSpec, signal: AbortSignal | undefined): Promise<JevResponse> {
+  private async send(provider: JevProvider, spec: JevSpec, signal: AbortSignal | undefined, session?: object): Promise<JevResponse> {
     const keys = Object.keys(spec.questions)
     const size = this.questionsPerRequest
-    if (size === undefined || keys.length <= size) return this.dispatchGroup(provider, spec, signal)
+    if (size === undefined || keys.length <= size) return this.dispatchGroup(provider, spec, signal, undefined, session)
     const groups = Array.from({ length: Math.ceil(keys.length / size) }, (_, index) => keys.slice(index * size, (index + 1) * size))
     const sibling = new AbortController()
     const groupSignal = signal === undefined ? sibling.signal : AbortSignal.any([signal, sibling.signal])
     const responses = await Promise.all(groups.map(async (group) => {
       try {
         const questions = Object.fromEntries(Object.entries(spec.questions).filter(([key]) => group.includes(key)))
-        return await this.dispatchGroup(provider, { ...spec, questions }, groupSignal, sibling)
+        return await this.dispatchGroup(provider, { ...spec, questions }, groupSignal, sibling, session)
       } catch (error) {
         sibling.abort(error)
         throw error
@@ -433,15 +674,16 @@ export default class Jev extends TypertRemoteService {
    * Execute a typed decision, returning unknown when the provider is unavailable or invalid.
    * @param request - Host state and typed questions.
    * @param signal - Cancellation propagated to the caller.
+   * @param session - Local queue owner; not sent to the provider.
    * @returns Validated result or a safe failure description.
    * @throws When the selected provider is unconfigured or not registered, or the caller cancels.
    */
-  async decide(request: JevRequest, signal?: AbortSignal): Promise<JevOutcome> {
+  async decide(request: JevRequest, signal?: AbortSignal, session?: object): Promise<JevOutcome> {
     signal?.throwIfAborted()
     const spec = this.resolve(request)
     const provider = this.provider(spec.providerId)
     try {
-      const response = await this.send(provider, spec, signal)
+      const response = await this.send(provider, spec, signal, session)
       return { kind: 'ok', spec, response }
     } catch (error) {
       if (signal?.aborted) throw error

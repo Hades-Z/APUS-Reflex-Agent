@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, symbols } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { MemoryId } from '@deepseek-ai/dsh-continuum'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
@@ -364,7 +364,15 @@ describe('Continuum threshold selection', () => {
 })
 
 describe('Continuum Reflex admitter service', () => {
-  async function mount(mode: ContinuumJevConfig['mode'], options: { jev?: ContinuumJev; persistence?: boolean; bundledTaxonomy?: boolean } = {}) {
+  async function mount(mode: ContinuumJevConfig['mode'], options: {
+    jev?: ContinuumJev
+    persistence?: boolean
+    bundledTaxonomy?: boolean
+    batchTagScoring?: boolean
+    singleQuestionTags?: boolean
+    noMatchTags?: boolean
+    noMatchVetoAbove?: number
+  } = {}) {
     const ctx = new Context()
     contexts.push(ctx)
     await ctx.plugin(SessionStore)
@@ -381,12 +389,484 @@ describe('Continuum Reflex admitter service', () => {
       ctx.llm.registerAdapter(['recording'], new MockAdapter([]))
     }
     if (options.jev !== undefined) ctx.provide('jev', { isEnabled: () => true, ...options.jev } as never)
-    const fiber = ctx.plugin(ContinuumJevPlugin, { ...config, mode, ...(options.bundledTaxonomy === true ? {} : {
-      tagsPath: new URL('../config/l1-memory-tags-legacy.json', import.meta.url).pathname,
-    }) })
+    const fiber = ctx.plugin(ContinuumJevPlugin, { ...config, mode, batchTagScoring: options.batchTagScoring ?? false,
+      ...(options.singleQuestionTags ? { compactNativeTags: true, singleQuestionTags: true } : {}),
+      ...(options.noMatchTags === undefined ? {} : { noMatchTags: options.noMatchTags }),
+      ...(options.noMatchVetoAbove === undefined ? {} : { noMatchVetoAbove: options.noMatchVetoAbove }),
+      ...(options.bundledTaxonomy === true ? {} : {
+        tagsPath: new URL(options.noMatchTags === undefined ? '../config/l1-memory-tags-legacy.json'
+          : '../config/l1-memory-tags-interface-children.json', import.meta.url).pathname,
+      }) })
     await fiber
     return { ctx, fiber }
   }
+
+  it('scores same-role statements together and keeps each original write independently attributable', async () => {
+    const provider = fake()
+    const calls: { instruction: string; prefill: string; count: number }[] = []
+    const jev = {
+      ...provider,
+      providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }),
+      async scorePositions(request: typeof calls[number]) {
+        calls.push(request)
+        const positions = Array.from({ length: request.count }, (_, i) => 10 + 6 * i)
+        return { model: 'fake-model', usage: { inputTokens: 500, outputTokens: 1 }, jev_scores: {
+          version: 1 as const, yes_id: 7179 as const, no_id: 2233 as const, positions,
+          yes: positions.map((_, i) => i === 22 || i === 23 ? -0.5 : -5), no: positions.map(() => -1),
+        } }
+      },
+    }
+    const { ctx } = await mount('active', { jev, batchTagScoring: true, bundledTaxonomy: true, persistence: true })
+    const agent = await ctx.agentLoop.create(SessionId('batch-tagging'), { provider: 'recording', model: 'recording' })
+    const open = vi.spyOn(ctx.sessionPersistence, 'open')
+    const admit = ctx.get('continuumMemoryAdmitter')!
+    const a = new AbortController()
+    const results = await Promise.all(['I own a tent. Answer: No', 'I own a cat.'].map((content, i) =>
+      admit.classifyStoredMessage!(agent, { id: `u${i}`, content }, `write-${i}`, () => true, a.signal)))
+    expect(calls.map(c => c.count)).toEqual([46])
+    expect(open.mock.calls.filter(([, mode]) => mode === 'read')).toHaveLength(1)
+    open.mockRestore()
+    expect(provider.calls).toEqual([])
+    expect(calls[0]?.prefill.match(/ Answer: No/gu)).toHaveLength(46)
+    const ids = JSON.parse((await import('node:fs')).readFileSync(new URL('../config/l1-memory-tags.json', import.meta.url), 'utf8')) as {
+      activeTagIds: string[]
+    }
+    expect(results.map(r => r?.tags)).toEqual([[ids.activeTagIds[22]], [ids.activeTagIds[0]]])
+    const events = agent.session.snapshotEvents().filter(e => e.type === 'continuum/memory-admission')
+    expect(events.map(e => e.data.phase)).toEqual(['prepared', 'prepared', 'settled', 'settled'])
+    expect(events[2]?.data.preparedSeq).toBe(events[0]?.seq)
+    expect(events[3]?.data.preparedSeq).toBe(events[1]?.seq)
+  })
+
+  it('refuses a shared checkpoint when the first durable row names the wrong candidates', async () => {
+    const provider = fake()
+    const send = vi.fn(() => Promise.reject(new Error('invalid durable batch reached the provider')))
+    const { ctx } = await mount('active', { persistence: true, batchTagScoring: true, jev: {
+      ...provider, providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }), scorePositions: send,
+    } })
+    const agent = await ctx.agentLoop.create(SessionId('bad-checkpoint'), { provider: 'recording', model: 'recording' })
+    const backend = ctx.sessionPersistence
+    const open = backend.open.bind(backend)
+    const lengths: number[] = []
+    const spy = vi.spyOn(backend, 'open').mockImplementation(async (...args) => {
+      const handle = await open(...args)
+      if (args[1] !== 'read') return handle
+      const read = handle.read.bind(handle)
+      vi.spyOn(handle, 'read').mockImplementation(async (...range) => {
+        const result = await read(...range)
+        lengths.push(result.events.length)
+        return { ...result, events: result.events.map((item, i) => i || item.type !== 'continuum/memory-admission' ? item
+          : { ...item, data: { ...item.data, candidateIds: [MemoryId('different')] } }) }
+      })
+      return handle
+    })
+    try {
+      const admit = ctx.get('continuumMemoryAdmitter')!
+      const controller = new AbortController()
+      const values = await Promise.all(['x', 'y'].map(id => admit.classifyStoredMessage!(agent,
+        { id, content: `I bought ${id}.` }, id, () => true, controller.signal)))
+      expect(lengths).toEqual([2])
+      expect(values).toEqual([undefined, undefined])
+      expect(send).not.toHaveBeenCalled()
+      expect(provider.calls).toHaveLength(0)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('coalesces traced aliases of one provider without coalescing a different implementation', async () => {
+    const counts: number[] = []
+    const provider = { ...fake(), providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }),
+      scorePositions: async ({ count }: { count: number }) => {
+        counts.push(count)
+        const positions = Array.from({ length: count }, (_, i) => 10 + 6 * i)
+        return { model: 'fake-model', usage: { inputTokens: 500, outputTokens: 1 }, jev_scores: {
+          version: 1 as const, yes_id: 7179 as const, no_id: 2233 as const, positions,
+          yes: positions.map(() => -5), no: positions.map(() => -1),
+        } }
+      },
+    }
+    const { ctx } = await mount('active', { jev: provider, persistence: true })
+    const agent = await ctx.agentLoop.create(SessionId('traced-batch'), { provider: 'recording', model: 'recording' })
+    const policy = { ...config, batchTagScoring: true }
+    const providers = [provider, provider, { ...provider }].map(impl => ({ ...impl, [symbols.original]: impl }))
+    const results = await Promise.all(providers.map((impl, i) => admitContinuumMemory(
+      impl, policy,
+      { candidates: [memory(`m${i}`)], preserveRecord: true }, undefined, undefined, agent)))
+    expect(counts.toSorted((a, b) => a - b)).toEqual([8, 16])
+    expect(results.map(item => item.admittedIds)).toEqual([['m0'], ['m1'], ['m2']])
+  })
+
+  it('never groups assistant statements with tool observations or spills a missing score into per-tag calls', async () => {
+    const provider = fake()
+    const batches: number[] = []
+    const jev = { ...provider, providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }),
+      async scorePositions({ count }: { count: number }) {
+        batches.push(count)
+        const positions = Array.from({ length: count }, (_, i) => 10 + 5 * i)
+        return { model: 'fake-model', usage: { inputTokens: 500, outputTokens: 1 }, jev_scores: {
+          version: 1 as const, yes_id: 7179 as const, no_id: 2233 as const, positions,
+          yes: positions.slice(1).map(() => -0.5), no: positions.map(() => -1),
+        } }
+      },
+    }
+    const { ctx } = await mount('active', { jev, batchTagScoring: true, bundledTaxonomy: true, persistence: true })
+    const agent = await ctx.agentLoop.create(SessionId('role-check'), { provider: 'recording', model: 'recording' })
+    const candidates = [
+      { id: 's', seq: 1, content: 'I inspected the list.', role: 'assistant' as const },
+      { id: 't', seq: 2, content: 'Two files.', role: 'tool' as const },
+    ]
+    const results = await ctx.get('continuumMemoryAdmitter')!.judgeExecution!(agent,
+      { candidates, writeId: 'mixed', isCurrent: () => true }, new AbortController().signal)
+    expect(batches).toEqual([23, 23])
+    expect(results).toEqual([])
+    expect(provider.calls).toEqual([])
+    const settled = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-admission')
+      .filter(event => event.data.phase === 'settled')
+    expect(settled.map(event => event.data.failure)).toEqual(['invalid-response', 'invalid-response'])
+  })
+
+  it('does not treat a settled binary judgement as a paired-choice judgement for the same source', async () => {
+    const provider = fake([0.97, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01])
+    const { ctx } = await mount('active', { jev: provider, persistence: true })
+    const agent = await ctx.agentLoop.create(SessionId('binary-source'), { provider: 'recording', model: 'recording' })
+    const input = { candidates: [{ id: 'source-1', seq: 7, content: 'Recorded output' }],
+      isCurrent: () => true, writeId: 'execution-write-1' }
+    const signal = new AbortController().signal
+    await ctx.get('continuumMemoryAdmitter')!.judgeExecution!(agent, input, signal)
+    const prior = agent.session.snapshotEvents()
+    const choice = vi.fn(async () => {
+      const probabilities = Object.fromEntries(Array.from({ length: 8 }, (_, i) =>
+        [[`t${i}_yes`, (i === 1 ? 128 : 1) / 143], [`t${i}_no`, 1 / 143]] as const).flat())
+      return { model: 'fake-model', usage: { inputTokens: 215, outputTokens: 0 }, answers: {
+        m0: { type: 'choice' as const, choice: 't1_yes', confidence: 128 / 143, probabilities },
+      } }
+    })
+    const next = await mount('active', { jev: { ...fake(), nativeNoulBatch: true, fitsChoiceBatch: () => true,
+      scoreChoiceBatch: choice, providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }) },
+    persistence: true, singleQuestionTags: true, batchTagScoring: true })
+    const restored = await next.ctx.agentLoop.create(SessionId('binary-source'), { provider: 'recording', model: 'recording' })
+    const judge = next.ctx.get('continuumMemoryAdmitter')!
+    const recovered = await judge.judgeExecution!(restored, { ...input, recoveryEvents: prior }, signal)
+    expect(choice).toHaveBeenCalledOnce()
+    expect(recovered).toMatchObject([{ id: 'source-1', tags: ['健康状况'] }])
+    const events = restored.session.snapshotEvents()
+    expect(await judge.judgeExecution!(restored, { ...input, recoveryEvents: events }, signal)).toEqual(recovered)
+    expect(choice).toHaveBeenCalledOnce()
+  })
+
+  it('reuses only the same no-match policy when recovering an assistant write', async () => {
+    const choice = vi.fn(async (request: JevRequest) => {
+      const q = request.questions.m0
+      if (q?.type !== 'choice') throw new Error('Expected a single choice question')
+      const ids = Object.keys(q.criteria)
+      const total = ids.length + 199
+      const probabilities = Object.fromEntries(ids.map(id => [id, (id === 't5_yes' ? 200 : 1) / total]))
+      return { model: 'fake-model', usage: { inputTokens: 215, outputTokens: 0 }, answers: {
+        m0: { type: 'choice' as const, choice: 't5_yes', confidence: 200 / total, probabilities },
+      } }
+    })
+    const open = async (enabled: boolean, veto = 0.45) => {
+      const { ctx } = await mount('active', { jev: { ...fake(), nativeNoulBatch: true, fitsChoiceBatch: () => true,
+        scoreChoiceBatch: choice, providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }) },
+      persistence: true, batchTagScoring: true, singleQuestionTags: true, noMatchTags: enabled, noMatchVetoAbove: veto })
+      const agent = await ctx.agentLoop.create(SessionId('choice-replay'), { provider: 'recording', model: 'recording' })
+      return { agent, admitter: ctx.get('continuumMemoryAdmitter')! }
+    }
+    const input = { candidates: [{ id: 'step', seq: 7, role: 'assistant' as const, content: 'Recorded output' }],
+      isCurrent: () => true, writeId: 'choice-step' }
+    const signal = new AbortController().signal
+    const old = await open(false)
+    await old.admitter.judgeExecution!(old.agent, input, signal)
+    const active = await open(true)
+    await active.admitter.judgeExecution!(active.agent, { ...input, recoveryEvents: old.agent.session.snapshotEvents() }, signal)
+    expect(choice).toHaveBeenCalledTimes(2)
+    const replay = { ...input, recoveryEvents: active.agent.session.snapshotEvents() }
+    await active.admitter.judgeExecution!(active.agent, replay, signal)
+    expect(choice).toHaveBeenCalledTimes(2)
+    const changed = await open(true, 0.5)
+    await changed.admitter.judgeExecution!(changed.agent, replay, signal)
+    expect(choice).toHaveBeenCalledTimes(3)
+    await old.admitter.judgeExecution!(old.agent, replay, signal)
+    expect(choice).toHaveBeenCalledTimes(4)
+  })
+
+  it('routes from a single distribution and keeps ordinary candidate relevance separate', async () => {
+    const provider = fake([0.91])
+    const choice = vi.fn(async (req: JevRequest) => {
+      expect(Object.keys(req.questions)).toEqual(['m0'])
+      expect(req.questions.m0?.type).toBe('choice')
+      expect(req.state).toEqual({ text: 'Who came to the party?', topics: DEFAULT_MEMORY_TAGS.map(({ label, description }, i) =>
+        ({ id: `t${i}`, label, description })) })
+      const probabilities = Object.fromEntries(Array.from({ length: 8 }, (_, i) =>
+        [[`t${i}_yes`, (i === 0 ? 128 : 1) / 143], [`t${i}_no`, 1 / 143]] as const).flat())
+      return { model: 'fake-model', usage: { inputTokens: 230, outputTokens: 0 }, answers: {
+        m0: { type: 'choice' as const, choice: 't0_yes', confidence: 128 / 143, probabilities },
+      } }
+    })
+    const jev = { ...provider, nativeNoulBatch: true, fitsChoiceBatch: () => true, scoreChoiceBatch: choice,
+      providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }) }
+    const result = await selectContinuumMemory(jev, { ...config, routeAbove: 1, batchTagScoring: true,
+      compactNativeTags: true, singleQuestionTags: true }, {
+      query: 'Who came to the party?', candidates: [candidate('one', 1, 'Amy', ['社会关系']), candidate('two', 1, 'train', ['时序'])],
+    })
+    expect(choice).toHaveBeenCalledOnce()
+    expect(result.evaluation.routing?.tags).toEqual(['社会关系'])
+    expect(result.evaluation.routing?.response?.answers.m0?.type).toBe('choice')
+    expect(result.selectedIds).toEqual(['one'])
+    expect(provider.calls.map(r => Object.keys(r.questions))).toEqual([['m0']])
+  })
+
+  it('admits a valid empty classification, not the winning option, and never retries missing scores', async () => {
+    const provider = fake()
+    const pairs: Record<string, number> = Object.fromEntries(Array.from({ length: 8 }, (_, i) =>
+      [[`t${i}_yes`, 1 / 16], [`t${i}_no`, 1 / 16]] as const).flat())
+    const choice = vi.fn(async () => ({ model: 'fake-model', usage: { inputTokens: 215, outputTokens: 0 }, answers: {
+      m0: { type: 'choice' as const, choice: 't0_yes', confidence: 1 / 16, probabilities: { ...pairs } },
+    } }))
+    const binary = vi.fn(async () => { throw new Error('Unexpected binary fallback') })
+    const jev = { ...provider, nativeNoulBatch: true, fitsChoiceBatch: () => true, scoreChoiceBatch: choice, scoreNoulBatch: binary,
+      providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }) }
+    const policy = { ...config, batchTagScoring: true, compactNativeTags: true, singleQuestionTags: true }
+    const input = { preserveRecord: true, candidates: [memory('row', 'Thank you!')] }
+    const empty = await admitContinuumMemory(jev, policy, input)
+    expect(empty).toMatchObject({ reason: 'judged', admittedIds: ['row'], admittedTags: [[]] })
+    delete pairs.t2_no
+    expect(await admitContinuumMemory(jev, policy, input)).toMatchObject({ reason: 'provider-error', failure: 'invalid-response' })
+    expect(choice).toHaveBeenCalledTimes(2)
+    expect(binary).not.toHaveBeenCalled()
+    expect(provider.calls).toHaveLength(0)
+    expect(await admitContinuumMemory(jev, { ...policy, maxRequestBytes: 10 }, input)).toMatchObject({ reason: 'request-budget' })
+    expect(await admitContinuumMemory(jev, { ...policy, privacyPolicy: { mode: 'local-only' } }, input))
+      .toMatchObject({ reason: 'privacy-denied' })
+    expect(choice).toHaveBeenCalledTimes(2)
+  })
+
+  it('protects only eligible user tags at the inclusive limits and adds parents after filtering', async () => {
+    const tagsPath = new URL('../config/l1-memory-tags-interface-children.json', import.meta.url).pathname
+    const policy = { ...config, tagsPath, batchTagScoring: true, compactNativeTags: true,
+      singleQuestionTags: true, noMatchTags: true }
+    const pairs = Object.fromEntries(Array.from({ length: 25 }, (_, i) =>
+      [[`t${i}_no`, 0.005], [`t${i}_yes`, 0.005]] as const).flat())
+    const probabilities: Record<string, number> = { ...pairs, t0_no: 0.115, t5_yes: 0.06, t23_yes: 0.1,
+      t24_yes: 0.045, no_match: 0.45 }
+    const score = vi.fn(async () => ({ model: 'fake-model', usage: { inputTokens: 220, outputTokens: 0 }, answers: {
+      m0: { type: 'choice' as const, choice: 'no_match', confidence: probabilities.no_match ?? 0, probabilities: { ...probabilities } },
+    } }))
+    const jev = { ...fake(), nativeNoulBatch: true, fitsChoiceBatch: () => true, scoreChoiceBatch: score,
+      providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }) }
+    const user = { preserveRecord: true, candidates: [memory('user')] }
+    const assistant = { subject: 'executed output' as const, executionRole: 'assistant' as const, candidates: [memory('reply')] }
+    const judge = (input: typeof user | typeof assistant) => admitContinuumMemory(jev, policy, input)
+    const tags = ['library:computing-information', 'library:interface-properties']
+    expect(await judge(user)).toMatchObject({ reason: 'judged', admittedTags: [tags] })
+    expect(await judge(assistant)).toMatchObject({ reason: 'judged', admittedTags: [] })
+    Object.assign(probabilities, { no_match: 0.450001, t0_no: 0.114999 })
+    expect(await judge(user)).toMatchObject({ reason: 'judged', admittedTags: [[]] })
+    Object.assign(probabilities, { no_match: 0.45, t23_yes: 0.099999, t0_no: 0.115001 })
+    expect(await judge(user)).toMatchObject({ reason: 'judged', admittedTags: [[]] })
+    Object.assign(probabilities, { no_match: 0.2825, t23_yes: 0.1, t0_no: 0.2825 })
+    expect(await judge(assistant)).toMatchObject({ reason: 'judged', admittedTags: [[
+      'library:education-sports', ...tags, 'library:interaction-workflow',
+    ]] })
+    delete probabilities.no_match
+    expect(await judge(user)).toMatchObject({ reason: 'provider-error', failure: 'invalid-response' })
+    probabilities.no_match = 0
+    expect(await judge(assistant)).toMatchObject({ reason: 'provider-error', failure: 'invalid-response' })
+    expect(score).toHaveBeenCalledTimes(7)
+    await expect(admitContinuumMemory(jev, { ...policy, tagsPath: new URL('../config/l1-memory-tags.json', import.meta.url).pathname }, user))
+      .rejects.toThrow(/25-tag/)
+    await expect(admitContinuumMemory(jev, { ...policy, noMatchMargins: [1] }, user)).rejects.toThrow(/margins/)
+    await expect(admitContinuumMemory(jev, { ...policy, noMatchVetoAbove: 0.1 }, user)).rejects.toThrow(/noMatchProtectAtLeast/)
+    expect(await admitContinuumMemory(jev, { ...policy, maxRequestBytes: 64 }, user)).toMatchObject({ reason: 'request-budget' })
+    expect(await admitContinuumMemory(jev, { ...policy, privacyPolicy: { mode: 'local-only' } }, user))
+      .toMatchObject({ reason: 'privacy-denied' })
+    expect(score).toHaveBeenCalledTimes(7)
+  })
+
+  it('keeps no-match out of query routing and tool output and rejects an incomplete paired write as a whole', async () => {
+    const tagsPath = new URL('../config/l1-memory-tags-interface-children.json', import.meta.url).pathname
+    const policy = { ...config, tagsPath, selection: 'rank' as const, batchTagScoring: true,
+      compactNativeTags: true, singleQuestionTags: true, noMatchTags: true, compactBatchRows: 2, routeAbove: 1 }
+    const provider = fake([0.9])
+    const sizes: number[][] = []
+    const scoreChoiceBatch = vi.fn(async (input: JevRequest) => {
+      const widths: number[] = []
+      sizes.push(widths)
+      const answers = Object.fromEntries(Object.entries(input.questions).map(([key, q]) => {
+        if (q.type !== 'choice') throw new Error('Expected choice')
+        const ids = Object.keys(q.criteria)
+        widths.push(ids.length)
+        const total = 199 + ids.length
+        const probabilities = Object.fromEntries(ids.map(id => [id, (id === 't5_yes' ? 200 : 1) / total]))
+        if (key === 'm1') delete probabilities.no_match
+        return [key, { type: 'choice' as const, probabilities, choice: 't5_yes', confidence: 200 / total }] as const
+      }))
+      return { model: 'fake-model', answers, usage: { inputTokens: 210, outputTokens: 0 } }
+    })
+    const jev = { ...provider, nativeNoulBatch: true, fitsChoiceBatch: () => true, scoreChoiceBatch,
+      providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }) }
+    const routed = await selectContinuumMemory(jev, policy, { query: 'Which sport?', candidates: [
+      candidate('sport', 1, 'Hockey', ['library:education-sports']), candidate('home', 1, 'Kitchen', ['library:home-life']),
+    ] })
+    expect(routed.evaluation.routing?.tags).toEqual(['library:education-sports'])
+    expect(provider.calls).toHaveLength(1)
+    const tool = await admitContinuumMemory(jev, policy, { candidates: [memory('tool')], subject: 'executed output', executionRole: 'tool' })
+    expect(tool.request?.state).toMatchObject({ protocol: 'systemone_choice_pairs_v1', role: 'tool' })
+    const owner = {} as Agent
+    const pair = await Promise.all(['one', 'two'].map(id => admitContinuumMemory(jev, policy,
+      { candidates: [memory(id)], writeId: id, preserveRecord: true }, undefined, undefined, owner)))
+    expect(sizes).toEqual([[50], [50], [51, 51]])
+    expect(pair.map(row => row.failure)).toEqual(['invalid-response', 'invalid-response'])
+    expect(scoreChoiceBatch).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps one message in compact mode and each category description only in its own question', async () => {
+    const provider = fake()
+    const native = vi.fn(async ({ questions }: { questions: Record<string, object> }) => ({
+      model: 'fake-model', usage: { inputTokens: 300, outputTokens: 0 },
+      scores: Object.keys(questions).map(id => ({ id, yes: 0.2, no: 0.8 })),
+    }))
+    const jev = { ...provider, nativeNoulBatch: true, scoreNoulBatch: native,
+      providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }) }
+    const policy = { ...config, batchTagScoring: true, compactNativeTags: true }
+    expect(admissionBatchSize(policy)).toBe(1)
+    const result = await admitContinuumMemory(jev, policy, { candidates: [memory('short')], preserveRecord: true })
+    expect(result.reason).toBe('judged')
+    expect(native).toHaveBeenCalledOnce()
+    const sent = native.mock.calls[0]![0]
+    expect(sent).toHaveProperty('state', { text: memory('short').content })
+    expect(Object.keys(sent.questions)).toHaveLength(8)
+    expect(JSON.stringify(sent.questions.m0t0)).toContain(DEFAULT_MEMORY_TAGS[0]!.description)
+    expect(JSON.stringify(sent.questions.m0t0)).not.toContain(DEFAULT_MEMORY_TAGS[1]!.description)
+  })
+
+  it('lets independent native batches share four slots without silently serializing them', async () => {
+    const provider = fake()
+    let active = 0
+    let peak = 0
+    const jev = { ...provider, nativeNoulBatch: true,
+      providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }),
+      async scoreNoulBatch({ questions }: { questions: Record<string, object> }) {
+        peak = Math.max(peak, ++active)
+        await new Promise<void>(resolve => setImmediate(resolve))
+        active--
+        return { model: 'fake-model', usage: { inputTokens: 320, outputTokens: 0 },
+          scores: Object.keys(questions).map(id => ({ id, yes: 0.1, no: 0.9 })) }
+      },
+    }
+    const policy = { ...config, batchTagScoring: true }
+    const results = await Promise.all(Array.from({ length: 8 }, (_, i) => admitContinuumMemory(jev, policy, {
+      candidates: [memory(`row-${i}`)], preserveRecord: true, writeId: `w${i}`,
+    })))
+    expect(peak).toBe(4)
+    expect(results.map(r => r.reason)).toEqual(Array(8).fill('judged'))
+    expect(provider.calls).toHaveLength(0)
+  })
+
+  it.each([1, 2, 4])('caps simultaneous selective calls at %i even for separate admission callers', async (limit) => {
+    let active = 0
+    let peak = 0
+    const provider = fake()
+    const jev = { ...provider, providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }),
+      async scorePositions({ count }: { count: number }) {
+        peak = Math.max(peak, ++active)
+        await new Promise<void>(resolve => setImmediate(resolve))
+        active--
+        const positions = Array.from({ length: count }, (_, i) => 10 + 5 * i)
+        return { model: 'fake-model', usage: { inputTokens: 500, outputTokens: 1 }, jev_scores: {
+          version: 1 as const, yes_id: 7179 as const, no_id: 2233 as const, positions,
+          yes: positions.map(() => -5), no: positions.map(() => -1),
+        } }
+      },
+    }
+    const policy = { ...config, batchTagScoring: true, batchTagConcurrency: limit }
+    const results = await Promise.all(Array.from({ length: 8 }, (_, i) => admitContinuumMemory(jev, policy, {
+      candidates: [memory(`row-${i}`)], preserveRecord: true, writeId: `w${i}`,
+    })))
+    expect(peak).toBe(limit)
+    expect(results.map(r => r.reason)).toEqual(Array(8).fill('judged'))
+    expect(provider.calls).toEqual([])
+  })
+
+  it('serializes position requests across agents and drops cancelled queued work without a fallback', async () => {
+    const entered = Promise.withResolvers<undefined>()
+    const resume = Promise.withResolvers<undefined>()
+    const provider = fake()
+    const calls: number[] = []
+    const jev = { ...provider, providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }),
+      async scorePositions({ count }: { count: number }) {
+        calls.push(count)
+        entered.resolve(undefined)
+        await resume.promise
+        const positions = Array.from({ length: count }, (_, i) => 10 + 5 * i)
+        return { model: 'fake-model', usage: { inputTokens: 500, outputTokens: 1 }, jev_scores: {
+          version: 1 as const, yes_id: 7179 as const, no_id: 2233 as const, positions,
+          yes: positions.map(() => -5), no: positions.map(() => -1),
+        } }
+      },
+    }
+    const policy = { ...config, batchTagScoring: true }
+    const invoke = (id: string, signal: AbortSignal) => admitContinuumMemory(jev, policy, {
+      candidates: [memory(id)], preserveRecord: true, writeId: id,
+    }, signal)
+    const controller = new AbortController()
+    const first = invoke('first', new AbortController().signal)
+    await entered.promise
+    const second = invoke('other', controller.signal)
+    try {
+      await new Promise(resolve => setImmediate(resolve))
+      expect(calls).toEqual([8])
+      controller.abort(new Error('stopped'))
+    } finally {
+      resume.resolve(undefined)
+    }
+    await expect(second).rejects.toThrow('stopped')
+    expect((await first).reason).toBe('judged')
+    expect(calls).toEqual([8])
+    expect(provider.calls).toHaveLength(0)
+  })
+
+  it('routes through one native batch, with no split or position fallback and ordinary relevance unchanged', async () => {
+    const provider = fake([0.91])
+    const position = vi.fn(async () => { throw new Error('wrong protocol') })
+    const native = vi.fn(async ({ questions }: { questions: Record<string, object> }) => ({
+      model: 'fake-model', usage: { inputTokens: 200, outputTokens: 0 },
+      scores: Object.keys(questions).map((id, i) => ({ id, yes: i === 0 ? 0.98 : 0.05, no: i === 0 ? 0.02 : 0.95 })),
+    }))
+    const jev = { ...provider, nativeNoulBatch: true, scoreNoulBatch: native, scorePositions: position,
+      providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }) }
+    const result = await selectContinuumMemory(jev, { ...config, batchTagScoring: true, routeAbove: 1 }, {
+      query: 'Who came to the party?', candidates: [candidate('one', 1, 'Amy', ['社会关系']), candidate('two', 1, 'train', ['时序'])],
+    })
+    expect(native).toHaveBeenCalledOnce()
+    expect(position).not.toHaveBeenCalled()
+    expect(provider.calls.map(r => Object.keys(r.questions))).toEqual([['m0']])
+    expect(result.evaluation.routing?.tags).toEqual(['社会关系'])
+    expect(result.selectedIds).toEqual(['one'])
+  })
+
+  it('routes a query through one position batch and only uses decide for the remaining relevance questions', async () => {
+    const provider = fake([0.9])
+    const positions = vi.fn(async ({ count }: { count: number }) => ({
+      model: 'fake-model', usage: { inputTokens: 500, outputTokens: 1 }, jev_scores: {
+        version: 1 as const, yes_id: 7179 as const, no_id: 2233 as const,
+        positions: Array.from({ length: count }, (_, i) => 10 + 6 * i),
+        yes: Array.from({ length: count }, (_, i) => i === 0 ? -0.5 : -5), no: Array.from({ length: count }, () => -1),
+      },
+    }))
+    const jev = { ...provider, scorePositions: positions,
+      providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }) }
+    const policy = { ...config, batchTagScoring: true, routeAbove: 1 }
+    const result = await selectContinuumMemory(jev, policy, {
+      query: 'Who came to the party?', candidates: [candidate('one', 1, 'Amy', ['社会关系']), candidate('two', 1, 'train', ['时序'])],
+    })
+    expect(positions).toHaveBeenCalledTimes(1)
+    expect(positions.mock.calls[0]?.[0].count).toBe(8)
+    expect(provider.calls.map(r => Object.keys(r.questions))).toEqual([['m0']])
+    expect(result.evaluation.routing?.tags).toEqual(['社会关系'])
+    expect(result.selectedIds).toEqual(['one'])
+  })
 
   it('offers no admitter while Reflex is off or no Jev provider is mounted', async () => {
     expect((await mount('off', { jev: fake() })).ctx.get('continuumMemoryAdmitter')).toBeUndefined()
@@ -398,7 +878,7 @@ describe('Continuum Reflex admitter service', () => {
   })
 
   it('offers the history recall tools only while the Reflex switch is on', async () => {
-    const { ctx } = await mount('active', { jev: { ...fake(), isEnabled: () => false } as ContinuumJev, persistence: true })
+    const { ctx } = await mount('active', { jev: { ...fake(), isEnabled: () => false }, persistence: true })
     ctx.provide('sessionQuery', {} as never)
     const settle = () => new Promise(resolve => setTimeout(resolve, 0))
     await settle()

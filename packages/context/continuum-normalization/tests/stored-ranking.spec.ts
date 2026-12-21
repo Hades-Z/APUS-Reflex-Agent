@@ -66,12 +66,13 @@ interface Adapter {
 }
 
 /** Mount the provider against a fresh local subprocess runtime and one protocol double. */
-async function adapter(answers: Record<string, unknown>, timeoutMs = 3_000): Promise<Adapter> {
+async function adapter(answers: Record<string, unknown>, timeoutMs = 3_000, maxPendingRequests?: number): Promise<Adapter> {
   const ctx = new Context()
   contexts.push(ctx)
   await ctx.plugin(LocalSubprocessRuntime)
   await ctx.plugin(ContinuumNormalization, {
     python: await peerScript(answers), maxFrameBytes: 4096, maxGrams: 1_000, timeoutMs, untaggedLimit: 2,
+    ...(maxPendingRequests === undefined ? {} : { maxPendingRequests }),
   })
   const ranker = ctx.get('continuumTextRanker')
   if (ranker === undefined) throw new Error('provider did not register')
@@ -163,6 +164,36 @@ describe('stored ranking adapter', () => {
     await expect(negative.ranker.fuse(selector, [], limits, new AbortController().signal)).rejects.toThrow('Invalid Continuum rank contribution')
     const illegal = await adapter({ 'continuum.rankStored': { ...draft, unranked: [{ recordId: 'x', revision: 1, reason: 'made-up' }] } })
     await expect(illegal.ranker.rankStored(selector, 'q', { metadata: [] }, limits, new AbortController().signal)).rejects.toThrow('Invalid Continuum unranked reason')
+  })
+
+  it('keeps immediate rejection by default and bounds queued work without cancelling the owner', async () => {
+    const signal = new AbortController().signal
+    const immediate = await adapter({ 'continuum.indexDocument': contribution })
+    const first = immediate.ranker.indexDocument(record, signal)
+    await expect(immediate.ranker.indexDocument(record, signal)).rejects.toThrow('busy')
+    await expect(first).resolves.toEqual(contribution)
+
+    const { ranker } = await adapter({ 'continuum.indexDocument': contribution, 'continuum.rankStored': draft }, 3000, 2)
+    const active = ranker.indexDocument(record, signal)
+    const controller = new AbortController()
+    const queued = ranker.rankStored(selector, 'migration', { metadata: [] }, limits, controller.signal)
+    await expect(ranker.indexDocument(record, signal)).rejects.toThrow('busy')
+    controller.abort(new Error('cancel this search'))
+    await expect(queued).rejects.toThrow('cancelled')
+    const next = ranker.rankStored(selector, 'migration', { metadata: [] }, limits, signal)
+    await expect(active).resolves.toEqual(contribution)
+    await expect(next).resolves.toMatchObject({ snapshotVersion: 7 })
+  })
+
+  it('closes queued requests without starting a replacement after disposal', async () => {
+    const { ranker, ctx } = await adapter({ 'continuum.indexDocument': 'hang' }, 3000, 2)
+    const signal = new AbortController().signal
+    const settled = Promise.allSettled([ranker.indexDocument(record, signal), ranker.indexDocument(record, signal)])
+    await ctx.fiber.dispose()
+    for (const outcome of await settled) {
+      expect(outcome.status).toBe('rejected')
+      if (outcome.status === 'rejected') expect(String(outcome.reason)).toContain('disposed')
+    }
   })
 
   it('names caller cancellation and the configured timeout', async () => {

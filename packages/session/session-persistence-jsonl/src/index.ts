@@ -98,6 +98,16 @@ export interface Config {
   root: string
   /** Physical encoding; defaults to checksummed Zstandard frames. */
   compression?: JsonlCompression
+  /** Total uncompressed bytes eligible for reuse across active writers. Zero disables prefix reuse. */
+  maxReadbackBytes?: number
+}
+
+interface VerifiedPrefix {
+  readonly path: string
+  readonly bytes: number
+  readonly digest: string
+  readonly scanner: SessionLogScanner
+  readonly log: CurrentStoredLog
 }
 
 /** One stored event graph whose producer has established immutable sharing. */
@@ -246,6 +256,7 @@ class JsonlSessionPersistence extends SessionPersistence {
   static Config: z<Config> = z.object({
     root: z.string().required(),
     compression: JsonlCompressionSchema,
+    maxReadbackBytes: z.number().step(1).min(0).max(Number.MAX_SAFE_INTEGER).default(128 * 1024 * 1024),
   })
 
   /** Backend label for diagnostics and effects; shadows `Service.name` without changing the service key. */
@@ -264,6 +275,30 @@ class JsonlSessionPersistence extends SessionPersistence {
    * revision guard.
    */
   private readonly coldLogMemo = new Map<SessionId, StoredLog>()
+  private readonly prefixes = new Map<SessionId, VerifiedPrefix>()
+  private prefixBytes = 0
+
+  private takePrefix(id: SessionId): VerifiedPrefix | undefined {
+    const prefix = this.prefixes.get(id)
+    if (prefix) {
+      this.prefixes.delete(id)
+      this.prefixBytes -= prefix.scanner.checkpoint().inputBytes
+    }
+    return prefix
+  }
+
+  private retainPrefix(id: SessionId, prefix: VerifiedPrefix): void {
+    this.takePrefix(id)
+    const limit = this.config.maxReadbackBytes ?? 0
+    const size = prefix.scanner.checkpoint().inputBytes
+    if (size > limit || !this.tracker.hasWriter(id)) return
+    for (const oldest of this.prefixes.keys()) {
+      if (this.prefixBytes + size <= limit) break
+      this.takePrefix(oldest)
+    }
+    this.prefixBytes += size
+    this.prefixes.set(id, prefix)
+  }
   /** One joinable decode/migration operation per selected historical Session file revision. */
   private readonly migrationPreparations = new Map<SessionId, MigrationPreparation>()
 
@@ -559,21 +594,7 @@ class JsonlSessionPersistence extends SessionPersistence {
         { kind: 'jsonl', path: selected.sourcePath },
       )
     }
-    const probe = fileRevision(await stat(selected.sourcePath, { bigint: true }))
-    const memoized = this.coldLogMemo.get(id)
-    if (memoized?.status === 'current' && memoized.revision === probe) {
-      this.coldLogMemo.delete(id)
-      this.coldLogMemo.set(id, memoized)
-      return memoized
-    }
-    const current = await readStableJsonlFile(selected.sourcePath, signal)
-    return this.decodeStoredLog(
-      selected.sourcePath,
-      id,
-      current.bytes,
-      fileRevision(current.identity),
-      signal,
-    )
+    return this.readStoredLog(selected.sourcePath, id, signal)
   }
 
   /** Probe the memo and otherwise decode one historical generation under backend cancellation. */
@@ -752,6 +773,8 @@ class JsonlSessionPersistence extends SessionPersistence {
       this.coldLogMemo.set(expectedId, memoized)
       return memoized
     }
+    const live = this.prefixes.get(expectedId)
+    if (live?.path === path && live.log.revision === probe) return live.log
     const { bytes, identity } = await readStableJsonlFile(path, signal)
     return this.decodeStoredLog(path, expectedId, bytes, fileRevision(identity), signal)
   }
@@ -771,9 +794,15 @@ class JsonlSessionPersistence extends SessionPersistence {
       tornTruncateTo: number | undefined
       recoveredTail: SessionEvent[]
     }
+    // Move, never share, a mutable continuation. Check every old physical byte before accepting a new suffix.
+    const prior = this.takePrefix(expectedId)
+    const resumable = prior?.path === path && buffer.length > prior.bytes
+      && createHash('sha256').update(buffer.subarray(0, prior.bytes)).digest('hex') === prior.digest ? prior : undefined
+    let continuation: SessionLogScanner | undefined
     try {
       if (this.compression === 'zstd') {
-        parsed = await this.readZstdPrefix(buffer, signal)
+        const reuse = (this.config.maxReadbackBytes ?? 0) > 0 && this.tracker.hasWriter(expectedId)
+        parsed = await this.readZstdPrefix(buffer, signal, resumable, reuse ? (scanner) => { continuation = scanner } : undefined)
       } else {
         signal?.throwIfAborted()
         const { meta, inheritedEventCount, events, committedBytes } = scanLog(buffer)
@@ -813,6 +842,12 @@ class JsonlSessionPersistence extends SessionPersistence {
       revision,
     }
     this.memoizeStoredLog(expectedId, stored)
+    if (continuation !== undefined) {
+      this.retainPrefix(expectedId, {
+        path, bytes: buffer.byteLength, digest: createHash('sha256').update(buffer).digest('hex'),
+        scanner: continuation, log: stored,
+      })
+    }
     return stored
   }
 
@@ -907,6 +942,7 @@ class JsonlSessionPersistence extends SessionPersistence {
    * @param materialized - whether the session reached durable storage.
    */
   releaseHandle(handle: JsonlSessionHandle, materialized: boolean): void {
+    if (handle.access === 'write') this.takePrefix(handle.id)
     this.tracker.release(handle, materialized)
   }
 
@@ -939,6 +975,8 @@ class JsonlSessionPersistence extends SessionPersistence {
   private async readZstdPrefix(
     buffer: Buffer,
     signal?: AbortSignal,
+    prior?: VerifiedPrefix,
+    retain?: (scanner: SessionLogScanner) => void,
   ): Promise<{
     meta: SessionHeader
     inheritedEventCount: SessionLogOffsetType
@@ -947,23 +985,28 @@ class JsonlSessionPersistence extends SessionPersistence {
     recoveredTail: SessionEvent[]
   }> {
     signal?.throwIfAborted()
-    const { frames, tornStart } = scanZstdFrames(buffer)
+    const offset = prior?.bytes ?? 0
+    const { frames, tornStart } = scanZstdFrames(buffer.subarray(offset))
+    if (prior && tornStart !== undefined) return this.readZstdPrefix(buffer, signal)
     signal?.throwIfAborted()
     if (frames.length === 0) throw new Error('empty or header-less Zstandard session log')
 
     const decoder = createZstdFrameDecoder()
     let yieldDeadline = performance.now() + ZSTD_DECODE_YIELD_INTERVAL_MS
     try {
-      const decodedFrames = decoder.decode(buffer, frames)
+      const decodedFrames = decoder.decode(buffer.subarray(offset), frames)
       signal?.throwIfAborted()
-      const headerFrame = decodedFrames.next()
-      signal?.throwIfAborted()
-      /* v8 ignore next -- a non-empty structural frame list makes the decoder yield its first frame or throw. */
-      if (headerFrame.done) throw new Error('empty or header-less Zstandard session log')
-      assertZstdHeaderFrame(headerFrame.value)
-      const scanner = new SessionLogScanner(headerFrame.value)
-
-      let remainingFrames = frames.length - 1
+      let scanner = prior?.scanner
+      let remainingFrames = frames.length
+      if (!scanner) {
+        const headerFrame = decodedFrames.next()
+        signal?.throwIfAborted()
+        /* v8 ignore next -- a non-empty structural frame list makes the decoder yield its first frame or throw. */
+        if (headerFrame.done) throw new Error('empty or header-less Zstandard session log')
+        assertZstdHeaderFrame(headerFrame.value)
+        scanner = new SessionLogScanner(headerFrame.value)
+        remainingFrames -= 1
+      }
       for (const plaintext of decodedFrames) {
         signal?.throwIfAborted()
         scanner.write(plaintext)
@@ -980,7 +1023,8 @@ class JsonlSessionPersistence extends SessionPersistence {
         throw new Error('corrupt Zstandard session log: complete frame contains a torn JSONL record')
       }
       if (tornStart === undefined) {
-        const prefix = scanner.finish()
+        const prefix = retain ? scanner.snapshot() : scanner.finish()
+        retain?.(scanner)
         return {
           meta: prefix.meta,
           inheritedEventCount: prefix.inheritedEventCount,

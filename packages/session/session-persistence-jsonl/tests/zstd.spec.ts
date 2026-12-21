@@ -10,7 +10,7 @@ import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import {
-  generationLogPath, logPath, scanLog, sessionDir, toHeaderLine, type JsonlCompression,
+  generationLogPath, logPath, scanLog, SessionLogScanner, sessionDir, toHeaderLine, type JsonlCompression,
 } from '../src/format.ts'
 import {
   compressZstdFrame, createZstdFrameDecoder, decompressZstdFrame, decompressZstdPrefix, scanZstdFrames,
@@ -375,6 +375,35 @@ describe('Zstandard frame structure', () => {
 })
 
 describe('JsonlSessionPersistence: default Zstandard encoding', () => {
+  it('decodes only newly appended frames for live readback and rejects damage to a cached prefix', async () => {
+    const root = await freshRoot()
+    const ctx = await mount(root)
+    const m = meta('live-increment', '/work')
+    const log = oneTurnLog()
+    await using writer = await ctx.sessionPersistence.create(m)
+    const write = vi.spyOn(SessionLogScanner.prototype, 'write')
+    try {
+      await writer.append(log.slice(0, 3))
+      const initial = await readAll(ctx.sessionPersistence, m.id)
+      expect(initial.events).toEqual(log.slice(0, 3))
+      write.mockClear()
+      await writer.append(log.slice(3, 5))
+      await using reader = await ctx.sessionPersistence.open(m.id, 'read')
+      expect((await reader.read(3, 2)).events).toEqual(log.slice(3, 5))
+      expect(write).toHaveBeenCalledTimes(1)
+      expect(initial.events).toHaveLength(3)
+      expect(Object.isFrozen(initial.events[0])).toBe(true)
+      await writer.append(log.slice(5))
+      const path = logPath(root, m.cwd, m.id, 'zstd')
+      const damaged = await readFile(path)
+      damaged[0] = 0
+      await writeFile(path, damaged)
+      await expect(reader.read(5, 1)).rejects.toThrow(/corrupt/)
+    } finally {
+      write.mockRestore()
+    }
+  })
+
   it('materializes an explicitly durable empty session as one header frame', async () => {
     const root = await freshRoot()
     const ctx = await mount(root)

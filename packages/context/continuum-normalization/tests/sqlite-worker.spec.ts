@@ -37,6 +37,47 @@ const limits: HybridRankingLimits = {
 }
 
 describe('real Python worker and Node SQLite store', () => {
+  it('commits all sixteen concurrent session writes with the correct per-record terms', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-continuum-parallel-'))
+    roots.push(root)
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(LocalSubprocessRuntime)
+    await ctx.plugin(ContinuumNormalization, {
+      python: await pythonLauncher(root), maxFrameBytes: 1024 * 1024, maxGrams: 10_000,
+      timeoutMs: 3_000, untaggedLimit: 2, maxPendingRequests: 16,
+    })
+    const ranker = ctx.get('continuumTextRanker')
+    if (!(ranker instanceof ContinuumNormalization)) throw new Error('provider did not register')
+    const writes: IndexWrite[] = Array.from({ length: 16 }, (_, i) => {
+      const sessionId = SessionId(`s-${i}`)
+      const eventSeq = SessionSeq(1)
+      return {
+        userPartition: 'group',
+        record: { id: MemoryId(`entry-${i}`), revision: 1, kind: 'fact', scope: 'workspace',
+          content: `entry ${String.fromCharCode(97 + i)}z`, status: 'active', sourceRefs: [{ sessionId, eventSeq }] },
+        attribution: { writeId: `write-${i}`, attemptId: `attempt-${i}`, origin: 'user-message' },
+        sources: [{ sessionId, eventSeq, time: 1000, turn: 1, step: 1, rootSessionId: sessionId, partition: 'workspace' }],
+      }
+    })
+    const outcomes = await Promise.allSettled(writes.map(write => ranker.indexDocument(write.record, new AbortController().signal)))
+    expect(outcomes.filter(r => r.status === 'rejected').map(r => String(r.reason))).toEqual([])
+    const path = join(root, 'index.sqlite')
+    let store: ContinuumMemoryIndexStore | undefined
+    for (const [i, outcome] of outcomes.entries()) {
+      if (outcome.status === 'rejected') throw outcome.reason
+      const write = writes[i]!
+      expect(outcome.value.postings.map(p => [p.order, p.term])).toEqual([[2, write.record.content]])
+      if (!store) {
+        store = new ContinuumMemoryIndexStore({ userPartition: 'group', algorithm: outcome.value, path })
+        stores.push(store)
+        await store.open()
+      }
+      expect(await store.enqueue(write, outcome.value)).toMatchObject({ recordId: write.record.id, revision: 1, snapshotVersion: i + 1 })
+    }
+    expect((await store!.readQueryState(['workspace'])).activeRecords).toBe(16)
+  })
+
   it('indexes, persists, recalls and fuses the same record revision', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-continuum-real-worker-'))
     roots.push(root)

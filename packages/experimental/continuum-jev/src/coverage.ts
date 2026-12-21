@@ -168,6 +168,32 @@ function elapsed(query: string, evidence: readonly Evidence[]): ReturnType<Asses
   return { order, missing: [subject], notes }
 }
 
+// A price on one side supports a comparison, but cannot supply the amount on the other side.
+function savingsGap(question: string, evidence: readonly Evidence[], uncovered: Set<string>): string | undefined {
+  const money = /(?:\p{Sc}\s*\d|\d\s*(?:dollars?|euros?|pounds?|USD|EUR|GBP)\b)/iu
+  if (money.test(question) || /\b(?:estimate|roughly|approximately|assume|typical|ballpark)\b/iu.test(question)) return undefined
+  const comparison = /^how much(?: money)? (?:do|did|will|would|can|could) (?:i|we) save by /iu
+  if (!comparison.test(question)) return undefined
+  const match = /^(.+?) (?:instead of|rather than|versus) (.+?)\??$/iu.exec(question.replace(comparison, ''))
+  if (!match?.[1] || !match[2]) return undefined
+  const option = (text: string) => text.toLowerCase().replace(/^(?:taking|using|choosing|buying|switching to) /u, '')
+    .replace(/^(?:a|an|the|my|our) /u, '').split(/\s+(?:from|to|for|on|at|in)\s+/u)[0]?.trim()
+  const first = option(match[1])
+  const second = option(match[2])
+  if (!first || !second || first === second || ![first, second].every(v => /^[\p{L}-]+(?: [\p{L}-]+){0,3}$/u.test(v))) return undefined
+  const priced = evidence.flatMap(item => item.role === 'user' ? clauses(item.excerpt.toLowerCase()) : [])
+    .filter(part => money.test(part) && !denied.test(part))
+  const missing = [first, second].filter(side => !priced.some((part) => {
+    const words = ` ${part.replace(/[^\p{L}-]+/gu, ' ')} `
+    return words.includes(` ${side} `) && !words.includes(` ${side === first ? second : first} `)
+  }))
+  if (!missing.length) return undefined
+  for (const side of missing) uncovered.add(side)
+  const target = missing.length === 2 ? 'both options' : missing[0] === first ? 'the first option' : 'the second option'
+  return `Check the price for ${target}. These excerpts do not establish it for the user. `
+    + 'If only a general estimate from an earlier assistant is available, state that the savings cannot be determined and name the missing price.'
+}
+
 // Use exact hundredths. Only aggregate an explicitly enumerated set, not an open-ended activity log.
 function itemTotal(query: string, evidence: readonly Evidence[]): ReturnType<Assess> | undefined {
   const list =
@@ -284,7 +310,7 @@ export const assessCoverage: Assess = (query, evidence) => {
     if (best.direct) for (const term of best.words) uncovered.delete(term)
   }
   if (kind === 'spending') spendingNotes(evidence, notes)
-  let advice: string | undefined
+  let advice = history ? undefined : savingsGap(question, evidence, uncovered)
   if (kind === 'count' && !history) {
     const seen = new Set<string>()
     const repeated = new Set<string>()

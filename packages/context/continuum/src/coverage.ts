@@ -4,7 +4,7 @@ import { verifiedStatementDate } from './conflict-cutoff.ts'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { ContinuumMemoryContextConfig, ContinuumMemorySelector } from './context.ts'
 import type { MemoryId, MemoryRecord } from './records.ts'
-import { evidenceMatches, evidenceSpan, evidenceTerms, rankEvidence } from './evidence-recall.ts'
+import { durationPeer, evidenceMatches, evidenceSpan, evidenceTerms, rankEvidence } from './evidence-recall.ts'
 import {
   budgetMemoryWorkingSetWithDrops, rankedMemoryCandidate, type MemoryBudgetOutcome, type MemoryCandidate, type MemoryDroppedRecord,
 } from './retrieval.ts'
@@ -114,17 +114,19 @@ export class EvidencePass {
       const [ref] = item.record.sourceRefs
       return item.record.sourceRefs.length === 1 && ref.sessionId === this.session.id ? [[ref.eventSeq, item] as const] : []
     }))
+    const seeds = ranked.map(item => item.record)
     const hits = available.flatMap((record) => {
       if (seen.has(record.id) || record.status !== 'active' || record.sourceRefs.length !== 1
         || record.sourceRefs[0].sessionId !== this.session.id) return []
       const matchedTerms = evidenceMatches(record, terms)
       const personal = matchPersonal && admittedSpeaker(record, this.session) === 'user' ? matchPersonal(record) : undefined
+      const duration = lookup ? undefined : durationPeer(this.query, seeds, record)
       const question = assistantQuestionSeq(this.session, record)
       const request = question === undefined ? undefined : questions.get(question)
       const reply = request !== undefined
       const inspect = lookup && canReadAssistantExcerpt(this.session, record)
-      return personal || matchedTerms.length || classified || reply || inspect
-        ? [{ record, matchedTerms, score: matchedTerms.length, reply, request, inspect, personal }] : []
+      return duration || personal || matchedTerms.length || classified || reply || inspect
+        ? [{ record, matchedTerms, score: matchedTerms.length, reply, request, inspect, personal, duration }] : []
     })
     // A verified answer can take its own question's slot only when the user is looking up a prior reply.
     const kept = [...ranked]
@@ -132,9 +134,13 @@ export class EvidencePass {
     const replaceable = lookup ? [] : ranked.filter(item => admittedSpeaker(item.record, this.session) === 'assistant')
     const generic = personalContextForQuery ? ranked.filter(item => item.score > 0
       && admittedSpeaker(item.record, this.session) === 'user' && personalContextForQuery.genericOnly(item.record)) : []
-    const capacity = lookup ? hits.filter(hit => hit.reply).length : replaceable.length + generic.length
+    const weak = hits.some(hit => hit.duration) ? ranked.filter(item => !evidenceMatches(item.record,
+      evidenceTerms(this.query).filter(word => !/^(?:days?|hours?|minutes?|weeks?|total|many|much|spend|spent)$/u.test(word))).length
+      && !/\d/u.test(item.excerpt)) : []
+    const capacity = lookup ? hits.filter(hit => hit.reply).length : replaceable.length + generic.length + weak.length
     const slots = Math.min(this.config.maxSourceReads ?? 4, vacancies + capacity)
-    const ordered = rankEvidence(hits, this.query).sort((a, b) => Number(!!b.personal?.span) - Number(!!a.personal?.span)
+    const ordered = rankEvidence(hits, this.query).sort((a, b) => Number(!!b.duration) - Number(!!a.duration)
+      || Number(!!b.personal?.span) - Number(!!a.personal?.span)
       || (b.personal?.priority ?? 0) - (a.personal?.priority ?? 0)
       || (lookup ? Number(b.reply) - Number(a.reply) || Number(b.inspect) - Number(a.inspect) : 0))
     const groups = new Set<number>()
@@ -148,14 +154,15 @@ export class EvidencePass {
     for (const hit of preferred) {
       if (this.nominated.length >= slots) break
       const anchor = hit.personal?.anchor
-      const span = hit.personal?.span ?? evidenceSpan(anchor ? { ...hit, anchor } : hit)
+      const span = hit.duration ?? hit.personal?.span ?? evidenceSpan(anchor ? { ...hit, anchor } : hit)
       const candidate = rankedMemoryCandidate(hit.record, 0, this.config.maxExcerptBytes, span)
       if (!candidate) continue
       const excerpt = this.restore(candidate)
       if (hit.inspect && !classified && !hit.reply && !hit.matchedTerms.length && excerpt.sourceLength === undefined) continue
       if (kept.length === this.limit) {
-        if (!lookup && ((!hit.matchedTerms.length && !hit.personal) || admittedSpeaker(excerpt.record, this.session) !== 'user')) continue
-        const displaced = lookup ? hit.request : replaceable.pop() ?? (hit.personal?.span ? generic.pop() : undefined)
+        if (!lookup && ((!hit.matchedTerms.length && !hit.personal && !hit.duration) || admittedSpeaker(excerpt.record, this.session) !== 'user')) continue
+        const displaced = lookup ? hit.request
+          : replaceable.pop() ?? (hit.duration ? weak.pop() : hit.personal?.span ? generic.pop() : undefined)
         if (!displaced || !kept.includes(displaced)) continue
         kept.splice(kept.indexOf(displaced), 1)
       }

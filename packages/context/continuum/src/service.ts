@@ -32,6 +32,7 @@ import {
 } from './context.ts'
 import { MemoryAccess, classifyStatement, memoryDomain, memoryPublication, sessionOnly, type MemoryPublication } from './sharing.ts'
 import { ContinuumRequestHistory } from './request-history.ts'
+import { installLookupBudget } from './lookup-budget.ts'
 import { isIndexableSourceEvent, memorySources, observeMemorySource } from './memory-sources.ts'
 import { assistantQuestionSeq, canReadAssistantExcerpt, executionRecordContent, MAX_EXECUTION_RECORD_CHARS } from './source-excerpt.ts'
 import { rankedMemoryCandidate, retrieveMemoryWorkingSet, type MemoryCandidate, type MemoryCandidatePool } from './retrieval.ts'
@@ -67,6 +68,10 @@ export interface ContinuumConfig extends ContinuumMemoryContextConfig {
   readonly taskGrant?: string | undefined
   readonly sharedGrant?: string | undefined
   readonly evidenceRecall?: boolean | undefined
+  /** Maximum history lookup steps in the first answer after an isolated replay. */
+  readonly maxHistoryLookupSteps?: number
+  /** End lookup earlier when consecutive lookup steps reveal no new source or page. */
+  readonly maxStalledLookups?: number
   /** Opt in to bounded local alternatives; one write still prepares at most one comparison. */
   readonly conflict?: ContinuumMemoryContextConfig['conflict'] & {
     readonly writeFallback?: boolean
@@ -209,6 +214,8 @@ export const ContinuumConfigFields = {
   taskGrant: z.string().min(1),
   sharedGrant: z.string().min(1),
   evidenceRecall: z.boolean().default(false),
+  maxHistoryLookupSteps: z.number().step(1).min(1).default(16),
+  maxStalledLookups: z.number().step(1).min(1).default(3),
   evidenceCoverageMode: z.union([z.const('off'), z.const('shadow'), z.const('active')]).default('off'),
   maxEvidencePasses: z.number().step(1).min(1).max(2).default(2),
   maxSourceReads: z.number().step(1).min(0).default(4),
@@ -332,6 +339,8 @@ export interface ContinuumMemoryService {
    * @returns The admission limit, or undefined when either judgement path is unavailable.
    */
   replayAdmissionLimit?(): number | undefined
+  /** @returns Same-role records per admission slot, independent of the request's concurrency ceiling. */
+  replayBatchSize?(): number
   /**
    * Admit and persist one source-backed record in the Agent's Session.
    * @param agent - Agent whose Session receives the record event.
@@ -920,10 +929,19 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           return 'For questions about earlier conversations, a search of archived excerpts does not cover the full history. '
             + 'If a missing fact could change the answer, check the original messages in this session when available. '
             + 'Stop when you have enough evidence or further searches yield no new facts. '
+            + 'An earlier assistant suggestion or estimate establishes what was suggested, not what the user chose, paid, or experienced. '
+            + 'For a personal calculation, verify that each input applies to the user. If a required value is missing, say which one; '
+            + 'do not substitute a generic estimate unless the user asks for one. '
             + 'Give the supported answer, with conditional counts if scope is ambiguous. Never infer a missing identity or place from the question.'
         },
       })
     })
+    if (scoped && config.evidenceCoverageMode === 'active') {
+      installLookupBudget(ctx, () => {
+        const state = this.state()
+        return state.enabled && state.mode === 'active'
+      }, config.maxHistoryLookupSteps ?? 16, config.maxStalledLookups ?? 3)
+    }
     if (scoped) ctx.on('tools/pre-execute', async (exec, next) => {
       // A grant covers individual records, not the complete log of their source Session.
       if (exec.name !== 'history_read' && exec.name !== 'history_search') return next()
@@ -1069,6 +1087,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     return (this.replayAdmissionLimit() ?? 0) >= 2
   }
 
+  replayBatchSize(): number {
+    return this.ctx.get('continuumMemoryAdmitter')?.replayBatchSize ?? 1
+  }
+
   replayAdmissionLimit(): number | undefined {
     const state = this.state()
     const admitter = this.ctx.get('continuumMemoryAdmitter')
@@ -1125,7 +1147,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       && sources.some(event => event.type === 'assistant/message')
     const userSlots = split ? Math.min(writes.userSources.length, Math.ceil(requestLimit / 2)) : requestLimit
     const executionSlots = split && userSlots !== undefined ? requestLimit - userSlots : requestLimit
-    const userAdmission = this.replayUserMessages(agent, session, sources, signal, sample, writes, scope, userSlots)
+    const rows = requestLimit === undefined ? 1 : this.replayBatchSize()
+    const userAdmission = this.replayUserMessages(agent, session, sources, signal, sample, writes, scope,
+      userSlots === undefined ? undefined : userSlots * rows)
     const overlap = requestLimit !== 1 && (this.config.admission ?? 'explicit') === 'user-message' && writes.userSources.length > 0
       && this.ctx.get('continuumMemoryAdmitter')?.classifyStoredMessage !== undefined
     if (!overlap) {
@@ -1254,6 +1278,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const scope = this.config.scopes[0]
     const admitter = this.ctx.get('continuumMemoryAdmitter')
     const judgeExecution = admitter?.judgeExecution?.bind(admitter)
+    const batchSize = replayScope?.concurrency === undefined ? 1 : admitter?.replayBatchSize ?? 1
     const steps: ReplayStep[] = []
     let scannedSteps = 0
     let candidatesPublished = 0
@@ -1354,6 +1379,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         continue
       }
       const sourceScan = scanExecutionWindow(sources.slice(sourceStart, sourceIndex + 1), opened.seq, stepEndSeq)
+      // A multi-output step can require several distinct provider calls. Do not count it as a single coalescible row.
+      const standalone = batchSize > 1 && (sourceScan.candidates.length !== 1 || sourceScan.candidates[0]?.role !== 'assistant')
+      if (standalone && steps.length) await settleWindow()
       if (steps.length === 0 && sample !== undefined) firstStepReadyAt = performance.now()
       steps.push({
         opened, stepEndSeq, writeId: prior?.writeId ?? replayWriteId(replayScope, event.seq) ?? randomUUID(),
@@ -1362,7 +1390,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       })
       opened = undefined
       if (++scannedSteps % 256 === 0) sample?.('execution_scan_progress', scannedSteps, sources.length)
-      if (steps.length === limit) await settleWindow()
+      if (standalone || steps.length === limit * batchSize) await settleWindow()
     }
     if (steps.length > 0 && !signal.aborted) await settleWindow()
     if (pendingCommit !== undefined) await pendingCommit
@@ -3282,7 +3310,14 @@ function scanExecutionWindow(events: readonly SessionEvent[], start: number, end
       && call.data.step === result.data.step && call.data.callId === result.data.message.toolCallId
       && (call.data.name === 'history_read' || call.data.name === 'history_search')) readbacks.add(seq)
   }
-  return { ...scan, readbacks, lengths }
+  const candidates: ContinuumExecutionCandidate[] = scan.candidates.map((candidate) => {
+    const source = events[candidate.seq - offset]
+    if (source?.seq !== candidate.seq) return candidate
+    if (source.type === 'assistant/message') return { ...candidate, role: 'assistant' }
+    if (source.type === 'tool/result') return { ...candidate, role: 'tool' }
+    return candidate
+  })
+  return { ...scan, candidates, readbacks, lengths }
 }
 
 /** Complete text length before the execution scan truncates the candidate. */

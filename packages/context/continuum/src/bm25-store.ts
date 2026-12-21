@@ -158,6 +158,25 @@ interface Clock {
   readonly now: () => number
 }
 
+interface QueuedWrite {
+  run(): void
+  commit(): void
+  abort(error: unknown): void
+}
+
+/** Transaction errors after which the batch must be rolled back instead of continuing. */
+const fatalTransactionErrors = new WeakSet<Error>()
+
+function fatalTransactionError(cause: unknown): Bm25StoreError {
+  const error = new Bm25StoreError(
+    'BM25 write batch could not isolate a savepoint and was rolled back',
+    'corrupt',
+    { cause },
+  )
+  fatalTransactionErrors.add(error)
+  return error
+}
+
 /**
  * Index store for one user partition.
  *
@@ -170,6 +189,9 @@ export class ContinuumMemoryIndexStore {
   private readonly clock: Clock
   private db: DatabaseSync | undefined
   private tail: Promise<void> = Promise.resolve()
+  private collecting?: QueuedWrite[] | undefined
+  private batchDepth = 0
+  private savepointCounter = 0
   private pending = 0
   private closing: Promise<void> | undefined
   private accepting = true
@@ -548,21 +570,38 @@ export class ContinuumMemoryIndexStore {
       ))
     }
     this.pending += 1
-    const run = async (): Promise<T> => {
-      try {
-        await this.ensureOpen()
-        return operation()
-      } finally {
-        this.pending -= 1
+    if (this.collecting === undefined) {
+      const batch: QueuedWrite[] = []
+      this.collecting = batch
+      const run = async () => {
+        // Seal this group before executing callbacks. A read already queued in the meantime seals it earlier.
+        await new Promise<void>(resolve => setImmediate(resolve))
+        if (this.collecting === batch) this.collecting = undefined
+        await this.runBatch(batch)
       }
+      this.tail = this.tail.then(run, run)
     }
-    const result = this.tail.then(run, run)
-    this.tail = result.then(() => undefined, () => undefined)
-    return result
+    const { promise, resolve, reject } = Promise.withResolvers<T>()
+    let settle: () => void
+    this.collecting.push({
+      run: () => {
+        try {
+          const result = operation()
+          settle = () => { resolve(result) }
+        } catch (error: unknown) {
+          if (error instanceof Error && fatalTransactionErrors.has(error)) throw error
+          settle = () => { reject(error) }
+        }
+      },
+      commit: () => { settle() },
+      abort: reject,
+    })
+    return promise.finally(() => { this.pending -= 1 })
   }
 
   private read<T>(operation: (db: DatabaseSync) => T): Promise<T> {
     if (this.closed) return Promise.reject(closedError())
+    this.collecting = undefined
     // Reads run against the same handle and wait for the write tail so a query
     // never observes a half-applied transaction on this connection.
     const run = async (): Promise<T> => {
@@ -582,6 +621,59 @@ export class ContinuumMemoryIndexStore {
     const result = this.tail.then(run, run)
     this.tail = result.then(() => undefined, () => undefined)
     return result
+  }
+
+  private async runBatch(batch: readonly QueuedWrite[]): Promise<void> {
+    let db: DatabaseSync
+    try {
+      db = await this.ensureOpen()
+    } catch (error: unknown) {
+      for (const task of batch) task.abort(error)
+      return
+    }
+    try {
+      this.beginImmediate(db)
+    } catch (error: unknown) {
+      for (const task of batch) task.abort(error)
+      return
+    }
+    this.batchDepth += 1
+    let fatal: unknown
+    try {
+      for (const task of batch) {
+        try {
+          task.run()
+        } catch (error: unknown) {
+          // task.run only rethrows fatal transaction errors; normal per-write
+          // failures are captured on the task and do not abort the batch.
+          fatal = error
+          break
+        }
+      }
+    } finally {
+      this.batchDepth -= 1
+    }
+    if (fatal !== undefined) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // The fatal transaction error remains the actionable cause.
+      }
+      for (const task of batch) task.abort(fatal)
+      return
+    }
+    try {
+      db.exec('COMMIT')
+    } catch (commitError: unknown) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // The commit failure remains the actionable cause.
+      }
+      for (const task of batch) task.abort(commitError)
+      return
+    }
+    for (const task of batch) task.commit()
   }
 
   private async ensureOpen(): Promise<DatabaseSync> {
@@ -984,6 +1076,7 @@ export class ContinuumMemoryIndexStore {
   }
 
   private transact<T>(db: DatabaseSync, operation: () => T): T {
+    if (this.batchDepth > 0) return this.transactSavepoint(db, operation)
     let began = false
     try {
       this.beginImmediate(db)
@@ -1001,6 +1094,39 @@ export class ContinuumMemoryIndexStore {
       }
       throw error
     }
+  }
+
+  /**
+   * Run one write inside a batch transaction. A normal failure rolls back only
+   * this write's savepoint. A savepoint or rollback failure aborts the whole
+   * batch so no partial state is committed.
+   */
+  private transactSavepoint<T>(db: DatabaseSync, operation: () => T): T {
+    this.savepointCounter += 1
+    const name = `bm25_sp_${this.savepointCounter}`
+    try {
+      db.exec(`SAVEPOINT ${name}`)
+    } catch (error: unknown) {
+      throw fatalTransactionError(error)
+    }
+    let result: T
+    try {
+      result = operation()
+    } catch (error: unknown) {
+      try {
+        db.exec(`ROLLBACK TO SAVEPOINT ${name}`)
+        db.exec(`RELEASE SAVEPOINT ${name}`)
+      } catch (rollbackError: unknown) {
+        throw fatalTransactionError(rollbackError)
+      }
+      throw error
+    }
+    try {
+      db.exec(`RELEASE SAVEPOINT ${name}`)
+    } catch (error: unknown) {
+      throw fatalTransactionError(error)
+    }
+    return result
   }
 
   private beginImmediate(db: DatabaseSync): void {

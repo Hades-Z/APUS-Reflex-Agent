@@ -752,8 +752,10 @@ export interface Config {
   readonly maxFrameBytes: number
   /** Maximum total query and document windows in one request. */
   readonly maxGrams: number
-  /** Maximum time for starting and using the worker, in milliseconds. */
+  /** Maximum time for queuing, starting and using the worker, in milliseconds. */
   readonly timeoutMs: number
+  /** Active and waiting requests combined. One preserves immediate rejection while busy. */
+  readonly maxPendingRequests?: number
   /** Maximum number of compensation candidates without comparable tags. */
   readonly untaggedLimit: number
 }
@@ -924,7 +926,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-apus-dsh-jev-plugin`
 
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/experimental/apus-dsh-jev-plugin/src/index.ts:47`](../packages/experimental/apus-dsh-jev-plugin/src/index.ts)
+- `source`: [`packages/experimental/apus-dsh-jev-plugin/src/index.ts:49`](../packages/experimental/apus-dsh-jev-plugin/src/index.ts)
 
 ```ts config-catalog
 /** Plugin configuration for the built-in System One provider. */
@@ -979,6 +981,20 @@ export interface Config {
   readonly questionsPerRequest?: number
   /** Limit simultaneous provider decisions across groups and callers of this instance. Omission keeps direct dispatch. */
   readonly maxConcurrentRequests?: number
+  /** Active requests per session. Omit to retain the shared FIFO for unscoped callers. */
+  readonly maxConcurrentPerSession?: number
+  /** Per-request reservation for the text-only D3 renderer, including its fixed per-question framing. */
+  readonly maxInputTokens?: number
+  /** Combined D3 text reservations for all active requests; requires maxInputTokens. */
+  readonly maxBatchTokens?: number
+  /** Maximum UTF-8 bytes per serialized built-in HTTP request. Protected default: 32 KiB. */
+  readonly maxRequestBytes?: number
+  /** Total input bytes reserved by active requests on this service. Protected default: 64 KiB. */
+  readonly maxInFlightBytes?: number
+  /** Stop built-in calls after a gateway failure until plugin reload. Defaults to four permits when enabled. */
+  readonly stopOnProviderFailure?: boolean
+  /** Use the three-field native request and reserve shared state once per question. */
+  readonly strictStructuredDecision?: boolean
   /**
    * Chat-template switches for the chat-completions dialect, sent verbatim as `chat_template_kwargs`. A reasoning
    * model that thinks before answering spends its budget before reaching the verdict; a deployment whose model can be
@@ -1091,7 +1107,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-continuum-jev`
 
 - `refs`: [`System3DataClass`](../packages/experimental/system3-policy/src/index.ts) · [`System3PrivacyPolicy`](../packages/experimental/system3-policy/src/index.ts)
-- `source`: [`packages/experimental/continuum-jev/src/index.ts:318`](../packages/experimental/continuum-jev/src/index.ts)
+- `source`: [`packages/experimental/continuum-jev/src/index.ts:340`](../packages/experimental/continuum-jev/src/index.ts)
 
 ```ts config-catalog
 /** Profile settings resolve the same explicit configuration used by direct consumers. */
@@ -1131,6 +1147,24 @@ export interface ContinuumJevConfig {
   readonly prepareTagsPath?: string
   /** Lowest tag probability, from 0 to 1, that assigns a tag; a message with no assigned tag is not indexed. Omitted means 0.5. */
   readonly minTagProbability?: number
+  /** Use the one-pass selective tag scorer. No per-tag fallback on failure. */
+  readonly batchTagScoring?: boolean
+  /** Send one record per native batch with only the record text shared across questions. */
+  readonly compactNativeTags?: boolean
+  /** Score all categories for a record from one choice distribution over paired support and rejection options. */
+  readonly singleQuestionTags?: boolean
+  /** Use the calibrated rejection-first distribution with a no-match option for user and assistant writes only. */
+  readonly noMatchTags?: boolean
+  /** Per-topic log-ratio margins in the fixed 25-tag interface taxonomy order. Omit for the v2 preset. */
+  readonly noMatchMargins?: readonly number[]
+  /** A unique no-match winner above this probability clears even strong user tags. Default 0.45. */
+  readonly noMatchVetoAbove?: number
+  /** Minimum support probability for an already selected user tag when no-match wins without veto. Default 0.10. */
+  readonly noMatchProtectAtLeast?: number
+  /** Historical messages eligible for coalescing before dispatch; the native question and input limits still apply. */
+  readonly compactBatchRows?: number
+  /** Process-wide tag batch ceiling. Omission allows four native batches or one legacy position batch. */
+  readonly batchTagConcurrency?: number
   /**
    * Candidate count at most sent to Reflex relevance (K1), from 1 to 16.
    * Omitted means the protocol limit when the caller supplies no limits.
@@ -3355,6 +3389,8 @@ export interface Config {
   root: string
   /** Physical encoding; defaults to checksummed Zstandard frames. */
   compression?: JsonlCompression
+  /** Total uncompressed bytes eligible for reuse across active writers. Zero disables prefix reuse. */
+  maxReadbackBytes?: number
 }
 
 /** Physical encoding selected for JSONL session artifacts. */

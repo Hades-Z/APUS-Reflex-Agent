@@ -197,6 +197,33 @@ const generic = new RegExp(
   'u',
 )
 
+/** Find an explicit duration in the next human statement from the same verified conversation.
+ * @param query - User's duration question, without inferred subjects.
+ * @param seeds - Current authorized direct matches.
+ * @param record - Authorized indexed alternative; never used to manufacture a lexical score.
+ * @returns A linked excerpt position for reranking, not a claim that the duration belongs to a specific subject.
+ */
+export function durationPeer(query: string, seeds: readonly MemoryRecord[], record: MemoryRecord) {
+  const group = sourceGroup(record)
+  const position = record.sourceTimes?.[0]?.messageIndex
+  if (!group || position === undefined || !elapsedQuestion.test(searchSubject(query))) return undefined
+  // A question later in the same message need not qualify the reported duration.
+  const clause = [...record.content.matchAll(/[^.!?。！？\n]+[.!?。！？]?/gu)].find(([part]) =>
+    durationValue.test(part) && !proposed.test(part) && !unsupported.test(part))
+  if (!clause) return undefined
+  const span = durationValue.exec(clause[0])
+  if (!span) return undefined
+  const start = clause.index + span.index
+  const terms = evidenceTerms(query).filter(term => !generic.test(term))
+  if (!terms.length) return undefined
+  const related = seeds.some((seed) => {
+    const earlier = seed.sourceTimes?.[0]?.messageIndex
+    return earlier !== undefined && earlier < position && position - earlier <= 2 && sourceGroup(seed) === group
+      && evidenceMatches(seed, terms).length > 0 && !durationValue.test(seed.content)
+  })
+  return related ? { start, end: start + span[0].length } : undefined
+}
+
 function durationEvidence(hit: EvidenceHit): number {
   const subjects = hit.matchedTerms.filter(word => !generic.test(word))
   if (!subjects.length) return 0

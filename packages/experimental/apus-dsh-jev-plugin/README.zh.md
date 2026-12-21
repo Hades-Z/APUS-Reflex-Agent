@@ -31,6 +31,10 @@ kind: "package-bundle"
 
 传输使用 `@typesafe-ai/sdk` 0.6.0，禁用自动重试及 SDK 日志。`protocol: openjev` 发送配置的 effort，`protocol: typesafe` 不发送该扩展。`protocol: chat-completions` 绕过该 SDK：每个问题发一个带 `logprobs` 的 chat 请求，再从模型自己的 token 概率里读裁决——`noul` 取最后一个 `yes`／`no` token，`choice` 取最后一个选项字母，并按末步给出的候选概率归一。回答中没有裁决时按 `invalid-response` 失败，而不是记 0 分，因为 0 会让模型从未判过的候选进入排序。端点可使用 API 根地址或 `/v1` 前缀。超时覆盖凭据解析与响应接收；取消后迟到的凭据不会触发网络调用。网络响应体在交给 SDK 前完整读取，取消保持当前调用的失败，不产生脱离请求的拒绝。state 接受文本、对象、数组和 null。
 
+内置 `openjev` 提供方可通过 `ctx.jev.scoreNoulBatch({ model, state, questions }, signal)` 一次发送 1～400 道二元问题。调用前须授权目标服务和文本。完整请求体最多 131,072 字节，普通决策的拆分设置不影响本调用。网关须支持整批数量，按题号返回 `noul` 及正的 `yes`、`no` 类别概率。客户端按题号还原顺序，同时检查模型、概率一致性与词元用量。缺项或不一致时拒绝整批，不重试。这不是词表原始概率。
+
+内置 `openjev` 提供方的 `ctx.jev.scoreChoiceBatch` 用一个名额发送一份选择题请求，不受普通决策的 `questionsPerRequest` 拆组设置影响。调用方可先用 `fitsChoiceBatch` 检查输入预算。按问题和选项 ID 校验完整概率分布，保留选项概率和整批用量。该评分接口要求每项概率大于零，以便计算对数比；模型不符、缺分或用量无效时拒绝整批。普通 `decide()` 的单选语义不变。
+
 `ctx.jev.scorePositions({ instruction, prefill, count }, signal)` 是内置 `chat-completions` 提供方的可选内部方法。调用前须确认目标服务和发送的文本均已获准。助手预填文本须按评分顺序包含 1～400 个 ` Answer: No` 标记，指令中不得包含该标记。一次调用占用一个排队名额，只发送一次带 `vllm_xargs.jev_score_v1` 的请求，不发送 `prompt_logprobs`。客户端将完整请求体限制在 131,072 字节以内，网关须在分词后执行 16,384 词元上限。`jev_scores` 按从零开始的位置返回 ` Yes` 和 ` No` 的原始自然对数概率，不代表已校准的类别判断。调用失败或响应不完整时抛错，不拆单、不重试。普通 `decide()` 不使用此扩展。
 
 <a id="configure-the-gateway"></a>
@@ -59,7 +63,14 @@ kind: "package-bundle"
 | `protocol` | `openjev` | 决策协议：OpenJev（`openjev`）、Typesafe（`typesafe`），或面向任意 OpenAI 兼容端点的 `chat-completions`。后者把每个问题写成文字提问——`noul` 问是非，`choice` 为每个选项给出一个字母——并从 `logprobs` 读取答案 token 的概率；`score` 没有这种问法，会被拒绝 |
 | `effort` | `low` | OpenJev 推理 effort：`low` 或 `high`；Typesafe 不发送该扩展 |
 | `timeoutMs` | `30000` | 每组发出后适用的服务超时，单位为毫秒。使用 `chat-completions` 时，同组问题依次请求，共用一次计时。调用方的取消信号也覆盖排队时间。 |
-| `maxConcurrentRequests` | 不设置 | 同一 Jev 实例内所有判定共享的在途调用上限。设置后，最多再按先后顺序等待上限 16 倍的问题组，超过时返回 `rate-limited`。等待中取消的组不会发出。省略时直接发送。 |
+| `maxConcurrentRequests` | 保护模式下为 `4` | 同一 Jev 实例的判定共用在途名额。最多另有上限 16 倍的问题组按提交顺序等待，排队时不占名额或在途字节。超出队列上限返回 `rate-limited`。没有启用故障保护或字节限制时，省略此项表示直接发送。 |
+| `maxConcurrentPerSession` | 不设置 | 按本地会话分别排队。每次给一个会话放行一份请求，再轮到其他会话。每个会话的上限和所有会话共用的上限同时生效。 |
+| `maxInputTokens` | 不设置 | D3 文本请求的单次预留上限。按完整请求体字节、每个问题重复的状态和每问 256 个额外词元估算，非精确分词；不用于多模态输入。 |
+| `maxBatchTokens` | 不设置 | 同一 Jev 实例在途请求的预留总和上限。与 `maxInputTokens` 一起设置，启用 `strictStructuredDecision`。上限不得超过 131,072；每份请求最多 64 问。服务端仍会为每问独立编码。 |
+| `maxRequestBytes` | 保护模式下为 `32768` | 按内置提供方实际序列化的 UTF-8 请求体计量，包括问题、模型名、封装和转义。超过上限时在本地拒绝，不触发网关故障保护。不设此项时，默认值不超过在途总上限。 |
+| `maxInFlightBytes` | 保护模式下为 `65536` | 同一实例的内置决策和批量评分共用输入预算。按单次请求计量；旧聊天协议逐问串行，按组内最大请求预留。字节数不是模型词元数或显存用量。 |
+| `strictStructuredDecision` | `false` | 严格的原生网关只接收模型、状态和问题，不传 `effort`。除完整请求体外，在途预算还为第二个及后续问题各预留一份共享状态的 UTF-8 字节数。该预留不等于服务端实际词元数。 |
+| `stopOnProviderFailure` | `false` | 启用此项或指定任一字节限制时，应用表中的保护模式默认上限。只有启用此项时，首次网关报错、超时或响应无效后才会拦截排队及后续的内置决策、批量评分和预热，直到重新加载插件。已发出的请求仍可完成。调用方主动取消不会触发保护。 |
 | `apiKeyEnv` | 无 | 每次请求解析的凭据引用 |
 | `keepAliveMs` | 无 | 专用直连连接空闲后保留复用的时长；省略时使用进程级传输。经已配置 HTTP 代理的请求始终使用代理的传输 |
 | `http2` | `false` | 在专用连接上协商 HTTP/2；需要 `keepAliveMs` |

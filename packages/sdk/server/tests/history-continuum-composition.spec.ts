@@ -1,3 +1,5 @@
+import { createServer } from 'node:http'
+import Jev from '../../../experimental/apus-dsh-jev-plugin/src/index.ts'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -14,11 +16,12 @@ import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
-import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
-import { describe, expect, it, vi } from 'vitest'
+import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { HarnessSdkJsonRpcServer } from '../src/index.ts'
+import ContinuumJev from '../../../experimental/continuum-jev/src/index.ts'
 
 const history = [
   { role: 'user' as const, content: 'My brother is 28.' },
@@ -48,12 +51,51 @@ function textBlocks(value: unknown): string[] {
   })
 }
 
+interface ReplayScenario {
+  name: string
+  memoryEnabled: boolean
+  indexConfirmed: boolean
+  indexPending: boolean
+  parallel?: boolean
+  cancelReplay?: boolean
+  slots?: number
+  interruptAppend?: boolean
+  requestLimits?: boolean
+  requested?: number
+  nativeBatch?: boolean
+  singleQuestion?: boolean
+  noMatchTags?: boolean
+  paired?: boolean
+  longBatch?: boolean
+  batchScoring?: boolean
+  lookup?: string
+}
+
 describe('two-phase history through a real Loader composition', () => {
-  it.each([
+  it.each<ReplayScenario>([
     { name: 'native history', memoryEnabled: false, indexConfirmed: true, indexPending: false },
     { name: 'indexed Continuum', memoryEnabled: true, indexConfirmed: true, indexPending: false },
     { name: 'overlapping first replay', memoryEnabled: true, indexConfirmed: true, indexPending: false, parallel: true },
     { name: 'per-request concurrency', memoryEnabled: true, indexConfirmed: true, indexPending: false, parallel: true, requestLimits: true },
+    ...['no match', 'paging', 'errors', 'ignores final', 'new sources', 'restored blocks'].map(lookup => ({
+      name: `bounded lookup: ${lookup}`, memoryEnabled: true, indexConfirmed: true, indexPending: false, lookup,
+    })),
+    { name: 'one question per message', memoryEnabled: true, indexConfirmed: true, indexPending: false,
+      batchScoring: true, nativeBatch: true, singleQuestion: true },
+    { name: 'two isolated questions per batch', memoryEnabled: true, indexConfirmed: true, indexPending: false,
+      batchScoring: true, nativeBatch: true, singleQuestion: true, paired: true },
+    { name: 'no-match classification with one record', memoryEnabled: true, indexConfirmed: true, indexPending: false,
+      batchScoring: true, nativeBatch: true, singleQuestion: true, noMatchTags: true },
+    { name: 'no-match classification with coalesced records', memoryEnabled: true, indexConfirmed: true, indexPending: false,
+      batchScoring: true, nativeBatch: true, singleQuestion: true, noMatchTags: true, paired: true },
+    { name: 'paired compact', memoryEnabled: true, indexConfirmed: true, indexPending: false,
+      batchScoring: true, nativeBatch: true, paired: true },
+    { name: 'bounded compact', memoryEnabled: true, indexConfirmed: true, indexPending: false,
+      batchScoring: true, nativeBatch: true, paired: true, longBatch: true },
+    { name: 'long native binary batch', memoryEnabled: true, indexConfirmed: true, indexPending: false,
+      batchScoring: true, nativeBatch: true, longBatch: true },
+    { name: 'native binary batch', memoryEnabled: true, indexConfirmed: true, indexPending: false, batchScoring: true, nativeBatch: true },
+    { name: 'selective replay', memoryEnabled: true, indexConfirmed: true, indexPending: false, batchScoring: true },
     { name: 'interrupted source append', memoryEnabled: true, indexConfirmed: true, indexPending: false, interruptAppend: true },
     { name: 'cancelled first replay', memoryEnabled: true, indexConfirmed: true, indexPending: false, parallel: true, cancelReplay: true },
     { name: 'cancelled request window', memoryEnabled: true, indexConfirmed: true, indexPending: false,
@@ -63,12 +105,48 @@ describe('two-phase history through a real Loader composition', () => {
     { name: 'pending Continuum index', memoryEnabled: true, indexConfirmed: false, indexPending: true },
   ])('uses the APUS memory configuration for $name', async ({
     memoryEnabled, indexConfirmed, indexPending, parallel = false, cancelReplay = false,
-    slots = 4, interruptAppend = false, requestLimits = false, requested,
+    slots = 4, interruptAppend = false, requestLimits = false, requested, batchScoring = false,
+    nativeBatch = false, longBatch = false, paired = false, singleQuestion = false, noMatchTags = false, lookup,
   }) => {
+    const bounded = lookup !== undefined
     const root = await mkdtemp(join(tmpdir(), 'dsh-sdk-history-continuum-'))
     let context: Context | undefined
     let server: HarnessSdkJsonRpcServer | undefined
     try {
+      const nativeCalls: { path: string | undefined; body: { model: string; questions: Record<string, object> } }[] = []
+      let endpoint: string | undefined
+      if (nativeBatch) {
+        const listener = createServer((req, res) => {
+          let raw = ''
+          req.setEncoding('utf8').on('data', (part: string) => { raw += part })
+          req.on('end', () => {
+            const body = JSON.parse(raw) as typeof nativeCalls[number]['body']
+            nativeCalls.push({ path: req.url, body })
+            const answers = Object.fromEntries(Object.keys(body.questions).map((key, index): [string, object] => {
+              if (singleQuestion && Object.hasOwn(body.questions[key]!, 'criteria')) {
+                const winner = key === 'm0' ? 5 : 9
+                const weights: (readonly [string, number])[] = Array.from({ length: 25 }, (_, i) => [
+                  [`t${i}_yes`, i === 23 ? 128 : i === winner ? 256 : 1] as const, [`t${i}_no`, 1] as const,
+                ]).flat()
+                const hasNone = Object.hasOwn((body.questions[key] as { criteria: object }).criteria, 'no_match')
+                if (hasNone) weights.push(['no_match', 1])
+                const total = hasNone ? 433 : 432
+                const probabilities = Object.fromEntries(weights.reverse().map(([id, w]) => [id, w / total] as const))
+                return [key, { type: 'choice', probabilities, choice: `t${winner}_yes`, confidence: 256 / total }]
+              }
+              const yes = index % 25 === 0 ? 0.97 : 0.03
+              return [key, { type: 'noul', noul: yes, probabilities: { yes, no: 1 - yes } }]
+            }))
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ object: 'structured_decision', model: body.model, answers, usage: { input_tokens: 2345, output_tokens: 0 } }))
+          })
+        })
+        await new Promise<void>((resolve, reject) => listener.once('error', reject).listen(0, '127.0.0.1', resolve))
+        onTestFinished(async () => { await listener[Symbol.asyncDispose]() })
+        const address = listener.address()
+        if (!address || typeof address === 'string') throw new Error('Missing test listener')
+        endpoint = `http://127.0.0.1:${address.port}/v1`
+      }
       const configPath = join(root, 'cordis.yml')
       await writeFile(configPath, JSON.stringify([
         { id: 'projection', name: 'cordis:projection' },
@@ -80,6 +158,19 @@ describe('two-phase history through a real Loader composition', () => {
         } },
         { id: 'tools', name: 'cordis:tools' },
         { id: 'tokenMeter', name: 'cordis:token-meter' },
+        ...(nativeBatch ? [{ id: 'native', name: 'cordis:native', config: {
+          ...(paired || singleQuestion ? { strictStructuredDecision: true, maxConcurrentRequests: 8, maxInFlightBytes: 131072,
+            maxConcurrentPerSession: 2, maxBatchTokens: 131072, maxInputTokens: 65536 } : {}),
+          endpoint, model: 'native-fixture', providerId: 'fixture', protocol: 'openjev',
+          questionsPerRequest: singleQuestion ? 1 : 4, stopOnProviderFailure: true,
+        } }] : []),
+        ...(batchScoring ? [{ id: 'decision', name: 'cordis:decision', config: {
+          ...(paired ? { compactNativeTags: true, compactBatchRows: 2 } : {}),
+          ...(singleQuestion ? { compactNativeTags: true, singleQuestionTags: true, noMatchTags } : {}),
+          mode: 'active', batchTagScoring: true, sessionDataClasses: ['workspace'], ...(nativeBatch ? { maxRequestBytes: 131072 } : {}),
+          tagsPath: new URL('../../../experimental/continuum-jev/config/l1-memory-tags-interface-children.json', import.meta.url).pathname,
+          privacyPolicy: { mode: 'controlled', approvedRemoteIds: ['fixture'], approvedRemoteDataClasses: ['workspace'] },
+        } }] : []),
         { id: 'agents', name: 'cordis:agents' },
         { id: 'loop', name: 'cordis:loop', config: { agents: [] } },
         { id: 'memory', name: 'cordis:memory', config: {
@@ -93,6 +184,7 @@ describe('two-phase history through a real Loader composition', () => {
           maxTotalBytes: 2048,
           historyRetainTokens: 1,
           historyReplayConcurrency: slots,
+          ...(bounded ? { sharing: 'session', evidenceCoverageMode: 'active', maxHistoryLookupSteps: 6, historyRetainTokens: 2048 } : {}),
         } },
       ]))
       const started = Promise.withResolvers<undefined>()
@@ -132,8 +224,11 @@ describe('two-phase history through a real Loader composition', () => {
         await overlap(candidate.content, signal)
         return { id: candidate.id, tags: ['history'], taxonomy: { version: 'test', sha256: '1'.repeat(64) } }
       }
+      const positions: number[] = []
       context = await boot('sdk-history-test', configPath, [], (rootContext) => {
         Object.assign(rootContext.loader.builtins, {
+          native: Jev,
+          decision: ContinuumJev,
           projection: SessionProjectionRegistry,
           llm: LlmRuntime,
           sessions: SessionStore,
@@ -147,8 +242,19 @@ describe('two-phase history through a real Loader composition', () => {
         })
         // Continuum's feature switch requires the Reflex service to be present.
         // The history write path does not call Jev; this test keeps that boundary local.
-        rootContext.provide('jev', {})
-        rootContext.provide('continuumMemoryAdmitter', {
+        if (!nativeBatch) rootContext.provide('jev', batchScoring ? {
+          isEnabled: () => true,
+          providerInfo: () => ({ id: 'fixture', endpoint: 'https://fake.invalid', model: 'fixture' }),
+          async scorePositions({ count }: { count: number }) {
+            positions.push(count)
+            const offsets = Array.from({ length: count }, (_, i) => 20 + i * 5)
+            return { model: 'fixture', usage: { inputTokens: 2048, outputTokens: 1 }, jev_scores: {
+              version: 1, yes_id: 7179, no_id: 2233, positions: offsets,
+              yes: offsets.map((_, i) => i % 25 ? -6 : -0.5), no: offsets.map(() => -1),
+            } }
+          },
+        } : {})
+        if (!batchScoring) rootContext.provide('continuumMemoryAdmitter', {
           admit: async () => ({ admitted: [] }),
           judgeExecution: judge,
           ...(parallel || interruptAppend ? { classifyStoredMessage: classify } : {}),
@@ -168,7 +274,35 @@ describe('two-phase history through a real Loader composition', () => {
           },
         })
       })
-      const adapter = new MockAdapter([textResponse('28'), textResponse('28 again')])
+      let executions = 0
+      if (bounded) {
+        for (const name of ['history_search', 'history_read', 'reflex_memory']) context.tools.register(defineContentToolFixture({
+          name, description: 'Read source history.', parameters: {},
+          async execute() {
+            executions++
+            if (lookup === 'errors') throw new Error('Source event is not a readable message')
+            if (lookup === 'restored blocks') {
+              const reference = `1:${Math.min(executions, 2)}`
+              return [{ type: 'text', text: JSON.stringify({ matches: [{ reference }], more: false }) }]
+            }
+            if (lookup === 'paging' || lookup === 'new sources') {
+              const start = lookup === 'paging' ? Math.min(executions, 2) : executions
+              return [{ type: 'text', text: `Source event #1, characters ${start}–${start + 1} of 32:` }]
+            }
+            return [{ type: 'text', text: 'No match (scanned 3 message(s), matched 0).' }]
+          },
+        }))
+      }
+      const limit = lookup === 'paging' || lookup === 'restored blocks' ? 5 : lookup === 'new sources' ? 6 : 3
+      const lookupTool = (index: number) => {
+        if (lookup === 'restored blocks') return 'reflex_memory'
+        return lookup === 'paging' || lookup === 'new sources' || index % 2 ? 'history_read' : 'history_search'
+      }
+      const adapter = new MockAdapter(bounded ? [
+        ...Array.from({ length: limit }, (_, i) => toolCallResponse(`lookup-${i}`, lookupTool(i), {})),
+        lookup === 'ignores final' ? toolCallResponse('rogue', 'history_search', {}) : textResponse('One value is missing.'),
+        textResponse('Next turn.'),
+      ] : [textResponse('28'), textResponse('28 again')])
       context.llm.registerAdapter(['recording'], adapter)
       const notifications: { method: string; params?: object }[] = []
       server = new HarnessSdkJsonRpcServer(context, {
@@ -180,6 +314,138 @@ describe('two-phase history through a real Loader composition', () => {
       const initialized = await server.initialize({ cwd: root, provider: 'recording', model: 'recording' })
       expect(initialized.capabilities?.includes('native-history/open-v1') ?? false).toBe(!memoryEnabled)
       expect(initialized.capabilities).toContain('history-timeline-v1')
+      if (bounded) {
+        const id = 'bounded-lookup'
+        await expect(server.handleRequest('debug/session/replay-history', {
+          sessionId: id, replayId: id, historyMessages: history,
+        })).resolves.toMatchObject({ canPrompt: true })
+        const agent = context.agents.get(SessionId(id))!
+        const prompt = async (text: string) => {
+          await server!.prompt({ sessionId: id, contentBlocks: [{ type: 'text', text }] })
+          await agent.whenIdle()
+        }
+        await prompt('How many days did we spend in both towns?')
+        expect(adapter.requests[0]?.tools?.length).toBeGreaterThan(0)
+        expect(executions).toBe(limit)
+        expect(adapter.requests).toHaveLength(limit + 1)
+        expect(adapter.requests[limit - 1]?.tools?.length).toBeGreaterThan(0)
+        expect(adapter.requests[limit]?.tools ?? []).toEqual([])
+        expect(JSON.stringify(adapter.requests[limit]?.messages)).toContain('Do not infer a total')
+        await prompt('Check another source.')
+        expect(adapter.requests[limit + 1]?.tools?.length).toBeGreaterThan(0)
+        expect(JSON.stringify(adapter.requests[limit + 1]?.messages)).not.toContain('Do not infer a total')
+        return
+      }
+      if (batchScoring) {
+        const messages = Array.from({ length: 16 }, (_, i) => [
+          { role: 'user', content: longBatch ? `订单${i}${'甲'.repeat(596)}` : `I ordered item ${i}.` },
+          { role: 'assistant', content: longBatch ? `回执${i}${'乙'.repeat(596)}` : `Item ${i} is ready.` },
+        ]).flat()
+        const params = { sessionId: 'selective-replay', replayId: 'grouped', historyMessages: messages, historyReplayConcurrency: 4 }
+        const result = await server.handleRequest('debug/session/replay-history', params)
+        expect(result).toMatchObject({ canPrompt: true, replayedMessages: 32, replayedTurns: 16, admittedRecords: 32 })
+        await using handle = await context.sessionPersistence.open(SessionId(params.sessionId), 'read')
+        const { events } = await handle.read()
+        const prepared = events.flatMap(e => e.type === 'continuum/memory-admission' && e.data.phase === 'prepared' ? [e.seq] : [])
+        const completed = events.flatMap(e => e.type === 'continuum/memory-admission' && e.data.phase === 'settled' ? [e.data.preparedSeq] : [])
+        expect(prepared).toHaveLength(32)
+        expect(completed.toSorted()).toEqual(prepared.toSorted())
+        expect(events.flatMap(e => e.type === 'debug/history-replay-progress' ? [e.data.nextMessageIndex] : []))
+          .toEqual(Array.from({ length: 16 }, (_, i) => 2 * (i + 1)))
+        if (singleQuestion) {
+          const count = paired ? 16 : 32
+          expect(nativeCalls).toHaveLength(count)
+          for (const { path, body } of nativeCalls) {
+            expect(path).toBe('/v1/systemone')
+            expect(Object.keys(body.questions)).toEqual(paired ? ['m0', 'm1'] : ['m0'])
+            expect(body).toHaveProperty('state.topics.length', 25)
+            expect(body).not.toHaveProperty('single')
+            for (const question of Object.values(body.questions)) {
+              expect(question).toHaveProperty('type', 'choice')
+              const keys = Array.from({ length: 25 }, (_, i) => noMatchTags
+                ? [`t${i}_no`, `t${i}_yes`] : [`t${i}_yes`, `t${i}_no`]).flat()
+              if (noMatchTags) keys.push('no_match')
+              expect(Object.keys((question as { criteria: object }).criteria)).toEqual(keys)
+            }
+            if (paired) {
+              const first = JSON.stringify(body.questions.m0)
+              const next = JSON.stringify(body.questions.m1)
+              const pattern = /I ordered item \d+|Item \d+ is ready/gu
+              expect(first.match(pattern)).toHaveLength(1)
+              expect(next.match(pattern)).toHaveLength(1)
+              expect(first.match(pattern)).not.toEqual(next.match(pattern))
+            }
+          }
+          const settled = events.flatMap(e => e.type === 'continuum/memory-admission' && e.data.phase === 'settled' ? [e.data] : [])
+          expect(settled.filter(r => r.response?.usage)).toHaveLength(count)
+          for (const row of settled) {
+            const state = row.request?.state
+            const position = typeof state === 'object' && state && 'rowOffset' in state ? state.rowOffset : undefined
+            if (typeof position !== 'number') throw new Error('Missing record offset')
+            expect(paired ? [0, 1] : [0]).toContain(position)
+            const tag = position === 0 ? 'library:education-sports' : 'library:history-geography'
+            expect(row.admittedTags).toEqual([[tag, 'library:computing-information', 'library:interface-properties']])
+            expect(Object.keys(row.response?.answers ?? {})).toEqual([`m${String(position)}`])
+            expect(row.request?.state).toMatchObject({
+              protocol: noMatchTags ? 'systemone_choice_no_match_v2' : 'systemone_choice_pairs_v1', count: paired ? 2 : 1,
+            })
+            if (noMatchTags) {
+              expect(state).toMatchObject({ policy: { vetoAbove: 0.45, protectAtLeast: 0.1, cuts: { length: 25 } } })
+              expect(state).not.toHaveProperty('margin')
+              expect(row.response?.answers[`m${position}`]).toHaveProperty('probabilities.no_match')
+            }
+            expect(Object.values(row.response?.answers ?? {}).map(a => a.type)).toEqual(['choice'])
+          }
+          expect(await server.handleRequest('debug/session/replay-history', params)).toEqual(result)
+          expect(nativeCalls).toHaveLength(count)
+          return
+        }
+        if (paired) {
+          const count = longBatch ? 32 : 16
+          expect(nativeCalls).toHaveLength(count)
+          for (const { body, path } of nativeCalls) {
+            expect(path).toBe('/v1/systemone')
+            expect(Buffer.byteLength(JSON.stringify(body))).toBeLessThanOrEqual(32768)
+            expect(Object.keys(body.questions)).toEqual(Array.from({ length: longBatch ? 25 : 50 }, (_, i) =>
+              `m${Math.floor(i / 25)}t${i % 25}`))
+            if (!longBatch) {
+              const row0 = JSON.stringify(body.questions.m0t0)
+              const row1 = JSON.stringify(body.questions.m1t0)
+              const quote = (q: string) => q.match(/I ordered item \d+|Item \d+ is ready/u)?.[0]
+              expect(quote(row0)).toBeDefined()
+              expect(quote(row1)).toBeDefined()
+              expect(quote(row0)).not.toEqual(quote(row1))
+              expect(row0).not.toContain(quote(row1))
+              expect(row0.includes('I ordered')).toBe(row1.includes('I ordered'))
+            }
+          }
+          const receipts = events.flatMap(e => e.type === 'continuum/memory-admission' && e.data.phase === 'settled' ? [e.data] : [])
+          expect(receipts.filter(r => r.response?.usage)).toHaveLength(count)
+          expect(receipts.every(r => r.reason === 'judged')).toBe(true)
+          expect(await server.handleRequest('debug/session/replay-history', params)).toEqual(result)
+          expect(nativeCalls).toHaveLength(count)
+          return
+        }
+        if (nativeBatch) {
+          expect(nativeCalls.map(c => c.path)).toEqual(Array.from({ length: 4 }, () => '/v1/systemone'))
+          for (const { body } of nativeCalls) {
+            expect(body.model).toBe('native-fixture')
+            expect(Buffer.byteLength(JSON.stringify(body))).toBeLessThanOrEqual(32_768)
+            if (longBatch) expect(JSON.stringify(body)).toMatch(/甲{596}|乙{596}/u)
+            expect(Object.keys(body.questions)).toEqual(Array.from({ length: 200 }, (_, i) => `m${Math.floor(i / 25)}t${i % 25}`))
+            expect(body).not.toHaveProperty('messages')
+          }
+          const receipts = events.flatMap(e => e.type === 'continuum/memory-admission' && e.data.phase === 'settled' ? [e.data] : [])
+          expect(receipts.filter(row => row.response?.usage)).toHaveLength(4)
+          expect(receipts.every(row => row.reason === 'judged')).toBe(true)
+          expect(receipts[0]).toMatchObject({ request: { state: { protocol: 'systemone_noul_v1', count: 200 } } })
+        } else expect(positions).toEqual([200, 200, 200, 200])
+        const progress = events.flatMap(e => e.type === 'debug/history-replay-progress' ? [e.seq] : [])
+        expect(events.filter(e => e.type === 'session/flushed' && e.seq > progress[0]! && e.seq < progress.at(-1)!)).toEqual([])
+        expect(await server.handleRequest('debug/session/replay-history', params)).toEqual(result)
+        expect(nativeBatch ? nativeCalls : positions).toHaveLength(4)
+        return
+      }
       if (requestLimits) {
         const messages = Array.from({ length: 4 }, (_, i) => [
           { role: 'user', content: `Input ${i}` }, { role: 'assistant', content: `Answer ${i}` },

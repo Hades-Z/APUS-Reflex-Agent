@@ -162,6 +162,9 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
     const guidance = 'For questions about earlier conversations, a search of archived excerpts does not cover the full history. '
       + 'If a missing fact could change the answer, check the original messages in this session when available. '
       + 'Stop when you have enough evidence or further searches yield no new facts. '
+      + 'An earlier assistant suggestion or estimate establishes what was suggested, not what the user chose, paid, or experienced. '
+      + 'For a personal calculation, verify that each input applies to the user. If a required value is missing, say which one; '
+      + 'do not substitute a generic estimate unless the user asks for one. '
       + 'Give the supported answer, with conditional counts if scope is ambiguous. Never infer a missing identity or place from the question.'
     const instructions = firstRequest.filter(message => message.role === 'system')
     expect(JSON.stringify(instructions).includes(guidance)).toBe(coverage)

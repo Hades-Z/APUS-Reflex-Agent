@@ -141,6 +141,26 @@ it('adds only separately supported item amounts and does not equate list size wi
   }
 })
 
+it('flags the missing side of a personal price comparison without turning old estimates into quotes', () => {
+  const query = 'How much will I save by using the ferry from the port to the island instead of a flight?'
+  const quote = { id: 'a', role: 'user', excerpt: 'The flight would cost $85. I am also considering the ferry.' } as const
+  const suggestion = { id: 'b', role: 'assistant', excerpt: 'The ferry typically costs $20 to $40.' } as const
+  const gap = selector.assessCoverage!(query, [quote, suggestion])
+  expect(gap.missing).toContain('ferry')
+  expect(gap.advice).toContain('first option')
+  expect(gap.advice).toContain('general estimate')
+  expect(gap.blocked).toBeUndefined()
+  const price = { id: 'c', role: 'user', excerpt: 'My ferry ticket costs $24.' } as const
+  expect(selector.assessCoverage!(query, [price, suggestion]).advice).toContain('second option')
+  expect(selector.assessCoverage!(query, [price, quote]).advice).toBeUndefined()
+  expect(selector.assessCoverage!(query, [quote, { ...price, excerpt: 'I have no quote for the ferry. The tour costs $24.' }]).advice)
+    .toContain('first option')
+  for (const request of ['What fare did you suggest for the ferry?', 'Estimate how much I could save using a ferry instead of a flight.',
+    'How much will I save by using the ferry at $30 instead of a flight?', 'How much time will I save by using the ferry instead of a flight?']) {
+    expect(selector.assessCoverage!(request, [quote, suggestion]).advice).toBeUndefined()
+  }
+})
+
 it('flags a repeated charge inside a longer message without adding unrelated purchases of the same price', () => {
   const evidence = [
     'I bought my pass for $15. I also got a new set of seat covers installed, which were $40.',

@@ -46,6 +46,7 @@ Choose this backend when consumers benefit from one artifact per session — nav
 |---|---|---|
 | `root` | required | Root directory for all session files |
 | `compression` | `'zstd'` | Physical encoding: `'zstd'` checksummed frames, or `'none'` newline-delimited UTF-8 text |
+| `maxReadbackBytes` | `134217728` | Combined uncompressed prefix budget for active Zstandard writers. Set `0` to disable reuse. After an append the reader checks the old bytes in the stable file against their digest before decoding only new frames. A mismatch or torn suffix requires a full decode. |
 
 Live-event write batching is not configuration: the batching window is the seam's internal scheduling policy inside each write handle.
 

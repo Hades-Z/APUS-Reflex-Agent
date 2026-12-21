@@ -82,6 +82,27 @@ it('offers the verified statement date even without a coverage pass, not a date 
   expect(batches[0]).toContainEqual(expect.objectContaining({ id: 'train', date: '2026-01-08', role: 'user', excerpt: content }))
 })
 
+it('offers the next duration statement in the same conversation without transferring a different trip', async () => {
+  const h = fixture('active')
+  function add(id: string, content: string, segment: number, index: number) {
+    const event = h.session.append('user/message', human(content), { surfaceOp: 'append' })
+    const source = { sessionId: h.session.id, eventSeq: event.seq }
+    h.controller.observe(h.store.create({ id: MemoryId(id), scope: 'own', kind: 'fact', content, sourceRefs: [source],
+      sourceTimes: [{ source, role: 'user', sourceSessionIndex: segment, messageIndex: index, rawMessageIndex: index,
+        statementTime: null }],
+    }))
+  }
+  add('visit', 'I just returned from Lisbon with my family.', 1, 0)
+  add('length', 'It was a 6-day trip with my family. Where should I go next?', 1, 2)
+  add('other', 'It was a 9-day trip with my family.', 2, 3)
+  add('noise', 'I looked up traveling days in total for our calendar.', 3, 4)
+  const query = 'How many days did I spend in total in Lisbon and Vienna?'
+  const result = await h.run(query)
+  expect(h.batches).toEqual([['visit', 'length']])
+  expect(result.text).toContain('6-day trip')
+  expect(result.text).not.toContain('9-day trip')
+})
+
 it('finds a missing fare inside the original judgement budget without reading another scope', async () => {
   const h = fixture('active')
   h.add('hotel', 'I paid $50 for the hotel.')

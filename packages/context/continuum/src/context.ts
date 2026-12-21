@@ -271,7 +271,10 @@ export interface ContinuumAdmittedMemory {
 }
 
 /** Text one closed step produced, offered to the execution adjudicator. */
-export type ContinuumExecutionCandidate = MemoryExecutionCandidate
+export type ContinuumExecutionCandidate = MemoryExecutionCandidate & {
+  /** Only a verified originating event permits same-role batching. */
+  readonly role?: 'assistant' | 'tool'
+}
 
 /** Replayable outcome returned by a mounted Reflex admitter. */
 export interface ContinuumMemoryAdmission {
@@ -281,6 +284,8 @@ export interface ContinuumMemoryAdmission {
 
 /** Optional Jev-backed admitter that selects and tags the compacted messages worth indexing. */
 export interface ContinuumMemoryAdmitter {
+  /** Same-role records that one replay judgement can score together. Absent for single-record providers. */
+  readonly replayBatchSize?: number
   admit(
     agent: Agent,
     input: {

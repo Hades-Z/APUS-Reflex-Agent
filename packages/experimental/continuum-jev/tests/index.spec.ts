@@ -334,7 +334,7 @@ describe('Continuum evidence decisions', () => {
     const candidates = [{ ...first, excerpt: 'I bought clay for $17.' }, { ...second, excerpt: 'I might buy a $50 kiln.' }]
     const result = await selectContinuumMemory(provider, { ...activeConfig, evidenceSelection: true }, { query, candidates })
     const question = provider.calls[0]?.questions.m0
-    expect(question).toMatchObject({ criteria: { true: expect.stringContaining('one completed purchase with an amount') } })
+    expect(question).toHaveProperty('criteria.true', expect.stringContaining('one completed purchase with an amount'))
     expect(question?.instructions).toContain('Candidate m0: «I bought clay for $17.»')
     expect(result.selectedIds).toEqual(['a'])
     expect(result.evaluation.policy?.minRelevance).toBe(0.7)
@@ -367,7 +367,7 @@ describe('Continuum evidence decisions', () => {
   ])('uses the requested unit of evidence for %s', async (query, rule) => {
     const provider = fake()
     await selectContinuumMemory(provider, { ...activeConfig, evidenceSelection: true }, { ...input, query })
-    expect(provider.calls[0]?.questions.m0).toMatchObject({ criteria: { true: expect.stringContaining(rule) } })
+    expect(provider.calls[0]?.questions.m0).toHaveProperty('criteria.true', expect.stringContaining(rule))
   })
 
   it('spends each relevance slot on a distinct excerpt before repeating one, without inventing a score', async () => {
@@ -566,6 +566,17 @@ describe('Continuum evidence decisions', () => {
     expect(provider.calls[0]?.questions.m0?.instructions).toContain(`Candidate m0: «${excerpt}»`)
     expect(result.selectedIds).toEqual(['a'])
     expect(provider.calls).toHaveLength(1)
+  })
+
+  it('requests partial duration evidence for a total without transferring a missing value', async () => {
+    const provider = fake([0.02, 0.9])
+    const query = 'How many days in total did I spend in Bergen and Oslo?'
+    const candidates = [{ ...first, excerpt: 'I visited Bergen with family.' }, { ...second, excerpt: 'Our trip lasted six days.' }]
+    const result = await selectContinuumMemory(provider, { ...activeConfig, evidenceSelection: true }, { query, candidates })
+    expect(provider.calls).toHaveLength(1)
+    expect(provider.calls[0]?.questions.m0?.instructions).toContain('one part of the total')
+    expect(provider.calls[0]?.questions.m1?.instructions).toContain('Do not transfer values')
+    expect(result.selectedIds).toEqual(['b'])
   })
 
   it('requires a link to the requested entity instead of borrowing a missing place from the question', async () => {

@@ -23,8 +23,10 @@ export interface Config {
   readonly maxFrameBytes: number
   /** Maximum total query and document windows in one request. */
   readonly maxGrams: number
-  /** Maximum time for starting and using the worker, in milliseconds. */
+  /** Maximum time for queuing, starting and using the worker, in milliseconds. */
   readonly timeoutMs: number
+  /** Active and waiting requests combined. One preserves immediate rejection while busy. */
+  readonly maxPendingRequests?: number
   /** Maximum number of compensation candidates without comparable tags. */
   readonly untaggedLimit: number
 }
@@ -35,6 +37,7 @@ const Config = z.object({
   maxFrameBytes: z.number().step(1).min(1024).default(4 * 1024 * 1024),
   maxGrams: z.number().step(1).min(1).default(250_000),
   timeoutMs: z.number().step(1).min(1).max(timerMax).default(3_000),
+  maxPendingRequests: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(1),
   untaggedLimit: z.number().step(1).min(0).default(2),
 })
 
@@ -243,14 +246,17 @@ export default class ContinuumNormalization extends Service implements Continuum
 
   readonly untaggedLimit: number
   private worker: Worker | undefined
-  private disposed = false
+  private readonly lifetime = new AbortController()
+  private readonly waiting = new Set<() => void>()
   private pending = false
+
+  private get disposed(): boolean { return this.lifetime.signal.aborted }
 
   constructor(ctx: Context, private readonly config: Config) {
     super(ctx, 'continuumTextRanker')
     this.untaggedLimit = config.untaggedLimit
     ctx.effect(() => async () => {
-      this.disposed = true
+      this.lifetime.abort()
       const worker = this.worker
       if (worker !== undefined) await this.close(worker)
     })
@@ -302,13 +308,21 @@ export default class ContinuumNormalization extends Service implements Continuum
   private async request(method: string, params: object, signal: AbortSignal, label: string): Promise<unknown> {
     signal.throwIfAborted()
     if (this.disposed) throw new Error('Continuum ranker is closed')
-    const runtime = this.ctx.get('subprocess')
-    if (!(runtime instanceof LocalSubprocessRuntime)) throw new Error('Continuum ranking requires the local subprocess provider')
-    if (this.pending) throw new Error('Continuum ranker is busy')
+    if (this.pending && this.waiting.size + 1 >= (this.config.maxPendingRequests ?? 1)) throw new Error('Continuum ranker is busy')
     if (Buffer.byteLength(JSON.stringify(params), 'utf8') + 256 > this.config.maxFrameBytes) throw new Error('Authorized corpus exceeds the ranking request limit')
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.config.timeoutMs), this.lifetime.signal])
+    if (this.pending) {
+      try {
+        await this.waitForSlot(deadline)
+      } catch (error: unknown) {
+        throw this.classify(error, signal, label)
+      }
+    }
     this.pending = true
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.config.timeoutMs)])
     try {
+      deadline.throwIfAborted()
+      const runtime = this.ctx.get('subprocess')
+      if (!(runtime instanceof LocalSubprocessRuntime)) throw new Error('Continuum ranking requires the local subprocess provider')
       const worker = this.worker ?? await this.start(runtime, deadline)
       deadline.throwIfAborted()
       return await worker.peer.request(method, params, deadline)
@@ -316,8 +330,27 @@ export default class ContinuumNormalization extends Service implements Continuum
       if (this.worker !== undefined) await this.close(this.worker)
       throw this.classify(error, signal, label)
     } finally {
-      this.pending = false
+      const next = this.waiting.values().next()
+      if (next.done) this.pending = false
+      else next.value()
     }
+  }
+
+  /** Transfer the occupied slot directly to the oldest live request. Cancellation never closes another caller's worker. */
+  private waitForSlot(deadline: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const enter = () => {
+        this.waiting.delete(enter)
+        deadline.removeEventListener('abort', cancel)
+        resolve()
+      }
+      const cancel = () => {
+        this.waiting.delete(enter)
+        reject(deadline.reason instanceof Error ? deadline.reason : new Error('Continuum request cancelled while waiting'))
+      }
+      this.waiting.add(enter)
+      deadline.addEventListener('abort', cancel, { once: true })
+    })
   }
 
   /**

@@ -76,6 +76,7 @@ interface SettledObservations {
 /** The Continuum capability used by history admission; no production import is loaded when absent. */
 interface HistoryContinuumMemory {
   replayAdmissionLimit?(): number | undefined
+  replayBatchSize?(): number
   admitReplayedHistory(agent: Agent, scope?: { readonly replayId: string; readonly afterSeq: SessionSeq; readonly concurrency?: number },
     write?: () => Promise<void>, signal?: AbortSignal): Promise<void>
   supportsReplayTurnAdmission?(): boolean
@@ -1461,6 +1462,8 @@ export class HarnessSdkJsonRpcServer {
         throw new Error('Replay admission is no longer available at the requested concurrency')
       }
       const requested = window === undefined ? {} : { concurrency: window }
+      // A slot can cover several records only when the active provider batches them. The caller's slot count never changes.
+      const collectionWindow = window === undefined ? undefined : window * (memory?.replayBatchSize?.() ?? 1)
       const admitTurn = active && memory && (window !== undefined || (prefix === undefined && memory.supportsReplayTurnAdmission?.()))
         ? async (write: () => Promise<void>, storedAfter?: SessionSeq) => {
           continueReplay()
@@ -1468,15 +1471,16 @@ export class HarnessSdkJsonRpcServer {
           await memory.admitReplayedHistory(agent, { replayId: params.replayId, afterSeq, ...requested }, write, signal)
           continueReplay()
         } : undefined
-      await writer.write(agent.session, sourceEvents, async (nextMessageIndex, throughSeq, closedTurn) => {
+      await writer.write(agent.session, sourceEvents, async (nextMessageIndex, throughSeq, closedTurn, group) => {
         continueReplay()
-        await this.drainSettled(agent, params.sessionId)
+        // The complete admission window has settled. Persist its sources before publishing any of its turn checkpoints.
+        if (!group || group.first) await this.drainSettled(agent, params.sessionId)
         continueReplay()
         agent.session.append('debug/history-replay-progress', {
           version: 1, replayId: params.replayId, nextMessageIndex, throughSeq, closedTurn, ...pressure,
         }, { ignorable: true })
         pressure = undefined
-        await this.drainSettled(agent, params.sessionId)
+        if (!group || group.last) await this.drainSettled(agent, params.sessionId)
         continueReplay()
       }, pressureEnabled ? async (turn, nextMessageIndex, stepEndSeq, closedThroughSeq) => {
         continueReplay()
@@ -1490,7 +1494,7 @@ export class HarnessSdkJsonRpcServer {
         }, { ignorable: true })
         failedAt = { turn, nextMessageIndex, progressSeq: progress.seq }
         return false
-      } : undefined, captureSource, admitTurn, window)
+      } : undefined, captureSource, admitTurn, collectionWindow)
       if (failedAt !== undefined) {
         await this.drainSettled(agent, params.sessionId)
         continueReplay()

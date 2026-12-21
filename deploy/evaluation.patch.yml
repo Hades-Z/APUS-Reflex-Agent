@@ -121,9 +121,15 @@
         endpoint: !!js 'process.env.JEV_ENDPOINT?.trim()'
         model: !!js 'process.env.JEV_MODEL?.trim()'
         apiKeyEnv: JEV_API_KEY
-        # The evaluation gateway is a vLLM OpenAI-compatible server, so decisions
-        # are asked in words and read from token probabilities. `openjev` would
-        # call /v1/systemone, which that server does not serve.
+        # A native gateway handles every tag in one decision. Stop after one failure, without automated probes.
+        stopOnProviderFailure: !!js 'process.env.JEV_PROTOCOL?.trim() === "openjev"'
+        strictStructuredDecision: !!js 'process.env.JEV_PROTOCOL?.trim() === "openjev"'
+        maxConcurrentRequests: !!js 'process.env.JEV_PROTOCOL?.trim() === "openjev" ? Number(process.env.JEV_MAX_CONCURRENT_REQUESTS ?? 4) : undefined'
+        maxConcurrentPerSession: !!js 'process.env.JEV_MAX_CONCURRENT_PER_SESSION ? Number(process.env.JEV_MAX_CONCURRENT_PER_SESSION) : undefined'
+        maxInputTokens: !!js 'process.env.JEV_MAX_INPUT_TOKENS ? Number(process.env.JEV_MAX_INPUT_TOKENS) : undefined'
+        maxBatchTokens: !!js 'process.env.JEV_MAX_BATCH_TOKENS ? Number(process.env.JEV_MAX_BATCH_TOKENS) : undefined'
+        maxRequestBytes: !!js 'process.env.JEV_PROTOCOL?.trim() === "openjev" ? Number(process.env.JEV_MAX_REQUEST_BYTES ?? 32768) : undefined'
+        maxInFlightBytes: !!js 'process.env.JEV_PROTOCOL?.trim() === "openjev" ? Number(process.env.JEV_MAX_IN_FLIGHT_BYTES ?? 65536) : undefined'
         protocol: !!js 'process.env.JEV_PROTOCOL?.trim() || "chat-completions"'
         # The served model thinks before answering unless its chat template is
         # told not to, which outlasts System3's 3 s skill-selection deadline:
@@ -138,6 +144,7 @@
       name: /workspace/packages/context/continuum-normalization/lib/index.js
       config:
         python: !!js 'process.env.CONTINUUM_RANKING_PYTHON || "/workspace/.python-venv/bin/python"'
+        maxPendingRequests: !!js 'Number(process.env.CONTINUUM_RANKING_MAX_PENDING_REQUESTS || 16)'
     - id: continuum-memory
       name: /workspace/packages/context/continuum/lib/index.js
       config:
@@ -183,6 +190,13 @@
         # which records the model sees.
         mode: !!js 'process.env.CONTINUUM_JEV_MODE || "active"'
         selection: rank
+        # Paired options use one question per record. Never fall back to the split legacy route.
+        batchTagScoring: !!js 'process.env.CONTINUUM_JEV_NO_MATCH_TAGS === "true" || process.env.CONTINUUM_JEV_SINGLE_QUESTION_TAGS === "true" || process.env.CONTINUUM_JEV_BATCH_TAG_SCORING === "true"'
+        singleQuestionTags: !!js 'process.env.CONTINUUM_JEV_NO_MATCH_TAGS === "true" || process.env.CONTINUUM_JEV_SINGLE_QUESTION_TAGS === "true"'
+        noMatchTags: !!js 'process.env.CONTINUUM_JEV_NO_MATCH_TAGS === "true"'
+        compactNativeTags: !!js 'process.env.JEV_PROTOCOL?.trim() === "openjev"'
+        compactBatchRows: !!js 'Number(process.env.CONTINUUM_JEV_COMPACT_BATCH_ROWS ?? 1)'
+        batchTagConcurrency: !!js 'Number(process.env.CONTINUUM_JEV_BATCH_TAG_CONCURRENCY ?? (process.env.JEV_PROTOCOL?.trim() === "openjev" ? 4 : 1))'
         evidenceSelection: true
         minRelevance: !!js 'Number(process.env.CONTINUUM_MIN_RELEVANCE ?? 0.7)'
         tagsPath: !!js 'process.env.CONTINUUM_MEMORY_TAGS_PATH || "/workspace/packages/experimental/continuum-jev/config/l1-memory-tags-interface-children.json"'
