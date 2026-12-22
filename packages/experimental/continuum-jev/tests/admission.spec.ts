@@ -562,7 +562,7 @@ describe('Continuum Reflex admitter service', () => {
     { compactBatchRows: 1, fits: true, expected: [1, 1, 1] },
     { compactBatchRows: 2, fits: false, expected: [1, 1, 1] },
     { compactBatchRows: 2, fits: true, expected: [1, 2] },
-  ])('groups adjacent tool results under $compactBatchRows rows when the pair fits: $fits', async ({ compactBatchRows, fits, expected }) => {
+  ] as const)('groups adjacent tool results under $compactBatchRows rows when the pair fits: $fits', async ({ compactBatchRows, fits, expected }) => {
     const sent: number[] = []
     let pairFits = fits
     const jev = { ...fake(), nativeNoulBatch: true,
