@@ -400,7 +400,7 @@ describe('Continuum Reflex admitter service', () => {
     bundledTaxonomy?: boolean
     batchTagScoring?: boolean
     singleQuestionTags?: boolean
-    compactBatchRows?: ContinuumJevConfig['compactBatchRows']
+    compactBatchRows?: 1 | 2
     noMatchTags?: boolean
     noMatchVetoAbove?: number
   } = {}) {
