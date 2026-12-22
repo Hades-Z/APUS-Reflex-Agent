@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { CompactionId } from '@deepseek-ai/dsh-compaction'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'
@@ -12,7 +13,7 @@ import AutoEvalMonitorBackend from '../src/index.ts'
 import { persistRunIntent } from '../src/intent.ts'
 import type { MonitorEnvelope } from '../src/outbox.ts'
 
-it('bounds root replay copies under pressure and delivers the original ordered burst in groups', async () => {
+it.each(['replay', 'manual', 'sdk'] as const)('bounds root copies and delivers an ordered %s burst in groups', async (source) => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-replay-range-'))
   const ctx = new Context()
   const storage = new JsonStorageBackend(join(root, 'queue'))
@@ -33,7 +34,10 @@ it('bounds root replay copies under pressure and delivers the original ordered b
     if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('native monitor did not mount')
     const session = ctx.sessions.create(SessionId('range-root'))
     await using _log = await ctx.sessionPersistence.create(session.header)
-    await backend.beginReplay(session, { runId: 'range', triggerKind: 'evaluation', traceUserId: 'qa' })
+    const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'An online question' }] })
+    if (source === 'replay') await backend.beginReplay(session, { runId: 'range', triggerKind: 'evaluation', traceUserId: 'qa' })
+    else await backend.trackTurn(session, { runId: 'range', triggerKind: source, traceUserId: 'qa',
+      ...(source === 'manual' ? { traceScope: 'session' as const } : {}) }, String(message.id))
     const run = backend['runs'].get('range')
     if (!run) throw new Error('missing monitor registration')
     const commits = vi.spyOn(run.unit, 'setGlobal')
@@ -43,16 +47,35 @@ it('bounds root replay copies under pressure and delivers the original ordered b
       if (typeof chunk === 'string' && chunk.startsWith('DSH_HISTORY_DIAG_MONITOR ')) timing.push(chunk)
       return true
     })
-    for (let turn = 1; turn <= 32; turn++) {
-      backend.withReplaySource(session, () => session.append('turn/start', { turn }))
-      backend.withReplaySource(session, () => session.append('turn/end', { turn, reason: { kind: 'completed' } }))
+    const replay = source === 'replay'
+    const count = replay ? 64 : 63
+    if (replay) {
+      for (let turn = 1; turn <= 32; turn++) {
+        backend.withReplaySource(session, () => session.append('turn/start', { turn }))
+        backend.withReplaySource(session, () => session.append('turn/end', { turn, reason: { kind: 'completed' } }))
+      }
+    } else {
+      session.append('turn/start', { turn: 1 })
+      session.append('user/message', message, { surfaceOp: 'append' })
+      for (let step = 1; step <= 30; step++) {
+        session.append('step/start', { turn: 1, step })
+        session.append('step/end', { turn: 1, step })
+      }
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     }
     expect(run.queue.length).toBeLessThanOrEqual(4)
-    await ctx.sessions.flush(session)
-    await backend.finish('range', 'succeeded')
-    await vi.waitFor(() => { expect(sent.at(-1)?.final).toBe(true) })
-    expect(sent.filter(row => row.source_phase === 'history_replay').map(row => row.seq))
-      .toEqual(Array.from({ length: 64 }, (_, i) => run.firstSeq + i))
+    if (replay) {
+      await ctx.sessions.flush(session)
+      await backend.finish('range', 'succeeded')
+    }
+    await vi.waitFor(() => {
+      if (run.error) throw run.error
+      expect(sent.at(-1)?.final).toBe(true)
+    })
+    const rootRows = sent.filter(row => row.source_session_id === run.root)
+    expect(rootRows.map(row => row.seq)).toEqual(Array.from({ length: count }, (_, i) => run.firstSeq + i))
+    expect(rootRows.every(row => row.source_phase === (replay ? 'history_replay' : undefined))).toBe(true)
+    if (!replay) expect(rootRows[1]?.event).toMatchObject({ type: 'user/message', data: { id: message.id } })
     const writes = commits.mock.calls.map(([state]) => state as { sources: { id: string; seq: number }[] })
     const positions = writes.map(state => state.sources.find(source => source.id === 'range-root')?.seq)
     expect(new Set(positions.filter(seq => seq !== undefined)).size).toBe(16)
@@ -61,12 +84,60 @@ it('bounds root replay copies under pressure and delivers the original ordered b
     expect(timing[0]).not.toContain('range-root')
     const duration: unknown = expect.any(Number)
     expect(JSON.parse(timing[0]?.slice('DSH_HISTORY_DIAG_MONITOR '.length) ?? 'null')).toMatchObject({
-      count: 64, committed: true, flushMs: duration, queueMs: duration, readMs: duration,
+      count, committed: true, flushMs: duration, queueMs: duration, readMs: duration,
       projectMs: duration, persistMs: duration, capacityMs: duration, elapsedMs: duration,
     })
   } finally {
     vi.restoreAllMocks()
     vi.unstubAllEnvs()
+    await ctx.fiber.dispose()
+    await storage.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('retains a summary request captured between two live log ranges', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-online-summary-'))
+  const ctx = new Context()
+  const storage = new JsonStorageBackend(join(root, 'queue'))
+  const sent: MonitorEnvelope[] = []
+  try {
+    const deliveryIndex = await storage.kv.open({ name: 'index', version: 1, tables: ['runs'], hasGlobal: false, layout: 'per-record' })
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
+    await ctx.plugin(AutoEvalMonitorBackend, {
+      kv: storage.kv, deliveryIndex, limits: { maxBytes: 65536, batchItems: 4 }, pendingHandoffs: 1, summaryRequestBytes: 2048,
+      automaticDelivery: { maxAttempts: 1, retryDelayMs: 1, attemptTimeoutMs: 500 },
+      send: async (batch) => {
+        sent.push(...batch)
+        return { status: 'accepted', durable: true, count: batch.length }
+      },
+    })
+    const backend = ctx.sessionTelemetry
+    if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('native monitor did not mount')
+    const session = ctx.sessions.create(SessionId('summary-root'))
+    await using _writer = await ctx.sessionPersistence.create(session.header)
+    const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Calendar' }] })
+    await backend.trackTurn(session, { runId: 'summary', triggerKind: 'sdk', traceUserId: 'qa' }, String(message.id))
+    session.append('turn/start', { turn: 1 })
+    const { seq } = session.append('user/message', message, { surfaceOp: 'append' })
+    const compactionId = CompactionId('summary-call')
+    session.append('compaction/start', { turn: 1, compactionId })
+    const input = { model: 'fixture', provider: 'mock', messages: [message] }
+    const capture = backend.captureSummaryRequest(session, input)
+    if (!capture) throw new Error('summary capture not installed')
+    const summary = capture(compactionId, () => session.append('compaction/summary', {
+      compactionId, summary: [], rawOutput: [], llmStreamCall: true, shadowedRange: { start: seq, end: seq },
+      shadowedSeqs: [seq], shadowedTokenCount: 2, provider: input.provider, model: input.model,
+    }))
+    session.append('compaction/end', { turn: 1, compactionId })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await vi.waitFor(() => { expect(sent.at(-1)?.final).toBe(true) })
+    expect(sent.map(row => row.delivery_seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+    expect(sent.filter(row => row.summary_request_view)).toMatchObject([
+      { seq: summary.seq, summary_request_view: { ...input, compactionId, settlementSeq: summary.seq } },
+    ])
+  } finally {
     await ctx.fiber.dispose()
     await storage.close()
     await rm(root, { recursive: true, force: true })

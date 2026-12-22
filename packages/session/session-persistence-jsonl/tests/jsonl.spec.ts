@@ -1382,6 +1382,74 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
     await reader.close()
   })
 
+  it('shares immutable Session appends with the durable writer but snapshots other input', async () => {
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('live-immutable'))
+    const storage = ctx.sessionPersistence
+    if (!(storage instanceof JsonlSessionPersistence)) throw new Error('JSONL backend not mounted')
+    await using writer = await storage.create(session.header) as JsonlSessionHandle
+    const persist = vi.spyOn(storage, 'persistBatch')
+    try {
+      const original = session.append('turn/start', { turn: 1 })
+      await ctx.sessions.flush(session)
+      expect(persist.mock.calls[0]?.[1][0]).toBe(original)
+      const data = { turn: 1, reason: { kind: 'completed' as const } }
+      const supplied = Object.freeze({ type: 'turn/end' as const, seq: SessionSeq(1), time: 2, data })
+      writer.enqueueLive(supplied, () => {})
+      data.turn = 2
+      await ctx.sessionPersistence.flush()
+      expect(persist.mock.calls[1]?.[1][0]).not.toBe(supplied)
+      const { events } = await readAll(storage, session.id)
+      expect(events).toEqual([original, { ...supplied, data: { turn: 1, reason: { kind: 'completed' } } }])
+    } finally { persist.mockRestore() }
+  })
+
+  it('confirms only the requested live prefix while a later flush waits and can fail independently', async () => {
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('live-prefix'))
+    await using _writer = await ctx.sessionPersistence.create(session.header)
+    const storage = ctx.sessionPersistence
+    if (!(storage instanceof JsonlSessionPersistence)) throw new Error('JSONL backend not mounted')
+    const write = storage.persistBatch.bind(storage)
+    const firstStarted = Promise.withResolvers<undefined>()
+    const secondStarted = Promise.withResolvers<undefined>()
+    const allowFirst = Promise.withResolvers<undefined>()
+    const allowSecond = Promise.withResolvers<undefined>()
+    const failure = new Error('late write failed')
+    const persist = vi.spyOn(storage, 'persistBatch')
+      .mockImplementationOnce(async (...args) => {
+        firstStarted.resolve(undefined)
+        await allowFirst.promise
+        return write(...args)
+      })
+      .mockImplementationOnce(async () => {
+        secondStarted.resolve(undefined)
+        await allowSecond.promise
+        throw failure
+      })
+    try {
+      session.append('turn/start', { turn: 1 })
+      const first = ctx.sessions.flush(session)
+      await firstStarted.promise
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      const second = ctx.sessions.flush(session)
+      const settled = Promise.allSettled([first, second])
+      allowFirst.resolve(undefined)
+      await secondStarted.promise
+      const firstOutcome = await Promise.race([first, scheduler.yield()])
+      expect(firstOutcome).toBe(true)
+      expect((await readAll(storage, session.id)).events.map(e => e.seq)).toEqual([0])
+      allowSecond.resolve(undefined)
+      expect(await settled).toEqual([{ status: 'fulfilled', value: true }, { status: 'rejected', reason: failure }])
+      await expect(ctx.sessions.flush(session)).resolves.toBe(true)
+      expect((await readAll(storage, session.id)).events.map(e => e.seq)).toEqual([0, 1])
+    } finally {
+      allowFirst.resolve(undefined)
+      allowSecond.resolve(undefined)
+      persist.mockRestore()
+    }
+  })
+
   it('close drains a routed event that arrives while it waits for an in-flight append', async () => {
     const m = meta('late-closer', '/work')
     const handle = await ctx.sessionPersistence.create(m) as JsonlSessionHandle

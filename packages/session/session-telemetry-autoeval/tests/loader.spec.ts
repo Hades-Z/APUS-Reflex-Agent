@@ -148,14 +148,13 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
             if (missingSource) await vi.waitFor(() => { expect(backend.status('restart-run')?.acceptedThrough).toBe(2) })
           }
           const stop = vi.spyOn(backend, 'finish').mockRejectedValueOnce(new Error('interrupted before terminal checkpoint'))
-          const enqueue = Object.getOwnPropertyDescriptor(DurableMonitorOutbox.prototype, 'enqueue')?.value as DurableMonitorOutbox['enqueue']
+          const enqueue = Object.getOwnPropertyDescriptor(DurableMonitorOutbox.prototype, 'enqueueBatch')?.value as DurableMonitorOutbox['enqueueBatch']
           const failedType = stage === 'before-first-source' ? 'turn/start' : 'user/message'
-          const skip = vi.spyOn(DurableMonitorOutbox.prototype, 'enqueue').mockImplementation(function (this: DurableMonitorOutbox, event) {
-            const payload = event.event as { type?: string }
-            if (missingSource && event.run_id === 'restart-run' && payload.type === failedType) {
-              return Promise.reject(new Error('interrupted before source enqueue'))
-            }
-            return enqueue.call(this, event)
+          const matches = (event: MonitorSourceEnvelope) => event.run_id === 'restart-run'
+            && typeof event.event === 'object' && event.event !== null && 'type' in event.event && event.event.type === failedType
+          const skip = vi.spyOn(DurableMonitorOutbox.prototype, 'enqueueBatch').mockImplementation(function (this: DurableMonitorOutbox, batch, relieve) {
+            if (missingSource && batch.some(matches)) return Promise.reject(new Error('interrupted before source enqueue'))
+            return enqueue.call(this, batch, relieve)
           })
           try {
             if (stage === 'before-first-source') pending.append('turn/start', { turn: 1 })
@@ -165,12 +164,7 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
             await vi.waitFor(() => { expect(stop).toHaveBeenCalledWith('restart-run', 'succeeded') })
             if (missingSource) {
               await vi.waitFor(() => {
-                expect(skip.mock.calls.some(([source, relieve]) =>
-                  source.run_id === 'restart-run'
-                  && typeof source.event === 'object' && source.event !== null
-                  && 'type' in source.event && source.event.type === failedType
-                  && typeof relieve === 'function',
-                )).toBe(true)
+                expect(skip.mock.calls.some(([batch, relieve]) => batch.some(matches) && typeof relieve === 'function')).toBe(true)
               })
             } else {
               await vi.waitFor(() => { expect(backend.status('restart-run')?.pending).toBe(4) })

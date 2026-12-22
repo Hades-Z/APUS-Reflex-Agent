@@ -17,7 +17,7 @@ import z from '@deepseek-ai/schemastery'
 import { contributionRules, evidenceKind, orderScoringPool, selectComplementaryEvidence, topicTerms } from './evidence-selection.ts'
 import { dateHints, directionQuestions, evidenceQuestions, identityCandidates, jointQuestions, revisionTime, writeQuestions } from './evidence-questions.ts'
 import { assessCoverage } from './coverage.ts'
-import { noMatchPolicy, noMatchProtocol, scoreTags, sessionOwner } from './batch-tags.ts'
+import { fitsCompactRows, noMatchPolicy, noMatchProtocol, scoreTags, sessionOwner } from './batch-tags.ts'
 import { bundledTaxonomy, legacyTaxonomy, loadTaxonomy, type ContinuumMemoryTag, type TaxonomyEvidencePolicy, type TaxonomyIdentity, type TaxonomySnapshot } from './taxonomy.ts'
 
 export type { ContinuumMemoryTag } from './taxonomy.ts'
@@ -188,7 +188,7 @@ export interface ContinuumJevConfig {
   readonly noMatchVetoAbove?: number
   /** Minimum support probability for an already selected user tag when no-match wins without veto. Default 0.10. */
   readonly noMatchProtectAtLeast?: number
-  /** Historical messages eligible for coalescing before dispatch; the native question and input limits still apply. */
+  /** Same-role records eligible for coalescing before dispatch; the native question and input limits still apply. */
   readonly compactBatchRows?: number
   /** Process-wide tag batch ceiling. Omission allows four native batches or one legacy position batch. */
   readonly batchTagConcurrency?: number
@@ -869,9 +869,9 @@ class ContinuumJevPlugin extends Service {
           const settled = agent.session.append('continuum/memory-admission', result)
           return result.reason === 'judged' ? admittedFromReceipt(result, settled.seq)[0] : undefined
         }
+      const groupSize = tagGroupSize(config)
       const admitter: ContinuumMemoryAdmitter = {
-        ...(config.batchTagScoring ? { replayBatchSize: config.compactNativeTags
-          ? Math.min(config.compactBatchRows ?? 1, Math.floor(64 / questionTags(config).length)) : admissionBatchSize(config) } : {}),
+        ...(config.batchTagScoring ? { replayBatchSize: groupSize } : {}),
         admit: async (agent, input, signal): Promise<ContinuumMemoryAdmission> => {
           const durable = checkpoint(agent, signal)
           const admitted: ContinuumAdmittedMemory[] = []
@@ -914,6 +914,18 @@ class ContinuumJevPlugin extends Service {
             if (config.batchTagScoring) {
               end = start + 1
               while (role && end < start + size && input.candidates[end]?.role === role) end++
+              if (config.compactNativeTags && role === 'tool' && input.candidates[end]?.role === role) {
+                // Preserve the original partition on recovery, including an unconfirmed dispatch.
+                const recorded = saved.find(({ data }) => data.origin === 'execution' && data.batchIndex === batchIndex
+                  && data.batchTotal === input.candidates.length && data.candidateIds[0] === input.candidates[start]?.id)
+                if (recorded) {
+                  if (recorded.data.batchSize === 2 && recorded.data.candidateIds[1] === input.candidates[end]?.id) end++
+                } else if (groupSize === 2) {
+                  const jev = ctx.get('jev')
+                  if (jev && fitsCompactRows({ config, jev, role, tags: questionTags(config), policy: undefined },
+                    tagRows(input.candidates.slice(start, end + 1), config))) end++
+                }
+              }
             }
             const batch = input.candidates.slice(start, end)
             start = end
@@ -2004,7 +2016,7 @@ export async function selectContinuumMemory(
  * tag. Off and shadow modes, and every failure, index every candidate; shadow keeps the judged tags.
  * @param jev - provider-neutral Jev service, or undefined when Reflex is not mounted.
  * @param config - resolved mode, tags, tag threshold, request budget, deadline and outbound privacy policy.
- * @param input - at most {@link admissionBatchSize} candidates in Session order.
+ * @param input - Candidates in Session order. Compact tool results can use the same group size as replay.
  * @param signal - cancellation propagated to Jev; a prepared receipt may remain, without a settled success.
  * @param beforeDispatch - Session owners must provide a durable checkpoint; an undefined return prevents dispatch.
  * @param agent - Session owner for combining same-role concurrent admissions.
@@ -2022,7 +2034,7 @@ export async function admitContinuumMemory(
   config = freezeTaxonomy(config)
   assertConfig(config)
   signal?.throwIfAborted()
-  const size = admissionBatchSize(config)
+  const size = input.subject === 'executed output' && input.executionRole === 'tool' ? tagGroupSize(config) : admissionBatchSize(config)
   if (input.candidates.length > size) throw new RangeError(`admission batches hold at most ${String(size)} candidates`)
   const tags = questionTags(config)
   const identity = taxonomyIdentity(config)
@@ -2062,31 +2074,37 @@ export async function admitContinuumMemory(
   })
   if (config.mode === 'off') return fallback('off')
   if (jev === undefined) return fallback('provider-unavailable')
-  const key = (candidate: number, tag: number): string => `m${String(candidate)}t${String(tag)}`
-  const unresolved: JevRequest = {
-    // Measured on the deployed model: any shared state, even the question keys, lowers tag probabilities; each question
-    // quotes its message.
-    state: {},
-    questions: Object.fromEntries(input.candidates.flatMap((candidate, index) => tags.map((tag, position) => [key(index, position), {
-      type: 'noul' as const,
-      instructions: tagInstructions(quoteForTag(candidate.content, config.maxQuotedChars ?? 600, tag), tag, evidencePolicy, input.subject),
-      criteria: { true: 'Yes.', false: 'No.' },
-    }]))),
-  }
-  const keys = input.candidates.flatMap((_candidate, index) => tags.map((_tag, position) => key(index, position)))
   const prepare = beforeDispatch === undefined
     ? undefined
     : (request: JevRequest, previous: readonly TaxonomyBatchReceipt[]) =>
       beforeDispatch(fallback('prepared', 'pending', request, undefined, previous))
-  const batch = config.batchTagScoring ? await scoreTags({
-    jev, config: policy, tags, taxonomy: identity, current: input.isCurrent, signal, writeId: input.writeId,
-    role: input.preserveRecord ? 'user' : input.subject === 'executed output' ? input.executionRole ?? 'execution' : 'compaction',
-    rows: input.candidates.map(candidate => ({ id: candidate.id, quote: quotedMessage(candidate.content, config.maxQuotedChars ?? 600) })),
-    prepare: prepare && (request => prepare(request, [])),
-  }, agent) : await askBatches(
-    jev, config, unresolved, keys, input.isCurrent, signal, prepare,
-    identity !== undefined && tags.length > MAX_JEV_QUESTIONS,
-  )
+  let batch: Awaited<ReturnType<typeof scoreTags>> | TaxonomyBatchOutcome
+  if (config.batchTagScoring) {
+    batch = await scoreTags({
+      jev, config: policy, tags, taxonomy: identity, current: input.isCurrent, signal, writeId: input.writeId,
+      role: input.preserveRecord ? 'user' : input.subject === 'executed output' ? input.executionRole ?? 'execution' : 'compaction',
+      rows: tagRows(input.candidates, config),
+      prepare: prepare && (request => prepare(request, [])),
+    }, agent)
+  } else {
+    const key = (candidate: number, tag: number): string => `m${String(candidate)}t${String(tag)}`
+    const unresolved: JevRequest = {
+      // Measured on the deployed model: any shared state, even the question keys, lowers tag probabilities; each question
+      // quotes its message.
+      state: {},
+      questions: Object.fromEntries(input.candidates.flatMap((candidate, index) => tags.map((tag, position) => [key(index, position), {
+        type: 'noul' as const,
+        instructions: tagInstructions(quoteForTag(candidate.content, config.maxQuotedChars ?? 600, tag),
+          tag, evidencePolicy, input.subject),
+        criteria: { true: 'Yes.', false: 'No.' },
+      }]))),
+    }
+    const keys = input.candidates.flatMap((_candidate, index) => tags.map((_tag, position) => key(index, position)))
+    batch = await askBatches(
+      jev, config, unresolved, keys, input.isCurrent, signal, prepare,
+      identity !== undefined && tags.length > MAX_JEV_QUESTIONS,
+    )
+  }
   if (batch.kind === 'fallback') return {
     ...fallback(batch.reason, batch.failure, batch.request, batch.preparedSeq, batch.batches),
     failureStage: 'admission', ...(batch.httpStatus === undefined ? {} : { httpStatus: batch.httpStatus }),
@@ -2131,6 +2149,15 @@ export async function admitContinuumMemory(
       : { outcome: 'jev' as const, reason: 'judged' as const }),
     ...(batch.batches === undefined ? {} : { batches: batch.batches }),
   }
+}
+
+function tagRows(candidates: readonly { id: string; content: string }[], config: ContinuumJevConfig) {
+  return candidates.map(({ id, content }) => ({ id, quote: quotedMessage(content, config.maxQuotedChars ?? 600) }))
+}
+
+function tagGroupSize(config: ContinuumJevConfig): number {
+  return config.batchTagScoring && config.compactNativeTags
+    ? Math.min(config.compactBatchRows ?? 1, Math.floor(64 / questionTags(config).length)) : admissionBatchSize(config)
 }
 
 /**

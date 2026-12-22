@@ -1401,6 +1401,70 @@ describe('hybrid create indexing', () => {
     })
   }
 
+  it('hands off local-only live indexing without calling Jev or blocking a follow-up', async () => {
+    const gate = Promise.withResolvers<undefined>()
+    const h = await harness(gate.promise, false, 'user-message', true, {
+      sessionId: 'local-only', sharing: 'session', online: 'hybrid',
+      accessPolicy: { version: 'local', expiresAt: Date.now() + 60_000, index: true, recall: false, readback: false, sendToJev: false },
+    })
+    const classify = vi.spyOn(TestAdmitter.prototype, 'classifyStoredMessage')
+    const indexing = vi.spyOn(h.ranker, 'indexDocument')
+    const ask = (text: string) => {
+      h.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+    }
+    const { session } = h.agent
+    try {
+      ask('Remember the appointment.')
+      await vi.waitFor(() => { expect(indexing).toHaveBeenCalledOnce() })
+      await vi.waitFor(() => { expect(session.snapshotEvents().some(e => e.type === 'turn/end')).toBe(true) })
+      ask('What is the capital of Spain?')
+      await vi.waitFor(() => { expect(h.adapter.requests).toHaveLength(2) })
+      expect(session.snapshotEvents().some(e => e.type === 'continuum/memory-index-rebuilt')).toBe(false)
+    } finally {
+      gate.resolve(undefined)
+      await h.agent.whenIdle()
+      await h.service.whenSettled(h.agent)
+    }
+    expect(classify).not.toHaveBeenCalled()
+    expect(indexing).toHaveBeenCalledTimes(2)
+    expect(session.snapshotEvents().filter(e => e.type === 'continuum/memory-index-rebuilt')).toHaveLength(2)
+  })
+
+  it('commits a live document before delayed labels, then adds only its own labels once', async () => {
+    const h = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'late-live', sharing: 'session', online: 'hybrid',
+    })
+    const release = Promise.withResolvers<undefined>()
+    const classify = vi.spyOn(TestAdmitter.prototype, 'classifyStoredMessage').mockImplementationOnce(async (_agent, row) => {
+      await release.promise
+      return { id: row.id, tags: ['preference'], taxonomy: { version: 'taxonomy-1', sha256: 'a'.repeat(64) } }
+    })
+    const index = vi.spyOn(h.ranker, 'indexDocument')
+    const { session } = h.agent
+    const id = `${session.id}:${sourceMessage(h.agent).seq}`
+    const confirmations = () => session.snapshotEvents().flatMap(e => e.type === 'continuum/memory-index-rebuilt'
+      ? (e.data.appliedRecords ?? []).map(row => row.recordId) : [])
+    try {
+      await vi.waitFor(() => { expect(confirmations()).toEqual([id]) })
+      const db = new DatabaseSync(h.indexPath, { readOnly: true })
+      try {
+        expect(db.prepare('SELECT record_id FROM bm25_documents WHERE complete=1').all()).toEqual([{ record_id: id }])
+        expect(db.prepare('SELECT record_id FROM bm25_tags').all()).toEqual([])
+      } finally { db.close() }
+    } finally {
+      release.resolve(undefined)
+      await h.service.whenSettled(h.agent)
+    }
+    expect(index).toHaveBeenCalledOnce()
+    expect(classify).toHaveBeenCalledOnce()
+    expect(confirmations()).toEqual([id, id])
+    const db = new DatabaseSync(h.indexPath, { readOnly: true })
+    try {
+      expect(db.prepare('SELECT record_id, tags_json FROM bm25_tags WHERE complete=1').all())
+        .toEqual([{ record_id: id, tags_json: '["preference"]' }])
+    } finally { db.close() }
+  })
+
   it('pairs ready live labels with each original document without waiting for another turn', async () => {
     const gate = Promise.withResolvers<undefined>()
     const h = await harness(gate.promise, false, 'user-message', true, {

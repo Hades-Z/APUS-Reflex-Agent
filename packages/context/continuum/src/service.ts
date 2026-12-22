@@ -1330,16 +1330,36 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
 
   private queueLiveAdmission(
     agent: Agent, origin: 'user-message' | 'execution', bytes: number, count: number,
-    work: (signal: AbortSignal, current: () => boolean) => Promise<void>,
+    work?: (signal: AbortSignal, current: () => boolean) => Promise<void>,
   ): void {
     const online = this.config.admission === 'user-message' && this.scoped && this.state().mode === 'active'
       && !this.replayAdmissionSessions.has(agent.session) && !this.disposedAgents.has(agent)
-    const fresh = online ? this.controller(agent).captureAdmissionGeneration() : undefined
-    const current = () => !fresh || (!this.disposedAgents.has(agent) && this.permitted('index') && fresh())
     const load = this.onlineLoad.get(agent) ?? { count: 0, bytes: 0, waiting: [] }
     const limit = this.config.historyReplayOverlapBytes ?? 0
-    if (!online || !limit || load.count + count > (this.config.maxPendingWrites ?? 256) || bytes > limit) {
-      const previous = this.admissions.get(agent)
+    const fits = online && limit > 0 && load.count + count <= (this.config.maxPendingWrites ?? 256) && bytes <= limit
+    const releaseLoad = () => {
+      load.count -= count
+      load.bytes -= bytes
+      this.admitWaiting(agent)
+    }
+    const previous = this.admissions.get(agent)
+    if (!work) {
+      // The local document is already queued. Account for it until settlement without claiming a Jev slot.
+      if (!online || !previous) return
+      if (!fits || load.waiting.length || load.bytes + bytes > limit) {
+        this.admissions.set(agent, { ...previous, readable: previous.settled })
+        return
+      }
+      this.onlineLoad.set(agent, load)
+      load.count += count
+      load.bytes += bytes
+      this.admitWaiting(agent)
+      void previous.settled.then(releaseLoad, releaseLoad)
+      return
+    }
+    const fresh = online ? this.controller(agent).captureAdmissionGeneration() : undefined
+    const current = () => !fresh || (!this.disposedAgents.has(agent) && this.permitted('index') && fresh())
+    if (!fits) {
       const abort = previous?.abort ?? new AbortController()
       const settled = Promise.resolve(previous?.settled).then(async () => {
         if (origin === 'execution') await Promise.resolve() // Leave Session event publication before appending.
@@ -1353,13 +1373,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       return
     }
     this.onlineLoad.set(agent, load)
-    const { window, indexed, finish } = this.beginWindow(agent, 1, {
-      releaseLoad: () => {
-        load.count -= count
-        load.bytes -= bytes
-        this.admitWaiting(agent)
-      },
-    })
+    const { window, indexed, finish } = this.beginWindow(agent, 1, { releaseLoad })
     load.count += count
     const start = () => {
       // Do not re-enter Session.append during event publication.
@@ -3178,12 +3192,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       signal => this.admitStepFacts(agent, opened, stepEndSeq, scope, signal))
   }
 
-  /**
-   * Offer one closed step's executed text to the admitter and write the records it keeps. A cancelled turn, a
-   * disposed Agent, a switched-off projection, or a failed judgement writes no record; the cancelled-turn check
-   * reads the turn signal captured when the step opened, because the admission controller outlives the turn.
-   */
-  /** Append one execution candidate receipt and report whether it was persisted. */
+  /** Publish one receipt for either a live or replayed execution step. */
   private writeExecutionCandidates(
     agent: Agent,
     session: Session,
@@ -3273,30 +3282,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       candidateFacts: readonly MemoryWriteCandidateFact[],
       exclusions: readonly MemoryWriteExclusionFact[],
     ): void => {
-      // A disposed Agent's Session may already be detached; appending then would fork the log.
-      if (this.disposedAgents.has(agent) || !this.agentsBySession.has(session.id)) return
-      // Coverage follows whether the scan ran, not the entry's status: a read window with no candidates is
-      // complete, while a branch that returned before reading must not claim either list is complete.
-      const inspected = scanned
-      const unexamined = inspected?.unexaminedSourceSeqs ?? []
-      const coverage = inspected === undefined
-        ? { sourceWindowComplete: false, candidateListComplete: false, missingEvidence: [`${reason ?? status}: source window not inspected`] }
-        : unexamined.length === 0
-          ? { sourceWindowComplete: true, candidateListComplete: true, missingEvidence: [] }
-          : {
-            sourceWindowComplete: false,
-            candidateListComplete: false,
-            missingEvidence: ['execution candidate limit stopped the scan before the window ended'],
-          }
-      appendMemoryWriteCandidatesEvent(session, {
-        version: 1, writeId, origin: 'execution', status,
-        ...(reason === undefined ? {} : { reason }),
-        triggerRef, window, candidates: candidateFacts, exclusions,
-        ...(unexamined.length === 0 ? {} : {
-          unexaminedSourceRefs: unexamined.map(seq => sourceRefOf(session.id, SessionSeq(seq))),
-        }),
-        coverage,
-      }, warn(this.ctx))
+      this.writeExecutionCandidates(agent, session, writeId, triggerRef, window, status, reason, candidateFacts, exclusions, scanned)
     }
     const finish = (
       decision: MemoryWriteDecisionEventData,
@@ -3730,8 +3716,11 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     ), warn(this.ctx))
     const admitter = this.ctx.get('continuumMemoryAdmitter')
     const classifyMessage = admitter?.classifyStoredMessage?.bind(admitter)
-    if (recovery !== undefined || !this.permitted('sendToJev') || classifyMessage === undefined
-      || attempt.attempt.appendStatus !== 'accepted' || l1Status !== 'added') return
+    if (recovery !== undefined || attempt.attempt.appendStatus !== 'accepted') return
+    if (!this.permitted('sendToJev') || classifyMessage === undefined || l1Status !== 'added') {
+      if (attempt.attempt.indexStatus === 'queued') this.queueLiveAdmission(agent, 'user-message', Buffer.byteLength(content), 1)
+      return
+    }
     const record = attempt.created
     this.queueLiveAdmission(agent, 'user-message', Buffer.byteLength(content), 1, async (signal, current) => {
       const isCurrent = (): boolean => current() && !signal.aborted && !this.disposedAgents.has(agent) && this.state().enabled

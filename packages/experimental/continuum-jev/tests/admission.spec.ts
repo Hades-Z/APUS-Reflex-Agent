@@ -400,6 +400,7 @@ describe('Continuum Reflex admitter service', () => {
     bundledTaxonomy?: boolean
     batchTagScoring?: boolean
     singleQuestionTags?: boolean
+    compactBatchRows?: number
     noMatchTags?: boolean
     noMatchVetoAbove?: number
   } = {}) {
@@ -421,6 +422,7 @@ describe('Continuum Reflex admitter service', () => {
     if (options.jev !== undefined) ctx.provide('jev', { isEnabled: () => true, ...options.jev } as never)
     const fiber = ctx.plugin(ContinuumJevPlugin, { ...config, mode, batchTagScoring: options.batchTagScoring ?? false,
       ...(options.singleQuestionTags ? { compactNativeTags: true, singleQuestionTags: true } : {}),
+      ...(options.compactBatchRows === undefined ? {} : { compactBatchRows: options.compactBatchRows }),
       ...(options.noMatchTags === undefined ? {} : { noMatchTags: options.noMatchTags }),
       ...(options.noMatchVetoAbove === undefined ? {} : { noMatchVetoAbove: options.noMatchVetoAbove }),
       ...(options.bundledTaxonomy === true ? {} : {
@@ -554,6 +556,57 @@ describe('Continuum Reflex admitter service', () => {
     const settled = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-admission')
       .filter(event => event.data.phase === 'settled')
     expect(settled.map(event => event.data.failure)).toEqual(['invalid-response'])
+  })
+
+  it.each([
+    { compactBatchRows: 1, fits: true, expected: [1, 1, 1] },
+    { compactBatchRows: 2, fits: false, expected: [1, 1, 1] },
+    { compactBatchRows: 2, fits: true, expected: [1, 2] },
+  ])('groups adjacent tool results under $compactBatchRows rows when the pair fits: $fits', async ({ compactBatchRows, fits, expected }) => {
+    const sent: number[] = []
+    let pairFits = fits
+    const jev = { ...fake(), nativeNoulBatch: true,
+      fitsChoiceBatch: (request: { questions: object }) => pairFits || Object.keys(request.questions).length === 1,
+      providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }),
+      async scoreChoiceBatch(request: JevRequest) {
+        const keys = Object.keys(request.questions)
+        sent.push(keys.length)
+        const answers = Object.fromEntries(keys.map((key) => {
+          const question = request.questions[key]
+          if (question?.type !== 'choice') throw new Error('Expected one choice per source')
+          const winner = JSON.stringify([request.state, question.instructions]).includes('second file') ? 't2_yes' : 't1_yes'
+          const ids = Object.keys(question.criteria)
+          const total = 199 + ids.length
+          return [key, { type: 'choice' as const, choice: winner, confidence: 200 / total,
+            probabilities: Object.fromEntries(ids.map(id => [id, (id === winner ? 200 : 1) / total])) }]
+        }))
+        return { model: 'fake-model', usage: { inputTokens: 200, outputTokens: 0 }, answers }
+      },
+    }
+    const { ctx } = await mount('active', { persistence: true, jev, singleQuestionTags: true, batchTagScoring: true, compactBatchRows })
+    const agent = await ctx.agentLoop.create(SessionId('tool-pair'), { provider: 'recording', model: 'recording' })
+    const input = { writeId: 'files', isCurrent: () => true, candidates: [
+      { id: 'a', role: 'assistant' as const, content: 'I checked both files.', seq: 1 },
+      { id: 'b', role: 'tool' as const, content: 'first file', seq: 2 },
+      { id: 'c', role: 'tool' as const, content: 'second file', seq: 3 },
+    ] }
+    const judge = ctx.get('continuumMemoryAdmitter')!
+    const signal = new AbortController().signal
+    const result = await judge.judgeExecution!(agent, input, signal)
+    expect(sent).toEqual(expected)
+    expect(result.map(item => item.id)).toEqual(['a', 'b', 'c'])
+    expect(result[1]?.tags).toEqual(['健康状况'])
+    expect(result[2]?.tags).toHaveLength(1)
+    expect(result[2]?.tags).not.toEqual(result[1]?.tags)
+    await ctx.sessions.flush(agent.session)
+    await using reader = await ctx.sessionPersistence.open(agent.session.id, 'read')
+    const { events } = await reader.read()
+    pairFits = !fits
+    expect(await judge.judgeExecution!(agent, { ...input, recoveryEvents: events }, signal)).toEqual(result)
+    const partial = events.filter(e => e.type !== 'continuum/memory-admission'
+      || e.data.phase !== 'settled' || e.data.batchIndex !== 1)
+    await expect(judge.judgeExecution!(agent, { ...input, recoveryEvents: partial }, signal)).rejects.toThrow(/unconfirmed/)
+    expect(sent).toEqual(expected)
   })
 
   it('does not treat a settled binary judgement as a paired-choice judgement for the same source', async () => {
@@ -863,6 +916,23 @@ describe('Continuum Reflex admitter service', () => {
     expect(sizes).toEqual([])
     expect(oversized.map(row => ({ reason: row.reason, admittedTags: row.admittedTags })))
       .toEqual([{ reason: 'request-budget', admittedTags: [[]] }, { reason: 'request-budget', admittedTags: [[]] }])
+  })
+
+  it('reads each original once to build a compact tag request instead of quoting it again per label', async () => {
+    const provider = { ...fake(), nativeNoulBatch: true,
+      providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }),
+      async scoreNoulBatch({ questions }: { questions: Record<string, object> }) {
+        return { model: 'fake-model', usage: { inputTokens: 300, outputTokens: 0 },
+          scores: Object.keys(questions).map(id => ({ id, yes: 0.2, no: 0.8 })) }
+      },
+    }
+    let reads = 0
+    const original = { id: MemoryId('original'), get content() { reads++; return 'Friday at noon' } }
+    const result = await admitContinuumMemory(provider, { ...config, batchTagScoring: true, compactNativeTags: true },
+      { candidates: [original], preserveRecord: true })
+    expect(result.reason).toBe('judged')
+    expect(result.request?.state).toMatchObject({ state: { text: 'Friday at noon' } })
+    expect(reads).toBe(1)
   })
 
   it('keeps one message in compact mode and each category description only in its own question', async () => {

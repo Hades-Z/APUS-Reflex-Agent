@@ -131,6 +131,8 @@ interface ActiveRun {
   draining: boolean
   error: Error | undefined
   messageBound?: true
+  /** Covers the final root range even after the turn releases its Session binding. */
+  finalFlush?: Promise<boolean>
   unwatch?: () => void
   pump?: Promise<void>
   /** One abortable cooldown between bounded retry windows; it never owns a Session. */
@@ -173,6 +175,8 @@ interface QueuedRecord {
   readonly firstSeq: number
   readonly type: string
   readonly record: SessionTelemetryRecord
+  /** Only available during the synchronous compaction callback. */
+  readonly summary?: Record<string, unknown>
 }
 
 /** A Session backend that accepts only records from registered native runs. */
@@ -847,7 +851,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       prefix.through = seq
       if (record.attributes['monitor.source_phase'] === 'history_replay') prefix.history.push(seq)
     }
-    if (run.replay && this.options.deliveryIndex && this.options.automaticDelivery
+    if ((run.replay || run.messageBound) && this.options.deliveryIndex && this.options.automaticDelivery
       && source === run.root && type !== 'compaction/summary') {
       const last = run.queue.at(-1)
       let range: RootRange
@@ -863,7 +867,8 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       this.scheduleDrain(run)
       return
     }
-    const queued: QueuedRecord = { source, seq, firstSeq, type, record }
+    const summary = type === 'compaction/summary' ? this.summaryRequestFor(record, run.identity.runId, source, seq) : undefined
+    const queued: QueuedRecord = { source, seq, firstSeq, type, record, ...(summary ? { summary } : {}) }
     // Below the budget the write starts here, exactly as before: capture stays
     // synchronous, so a caller observes the same ordering it always did.
     if (run.pending < this.options.pendingHandoffs && run.queue.length === 0) {
@@ -883,9 +888,6 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
    * @param next - accepted record with everything its write needs.
    */
   private startWrite(run: ActiveRun, next: QueuedRecord | RootRange): void {
-    const summary = 'type' in next && next.type === 'compaction/summary'
-      ? this.summaryRequestFor(next.record, run.identity.runId, next.source, next.seq)
-      : undefined
     run.pending += 1
     run.writes = run.writes.then(async () => {
       if (run.error !== undefined) return
@@ -893,7 +895,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       const event = await this.ledgerReport(
         run.identity, run.root, next.source, next.seq, next.firstSeq, next.type, next.record,
       )
-      await this.enqueueLive(run, summary === undefined ? event : { ...event, summary_request_view: summary })
+      await this.enqueueLive(run, next.summary === undefined ? event : { ...event, summary_request_view: next.summary })
     }).catch((error: unknown) => {
       run.error ??= error instanceof Error ? error : new Error(String(error))
     }).finally(() => {
@@ -928,9 +930,8 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     let committed = false
     try {
       const live = this.host.sessions.get(id)
-      if (live !== undefined && this.registry.of(live) === run.identity && !await this.host.sessions.flush(live)) {
-        throw new Error('native monitor replay flush is unavailable')
-      }
+      const flush = run.finalFlush ?? (live && this.registry.of(live) === run.identity ? this.host.sessions.flush(live) : undefined)
+      if (flush && !await flush) throw new Error('native monitor root flush is unavailable')
       const opening = timing ? performance.now() : 0
       if (timing) timing.flushMs = opening - started
       const persistence = this.host.get('sessionPersistence')
@@ -970,7 +971,12 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     if (run === undefined || run.ended) throw new Error('native monitor run is not open')
     // Stop capture before waiting for capacity. Already accepted records belong to the run, not the Session.
     run.ended = true
+    if (run.messageBound && this.options.deliveryIndex && this.options.automaticDelivery) {
+      const live = this.host.sessions.get(SessionId(run.root))
+      if (live && this.registry.of(live) === run.identity) run.finalFlush = this.host.sessions.flush(live)
+    }
     detachSession(run)
+    if (run.finalFlush && !await run.finalFlush) throw new Error('native monitor could not persist the terminal turn')
     while ((run.queue.length > 0 || run.pending > 0) && run.error === undefined) {
       this.drainQueue(run)
       const settled = run.writes
