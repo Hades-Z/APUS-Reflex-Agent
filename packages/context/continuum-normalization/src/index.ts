@@ -1,4 +1,4 @@
-/** Run Continuum's Python text ranking worker with one bounded request at a time. */
+/** Run Continuum's Python text ranking pool with one bounded request per worker. */
 import { Context, Service } from '@deepseek-ai/cordis'
 import type {
   ContinuumHybridTextRanker, ContinuumTextRanker, L1RankedRecord,
@@ -9,7 +9,7 @@ import type {
   SourceSpan, UnrankedRecord, UnsettledRange, WindowOrder,
 } from '@deepseek-ai/dsh-continuum/src/bm25-types.ts'
 import type { MemoryRecord } from '@deepseek-ai/dsh-continuum/src/records.ts'
-import { JsonRpcLineTransport } from '@deepseek-ai/dsh-sdk-protocol'
+import { JsonRpcLineTransport, JsonRpcResponseError } from '@deepseek-ai/dsh-sdk-protocol'
 import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
 import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
 import z from '@deepseek-ai/schemastery'
@@ -23,8 +23,20 @@ export interface Config {
   readonly maxFrameBytes: number
   /** Maximum total query and document windows in one request. */
   readonly maxGrams: number
-  /** Maximum time for queuing, starting and using the worker, in milliseconds. */
+  /** One execution deadline after the worker is ready. */
   readonly timeoutMs: number
+  /** Limit for starting a worker and completing its handshake. Defaults to timeoutMs. */
+  readonly startupTimeoutMs?: number
+  /** Absolute request budget shared by both attempts; defaults to queueTimeoutMs plus timeoutMs. */
+  readonly requestTimeoutMs?: number
+  /** Independent time limit for waiting for a slot. */
+  readonly queueTimeoutMs?: number
+  /** Number of lazily started, independently cancellable local workers. */
+  readonly workerCount?: number
+  /** Slots reserved for ranking and fusion, not document indexing. */
+  readonly reservedQueryWorkers?: number
+  /** Combined serialized request budget, including queue entries and envelope allowances. */
+  readonly maxPendingBytes?: number
   /** Active and waiting requests combined. One preserves immediate rejection while busy. */
   readonly maxPendingRequests?: number
   /** Maximum number of compensation candidates without comparable tags. */
@@ -37,6 +49,12 @@ const Config = z.object({
   maxFrameBytes: z.number().step(1).min(1024).default(4 * 1024 * 1024),
   maxGrams: z.number().step(1).min(1).default(250_000),
   timeoutMs: z.number().step(1).min(1).max(timerMax).default(3_000),
+  startupTimeoutMs: z.number().step(1).min(1).max(timerMax),
+  requestTimeoutMs: z.number().step(1).min(1).max(timerMax),
+  queueTimeoutMs: z.number().step(1).min(1).max(timerMax).default(3_000),
+  workerCount: z.number().step(1).min(1).max(64).default(1),
+  reservedQueryWorkers: z.number().step(1).min(0).max(63).default(0),
+  maxPendingBytes: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(64 * 1024 * 1024),
   maxPendingRequests: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(1),
   untaggedLimit: z.number().step(1).min(0).default(2),
 })
@@ -46,9 +64,22 @@ const routeIds: readonly RouteId[] = ['metadata', 'l1', ...directOrders]
 const unrankedReasons = ['no-window-match', 'no-fusion-contribution', 'budget-excluded', 'unsettled'] as const
 const dropReasons = ['route-capacity', 'query-budget', 'source-span-capacity'] as const
 
+interface Slot {
+  readonly queryOnly: boolean
+  worker?: Worker
+  busy: boolean
+  starts: number
+}
+
+type Grant = (slot: Slot) => void
+
+/** Only a dispatched, read-only query that hit its own execution deadline can be retried. */
+class StoredReadTimeout extends Error {}
+
 interface Worker {
   readonly handle: SubprocessHandle
   readonly peer: JsonRpcLineTransport
+  timing: boolean
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -245,33 +276,42 @@ export default class ContinuumNormalization extends Service implements Continuum
   static inject = ['subprocess']
 
   readonly untaggedLimit: number
-  private worker: Worker | undefined
+  private readonly slots: Slot[]
   private readonly lifetime = new AbortController()
-  private readonly waiting = new Set<() => void>()
-  private pending = false
+  private readonly queries = new Set<Grant>()
+  private readonly documents = new Set<Grant>()
+  private readonly pending = new Set<Promise<unknown>>()
+  private pendingBytes = 0
+  private indexing = 0
+  private indexBytes = 0
+  private preferDocument = false
 
   private get disposed(): boolean { return this.lifetime.signal.aborted }
 
   constructor(ctx: Context, private readonly config: Config) {
     super(ctx, 'continuumTextRanker')
     this.untaggedLimit = config.untaggedLimit
+    const count = config.workerCount ?? 1
+    const reserve = config.reservedQueryWorkers ?? 0
+    if (reserve >= count || count > (config.maxPendingRequests ?? 1)) {
+      throw new RangeError('Continuum requires reservedQueryWorkers < workerCount <= maxPendingRequests')
+    }
+    this.slots = Array.from({ length: count }, (_, i) => ({ queryOnly: i < reserve, busy: false, starts: 0 }))
     ctx.effect(() => async () => {
       this.lifetime.abort()
-      const worker = this.worker
-      if (worker !== undefined) await this.close(worker)
+      await Promise.allSettled(this.pending)
+      await Promise.all(this.slots.map(slot => this.close(slot)))
     })
   }
 
   async rank(input: Parameters<ContinuumTextRanker['rank']>[0], signal: AbortSignal): Promise<readonly L1RankedRecord[]> {
-    const value = await this.request('continuum.rank', { ...input, version: 1 }, signal, 'ranking request')
-    return decodeRanking(value)
+    return this.request('continuum.rank', { ...input, version: 1 }, signal, 'ranking request', decodeRanking)
   }
 
   async indexDocument(record: MemoryRecord, signal: AbortSignal): Promise<DocumentContribution> {
-    const value = await this.request('continuum.indexDocument', {
+    return this.request('continuum.indexDocument', {
       version: 1, recordId: record.id, revision: record.revision, content: record.content,
-    }, signal, 'document indexing request')
-    return decodeDocumentContribution(value)
+    }, signal, 'document indexing request', decodeDocumentContribution)
   }
 
   async rankStored(
@@ -281,10 +321,8 @@ export default class ContinuumNormalization extends Service implements Continuum
     limits: HybridRankingLimits,
     signal: AbortSignal,
   ): Promise<HybridDraft> {
-    const value = await this.request('continuum.rankStored', {
-      version: 1, selector, query, candidateGroups, limits,
-    }, signal, 'stored ranking request')
-    return decodeHybridDraft(value)
+    const params = structuredClone({ version: 1, selector, query, candidateGroups, limits })
+    return this.request('continuum.rankStored', params, signal, 'stored ranking request', decodeHybridDraft)
   }
 
   async fuse(
@@ -293,64 +331,211 @@ export default class ContinuumNormalization extends Service implements Continuum
     limits: HybridRankingLimits,
     signal: AbortSignal,
   ): Promise<FusionResult> {
-    const value = await this.request('continuum.fuse', { version: 1, selector, routes, limits }, signal, 'fusion request')
-    return decodeFusion(value)
+    return this.request('continuum.fuse', { version: 1, selector, routes, limits }, signal, 'fusion request', decodeFusion)
   }
 
-  /**
-   * Bound one worker request to the shared single-flight slot, timeout and worker lifetime.
-   * @param method - worker method name.
-   * @param params - request payload already carrying its protocol version.
-   * @param signal - caller cancellation; combined with the configured timeout.
-   * @param label - phrase used when the caller cancels, so the failure names the abandoned request.
-   * @returns the raw decoded response value; the caller validates its fields.
-   */
-  private async request(method: string, params: object, signal: AbortSignal, label: string): Promise<unknown> {
+  /** Reserve request capacity before enqueuing; no worker is shared by simultaneous calls. */
+  private async request<T>(method: string, params: object, signal: AbortSignal, label: string, decode: (value: unknown) => T): Promise<T> {
+    const started = performance.now()
+    const queueMs = this.config.queueTimeoutMs ?? this.config.timeoutMs
+    const totalMs = this.config.requestTimeoutMs ?? Math.min(timerMax, queueMs + this.config.timeoutMs)
+    const expires = started + totalMs
     signal.throwIfAborted()
     if (this.disposed) throw new Error('Continuum ranker is closed')
-    if (this.pending && this.waiting.size + 1 >= (this.config.maxPendingRequests ?? 1)) throw new Error('Continuum ranker is busy')
-    if (Buffer.byteLength(JSON.stringify(params), 'utf8') + 256 > this.config.maxFrameBytes) throw new Error('Authorized corpus exceeds the ranking request limit')
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.config.timeoutMs), this.lifetime.signal])
-    if (this.pending) {
-      try {
-        await this.waitForSlot(deadline)
-      } catch (error: unknown) {
-        throw this.classify(error, signal, label)
-      }
+    const indexing = method === 'continuum.indexDocument'
+    const limit = this.config.maxPendingRequests ?? 1
+    const reserve = this.config.reservedQueryWorkers ?? 0
+    if (this.pending.size >= limit || (indexing && this.indexing >= limit - reserve)) throw new Error('Continuum ranker is busy')
+    const bytes = Buffer.byteLength(JSON.stringify(params), 'utf8') + 256
+    if (bytes > this.config.maxFrameBytes) throw new Error('Authorized corpus exceeds the ranking request limit')
+    const budget = this.config.maxPendingBytes ?? Number.MAX_SAFE_INTEGER
+    const indexLimit = budget - Math.ceil(budget / this.slots.length * reserve)
+    if (bytes > budget - this.pendingBytes || (indexing && bytes > indexLimit - this.indexBytes)) {
+      throw new Error('Continuum ranker is busy: input byte budget exceeded')
     }
-    this.pending = true
+    this.pendingBytes += bytes
+    if (indexing) {
+      this.indexing++
+      this.indexBytes += bytes
+    }
+    // Keep one admission and byte reservation across attempts. Release the slot before rejoining the queue.
+    const run = (attempt: number) => this.execute(method, params, signal, label, indexing, bytes, started, expires, attempt, decode)
+    const work = run(1).catch((error: unknown) => {
+      if (!(error instanceof StoredReadTimeout) || signal.aborted || this.disposed || performance.now() >= expires) throw error
+      return run(2)
+    })
+    this.pending.add(work)
     try {
-      deadline.throwIfAborted()
-      const runtime = this.ctx.get('subprocess')
-      if (!(runtime instanceof LocalSubprocessRuntime)) throw new Error('Continuum ranking requires the local subprocess provider')
-      const worker = this.worker ?? await this.start(runtime, deadline)
-      deadline.throwIfAborted()
-      return await worker.peer.request(method, params, deadline)
-    } catch (error: unknown) {
-      if (this.worker !== undefined) await this.close(this.worker)
-      throw this.classify(error, signal, label)
+      return await work
     } finally {
-      const next = this.waiting.values().next()
-      if (next.done) this.pending = false
-      else next.value()
+      this.pending.delete(work)
+      this.pendingBytes -= bytes
+      if (indexing) {
+        this.indexing--
+        this.indexBytes -= bytes
+      }
     }
   }
 
-  /** Transfer the occupied slot directly to the oldest live request. Cancellation never closes another caller's worker. */
-  private waitForSlot(deadline: AbortSignal): Promise<void> {
+  private async execute<T>(
+    method: string, params: object, signal: AbortSignal, label: string, indexing: boolean, bytes: number,
+    started: number, expires: number, attempt: number, decode: (value: unknown) => T,
+  ): Promise<T> {
+    const start = performance.now()
+    const stop = AbortSignal.any([signal, this.lifetime.signal])
+    const queueMs = this.config.queueTimeoutMs ?? this.config.timeoutMs
+    const startupLimit = this.config.startupTimeoutMs ?? this.config.timeoutMs
+    const trace = process.env.DSH_HISTORY_DIAGNOSTICS === '1'
+    const overall = () => new Error(`Continuum ${label} reached its overall deadline`)
+    let overallTimer: AbortSignal | undefined
+    const phaseSignal = (ms: number) => {
+      stop.throwIfAborted()
+      const left = Math.ceil(expires - performance.now())
+      if (left <= 0) throw overall()
+      const timer = AbortSignal.timeout(Math.min(ms, left))
+      // A timer capped by the total budget can fire just before the monotonic clock reaches expires.
+      overallTimer = left <= ms ? timer : undefined
+      return AbortSignal.any([stop, timer])
+    }
+    let slot: Slot | undefined
+    let dispatched: number | undefined
+    let startupMs = 0
+    let dispatchMs: number | undefined
+    let receivedMs: number | undefined
+    let pythonMs: number | undefined
+    let returnMs: number | undefined
+    let decodeMs: number | undefined
+    let deadline: AbortSignal | undefined
+    let timerLagMs: number | undefined
+    let phase = 'queue'
+    let outcome = 'ok'
+    try {
+      slot = this.slots.find(item => !item.busy && (!indexing || !item.queryOnly))
+      if (slot) slot.busy = true
+      else slot = await this.waitForSlot(indexing, phaseSignal(queueMs))
+      dispatched = performance.now()
+      stop.throwIfAborted()
+      if (dispatched >= expires) throw overall()
+      if (dispatched - start > queueMs) throw new Error(`Continuum ${label} queue timed out after ${queueMs} ms`)
+      let worker = slot.worker
+      if (!worker) {
+        const runtime = this.ctx.get('subprocess')
+        if (!(runtime instanceof LocalSubprocessRuntime)) throw new Error('Continuum ranking requires the local subprocess provider')
+        phase = 'startup'
+        worker = await this.start(slot, runtime, phaseSignal(startupLimit))
+        startupMs = performance.now() - dispatched
+        phase = 'ready'
+        if (startupMs > startupLimit) throw new Error(`Continuum ${label} startup timed out after ${startupLimit} ms`)
+      }
+      const measured = worker.timing && process.platform === 'linux'
+      const execution = phaseSignal(this.config.timeoutMs)
+      deadline = execution
+      phase = 'execution'
+      dispatchMs = performance.now()
+      const due = Math.min(expires, dispatchMs + this.config.timeoutMs)
+      const sent = Number(process.hrtime.bigint()) / 1e6
+      const drain = new AbortController()
+      let check: NodeJS.Immediate | undefined
+      // An overdue timer can run before poll delivers a reply already waiting in the pipe.
+      const onTimeout = () => {
+        if (stop.aborted) return
+        timerLagMs = Math.max(0, performance.now() - due)
+        check = setImmediate(() => { drain.abort(execution.reason) })
+      }
+      if (measured) execution.addEventListener('abort', onTimeout, { once: true })
+      let result: unknown
+      try {
+        result = await worker.peer.request(method, worker.timing && (trace || measured) ? { ...params, measureTiming: true } : params,
+          measured ? AbortSignal.any([stop, drain.signal]) : execution)
+      } finally {
+        execution.removeEventListener('abort', onTimeout)
+        if (check) clearImmediate(check)
+      }
+      receivedMs = performance.now()
+      // A complete reply has already vacated the protocol. A late Node callback must not restart a healthy worker.
+      phase = 'response'
+      let finishedInTime = false
+      if (worker.timing && object(result) && object(result._timing)) {
+        const timing = result._timing
+        if (typeof timing.pythonMs === 'number' && timing.pythonMs >= 0 && Number.isFinite(timing.pythonMs)) pythonMs = timing.pythonMs
+        if (measured && typeof timing.finishedMs === 'number') {
+          // Linux Node and Python processes share CLOCK_MONOTONIC. A duration alone cannot date a late reply.
+          const elapsed = Number(process.hrtime.bigint()) / 1e6 - timing.finishedMs
+          const completed = timing.finishedMs - sent
+          if (elapsed >= 0 && completed >= 0 && pythonMs !== undefined && pythonMs <= completed) {
+            returnMs = elapsed
+            finishedInTime = completed < this.config.timeoutMs
+          }
+        }
+      }
+      stop.throwIfAborted()
+      if (receivedMs >= expires) throw overall()
+      const decoded = decode(result)
+      decodeMs = performance.now() - receivedMs
+      if (performance.now() >= expires) throw overall()
+      if ((execution.aborted || receivedMs >= due) && !finishedInTime) {
+        throw new DOMException('Worker completion not confirmed before the execution deadline', 'TimeoutError')
+      }
+      phase = 'completed'
+      return decoded
+    } catch (error: unknown) {
+      const expired = performance.now() >= expires || (overallTimer?.aborted === true && this.timedOut(error))
+      outcome = this.disposed ? 'disposed' : signal.aborted ? 'cancelled' : this.timedOut(error) || expired ? 'timeout' : 'failed'
+      if (phase === 'startup' && dispatched !== undefined) startupMs = performance.now() - dispatched
+      if (error instanceof JsonRpcResponseError && !stop.aborted) {
+        phase = error.code === -32041 ? 'snapshot-conflict' : 'request-rejected'
+        throw error
+      }
+      if (slot && (phase === 'startup' || phase === 'execution')) await this.close(slot)
+      if (outcome === 'timeout') {
+        if (expired) throw overall()
+        if (phase === 'queue') throw new Error(`Continuum ${label} queue timed out after ${queueMs} ms`)
+        if (phase === 'startup') throw new Error(`Continuum ${label} startup timed out after ${startupLimit} ms`)
+        if (method === 'continuum.rankStored' && ((phase === 'execution' && deadline?.reason === error) || phase === 'response')) {
+          throw new StoredReadTimeout(`Continuum ${label} timed out after ${this.config.timeoutMs} ms`, { cause: error })
+        }
+      }
+      throw this.classify(error, signal, label)
+    } finally {
+      if (slot) this.release(slot)
+      if (trace) {
+        const now = performance.now()
+        process.stderr.write(`DSH_HISTORY_DIAG_RANKER ${JSON.stringify({
+          method, phase, outcome, bytes, attempt, queueMs: (dispatched ?? now) - start, startupMs,
+          workerMs: dispatched === undefined ? 0 : now - dispatched, pythonMs, returnMs, decodeMs, timerLagMs,
+          rpcMs: dispatchMs === undefined ? undefined : (receivedMs ?? now) - dispatchMs, totalMs: now - started,
+          restarts: slot ? Math.max(0, slot.starts - 1) : 0,
+          queued: this.queries.size + this.documents.size, pendingBytes: this.pendingBytes,
+        })}\n`)
+      }
+    }
+  }
+
+  private waitForSlot(indexing: boolean, deadline: AbortSignal): Promise<Slot> {
+    const queue = indexing ? this.documents : this.queries
     return new Promise((resolve, reject) => {
-      const enter = () => {
-        this.waiting.delete(enter)
+      const enter = (slot: Slot) => {
+        queue.delete(enter)
         deadline.removeEventListener('abort', cancel)
-        resolve()
+        resolve(slot)
       }
       const cancel = () => {
-        this.waiting.delete(enter)
+        queue.delete(enter)
         reject(deadline.reason instanceof Error ? deadline.reason : new Error('Continuum request cancelled while waiting'))
       }
-      this.waiting.add(enter)
+      queue.add(enter)
       deadline.addEventListener('abort', cancel, { once: true })
     })
+  }
+
+  /** Prefer the first waiting query, then alternate contested shared slots to avoid starving background indexing. */
+  private release(slot: Slot): void {
+    const document = !slot.queryOnly && this.documents.size && (!this.queries.size || this.preferDocument)
+    if (!slot.queryOnly && this.documents.size && this.queries.size) this.preferDocument = !this.preferDocument
+    else if (!slot.queryOnly) this.preferDocument = false
+    const next = (document ? this.documents : this.queries).values().next()
+    if (this.disposed || next.done) slot.busy = false
+    else next.value(slot)
   }
 
   /**
@@ -375,10 +560,11 @@ export default class ContinuumNormalization extends Service implements Continuum
     return error instanceof DOMException && error.name === 'TimeoutError'
   }
 
-  private async start(runtime: LocalSubprocessRuntime, signal: AbortSignal): Promise<Worker> {
+  private async start(slot: Slot, runtime: LocalSubprocessRuntime, signal: AbortSignal): Promise<Worker> {
     const executable = await runtime.resolveExecutable(this.config.python, undefined, signal)
     signal.throwIfAborted()
     if (this.disposed) throw new Error('Continuum ranker is closed')
+    slot.starts++
     const handle = runtime.spawn({
       argv: [executable, '-I', '-B', '-m', 'dsh_continuum_normalization.worker', '--max-frame-bytes', String(this.config.maxFrameBytes),
         '--max-grams', String(this.config.maxGrams)],
@@ -390,22 +576,25 @@ export default class ContinuumNormalization extends Service implements Continuum
       throw new Error('Continuum worker has no protocol pipes')
     }
     const peer = new JsonRpcLineTransport(handle.stdout, handle.stdin)
-    const worker = { handle, peer }
-    this.worker = worker
+    const worker = { handle, peer, timing: false }
+    slot.worker = worker
     peer.start()
-    void handle.done.then(() => { this.onExit(worker) }, () => { this.onExit(worker) })
-    const info = await peer.request('continuum.normalizerInfo', { version: 1 }, signal)
+    void handle.done.then(() => { this.onExit(slot, worker) }, () => { this.onExit(slot, worker) })
+    const info = await peer.request('continuum.normalizerInfo', { version: 1, timing: true }, signal)
     if (!object(info) || info.version !== 1) throw new Error('Unsupported Continuum worker protocol')
+    worker.timing = info.timing === true
     return worker
   }
 
-  private onExit(worker: Worker): void {
+  private onExit(slot: Slot, worker: Worker): void {
     worker.peer.close()
-    if (this.worker === worker) this.worker = undefined
+    if (slot.worker === worker) delete slot.worker
   }
 
-  private async close(worker: Worker): Promise<void> {
-    this.onExit(worker)
+  private async close(slot: Slot): Promise<void> {
+    const worker = slot.worker
+    if (!worker) return
+    this.onExit(slot, worker)
     worker.handle.terminate()
     await worker.handle.done.catch((error: unknown) => {
       this.ctx.logger.warn(`Continuum ranking worker closed without an exit result: ${String(error)}`)

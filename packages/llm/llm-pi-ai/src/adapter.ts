@@ -124,6 +124,16 @@ export interface PiAiAuthInjection {
   authContext: AuthContext
 }
 
+/** Remove an empty provider `tools` array without touching any other payload fields. */
+function withoutEmptyTools(payload: unknown): Record<string, unknown> | undefined {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return undefined
+  const value = payload as Record<string, unknown>
+  const tools = value.tools
+  if (!Array.isArray(tools) || tools.length > 0) return undefined
+  const { tools: _tools, ...rest } = value
+  return rest
+}
+
 /** Copy profile stream knobs into pi-ai's common option vocabulary. */
 function profileOptions(
   profile: ResolvedPiAiProviderProfile,
@@ -453,6 +463,10 @@ export class PiAiAdapter extends LlmAdapter {
         }, onReplayDegrade)
       const events = snapshot.models.streamSimple(model, context, {
         ...profileOptions(profile, reasoning, apiKey),
+        ...profile.omitEmptyTools === true ? {
+          onPayload: (payload: unknown, payloadModel: Model<Api>) =>
+            payloadModel.api === 'openai-completions' ? withoutEmptyTools(payload) : undefined,
+        } : {},
         ...options.temperature === undefined ? {} : { temperature: options.temperature },
         ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
         ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },

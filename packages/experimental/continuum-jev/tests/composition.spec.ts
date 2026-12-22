@@ -8,7 +8,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { boot } from '@deepseek-ai/dsh-app-boot'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -17,7 +17,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import ContinuumMemory, { MemoryId } from '@deepseek-ai/dsh-continuum'
 import Jev, { validateJevRequest, type JevRequest } from '@deepseek-ai/dsh-experimental-apus-dsh-jev-plugin'
-import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import ContinuumJev from '../src/index.ts'
 import { bundledTaxonomy, loadTaxonomy } from '../src/taxonomy.ts'
 
@@ -70,8 +70,11 @@ it.each([
   }
 })
 
-it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['typesafe', 'coverage'], ['typesafe', 'unbound'], ['typesafe', 'http-error'], ['openjev', 'invalidate'], ['openjev', 'missing'], ['openjev', 'mismatch'], ['openjev', 'read-error'], ['openjev', 'flush-error'], ['openjev', 'unload-prepared'], ['openjev', 'unload-inflight']] as const)('prepares %s evidence durably with %s', async (protocol, scenario) => {
+it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['typesafe', 'purpose'], ['typesafe', 'turn-budget'], ['typesafe', 'incomplete-labels'], ['typesafe', 'coverage'], ['typesafe', 'unbound'], ['typesafe', 'http-error'], ['openjev', 'invalidate'], ['openjev', 'missing'], ['openjev', 'mismatch'], ['openjev', 'read-error'], ['openjev', 'flush-error'], ['openjev', 'unload-prepared'], ['openjev', 'unload-inflight']] as const)('prepares %s evidence durably with %s', async (protocol, scenario) => {
   const unbound = scenario === 'unbound'
+  const exhausted = scenario === 'turn-budget'
+  const partial = scenario === 'incomplete-labels'
+  const purpose = scenario === 'purpose' || exhausted || partial
   const coverage = scenario === 'coverage' || unbound
   const invalidate = scenario === 'invalidate'
   const pendingInvalidation = invalidate || scenario === 'unload-prepared'
@@ -110,6 +113,20 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
         response.end(JSON.stringify({ message: 'private upstream detail' }))
         return
       }
+      if (partial && input.questions.q0_premise1_0) {
+        response.statusCode = 503
+        response.end('{}')
+        return
+      }
+      if (purpose || coverage) {
+        response.end(JSON.stringify({ model: 'fixture-model', answers: Object.fromEntries(Object.keys(input.questions).map(key =>
+          [key, input.questions[key]?.type === 'choice' ? {
+            type: 'choice', choice: key === 'm1' ? 'keep' : 'drop', confidence: key === 'm1' ? 0.56 : 0.99,
+            probabilities: key === 'm1' ? { keep: 0.56, drop: 0.44 } : { keep: 0.01, drop: 0.99 },
+          } : { type: 'noul', noul: (JSON.stringify(input.state).includes('release PIN only')
+            ? ['d0_fact', 'm0', 'q0_direct0', 'q0_premise1_0'] : ['d0_fact', 'm1', 'q0_direct0']).includes(key) ? 0.95 : 0.05 }])) }))
+        return
+      }
       response.end(JSON.stringify({ model: 'fixture-model', answers: {
         m0: { type: 'noul', noul: 0.05 }, m1: { type: 'noul', noul: 0.95 },
       } }))
@@ -136,12 +153,14 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
         endpoint: `http://127.0.0.1:${address.port}`, providerId: 'fixture-provider', model: 'fixture-model', protocol, effort: 'high',
       } },
       { id: 'continuum-jev', name: 'cordis:relevance', config: {
-        mode: 'active', selection: scenario === 'evidence' || coverage ? 'rank' : 'threshold', evidenceSelection: scenario === 'evidence' || coverage,
+        mode: 'active', selection: scenario === 'evidence' || coverage ? 'rank' : 'threshold', evidenceSelection: scenario === 'evidence' || coverage || purpose,
+        ...(exhausted ? { maxRecallQuestions: 17 } : {}),
         timeoutMs: 5000, maxRequestBytes: 32768, sessionDataClasses: ['workspace'],
         privacyPolicy: { mode: 'controlled', approvedRemoteIds: ['fixture-provider'], approvedRemoteDataClasses: ['workspace'] },
       } },
       { id: 'continuum-memory', name: 'cordis:memory', config: {
         ...(coverage ? { evidenceCoverageMode: 'active' } : {}),
+        ...(purpose ? { evidenceRecall: true, sharing: 'session' } : {}),
         enabled: true, mode: 'active', admission: 'explicit', scopes: ['workspace'], maxCandidates: 8, maxExcerptBytes: 200, maxTotalBytes: 2048,
       } },
     ]))
@@ -152,7 +171,9 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
         jev: Jev, relevance: ContinuumJev, memory: ContinuumMemory,
       })
     })
-    const adapter = new MockAdapter([textResponse('saved'), textResponse('PIN 7319; Friday')])
+    const adapter = new MockAdapter([textResponse('saved'),
+      ...(purpose ? [toolCallResponse('memory-1', 'memory_search', { query: 'release PIN only', limit: 1 })] : []),
+      textResponse('PIN 7319; Friday')])
     ctx.llm.registerAdapter(['recording'], adapter)
     const agent = await ctx.agentLoop.create(sessionId, { provider: 'recording', model: 'recording' })
     const sourceText = 'Here is what I know about the release.'
@@ -238,6 +259,56 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
       expect(JSON.stringify(receipt)).not.toContain('private upstream detail')
       return
     }
+    if (purpose) {
+      const recalled = adapter.requests[1]?.messages.find(message => message.source?.kind === 'continuum-memory')
+      if (exhausted) {
+        expect(requests.flatMap(row => Object.keys(row.questions))).toHaveLength(17)
+        expect(adapter.requests[2]?.messages.find(message => message.role === 'tool')).toMatchObject({ isError: true })
+        expect(JSON.stringify(recalled)).toContain('Release date is Friday.')
+        return
+      }
+      expect(requests.map(row => Object.keys(row.questions)[0])).toEqual(['d0_quote', 'm0', 'q0_direct0', 'd0_quote', 'm0', 'q0_direct0'])
+      expect(requests[0]?.state).toEqual({ query })
+      expect(requests[3]?.state).toEqual({ query: 'release PIN only' })
+      const incremental = requests[5]?.questions
+      expect(incremental?.q0_premise1_0?.instructions).toContain(query)
+      expect(incremental?.q0_premise1_0?.instructions).toContain('Release date is Friday.')
+      expect(incremental?.q0_premise1_0?.instructions).toContain('Release PIN is 7319.')
+      expect(incremental).not.toHaveProperty('q0_direct1')
+      expect(JSON.stringify(requests[4])).not.toContain('Release date is Friday.')
+      const found = adapter.requests[2]?.messages.find(message => message.role === 'tool')
+      expect(JSON.stringify(found)).toContain('Release PIN is 7319.')
+      if (partial) {
+        expect(JSON.stringify(found)).toContain('classification-incomplete')
+        expect(requests).toHaveLength(6)
+        expect(adapter.requests).toHaveLength(3)
+        return
+      }
+      expect(JSON.stringify(found)).toContain('Goal 1: direct')
+      expect(JSON.stringify(found)).toContain('premise for previous excerpt 1')
+      expect(JSON.stringify(found)).not.toContain('Release date is Friday.')
+      expect(adapter.requests[2]?.messages.some(message => message.source?.kind === 'continuum-memory')).toBe(true)
+      expect(recalled?.source).toMatchObject({ recordIds: ['b'] })
+      expect(JSON.stringify(recalled)).toContain('Goal 1: direct')
+      expect(JSON.stringify(recalled)).toContain('Release date is Friday.')
+      await ctx.sessions.flush(agent.session)
+      await using file = await ctx.sessionPersistence.open(sessionId, 'read')
+      const saved = await file.read()
+      expect(saved.events.filter(event => event.type === 'continuum/memory-decision'
+        && event.data.evaluation?.phase === 'prepared')).toHaveLength(6)
+      expect(JSON.stringify(saved.events)).toContain('Goal 1: direct')
+      const search = (query: string, limit = 1) => ctx!.tools.execute({ name: 'memory_search', callId: ToolCallId('follow-up'),
+        arguments: { query, limit }, agent, signal: new AbortController().signal })
+      const after = requests.length
+      expect((await search('release')).isError).toBe(true)
+      expect((await search(' ')).isError).toBe(true)
+      expect((await search('release', 500)).isError).toBe(true)
+      expect(requests).toHaveLength(after)
+      expect(adapter.requests).toHaveLength(3)
+      await [...ctx.loader.entries()].find(entry => entry.options.id === 'continuum-memory')!.fiber!.dispose()
+      expect(ctx.tools.get('memory_search')).toBeUndefined()
+      return
+    }
     if (scenario !== 'rank' && scenario !== 'evidence' && !coverage) {
       expect(requests).toHaveLength(scenario === 'unload-inflight' ? 1 : 0)
       const recalls = adapter.requests[1]?.messages.filter(message => message.source?.kind === 'continuum-memory') ?? []
@@ -248,13 +319,20 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
       return
     }
     const diagnostics = agent.session.snapshotEvents().slice(-5)
-    expect(requests, JSON.stringify(diagnostics)).toHaveLength(1)
-    expect(Object.keys(requests[0]!.questions)).toEqual(['m0', 'm1'])
+    expect(requests, JSON.stringify(diagnostics)).toHaveLength(coverage ? 3 : 1)
+    if (coverage) {
+      expect(Object.keys(requests[0]!.questions)).toContain('d0_fact')
+      expect(Object.keys(requests[1]!.questions)).toEqual(['m0', 'm1'])
+      expect(requests[1]?.questions.m1?.type).toBe('choice')
+      expect(Object.keys(requests[2]!.questions)).toContain('q0_direct0')
+    } else expect(Object.keys(requests[0]!.questions)).toEqual(['m0', 'm1'])
     expect(requests[0]!.effort).toBe(protocol === 'openjev' ? 'high' : undefined)
     const recall = adapter.requests[1]?.messages.find(message => message.source?.kind === 'continuum-memory')
     if (unbound) {
-      expect(recall).toBeUndefined()
-      expect(JSON.stringify(adapter.requests[1]?.messages)).not.toContain('I moved into my apartment')
+      expect(recall?.source).toMatchObject({ recordIds: ['b'] })
+      expect(JSON.stringify(recall)).toContain('I moved into my apartment in March.')
+      expect(JSON.stringify(recall)).not.toContain('in April.')
+      expect(JSON.stringify(recall)).toContain('Attribution unconfirmed')
     } else {
       expect(recall?.source).toMatchObject({ recordIds: ['b'] })
       const text = recall?.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n') ?? ''
@@ -264,15 +342,16 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
       expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2048)
     }
     const receipts = agent.session.snapshotEvents().flatMap(event => event.type === 'continuum/memory-decision' ? [event] : [])
-    expect(receipts.map(event => event.data.evaluation?.phase)).toEqual(['prepared', 'settled'])
-    expect(receipts[1]?.data.evaluation?.preparedSeq).toBe(receipts[0]?.seq)
-    expect(receipts[1]?.data.selectedIds).toEqual(['b'])
+    expect(receipts.map(event => event.data.evaluation?.phase)).toEqual(coverage
+      ? ['prepared', 'settled', 'prepared', 'prepared', 'settled'] : ['prepared', 'settled'])
+    expect(receipts.at(-1)?.data.evaluation?.preparedSeq).toBe(receipts[coverage ? 2 : 0]?.seq)
+    expect(receipts.at(-1)?.data.selectedIds).toEqual(['b'])
     if (scenario === 'evidence') expect(receipts[1]?.data.evaluation?.policy).toMatchObject({ selection: 'rank', evidenceSelection: true })
     await ctx.sessions.flush(agent.session)
     await using persisted = await ctx.sessionPersistence.open(sessionId, 'read')
     const replay = await persisted.read()
     expect(replay.events.filter(event => event.type === 'continuum/memory-decision')).toEqual(receipts)
-    expect(requests).toHaveLength(1)
+    expect(requests).toHaveLength(coverage ? 3 : 1)
     if (coverage) {
       const stored = replay.events.filter(event => event.type === 'system/message')
       expect(JSON.stringify(stored)).toContain(guidance)

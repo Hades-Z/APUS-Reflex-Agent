@@ -31,6 +31,7 @@ const SIGNAL = new AbortController().signal
 const activeContexts: Context[] = []
 
 afterEach(async () => {
+  vi.unstubAllEnvs()
   for (const ctx of activeContexts.splice(0)) await ctx.fiber.dispose()
 })
 
@@ -340,7 +341,21 @@ describe('history recall over compaction checkpoints', () => {
     expect(errorCode(await mounted.call('history_read', {}))).toBe('HISTORY_RECALL_INVALID_TARGET')
   })
 
+  it('does not open another session in the same workspace when sharing was not enabled at startup', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', undefined)
+    const mounted = await mount()
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
+    const other = mounted.ctx.sessions.create(SessionId('other'), { meta: { createdAt: 2, cwd: '/work' } })
+    appendTurns(other, 1, 1)
+    for (const name of ['history_read', 'history_search'] as const) {
+      const args = name === 'history_read' ? { event: 1 } : { query: 'request' }
+      const result = await mounted.call(name, { ...args, session_id: 'other' })
+      expect(errorCode(result)).toBe('HISTORY_RECALL_UNAUTHORIZED')
+    }
+  })
+
   it('reads an authorized source session and refuses an unauthorized one', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
     const mounted = await mount()
     const other = mounted.ctx.sessions.create(SessionId('other'), { meta: { createdAt: 2, cwd: '/work' } })
     const event = other.append('user/message', createUserMessage({

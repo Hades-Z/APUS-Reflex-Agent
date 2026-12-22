@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { DatabaseSync } from 'node:sqlite'
 import Jev from '../../../experimental/apus-dsh-jev-plugin/src/index.ts'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -61,6 +62,7 @@ interface ReplayScenario {
   slots?: number
   interruptAppend?: boolean
   requestLimits?: boolean
+  rollingHybrid?: boolean
   requested?: number
   nativeBatch?: boolean
   singleQuestion?: boolean
@@ -76,6 +78,8 @@ describe('two-phase history through a real Loader composition', () => {
     { name: 'native history', memoryEnabled: false, indexConfirmed: true, indexPending: false },
     { name: 'indexed Continuum', memoryEnabled: true, indexConfirmed: true, indexPending: false },
     { name: 'overlapping first replay', memoryEnabled: true, indexConfirmed: true, indexPending: false, parallel: true },
+    { name: 'rolling SQLite replay', memoryEnabled: true, indexConfirmed: true, indexPending: false,
+      rollingHybrid: true, parallel: true, requestLimits: true },
     { name: 'per-request concurrency', memoryEnabled: true, indexConfirmed: true, indexPending: false, parallel: true, requestLimits: true },
     ...['no match', 'paging', 'errors', 'ignores final', 'new sources', 'restored blocks'].map(lookup => ({
       name: `bounded lookup: ${lookup}`, memoryEnabled: true, indexConfirmed: true, indexPending: false, lookup,
@@ -105,7 +109,7 @@ describe('two-phase history through a real Loader composition', () => {
     { name: 'pending Continuum index', memoryEnabled: true, indexConfirmed: false, indexPending: true },
   ])('uses the APUS memory configuration for $name', async ({
     memoryEnabled, indexConfirmed, indexPending, parallel = false, cancelReplay = false,
-    slots = 4, interruptAppend = false, requestLimits = false, requested, batchScoring = false,
+    slots = 4, interruptAppend = false, requestLimits = false, rollingHybrid = false, requested, batchScoring = false,
     nativeBatch = false, longBatch = false, paired = false, singleQuestion = false, noMatchTags = false, lookup,
   }) => {
     const bounded = lookup !== undefined
@@ -184,6 +188,7 @@ describe('two-phase history through a real Loader composition', () => {
           maxTotalBytes: 2048,
           historyRetainTokens: 1,
           historyReplayConcurrency: slots,
+          ...(rollingHybrid ? { candidatePool: 'hybrid', sharing: 'session', userPartition: 'sdk-local', indexPath: join(root, 'index.sqlite') } : {}),
           ...(bounded ? { sharing: 'session', evidenceCoverageMode: 'active', maxHistoryLookupSteps: 6, historyRetainTokens: 2048 } : {}),
         } },
       ]))
@@ -254,6 +259,17 @@ describe('two-phase history through a real Loader composition', () => {
             } }
           },
         } : {})
+        if (rollingHybrid) rootContext.provide('continuumTextRanker', {
+          untaggedLimit: 0,
+          rank: async () => [],
+          rankStored: async () => { throw new Error('Unexpected query during replay') },
+          fuse: async () => { throw new Error('Unexpected fusion during replay') },
+          indexDocument: async () => ({
+            algorithmVersion: 'bm25-rrf-v1', unicodeVersion: '15.1.0', regexVersion: '2026.12.2',
+            lengths: { 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1 },
+            postings: [{ order: 2, term: 'sample', tf: 1, spans: [{ start: 0, end: 1 }] }], complete: true, unexamined: [],
+          }),
+        })
         if (!batchScoring) rootContext.provide('continuumMemoryAdmitter', {
           admit: async () => ({ admitted: [] }),
           judgeExecution: judge,
@@ -457,6 +473,39 @@ describe('two-phase history through a real Loader composition', () => {
           })).rejects.toThrow(/historyReplayConcurrency/)
         }
         expect(context.agents.get(SessionId('invalid'))).toBeUndefined()
+        if (rollingHybrid) {
+          const params = { sessionId: 'sdk-rolling', replayId: 'sdk-rolling', historyMessages: messages, historyReplayConcurrency: 4 }
+          const windows = vi.spyOn(context.continuumMemory, 'admitReplayWindow')
+          const result = await server.handleRequest('debug/session/replay-history', params)
+          expect(result).toMatchObject({ canPrompt: true, replayedTurns: 4, admittedRecords: 8, indexPersistence: 'durable' })
+          expect(windows).toHaveBeenCalledTimes(4)
+          expect(maximum).toBe(4)
+          expect(inProgress).toBe(0)
+          expect(await server.handleRequest('debug/session/replay-history', params)).toEqual(result)
+          expect(judge).toHaveBeenCalledTimes(4)
+          const db = new DatabaseSync(join(root, 'index.sqlite'), { readOnly: true })
+          try {
+            for (const table of ['bm25_documents', 'bm25_sources', 'bm25_checkpoints']) {
+              expect(db.prepare(`SELECT COUNT(DISTINCT record_id) AS n FROM ${table}`).get()).toEqual({ n: 8 })
+            }
+            expect(db.prepare('SELECT COUNT(*) AS n FROM bm25_tags WHERE complete = 1').get()).toEqual({ n: 4 })
+          } finally { db.close() }
+          return
+        }
+        const capacity = vi.spyOn(context.continuumMemory, 'replayIndexOverlapBytes').mockReturnValue(8192)
+        const windows = vi.spyOn(context.continuumMemory, 'admitReplayWindow')
+        const reconciliation = vi.spyOn(context.continuumMemory, 'reconcileReplayIndexes')
+        const rolling = await server.handleRequest('debug/session/replay-history', {
+          sessionId: 'rolling-window', replayId: 'rolling-window', historyMessages: messages, historyReplayConcurrency: 4,
+        })
+        expect(rolling).toMatchObject({ canPrompt: true, replayedTurns: 4, admittedRecords: 8 })
+        expect(windows).toHaveBeenCalledTimes(4)
+        expect(reconciliation).toHaveBeenCalled()
+        expect(maximum).toBe(4)
+        expect(inProgress).toBe(0)
+        capacity.mockRestore()
+        windows.mockRestore()
+        reconciliation.mockRestore()
         for (const value of [4, 1, 3, 2, undefined]) {
           maximum = 0
           judge.mockClear()
@@ -529,6 +578,7 @@ describe('two-phase history through a real Loader composition', () => {
             fault.mockRestore()
           }
         }
+        const reconcile = vi.spyOn(context.continuumMemory, 'reconcileReplayIndexes')
         let replaying = server.handleRequest('debug/session/replay-history', replayParams)
         if (parallel) {
           await started.promise
@@ -561,6 +611,7 @@ describe('two-phase history through a real Loader composition', () => {
           expect(judging.has('He moved to Paris.')).toBe(true)
         }
         const replay = await replaying
+        expect(reconcile).toHaveBeenCalledOnce()
         expect(replay).toMatchObject({
           replayId: `replay-${memoryEnabled}-${indexConfirmed}`,
           sessionId: String(sessionId),

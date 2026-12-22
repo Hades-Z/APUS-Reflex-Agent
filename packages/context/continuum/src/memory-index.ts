@@ -165,12 +165,30 @@ export function memorySearchTerms(value: string): readonly string[] {
   return [...new Set(value.toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(term => term.length > 1))]
 }
 
+/** Mask a verified imported heading without changing the offsets of subsequent terms.
+ * @param record - Original statement and its host-supplied source metadata.
+ * @returns Text for lexical scoring only. The session and displayed source remain verbatim.
+ */
+export function indexedBody(record: MemoryRecord): string {
+  const source = record.sourceTimes?.[0]
+  if (record.sourceRefs.length !== 1 || record.sourceTimes?.length !== 1 || !source?.statementTime
+    || source.source.sessionId !== record.sourceRefs[0].sessionId || source.source.eventSeq !== record.sourceRefs[0].eventSeq) {
+    return record.content
+  }
+  const heading =
+    /^(?:(?:current|session|local)\s+)?(?:time|date|timestamp|时间|日期)\s*[:：]\s*([^\n]+)\r?\n(?:(?:location|地点)\s*[:：][^\n]*\n)?/iu
+      .exec(record.content)
+  return heading && heading[1]?.trim() === source.statementTime.raw
+    ? ' '.repeat(heading[0].length) + record.content.slice(heading[0].length) : record.content
+}
+
 /** Use identical searchable fields for index postings and the direct read. Authorization keys are never search terms.
  * @param record - Source-backed memory record.
  * @returns Body only for classified records and the legacy fields for unclassified scopes.
  */
 export function recordSearchText(record: MemoryRecord): string {
-  return memoryPublication(record) ? record.content : `${record.kind} ${record.scope} ${record.content}`
+  const body = indexedBody(record)
+  return memoryPublication(record) ? body : `${record.kind} ${record.scope} ${body}`
 }
 
 function addRecord(postings: Map<string, Set<MemoryId>>, record: MemoryRecord): void {

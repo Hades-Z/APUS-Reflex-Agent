@@ -8,7 +8,7 @@ import ContinuumJevPlugin, {
 
 const useOptions = ['left', 'right', 'both', 'dispute', 'insufficient', 'unknown']
 const scopeOptions = ['comparable', 'complementary', 'independent', 'unknown']
-const relationOptions = ['retelling', 'coexist', 'correction', 'update', 'unresolved', 'unknown']
+const relationOptions = ['retelling', 'coexist', 'correction', 'update', 'unresolved', 'answer', 'support', 'cause', 'derivation', 'unknown']
 const distribution = (options: string[]) => Object.fromEntries(options.map((k, i) => [k, Number(i === 0)]))
 const queryInput = {
   purpose: 'query' as const, step: 'use' as const, relation: 'unresolved' as const,

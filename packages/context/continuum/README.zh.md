@@ -32,15 +32,21 @@ Session 事件使用现有 persistence backend；完成 `ctx.sessions.flush(sess
 
 使用 `MemoryRecordStore` 保存确定性的 revision 语义；用 `appendMemoryRecordEvent` 把变更追加到现有 Session 日志，用 `foldMemoryRecordEvents` 从日志重建，用 `readMemorySourceEvents` 精确回读来源，用 `retrieveMemoryWorkingSet` 生成有界候选。只有 `ctx.sessions.flush(session)` 成功后，调用方才能报告已经持久化。
 
+在 `session` 和 `scoped` 模式下，宿主可通过 `accessPolicy` 将作用域标识绑定到策略版本 `version`、到期时间 `expiresAt`（Unix 毫秒，到点即失效）以及索引 `index`、召回 `recall`、原文回读 `readback`、发送给 Jev `sendToJev` 四项独立许可。显式策略中未声明的操作默认拒绝；不指定策略则沿用现有部署授权。策略变更后不沿用旧作用域。模型请求组装时仍须核对补查授权；本轮结束或授权失效后，后续请求不再包含该次记忆查询及其结果，原日志不变。
+
+跨会话记忆默认关闭。启动前只有显式设置 `CONTINUUM_CROSS_SESSION_MEMORY=true` 才允许按已配置的授权跨会话读取和发布。否则，即使是 `scoped` 模式或共用 SQLite 文件也仅使用当前会话范围。开启不授予用户分区或远程比较权限，不解除回放隔离。运行中的实例不重新读取此值。
+
 `sharing: session` 将每个原生会话独立存取。同一会话回放的所有历史段仍可共同回答问题。`sharing: scoped` 仅用于宿主已按认证用户独立配置 `userPartition` 的实例；多人共用固定分区不能代替身份认证。没有受信用户分区或处于历史回放时，仅使用本会话。`legacy` 保留原读写约定；切换时旧记录不自动获得新权限，保留原日志和旧索引供原配置使用。
 
 内容分为用户属性、偏好、事件、项目知识、任务执行和会话情境。`classifyStatement` 只识别明确表述，不确定、示例、角色扮演和敏感提示默认留在本会话。`taskGrant`、`projectGrant` 和 `sharedGrant` 分别由宿主指定任务、项目和资料库；普通聊天不会自动进入指定资料库。`create` 的第三个参数可由受信宿主指定已确认的 `subject` 和 `audience`，不能越过分区、授权或原话核验。`memoryPublication` 从记录的 `scope` 读回两者，原消息与来源不改写。原始历史工具只能读本会话，其他会话只能提供授权记录。
 
 分型模式开启 `evidenceRecall`。词法检索可用当前实例中仍然打开的授权会话，混合索引还能通过持久日志验证已关闭会话的记录。会话关闭、转为隔离回放，或记录更正、撤回时，自己的旧读取和获准读取受影响共享记录的旧读取失效，不中断无关隔离会话的判断。跨会话比较要求相同授权域，使用各自原话，不比较来自不同会话的事件序号。后续步骤在原有预算内重新核对证据，未通过判定时不复用旧记忆块。
 
-在记忆和支持证据检查的选择器都处于主动模式时，`evidenceCoverageMode` 默认为 `off`。设为 `shadow` 只在本地分析摘录，不改变请求；设为 `active` 才使用判断结果。开启 `trace` 后，混合检索轨迹会记录证据检查结果。`maxEvidencePasses` 可取 1 或 2，默认 2，表示在原有相关性评分前最多补查一次。`maxSourceReads` 默认 4，设为 0 时不额外提名或读取助手原文。原有评分、条数和字节限制仍有效。摘录中缺少某项事实，不代表历史中没有这项事实。
+在记忆和支持证据检查的选择器都处于主动模式时，`evidenceCoverageMode` 默认为 `off`。设为 `shadow` 只在本地分析摘录，不改变请求；设为 `active` 才使用判断结果。开启 `trace` 后，混合检索轨迹会记录证据检查结果。`maxEvidencePasses` 可取 1 或 2，默认 2，表示在原有相关性评分前最多补查一次。`maxSourceReads` 默认 4，设为 0 时不额外提名或读取助手原文。原有评分、条数和字节限制仍有效。摘录中缺少某项事实，不代表历史中没有这项事实。本地归属提示不删除或重排入选原文。标注只占用剩余字节，所引用的原文必须全部可见。
 
-启用主动证据检查且共享范围为 `session` 或 `scoped` 时，历史回放后的首次回答有检索上限。连续 `maxStalledLookups` 个检索步骤没有发现新来源或新页（默认 3 步），或累计达到 `maxHistoryLookupSteps`（默认 16 步），下一次模型请求就不再提供工具，要求模型说明已有依据和缺少的事实。模型此时再调用工具会被拒绝。新的用户输入重置计数，本轮结束后解除限制。询问时长时，选择器还可以考虑同一来源对话中相邻的用户陈述，但不据此把数值归给其他对象。
+共享范围为 `session` 或 `scoped` 且启用主动问题分类时，`memory_search` 与自动召回共用一个查询入口。入口接收用户原始问题或新的补查问题，核对当前读取权限，再将分类后的目标交给选择器。集合查询按 UTF-16 区间连续检查长记录。覆盖缺项提示优先于可选标注，即使没有合格摘录也能单独交付。必填 `query`，须提出新的非空问题。可选的 `source`（`user` 或 `assistant`）、`time_range`（陈述日期，格式为 `YYYY-MM-DD/YYYY-MM-DD`，含首尾）和 `limit` 只能收窄检索范围。工具返回原文，不生成答案。补查时，系统可按原问题判定新增原文与仍获准使用的旧摘录之间的关系。分类失败时保留已入选原文和缺项提示，本轮不再追加判定。相同问题和筛选条件不能重复查询，补查结果不作为独立执行事实写回。
+
+共享范围为 `session` 或 `scoped` 时，历史回放后的首次回答有检索上限。连续 `maxStalledLookups` 个检索步骤没有发现新来源或新页（默认 3 步），或累计达到 `maxHistoryLookupSteps`（默认 16 步），下一次模型请求就不再提供工具，要求模型说明已有依据和缺少的事实。模型此时再调用工具会被拒绝。新的用户输入重置计数，本轮结束后解除限制。询问时长时，选择器还可以考虑同一来源对话中相邻的用户陈述，但不据此把数值归给其他对象。
 
 用户寻求建议时，即使用词不同，主动检查也能按用途补选已核实的用户原话，例如已有设备、经历或偏好。本地规则只覆盖部分活动。送评名额已满时，可替换助手回复；找到用途相关的个人条件时，还可替换仅命中泛词的用户消息。用户追问旧答复时，经核实的回复可以替换同一步的原问题。每条补选记录仍须单独通过相关性判断。说话人由对应的来源信息或经核实的会话准入记录确定，不凭第一人称措辞推断。
 
@@ -48,11 +54,27 @@ Session 事件使用现有 persistence backend；完成 `ctx.sessions.flush(sess
 
 汇总问题优先检索与所问对象有关的已发生动作和计量值。同等条件下，优先保留不同历史段的陈述。这只改变检索顺序，不能据此认定事件重复或总数完整。同一轮中，本会话历史工具查到的用户原话即使不在初选池中，也能重新参加本次判定。系统核对摘录位置、正文、所属会话及索引中的有效修订，至少留一个送评位置给新候选。共享归档序号不能作为本会话的原文引用。
 
+只有原生会话成功追加记忆事件后，当前读者才能看到创建、修订或停用的结果。这不等于落盘确认。词法查询可先使用已确认原文，不必等待附加分类。混合检索在获准回读时合并本会话尚未入索引的原文。这些候选仍须经过选择器，并核对来源、版本和权限。回放结束时按记录版本、来源和分类版本分别核对正文与标签。确认缺失时只补对应的本地索引，不重新请求 Jev；提交状态不明时不允许继续答题。
+
+启用主动模式、`user-message` 准入和会话范围控制后，在线写入和首次混合回放共用判断名额与按序提交机制。记忆服务按会话接管用户消息分类、助手回复和工具结果的核验。正常结束一轮对话只等必要原文和任务交接；挂载持久化服务时还须确认刷盘，不等无关分类。`whenSettled(agent)` 仍等待所有已受理工作结算。排队任务开始和迟到分类结果发布前均复核原授权。
+
+`historyReplayConcurrency` 限制每个 Agent 的并行判定数。`maxPendingWrites` 限制进入在线流水线的待处理来源条数。`historyReplayOverlapBytes` 限制并行处理至索引结算期间展开的来源正文 UTF-8 字节数。等待项只引用已有来源。单步过大或条数已满时按原有顺序等待，可能推迟本轮结束；字节上限为零时不重叠执行。设置 `DSH_HISTORY_DIAGNOSTICS=1` 后，在线调度每次向标准错误输出一条 `DSH_HISTORY_DIAG_ONLINE`，列出占用的判定名额、待处理来源条数（包括排队项）和已预留的正文字节数。三项统计只覆盖并行窗口，不包含窗口外的顺序任务。
+
+首次混合回放分开管理判断名额和按序完成的索引写入。每轮只收集本轮发布的来源事件。同一修订已就绪的正文和标签复用现有 SQLite 批量事务，分别确认；提交失败不能推进进度。同一 Agent 的恢复任务按序核对；只有来源仍获准、已有排队依据且此前没有提交证据时，才允许从首条缺失记录初始化索引。
+
+每笔写事务只查一次三种状态的检查点末尾，保存点回滚后重新核对序号。写入达到 `writeSliceMs`（默认 8 毫秒）后，服务在独立记录之间提交并释放写锁，让主线程处理已就绪的请求，再继续剩余写入。单条记录、紧随其后的同版本标签和提交本身可能超过该时长。后续读取仍等待此前排队的写入完成。
+
+服务用同一个只读工作线程计算授权范围指纹、查询候选来源和标签。仅当授权范围、用户快照和连接数据版本均未变化时才复用指纹。有效记录数来自已提交的语料统计。服务按记录及修订号归集来源和各路命中，不为每个候选重扫全部结果。存储关闭时回收读线程。
+
+启动时设置 `DSH_HISTORY_DIAGNOSTICS=1` 后，服务每秒向标准错误输出 `DSH_HISTORY_DIAG_LOOP`，记录采样时间、报告间隔、定时器迟到时间、事件循环延迟的第 99 百分位和最大值，以及待处理索引数。停顿期间的报告会推迟到主线程恢复后输出；对照 SQLite 和排序分段计时判断影响范围，单凭延迟不能认定具体阻塞函数。
+
 `ContinuumConfigFields` 导出经过校验的 schema 字段，供 profile provider 定义自己的默认值。Core 默认仍为 `enabled: false`、`mode: off`、`admission: explicit`、`candidatePool: lexical` 和空作用域。Reflex 专属开关生效时，`admission: 'user-message'` 记录每条已提交的人类消息，`admission: 'compaction'` 在挂载的 Reflex admitter 选中后，为压缩检查点替换掉的人类消息建立索引。`candidatePool: all` 还会在所有字面命中之后按从新到旧提供与输入没有共同词的记录，供挂载的 selector 判断；没有选择器时，默认只注入与输入有共同词的记录。`requireSelector` 默认为 `false`；设为 `true` 后，已启用的召回若找不到选择器，会在请求发出前失败，并记录 `failureCode: 'selector-required'`。选择器配置为 `active` 时，它提议的每条候选都必须带有自身已结算的相关性证据：`threshold` 和启用 `evidenceSelection: true` 的 `rank` 都要求分数达到 `minRelevance`。未开启互补选证时，`rank` 仍要求候选有自己的分数，但不使用这一下限。挂载的 selector 最多收到 `maxPool` 个候选（默认等于 `maxCandidates`），每个候选附带记录的 L1 标签；它选出的召回仍受 `maxTotalBytes` 限制。`trace` 默认为 `false`，可独立于 `enabled`/`mode` 配置，只控制 `continuum/memory-retrieval`、`memory-scored`、`memory-budgeted` 和 `memory-injected` 审计事件，且仅在实际执行到对应阶段的读取中写入。它不会进入数值预算校验，也不会改变注入哪些记录。`continuum/memory-recall-decision` 把每次进入 pre-step 的判断记为一条仅日志的终态事实——包括被拒的提议、缺少 store、开关不可用、空库、无命中的读取、已逐字存在的召回、过期、取消或失败的尝试——并附原因与真实读取计数，独立于 `trace`；该决策日志为每条缺失的审计事件给出明确原因。把功能留在关闭状态的 profile 不安装 controller，因此不记录判断，其日志不含 Continuum 事实。一次被追踪的读取与其判断共用一个 `recallId`，挂载的 selector 会把它一并传给 `continuum/memory-decision`，使该回执可与它跟随的读取归组——prepared 与 settled 两个阶段都带；pre-step 召回之外的调用不传，回执即如实省略。`continuum/memory-retrieval` 事件承载查询、粗召与过滤事实：查询组装函数实际检查了哪些消息（使用原生消息 ID，不用数组下标）、最终采用了哪一条及其后哪些来源未被检查、每条参与打分的记录与命中的词、每个存活候选及其 UTF-16 片段区间、实际运行的通道、每项排除及原因，以及过滤阶段证明某条记录已逐字存在的消息。这些事实只在读取真正到达时存在，因此顺序保持真实：selector 运行前写出的事件先于它执行，而选择事实（所走路径、已结算的 selector 回执、重复项、未知 ID、字节排除、实际采用顺序与渲染字节数）只在形成后写入 `continuum/memory-recall-decision`。`memory-injected` 重复同一个 `recallId`，该决策事件用 `resultMessageId` 记录它追加的召回消息。召回查询依次取自本次请求最新的用户消息、Session 当前 surface 中最近的人类消息、当前 goal 目标，最后是最近的 assistant 或工具文本。`queryOrigin` 记录查询的真实来源；`querySource` 为这些回退出现之前写下的日志保留，恒为 `latest-user-message`。完整文本已逐字出现在本次请求中的记录不会再次注入：决策以 `no-query-match` 加 `alreadyPresentRecords` 表达，因为原因联合属于持久化事件，新增成员需要 Session 格式版本升版。
 
 `ContinuumMemory` 装配可选的 `ContinuumRequestHistory`。只有双功能处于 `enabled` 且 `mode: active` 时，它才为每次模型请求生成有界历史视图：保留 system/developer 消息、本轮真实用户输入、当前 Goal 的当前修订、最新一条召回，以及 `historyRetainTokens`（默认 8192）预算内从尾部选取的近期消息；旧 Goal 修订和旧召回不会借近期尾部重新混入。在此视图中，旧召回不用于排除候选，因为新召回会替换它。发起工具调用的助手消息与紧随其后的工具结果一起计入近期预算。整组超出剩余预算，或未做到每个调用恰好对应一条结果时，不将该组发送给模型；原消息仍保存在 Session。视图保持原消息相对顺序，不改写 Session 原生日志；每次 active 请求追加 `continuum/history-projection` 记录实际保留的消息 ID，供 request-view 重放同一份请求。未启用或 Reflex 不可用时透传原生消息，不写投影事件。active 模式还拒绝自动摘要压缩，使压力与溢出恢复不能在生成该视图前替换历史。组装完成后，active 模式通过 `TokenMeter.measureRequest()` 计量实际消息与工具，加上已解析的 `maxTokens` 输出预留；已知窗口被超出时，在 dispatch 前抛出 `CONTEXT_WINDOW_EXCEEDED`。总量恰好等于窗口时允许发送；容量未知时不虚构超限结论。最新且仍包含 `continuum:task` 的 runtime-context 快照也属于必须保留的当前要求；旧任务快照不能借近期尾部回归。真实超窗验收和更多来源覆盖仍待完成。
 
-`executionAdmission` 默认为 `off`，不写判断也不写记录。`verified` 会把每个已结束 step 产生的 assistant 与工具文本——从不包含 Continuum 自己的召回、索引或记录事件，也不包含被取消轮次的消息——交给挂载 admitter 的 `judgeExecution`；没有该方法时不写任何记录，判断未形成真实结论时也不写记录。每个受判断的 step 记录一条 `continuum/memory-write-decision` 事件；没有产生此类文本的 step、被取消的轮次，以及判断失败或已过期的 step 都不写记录。每个候选最多保留 16 384 个字符，一个 step 最多提供 32 个候选，因此大型工具结果不会变成无上限记录。已接纳的执行记录另限 2048 个 UTF-16 代码单元；更长正文保留首尾并标记省略，完整原文仍可通过来源引用回查。候选上限使扫描提前停止时，`continuum/memory-write-candidates` 在 `unexaminedSourceRefs` 中列出窗口内尚未检查的 assistant 与工具来源，并把 `sourceWindowComplete`、`candidateListComplete` 记为 false；窗口已完整读取（包括恰好 32 个候选）时两者保持 true。在任何来源被读取之前就返回的 step（轮次被取消、没有 admitter、没有 scope）不写候选，并在 `missingEvidence` 中说明窗口未检查，而不是声称覆盖完整。执行记录的 id 为 `{sessionId}:execution:{stepEndSeq}:{eventSeq}`，重复判断不会重复创建记录，并且每条记录指向承载其文本的消息。写入链还记录它实际提供了什么、每个候选后来去了哪里。`continuum/memory-write-candidates` 说明入口（`user-message`、`compaction` 或 `execution`）、`writeId`、触发事件、扫描窗口、每个候选的来源事件与规范化（`textBlocksOnly`、`joinSeparator`、`trim`、来源与候选的 UTF-16 长度、`truncated`），以及检查过但未提供、附原因的每个来源；显式调用不写该事件，因为它没有做筛选。`continuum/memory-write-result` 说明每个候选的真实去向（`not_offered`、`rejected`、`already_exists`、`not_attempted`、`create_attempted`、`record_accepted`、`failed`、`cancelled` 或 `unverifiable`）、每次创建尝试在 store、append、索引与 L1 上各自的状态及失败阶段、已接受记录与索引事件的引用、它所结算的执行决策，以及该决策上报的计数与实际观察到的计数。记录、L1 与索引事件本身携带同一个 `writeId`、`origin`，并在产生它们的单次尝试上携带 `attemptId`，读者无需按相邻顺序猜测归属；`queued` 还记录快照 `revision`，`rebuilt` 记录它实际应用的版本及真实工作时间区间。这些事件仅用于日志：追加失败只告警，不会让写入失败或改变顺序。下一次 pre-step 读取与 `agent/turn-stopping` 都通过 `whenSettled(agent)` 等待该 Agent 排队的判断；它不设跨 Session 屏障，并在轮次本身被取消时停止等待。
+当 `executionAdmission` 为 `verified` 且共享范围为 `session` 或 `scoped` 时，宿主可以在 `fullTextSources` 中明确授权 `assistant` 或 `tool`，默认不授权。服务先在本会话的独立授权范围内索引已结束步骤中获准的原文，再做语义判断。每步最多送判 32 条，之后的获准原文仍可按原词检索。移除授权后，后续查询不能读取该范围。中断回复和历史补查结果不因这项设置获得索引权限。语义判断仍受长度限制。下文摘录长度限制适用于未获全文授权的情况。
+
+`executionAdmission` 默认为 `off`，不写判断也不写记录。`verified` 会把每个已结束 step 产生的 assistant 与工具文本——从不包含 Continuum 自己的召回、索引或记录事件，也不包含被取消轮次的消息——交给挂载 admitter 的 `judgeExecution`；没有该方法时不写任何记录，判断未形成真实结论时也不写记录。每个受判断的 step 记录一条 `continuum/memory-write-decision` 事件；没有产生此类文本的 step、被取消的轮次，以及判断失败或已过期的 step 都不写记录。每个候选最多保留 16 384 个字符，一个 step 最多提供 32 个候选，因此大型工具结果不会变成无上限记录。已接纳的执行记录另限 2048 个 UTF-16 代码单元；更长正文保留首尾并标记省略，完整原文仍可通过来源引用回查。候选上限使扫描提前停止时，`continuum/memory-write-candidates` 在 `unexaminedSourceRefs` 中列出窗口内尚未检查的 assistant 与工具来源，并把 `sourceWindowComplete`、`candidateListComplete` 记为 false；窗口已完整读取（包括恰好 32 个候选）时两者保持 true。在任何来源被读取之前就返回的 step（轮次被取消、没有 admitter、没有 scope）不写候选，并在 `missingEvidence` 中说明窗口未检查，而不是声称覆盖完整。执行记录的 id 为 `{sessionId}:execution:{stepEndSeq}:{eventSeq}`，重复判断不会重复创建记录，并且每条记录指向承载其文本的消息。写入链还记录它实际提供了什么、每个候选后来去了哪里。`continuum/memory-write-candidates` 说明入口（`user-message`、`compaction` 或 `execution`）、`writeId`、触发事件、扫描窗口、每个候选的来源事件与规范化（`textBlocksOnly`、`joinSeparator`、`trim`、来源与候选的 UTF-16 长度、`truncated`），以及检查过但未提供、附原因的每个来源；显式调用不写该事件，因为它没有做筛选。`continuum/memory-write-result` 说明每个候选的真实去向（`not_offered`、`rejected`、`already_exists`、`not_attempted`、`create_attempted`、`record_accepted`、`failed`、`cancelled` 或 `unverifiable`）、每次创建尝试在 store、append、索引与 L1 上各自的状态及失败阶段、已接受记录与索引事件的引用、它所结算的执行决策，以及该决策上报的计数与实际观察到的计数。记录、L1 与索引事件本身携带同一个 `writeId`、`origin`，并在产生它们的单次尝试上携带 `attemptId`，读者无需按相邻顺序猜测归属；`queued` 还记录快照 `revision`，`rebuilt` 记录它实际应用的版本及真实工作时间区间。这些事件仅用于日志：追加失败只告警，不会让写入失败或改变顺序。未进入在线流水线的工作仍按 Agent 顺序等待。取消只结束该轮等待，不免除记忆服务对已受理任务的收尾责任。
 
 执行准入不会把可追溯到同一步匹配调用的 `history_read` 或 `history_search` 结果再建成新记录。工具结果和判定仍保留在 Session 中，不删除此前已经创建的记录。
 
@@ -70,7 +92,9 @@ Session 事件使用现有 persistence backend；完成 `ctx.sessions.flush(sess
 
 只有原始历史和工具数据均已隔离时，才设置 `isolatedHistory: true`。主动比较模式下，明确的知识截止问题（如 `截至 2023-08-31`）要求同会话内有获准且日期可靠的来源。服务先过滤再排序；截止不明确、没有合格证据或混合检索没有对应历史快照时拒绝请求。最终视图未保留所依赖的原话时，整条增强召回退出。
 
-`admitReplayedHistory(agent, scope)` 结算历史轮次缺失的准入，也兼容不发布 `session/event` 的旧构造种子。恢复在同一 Agent 的实时准入之后运行，沿用每条来源已记录的写入标识；已完成的写入不再执行，缺索引时只补索引证据，不重复创建记录。原生历史 surface 保持不变，已录制轮次不产生模型调用；返回的 Promise 在排队的重放准入完成后结算，调用方应在投递当前 query 前调用它。重放按顺序遍历种子事件，只在每个已结束 step 的范围内提取候选；候选的审计字段直接按事件序号读取来源。用户消息分类和助手回复准入共享 `historyReplayConcurrency` 个并发名额（默认 4），调用方可用 `scope.concurrency` 降低上限，恢复时也一样。支持合批时，一个名额可以判断多条同角色消息；包含多个输出或混合角色的步骤单独处理。不支持合批时，一个名额只执行一次判断。只有一个名额时，两者串行执行。请求超过配置上限时，在写入历史前拒绝。每个有候选的 step 先发布候选再开始判断，准备与结算回执保留实际发生时间。同一批可以并行判断；记录、决定和结果按来源 step 的顺序提交，提交后才开始下一批。实时 step 仍串行准入。设置 `DSH_HISTORY_DIAGNOSTICS=1` 后，每批结算时，运行时向标准错误输出一条 `DSH_HISTORY_DIAG_WINDOW` 汇总，只含计数和耗时。`admitterMs` 包含准入器的存储操作，不是 HTTP 请求耗时。
+`admitReplayedHistory(agent, scope)` 结算历史轮次缺失的准入，也兼容不发布 `session/event` 的旧构造种子。恢复在同一 Agent 的实时准入之后运行，沿用每条来源已记录的写入标识；已完成的写入不再执行，缺索引时只补索引证据，不重复创建记录。原生历史 surface 保持不变，已录制轮次不产生模型调用；返回的 Promise 在排队的重放准入完成后结算，调用方应在投递当前 query 前调用它。重放按顺序遍历种子事件，只在每个已结束 step 的范围内提取候选；候选的审计字段直接按事件序号读取来源。用户消息分类和助手回复准入共享 `historyReplayConcurrency` 个并发名额（默认 4），调用方可用 `scope.concurrency` 降低上限，恢复时也一样。支持合批时，一个名额可以判断多条同角色消息；包含多个输出或混合角色的步骤单独处理。不支持合批时，一个名额只执行一次判断。只有一个名额时，两者串行执行。请求超过配置上限时，在写入历史前拒绝。每个有候选的 step 先发布候选再开始判断，准备与结算回执保留实际发生时间。同一批可以并行判断；记录、决定和结果按来源 step 的顺序提交，提交后才开始下一批。设置 `DSH_HISTORY_DIAGNOSTICS=1` 后，每批结算时，运行时向标准错误输出一条 `DSH_HISTORY_DIAG_WINDOW` 汇总，只含计数和耗时。`admitterMs` 包含准入器的存储操作，不是 HTTP 请求耗时。
+
+对会话隔离且未启用全文来源索引的混合回放，`historyReplayOverlapBytes` 限制两个新窗口的来源事件编码后合计占用的 UTF-8 字节数，默认 131072，设为 0 则逐窗处理。前一窗口写入索引时，后一窗口可以分类。两个窗口共用持久化检查点；SDK 放行提问前会核对正文来源和标签。
 
 确实从附件取得派生文本的调用方，可在创建或替换记忆记录时提供 `attachmentDerivations`。每项保留附件引用、来源事件、字节长度及摘要、派生文本、生成方和生成时的核对结果。替换记录不会把旧文本的证据移用到新内容；没有附件派生文本的记录不写该字段。当前是否可读要另行核对。
 

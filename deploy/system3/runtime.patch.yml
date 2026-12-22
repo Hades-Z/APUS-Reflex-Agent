@@ -98,10 +98,11 @@
         evidenceRecall: true
         protectLexicalRecall: true
         scopes: !!js 'JSON.parse(process.env.CONTINUUM_MEMORY_SCOPES || "[\"workspace\"]")'
-        maxCandidates: 8
+        maxCandidates: 128
+        maxRerankCandidates: 128
         maxPool: 200
         maxExcerptBytes: 2048
-        maxTotalBytes: 8192
+        maxTotalBytes: 262144
         # This deployment declares both Reflex and Continuum: a missing selector must fail loudly, not fall back to lexical recall.
         requireSelector: true
     - id: system3

@@ -59,7 +59,10 @@ describe('hybrid Continuum configuration', () => {
   it('refuses incompatible K1/K2 values at configuration time', () => {
     expect(() => mount({ ...hybrid, maxCandidates: 9, maxRerankCandidates: 8 })).toThrow('maxCandidates')
     expect(() => mount({ ...hybrid, maxPool: 8, maxRerankCandidates: 16 })).toThrow('maxPool')
-    expect(() => ContinuumConfig({ ...hybrid, maxRerankCandidates: 17 })).toThrow()
+    for (const maxRerankCandidates of [17, 64, 128]) {
+      expect(() => mount({ ...hybrid, maxPool: 128, maxRerankCandidates })).not.toThrow()
+    }
+    expect(() => ContinuumConfig({ ...hybrid, maxPool: 200, maxRerankCandidates: 129 })).toThrow()
   })
 
   it('refuses incomplete recovery settings or an in-place recovery target', () => {

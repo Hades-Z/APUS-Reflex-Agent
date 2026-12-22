@@ -228,6 +228,15 @@ describe('Continuum request history', () => {
     const view = history.project(session, native, { turn: 1, step: 5 })
     expect(view).toEqual([input, ...other, ...unrelated, ...newer])
     expect(native).toHaveLength(9)
+    const position = { turn: 1, step: 5 }
+    const memory = lookup('memory_search', 'e', 'Evidence withdrawn')
+    const all = [...native, ...memory]
+    let allowed = true
+    history.guardLookup(session, ToolCallId('e'), () => allowed)
+    expect(history.project(session, all, position)).toContain(memory[1])
+    allowed = false
+    expect(history.project(session, all, position)).toEqual(view)
+    expect(all).toHaveLength(11)
   })
 
   it('allows an exact capacity fit and rejects one token less', async () => {

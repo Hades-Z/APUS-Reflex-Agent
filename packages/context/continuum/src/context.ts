@@ -1,4 +1,5 @@
 import { EvidencePass, evidenceOf } from './coverage.ts'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { randomUUID } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
@@ -8,7 +9,7 @@ import { memorySources } from './memory-sources.ts'
 // Type-only import: registers the `goal` Session projection state this reader consults.
 import type {} from '@deepseek-ai/dsh-goal/types'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, Message, UserMessage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, Message, ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
 import { MemoryId, type MemoryRecord, type MemoryRecordStore } from './records.ts'
 import {
   budgetMemoryWorkingSetWithDrops, rankedMemoryCandidate, renderMemoryWorkingSet, retrieveMemoryWorkingSet,
@@ -21,16 +22,16 @@ import {
   type MemoryQueryFacts, type MemoryQueryMessageFact, type MemoryRecordRefFact,
   type MemoryRecallDecisionEventData, type MemoryRecallDecisionReason,
   type MemoryRecallQuerySource, type MemoryRetrievalFacts, type MemoryRetrievalLimits, type MemorySelectionFacts,
-  type MemoryIndexEntry, type MemorySelectionRecord, type MemoryTaxonomyIdentity,
+  type MemoryFacet, type MemoryIndexEntry, type MemorySelectionRecord, type MemoryTaxonomyIdentity,
 } from './persistence.ts'
 import { recordMemoryRecallDecision, recordMemoryRetrieval, type MemoryRetrievalRecorder } from './retrieval-events.ts'
 import type { ContinuumMemoryController, ContinuumMemoryPrincipal, ContinuumMemoryReadTicket } from './policy.ts'
 import type { ContinuumTextRanker, L1QueryCategories, L1RouteEvidence } from './l1.ts'
 import type { L1GateEvidence, RecordKey } from './bm25-types.ts'
 import type { ContinuumHybridCompletion, ContinuumHybridDraftStage, ContinuumMemoryService } from './service.ts'
-import type { RoutedMemoryCandidate } from './recall-routes.ts'
+import { isSnapshotConflict, type RoutedMemoryCandidate } from './recall-routes.ts'
 import { sameService } from './service-identity.ts'
-import type { ComparisonInput, ComparisonResult } from './conflict.ts'
+import type { ComparisonInput, ComparisonResult, EvidenceRelation } from './conflict.ts'
 import { historicalRecords, knownThrough } from './conflict-cutoff.ts'
 
 type LinkRecall = (
@@ -86,6 +87,13 @@ export interface ContinuumMemoryContextConfig extends MemoryRetrievalConfig {
    * `maxTotalBytes`. Omitted means `maxCandidates`.
    */
   readonly maxPool?: number | undefined
+  /** Read already verified relationships for eligible local records only. */
+  readonly linksFor?: (agent: Agent, records: readonly MemoryRecord[], signal: AbortSignal, seeds: readonly MemoryRecord[]) =>
+  Promise<ReadonlyMap<string, NonNullable<ContinuumMemorySelectionCandidate['linked']>>>
+  /** Shared turn limit for read-only memory queries in an isolated or scoped profile. */
+  readonly memorySearchLimit?: number
+  /** Latest authorized local originals not yet covered by the hybrid snapshot. */
+  readonly pendingOriginal?: (record: MemoryRecord) => boolean
   /** Revalidate evidence across steps of the same human question. */
   readonly evidenceRecall?: boolean | undefined
   /** Maximum fused candidates sent to Jev; omitted keeps the selector's default K1. */
@@ -139,6 +147,13 @@ function sourcePresentation(candidates: readonly MemoryCandidate[]): ReadonlyMap
 
 /** Candidate passed to the optional mounted Reflex selector. */
 export interface ContinuumMemorySelectionCandidate {
+  /** Local revision identity; never itself grants access. */
+  readonly revision?: number
+  /** Local immutable source binding for reuse, not provider input. */
+  readonly sourceIdentity?: string
+  /** Only links whose opposite revision is authorized in this request. */
+  readonly linked?: readonly { id: string; kind: EvidenceRelation; newer: boolean }[]
+  readonly facets?: readonly MemoryFacet[]
   /** Verified source Session date or minute, not the event date. */
   readonly date?: string
   /** Speaker of a single attributed source. */
@@ -166,8 +181,27 @@ export interface ContinuumMemorySelectionLimits {
   readonly admission: 'explicit' | 'user-message' | 'compaction'
 }
 
+/** One goal still in scope after interpreting the user question. */
+export interface MemoryTarget {
+  readonly text: string
+  readonly purposes: readonly string[]
+}
+
+/** A query-local classification. All cited excerpts must survive delivery together. */
+export interface MemoryAnnotation {
+  readonly target: number
+  readonly kind: string
+  readonly ids: readonly string[]
+}
+
+interface SelectionResponse {
+  readonly answers: Readonly<Record<string, { type: string; noul?: number; choice?: string; confidence?: number }>>
+}
+
 /** Minimal replayable outcome returned by a mounted Reflex selector. */
 export interface ContinuumMemorySelection {
+  /** Confirmed answers referenced by sequence instead of a new provider dispatch. */
+  readonly reusedAnswers?: ReadonlyMap<string, SelectionResponse['answers'][string]>
   readonly mode: 'off' | 'shadow' | 'active'
   readonly selectedIds: readonly string[]
   readonly baselineIds: readonly string[]
@@ -176,6 +210,7 @@ export interface ContinuumMemorySelection {
   readonly failure?: string
   /** Settled relevance evidence; older receipts may lack it. */
   readonly evaluation?: {
+    readonly annotations?: readonly MemoryAnnotation[]
     readonly strategy: string
     readonly phase: string
     readonly policy?: { readonly selection: string; readonly minRelevance: number; readonly evidenceSelection?: boolean }
@@ -188,7 +223,8 @@ export interface ContinuumMemorySelection {
       readonly stage: string
       readonly candidateId: string
     }[]
-    readonly response?: { readonly answers: Readonly<Record<string, { readonly type: string; readonly noul?: number }>> }
+    readonly response?: SelectionResponse
+    readonly batches?: readonly { readonly response: SelectionResponse }[]
   }
 }
 
@@ -203,6 +239,9 @@ export type ExpandContinuumL1 = (categories: L1QueryCategories) => Promise<{
 
 /** Optional Jev-backed selector installed by the profile's Reflex plugin. */
 export interface ContinuumMemorySelector {
+  /** Classify goals on the authorized request. Undefined means the judgement failed; stop dispatch. */
+  direct?(agent: Agent, query: string, recallId: string, current: () => boolean,
+    signal: AbortSignal, reuseScope?: object): Promise<readonly MemoryTarget[] | undefined>
   /** Assess only the supplied excerpts locally. Missing items are search cues, not proof of absence. */
   assessCoverage?(query: string, evidence: readonly {
     readonly id: string
@@ -228,6 +267,7 @@ export interface ContinuumMemorySelector {
   runtimeConfiguration?(): {
     readonly mode: 'off' | 'shadow' | 'active'
     readonly selection: 'rank' | 'threshold'
+    readonly evidenceSelection?: boolean
     readonly minRelevance: number
     readonly maxRerankCandidates?: number
     readonly maxCandidates?: number
@@ -238,6 +278,12 @@ export interface ContinuumMemorySelector {
     input: {
       readonly query: string
       readonly candidates: readonly ContinuumMemorySelectionCandidate[]
+      /** Ephemeral identity of the exact authorized turn, not a transferable read ticket. */
+      readonly reuseScope?: object
+      readonly snapshotIdentity?: string
+      readonly targets?: readonly MemoryTarget[]
+      readonly earlier?: { targets: readonly MemoryTarget[]; candidates: readonly ContinuumMemorySelectionCandidate[] }
+      readonly incompleteRange?: boolean
       readonly expandL1?: ExpandContinuumL1
       readonly isCurrent: () => boolean
       /** Applied limits and admission mode for the receipt; omitted when the caller does not own them. */
@@ -261,6 +307,7 @@ export interface ContinuumAdmissionCandidate {
 
 /** One kept candidate and the tags Reflex assigned it. */
 export interface ContinuumAdmittedMemory {
+  readonly facets?: readonly MemoryFacet[]
   readonly id: string
   /** Index tags; empty when the candidate was kept without a Reflex judgement. */
   readonly tags: readonly string[]
@@ -303,10 +350,11 @@ export interface ContinuumMemoryAdmitter {
    * @param writeId - Write trigger used to link the judgement to the record.
    * @param isCurrent - Rejects a stale record or disabled consumer before dispatch and application.
    * @param signal - Cancellation owned by the admission queue.
+   * @param recoveryEvents - Same-session receipts captured before this recovery, never a new source of read authority.
    * @returns The completed classification, including an empty tag result, or undefined when not completed.
    */
   classifyStoredMessage?(agent: Agent, candidate: ContinuumAdmissionCandidate, writeId: string, isCurrent: () => boolean,
-    signal: AbortSignal): Promise<ContinuumAdmittedMemory | undefined>
+    signal: AbortSignal, recoveryEvents?: readonly SessionEvent[]): Promise<ContinuumAdmittedMemory | undefined>
   /** @returns The pinned target taxonomy for explicit backfill, if configured. */
   preparationTaxonomy?(): MemoryTaxonomyIdentity | undefined
   /** Classify historical user text for a different pinned taxonomy; does not activate it. */
@@ -427,7 +475,7 @@ export function installContinuumMemoryContext(
 }
 
 type RecallHistory = RequestHistory & Partial<Pick<ContinuumRequestHistory,
-  'clearRecall' | 'restrictHistory' | 'guardRecall' | 'replacesPriorRecall'>>
+  'clearRecall' | 'restrictHistory' | 'guardLookup' | 'guardRecall' | 'replacesPriorRecall'>>
 
 /**
  * Install the lifecycle-aware consumer. The controller owns switch state,
@@ -454,58 +502,181 @@ export function installContinuumMemoryControllerContext(
   config: ContinuumMemoryContextConfig,
   selectorOf: () => ContinuumMemorySelector | undefined = () => undefined,
   pendingOf: (agent: Agent) => Promise<void> | undefined = () => undefined,
-  tagsOf: (agent: Agent, id: MemoryId, revision: number, taxonomy?: MemoryTaxonomyIdentity) => Pick<MemoryIndexEntry, 'tags' | 'taxonomy'> = () => ({ tags: [] }),
+  tagsOf: (agent: Agent, id: MemoryId, revision: number, taxonomy?: MemoryTaxonomyIdentity) => Pick<MemoryIndexEntry, 'tags' | 'taxonomy' | 'facets'> = () => ({ tags: [] }),
   l1IdsOf: (agent: Agent, categories: L1QueryCategories) => ReadonlySet<MemoryId> | undefined = () => undefined,
   hybridOf: (agent: Agent) => ContinuumHybridRecallProvider | undefined = () => undefined,
   compareQuery?: QueryComparison,
   linkRecall?: LinkRecall,
 ): () => void {
+  const scopes = new WeakMap<Session, { controller: ContinuumMemoryController; key: string; owner: object }>()
   const prior = new WeakMap<Session, {
     turn: number
     step: number
     question: string
+    reuseScope: object
+    additions?: readonly MemoryCandidate[]
+    visible?: readonly MemoryRecord[]
     messageId: string
     recall: string
     controller: ContinuumMemoryController
     selector: ContinuumMemorySelector
     ticket: ContinuumMemoryReadTicket
+    currentSnapshot?: () => Promise<boolean>
+    targets?: readonly MemoryTarget[]
     limits: string
     candidates: readonly MemoryCandidate[]
   }>()
   let active = true
   const budget = retrievalBudget(config)
   const isActive = (): boolean => active
+  const disabled = new WeakSet<Agent>()
+  ctx.on('tools/pre-execute', (exec, next) => {
+    if (exec.agent && disabled.has(exec.agent) && ['history_search', 'history_read', 'memory_search', 'reflex_memory', 'search_shared_history'].includes(exec.name)) {
+      return Promise.resolve({ kind: 'deny' as const, reason: 'History is disabled for this request.' })
+    }
+    return next()
+  })
+  const lookups = new WeakMap<Session, { turn: number; step: number; seen: Set<string>; remaining: number; stopped: boolean }>()
+  const maximum = config.memorySearchLimit
+  if (maximum) ctx.on('session/event', (session, event) => {
+    if (event.type !== 'turn/end') return
+    lookups.delete(session)
+    prior.delete(session)
+    scopes.delete(session)
+  })
+  if (maximum) ctx.inject(['tools', 'continuumMemorySelector'], (scope) => {
+    if (!scope.continuumMemorySelector?.direct) return
+    scope.tools.register(defineTool({
+      name: 'memory_search',
+      description: 'Search authorized memories for a missing fact, not a guessed answer. For an exact quote use history_search or history_read. Results may be incomplete.',
+      parameters: {
+        query: { type: 'string', required: true, description: 'A new question about the missing evidence.' },
+        source: { type: 'string', description: 'Restrict to user or assistant statements.' },
+        time_range: { type: 'string', description: 'Inclusive statement dates YYYY-MM-DD/YYYY-MM-DD.' },
+        limit: { type: 'integer', description: 'Reduce the maximum number of returned excerpts.' },
+      },
+      output: { schema: { type: 'string' }, render: (_args, value: string) => [{ type: 'text', text: value }] },
+      presentCall: args => ({ card: 'generic', title: 'Search memory', kind: 'read', rawInput: args }),
+      execute: async (args, { agent, signal, callId }) => {
+        const window = agent && lookups.get(agent.session)
+        const selector = selectorOf()
+        const controller = agent && controllerOf(agent)
+        if (!agent || !controller || !selector || !window || window.stopped || !active || window.remaining <= 0
+          || controller.state().mode !== 'active' || selector.runtimeConfiguration?.().mode !== 'active') {
+          throw new Error('Memory search is unavailable for this turn.')
+        }
+        const query = args.query.trim()
+        const limit = args.limit ?? config.maxCandidates
+        const [from = '', to = '', extra] = args.time_range?.split('/') ?? []
+        if (!query || !Number.isSafeInteger(limit) || limit < 1 || limit > config.maxCandidates
+          || (args.source !== undefined && args.source !== 'assistant' && args.source !== 'user')
+          || (args.time_range !== undefined && (extra !== undefined || [from, to].some(day => !/^\d{4}-\d{2}-\d{2}$/u.test(day)
+            || !Number.isFinite(Date.parse(day)) || new Date(day).toISOString().slice(0, 10) !== day) || from > to))) {
+          throw new Error('Supply a nonempty question and valid, narrower search limits.')
+        }
+        const fingerprint = JSON.stringify([query, args.source, args.time_range])
+        if (window.seen.has(fingerprint)) throw new Error('This question has already been searched.')
+        window.seen.add(fingerprint)
+        window.remaining--
+        const result = await memorySearch(query, agent, window.turn, window.step, signal, {
+          kind: 'lookup', limit, window, callId,
+          accepts: (row) => {
+            const source = evidenceOf(row, agent.session)
+            const day = source.date?.slice(0, 10)
+            return (!args.source || source.role === args.source) && (!from || (!!day && day >= from && day <= to))
+          },
+        })
+        if (result?.kind === 'reject' || lookups.get(agent.session) !== window) {
+          window.stopped = true
+          throw new Error('Memory search did not complete. Do not infer absence.')
+        }
+        return result?.text || 'No qualifying evidence was returned. This does not establish absence.'
+      },
+    }))
+  })
   const stop = ctx.on('agent/pre-step', async ({ agent, messages, turn, step, signal }, next): Promise<PreStepDecision> => {
     const decision = await next()
     const composition = composeRecallQueryRecord(ctx, agent.session, messages)
-    const query = composition.query
+    const { query } = composition
     const note = recallNote(ctx, agent, turn, step, query, composition)
+    if (decision.kind === 'reject') { note.decide('step-rejected'); return decision }
+    if (!query) { note.decide('no-query'); return decision }
+    const result = await memorySearch(query.text, agent, turn, step, signal, {
+      kind: 'automatic', composition, note, decision, messages, source: query.source,
+    })
+    if (!result) return decision
+    if (result.kind === 'reject') return result
+    return { ...decision, messages: [...decision.messages, result.message] }
+  })
+
+  type SearchOrigin = {
+    kind: 'automatic'
+    composition: RecallQueryComposition
+    note: RecallNote
+    decision: PreStepDecision
+    messages: readonly UserMessage[]
+    source: MemoryRecallQuerySource
+  } | {
+    kind: 'lookup'
+    callId: ToolCallId
+    limit: number
+    window: NonNullable<ReturnType<typeof lookups.get>>
+    accepts: (row: MemoryCandidate) => boolean
+  }
+
+  // Both entry points submit the original text. Only automatic retrieval owns the pre-step projection.
+  async function memorySearch(
+    text: string, agent: Agent, turn: number, step: number, signal: AbortSignal, origin: SearchOrigin,
+  ): Promise<{ kind: 'recall'; message: UserMessage; text: string } | { kind: 'reject'; reason: string } | undefined> {
+    const auto = origin.kind === 'automatic' ? origin : undefined
+    const lookup = origin.kind === 'lookup' ? origin : undefined
+    const note = auto?.note
+    const recallId = note?.recallId ?? randomUUID()
+    const cap = lookup?.limit ?? config.maxCandidates
+    const query = { text, source: auto?.source ?? 'latest-user-message' as const }
     try {
-      if (!isActive()) { note.decide('consumer-inactive'); return decision }
-      if (decision.kind === 'reject') { note.decide('step-rejected'); return decision }
-      const previous = prior.get(agent.session)
-      prior.delete(agent.session)
+      if (!isActive()) { note?.decide('consumer-inactive'); return undefined }
+      const previous = auto && prior.get(agent.session)
+      if (auto) prior.delete(agent.session)
       const history = ctx.get('requestHistory') as RecallHistory | undefined
-      if (config.evidenceRecall && history && typeof history.clearRecall === 'function') {
+      if (auto && config.evidenceRecall && history && typeof history.clearRecall === 'function') {
         history.clearRecall(agent.session)
       }
       const controller = controllerOf(agent)
       // No controller means this profile left the feature off: there is no
       // recall judgement to record, so the log stays free of Continuum facts
       // until a live enablement installs one.
-      if (controller === undefined) return decision
-      if (query === undefined) { note.decide('no-query'); return decision }
+      if (controller === undefined) return undefined
       signal.throwIfAborted()
-      const pending = pendingOf(agent)
+      if (auto && query.source === 'latest-user-message' && (/(?:不要|禁止|不允许|请勿|不得)(?:使用|参考|查询|读取|检索|调用)(?:任何|我的|之前的)?(?:历史|记忆|以往对话)|仅(?:依据|根据|使用)本轮/iu.test(query.text)
+        || /\b(?:do not|don't|never) (?:use|consult|read|search|access) (?:my |any |the )?(?:history|memory|past conversations)\b/iu
+          .test(query.text))) {
+        disabled.add(agent)
+        lookups.delete(agent.session)
+        note?.decide('unavailable')
+        return undefined
+      }
+      if (auto) disabled.delete(agent)
+      // Only bypass automatic retrieval for an explicit, fully quoted translation with no outside conditions.
+      if (auto && query.source === 'latest-user-message' && (
+        /^(?:请)?(?:把|将)[「“][^」”]+[」”]翻译成(?:中文|英文|英语|日语|法语|德语)[。！]?$/u.test(query.text.trim())
+        || /^(?:please )?translate [“"][^”"]+[”"] (?:in)?to (?:English|Chinese|Japanese|French|German)[.!]?$/iu.test(query.text.trim())
+      )) {
+        lookups.delete(agent.session)
+        note?.decide('no-query-match')
+        return undefined
+      }
+      const pending = auto && pendingOf(agent)
       if (pending !== undefined) await abortable(pending, signal)
-      if (!isActive()) { note.decide('consumer-inactive'); return decision }
+      if (!isActive()) { note?.decide('consumer-inactive'); return undefined }
       const ticket = controller.beginRead(principalOf(agent))
-      if (ticket === undefined) { note.decide('unavailable'); return decision }
+      if (ticket === undefined) { note?.decide('unavailable'); return undefined }
       const enforce = config.conflict?.queryMode === 'active' || config.conflict?.writeMode === 'active'
       const cutoff = enforce ? knownThrough(query.text) : undefined
       const restrict = history !== undefined && typeof history.restrictHistory === 'function'
         ? history.restrictHistory.bind(history) : undefined
-      const stillAuthorized = readGuard(controller, ticket, isActive, principalOf, agent)
+      const stillAuthorized = readGuard(controller, ticket, () => isActive()
+        && (!lookup || (lookups.get(agent.session) === lookup.window && !lookup.window.stopped)), principalOf, agent)
       const guardCurrent = (id: string, required: readonly string[] = []) => {
         if ((enforce || config.evidenceRecall) && history !== undefined && typeof history.guardRecall === 'function') {
           history.guardRecall(agent.session, id, required, { turn, step, ...(config.evidenceRecall ? { isCurrent: stillAuthorized } : {}) })
@@ -513,49 +684,112 @@ export function installContinuumMemoryControllerContext(
       }
       let prefix: readonly MemoryRecord[] | undefined
       let restrictRecall: ((id?: string) => void) | undefined
+      if (lookup && cutoff !== undefined) return { kind: 'reject', reason: 'Historical cutoffs require an isolated session.' }
       if (cutoff !== undefined) {
         // A full hybrid index and unscoped history tools are not a historical snapshot.
         if (cutoff === null || !config.conflict?.isolatedHistory || config.candidatePool === 'hybrid' || !restrict) {
-          note.decide('step-rejected')
+          note?.decide('step-rejected')
           return { kind: 'reject', reason: 'A verified isolated history and an explicit cutoff are required.' }
         }
         prefix = historicalRecords(controller.authorizedCorpus(ticket) ?? [], agent.session.id, cutoff)
         if (!prefix.length) {
-          note.decide('step-rejected')
+          note?.decide('step-rejected')
           return { kind: 'reject', reason: 'No source has a verified time within the requested history.' }
         }
         const allowed = new Set(prefix.flatMap(record => record.sourceRefs.map(ref => Number(ref.eventSeq))))
         restrictRecall = (id) => { restrict(agent.session, turn, step, allowed, id) }
         restrictRecall()
       }
+      if (auto && maximum && !prefix) {
+        const previous = lookups.get(agent.session)
+        if (previous?.turn === turn) previous.step = step
+        else lookups.set(agent.session, { turn, step, seen: new Set([JSON.stringify([query.text, null, null])]),
+          remaining: maximum, stopped: false })
+      } else if (auto) lookups.delete(agent.session)
       const selector = selectorOf()
       const hybrid = config.candidatePool === 'hybrid' ? hybridOf(agent) : undefined
       if (config.candidatePool === 'hybrid' && hybrid === undefined) throw new Error('Continuum hybrid recall provider is not mounted')
+      if (lookup && (!selector?.direct || !stillAuthorized())) return { kind: 'reject', reason: 'Memory search is unavailable.' }
       if (selector === undefined && (config.requireSelector === true || config.candidatePool === 'hybrid')) {
         // A deployment that declares both Reflex and Continuum must not silently become lexical-only.
         throw new ContinuumSelectorRequiredError()
       }
+      const selectorSettings = selector?.runtimeConfiguration?.()
+      const allHits = selectorSettings?.mode === 'active' && selectorSettings.selection === 'rank'
+        && selectorSettings.evidenceSelection && config.evidenceRecall && selector?.direct !== undefined
+      const readable = allHits ? controller.authorizedCorpus(ticket) : undefined
+      const corpusSize = readable?.length ?? 0
+      const identity = selector?.comparisonIdentity?.()
+      const scopeKey = JSON.stringify([turn, ticket.generation, ticket.principal, identity, cutoff])
+      const cachedScope = scopes.get(agent.session)
+      const reuseScope = cachedScope?.controller === controller && cachedScope.key === scopeKey ? cachedScope.owner : {}
+      if (selector?.direct) scopes.set(agent.session, { controller, key: scopeKey, owner: reuseScope })
       const requestedLimits = selector === undefined ? budget : {
-        ...budget, maxCandidates: config.maxPool ?? config.maxCandidates, maxTotalBytes: Number.MAX_SAFE_INTEGER,
+        ...budget, maxCandidates: Math.max(corpusSize, config.maxPool ?? config.maxCandidates), maxTotalBytes: Number.MAX_SAFE_INTEGER,
       }
-      const source = composition.facts.selectedSource
+      const source = auto?.composition.facts.selectedSource
       const messageId = query.source === 'latest-user-message' && source && 'messageId' in source ? source.messageId : undefined
       const continuing = config.evidenceRecall && messageId && step > 1 && !prefix
         && controller.state().mode === 'active' && selector ? agent.session.deriveMessages() : []
-      const limit = config.maxRerankCandidates ?? config.maxCandidates
+      const limit = Math.max(corpusSize, config.maxRerankCandidates ?? config.maxCandidates)
+      if (previous && previous.reuseScope === reuseScope && selector?.direct && previous.controller === controller && previous.turn === turn
+        && previous.step + 1 === step && previous.messageId === messageId && previous.question === query.text
+        && sameService(selector, previous.selector) && continuing.some(message => message.source.kind === 'continuum-memory'
+          && message.id === previous.recall)) {
+        const current = controller.isCurrent(previous.ticket) && sameReader(ticket.principal, previous.ticket.principal)
+          && (!previous.currentSnapshot || await previous.currentSnapshot()) && stillAuthorized()
+        if (!current) { note?.decide('stale'); return undefined }
+        const corpus = new Map(controller.authorizedCorpus(ticket)?.map(record => [record.id, record]))
+        if ((!previous.visible || (corpus.size === previous.visible.length && previous.visible.every(item => corpus.get(item.id) === item)))
+          && previous.candidates.every(item => corpus.get(item.record.id) === item.record)) {
+          guardCurrent(previous.recall)
+          prior.set(agent.session, { ...previous, step, ticket })
+          note?.decide('no-query-match', { alreadyPresentRecords: previous.candidates.length })
+          return undefined
+        }
+      }
+      const initial = lookup && prior.get(agent.session)
+      const earlier = initial?.turn === turn && initial.reuseScope === reuseScope && initial.controller === controller
+        && sameService(initial.selector, selector)
+        && controller.isCurrent(initial.ticket) && sameReader(ticket.principal, initial.ticket.principal)
+        && (!initial.currentSnapshot || await initial.currentSnapshot()) && stillAuthorized() ? initial : undefined
+      const priorRows = earlier ? [...earlier.candidates, ...earlier.additions ?? []] : []
+      const previousPositions = new Map<string, number>()
+      if (earlier) {
+        const visible = new Set(controller.authorizedCorpus(ticket))
+        for (const [i, item] of priorRows.entries()) {
+          if (visible.has(item.record) && lookup?.accepts(item)) previousPositions.set(item.id, i + 1)
+        }
+      }
       const readbacks = continuing.length && messageId && limit > 1
         ? localReadbacks(agent.session, continuing, messageId, limit - 1) : undefined
       const readStartedAt = Date.now()
       const sources = readbacks?.size ? verifiedReadbacks(agent.session, controller, ticket, readbacks,
         requestedLimits.maxExcerptBytes, hybrid !== undefined) : []
-      const hybridStage = hybrid === undefined ? undefined
-        : await hybrid.beginHybridRecall(agent, ticket, query.text, turn, step, signal, sources)
+      const direct = config.evidenceRecall && controller.state().mode === 'active' && ticket.principal.scopes.length
+        && controller.authorizedCorpus(ticket)?.length ? selector?.direct?.bind(selector) : undefined
+      const isCurrent = (): boolean => (config.evidenceRecall ? stillAuthorized() : isActive() && controller.isCurrent(ticket))
+        && sameService(selectorOf(), selector)
+      const [hybridStage, targets, lexical] = await Promise.all([
+        hybrid?.beginHybridRecall(agent, ticket, query.text, turn, step, signal, sources),
+        direct?.(agent, query.text, recallId, isCurrent, signal, reuseScope),
+        Promise.resolve(!hybrid && !prefix ? controller.readWithReport(ticket, requestedLimits, query.text) : undefined),
+      ])
+      const recentOriginals = hybrid && config.pendingOriginal && !prefix
+        ? controller.authorizedCorpus(ticket)?.filter(record => record.sourceRefs.every(ref => ref.sessionId === agent.session.id)
+          && config.pendingOriginal?.(record)) ?? [] : []
+      const delta = recentOriginals.length ? retrieveMemoryWorkingSetWithReport({ snapshot: () => recentOriginals }, {
+        ...requestedLimits, candidatePool: 'lexical', maxCandidates: recentOriginals.length,
+      }, query.text).workingSet.candidates : []
+      if (hybrid && !hybridStage && lookup && !delta.length) return { kind: 'reject', reason: 'No current memory snapshot is available.' }
+      if (direct && !targets) { lookups.delete(agent.session); note?.decide('unavailable'); return undefined }
+      if (direct && !isCurrent()) { note?.decide('stale'); return undefined }
       const historicalPrefix = prefix
       const draft = historicalPrefix !== undefined
         ? retrieveMemoryWorkingSetWithReport({ snapshot: () => historicalPrefix }, requestedLimits, query.text)
-        : hybrid === undefined ? controller.readWithReport(ticket, requestedLimits, query.text)
+        : hybrid === undefined ? lexical
           : hybridDraftOutcome(hybridStage ?? { candidates: [], activeRecords: 0 }, query.text)
-      if (draft === undefined || !controller.isCurrent(ticket)) { note.decide('stale'); return decision }
+      if (draft === undefined || !controller.isCurrent(ticket)) { note?.decide('stale'); return undefined }
       const outcome = hybrid || !sources.length ? draft : includeReadbacks(draft, sources, requestedLimits.maxCandidates)
       let { workingSet } = outcome
       const { report, facts } = outcome
@@ -568,7 +802,7 @@ export function installContinuumMemoryControllerContext(
         const peer = authorized === undefined ? undefined
           : await linkRecall(agent, query.text, workingSet.candidates, authorized, current, signal)
         signal.throwIfAborted()
-        if (!current()) { note.decide('stale', { report }); return decision }
+        if (!current()) { note?.decide('stale', { report }); return undefined }
         if (peer !== undefined && !workingSet.candidates.some(candidate => candidate.id === peer.id)) {
           const checked = budgetMemoryWorkingSetWithDrops(query.text, [...workingSet.candidates, peer], requestedLimits.maxTotalBytes)
           if (checked.dropped.length === 0) {
@@ -586,7 +820,7 @@ export function installContinuumMemoryControllerContext(
         }
       }
       // A record whose text the request already carries is not injected again; the rest keep their order.
-      const existingMessages = recallComparisonMessages(ctx, agent.session, decision, messages, { turn, step })
+      const existingMessages = auto ? recallComparisonMessages(ctx, agent.session, auto.decision, auto.messages, { turn, step }) : []
       const recent = new Map<MemoryRecord, string>()
       const filter = (records: readonly MemoryCandidate[]): FreshnessOutcome => {
         const result = freshnessFacts(records, existingMessages, Date.now())
@@ -611,17 +845,62 @@ export function installContinuumMemoryControllerContext(
         && continuing.some(message => message.source.kind === 'continuum-memory' && message.id === previous.recall)
         ? previous.candidates : []
       const prioritize = (available: readonly MemoryCandidate[]) => prioritizeEvidence(available, retained, limit, agent.session, readbacks)
-      const selectorSettings = selector?.runtimeConfiguration?.()
       const coverage = (config.evidenceRecall || config.evidenceCoverageMode === 'shadow') && selector?.assessCoverage && controller.state().mode === 'active'
         && config.evidenceCoverageMode && config.evidenceCoverageMode !== 'off' && !prefix
         && (selectorSettings === undefined || selectorSettings.mode === 'active')
         ? new EvidencePass(agent.session, query.text, config, selector.assessCoverage.bind(selector)) : undefined
       const original = prioritize(freshness.kept)
-      const fresh = coverage && !hybrid
+      const survey = targets?.some(target => target.purposes.includes('collection'))
+      const corpus = survey ? prefix ?? controller.authorizedCorpus(ticket) ?? [] : []
+      const scan = collectionFragments(corpus, config.maxExcerptBytes)
+      const scanned = scan.rows
+      const proposed = survey ? scanned : coverage && !hybrid
         ? coverage.prepare(original, (controller.authorizedCorpus(ticket) ?? []).filter(record =>
           controller.isIndexedSource(ticket, record) && !alreadyPresentIn(record.content, existingMessages)))
         : coverage && hybridStage?.currentSnapshot && !hybridStage.draft.unsettled.length
           ? original.map(item => item.score > 0 ? coverage.restore(item) : item) : original
+      const narrow = (rows: readonly MemoryCandidate[]) => lookup
+        ? rows.filter(row => lookup.accepts(row) && (survey || !previousPositions.has(row.id))) : rows
+      const desired = new Set(targets?.flatMap(goal => goal.purposes.flatMap(purpose => facetCues[purpose] ?? [])))
+      const classified: MemoryCandidate[] = []
+      if (!survey && desired.size && !hybridStage?.draft.unsettled.length) {
+        const known = new Set(proposed.map(row => row.record.id))
+        for (const record of prefix ?? controller.authorizedCorpus(ticket) ?? []) {
+          if (classified.length >= limit) break
+          if (known.has(record.id) || alreadyPresentIn(record.content, existingMessages)) continue
+          const entry = tagsOf(agent, record.id, record.revision, selectorSettings?.taxonomy)
+          const span = entry.facets?.find(part => part.labels.some(label => desired.has(label)))
+          if (!span) continue
+          const candidate = rankedMemoryCandidate(record, 0, config.maxExcerptBytes, span)
+          if (candidate && (!lookup || lookup.accepts(candidate))) classified.push(candidate)
+        }
+      }
+      const permitted = targets && config.linksFor && !prefix ? controller.authorizedCorpus(ticket) : undefined
+      const sourcesById = new Map<string, MemoryRecord>(permitted?.map(row => [row.id, row]))
+      const links = permitted && config.linksFor
+        ? await config.linksFor(agent, permitted, signal, narrow(proposed).slice(0, limit).map(row => row.record)) : undefined
+      if (links && !isCurrent()) { note?.decide('stale'); return undefined }
+      const supplement = (pool: readonly MemoryCandidate[]) => {
+        const unique = new Map<MemoryId, MemoryCandidate>()
+        for (const row of narrow(pool)) unique.set(row.id, row)
+        if (links && !survey) {
+          // Map iteration visits newly added premises once. A cycle cannot consume another position.
+          for (const { record } of unique.values()) {
+            if (unique.size >= limit) break
+            for (const link of links.get(record.id) ?? []) {
+              if (unique.size >= limit) break
+              const peer = sourcesById.get(link.id)
+              if (!peer || unique.has(peer.id) || peer.scope !== record.scope || alreadyPresentIn(peer.content, existingMessages)) continue
+              const candidate = rankedMemoryCandidate(peer, 0, config.maxExcerptBytes)
+              if (candidate && (!lookup || lookup.accepts(candidate))) unique.set(peer.id, candidate)
+            }
+          }
+        }
+        for (const row of classified) if (!unique.has(row.id) && unique.size < limit) unique.set(row.id, row)
+        return [...unique.values()]
+      }
+      if (!survey && delta.length) classified.push(...filter(delta).kept.filter(row => !lookup || lookup.accepts(row)))
+      const fresh = classified.length || links ? supplement(proposed) : narrow(proposed)
       const alreadyPresentRecords = freshness.facts.alreadyPresentCount
       // “检索事件是否真的写进了日志”决定回执能否省略查询依据。只看 trace 开关，
       // 会把一次被吞掉的 append 当成已记录，读者从此看不到这次召回的查询全文。
@@ -631,19 +910,19 @@ export function installContinuumMemoryControllerContext(
       let excludedRecords: readonly (MemoryRetrievalFacts['excluded'][number] & { readonly revision: number })[] = []
       const candidateRevisions = new Map<string, number>()
       const traced = async (extra: TracedInjection): Promise<void> => {
-        if (config.trace !== true) return
+        if (config.trace !== true || !auto) return
         if (hybrid !== undefined) {
           if (hybridStage !== undefined) {
             await hybrid.recordHybridRecall(agent, {
-              recallId: note.recallId, snapshotVersion: hybridStage.draft.snapshotVersion,
+              recallId, snapshotVersion: hybridStage.draft.snapshotVersion,
               payloadJson: JSON.stringify({
-                version: 1, recallId: note.recallId, retrievalFacts,
+                version: 1, recallId, retrievalFacts,
                 ...(coverage ? { coverage: coverage.report() } : {}),
                 excludedRecords: [...excludedRecords, ...(extra.injection?.dropped ?? []).flatMap((drop) => {
                   const revision = candidateRevisions.get(String(drop.id))
                   return revision === undefined ? [] : [{ recordId: String(drop.id), reason: drop.reason, revision }]
                 })],
-                injectedIds: extra.injection?.workingSet.candidates.map(candidate => String(candidate.id)) ?? [],
+                injectedIds: extra.injection?.workingSet.candidates.map(candidate => String(candidate.record.id)) ?? [],
                 dropped: extra.injection?.dropped ?? [],
                 selection: selectionForTrace === undefined ? null : {
                   selectedIds: selectionForTrace.selectedIds, baselineIds: selectionForTrace.baselineIds,
@@ -654,7 +933,7 @@ export function installContinuumMemoryControllerContext(
                   policy: {
                     ...selectionForTrace.evaluation?.policy,
                     maxRerankCandidates: config.maxRerankCandidates,
-                    maxCandidates: config.maxCandidates,
+                    maxCandidates: cap,
                   },
                   l1Route: selectionForTrace.evaluation?.l1Route,
                   routing: selectionForTrace.evaluation?.routing === undefined ? undefined : {
@@ -670,7 +949,7 @@ export function installContinuumMemoryControllerContext(
         retrievalTraced = recordMemoryRetrieval(retrievalRecorder(ctx, agent), {
           query: query.text, querySource: query.source, limits: retrievalLimits(config),
           selectorMounted: selector !== undefined, report,
-          recallId: note.recallId, queryFacts: composition.facts, retrievalFacts, filterFacts: freshness.facts,
+          recallId, queryFacts: auto.composition.facts, retrievalFacts, filterFacts: freshness.facts,
           ...extra,
         })
       }
@@ -679,18 +958,18 @@ export function installContinuumMemoryControllerContext(
           complete: false, missingEvidence: hybridStage.draft.unsettled.map(range => range.reason),
         } }
         await traced({})
-        note.decide('unavailable', { report, retrievalTraced })
-        return decision
+        note?.decide('unavailable', { report, retrievalTraced })
+        return undefined
       }
       const freshSet = { ...workingSet, candidates: fresh }
       if (fresh.length === 0 && (ranker === undefined || (hybrid !== undefined && hybridStage === undefined))) {
         await traced({})
         if (alreadyPresentRecords > 0) {
-          note.decide('no-query-match', { report, alreadyPresentRecords, retrievalTraced }); return decision
+          note?.decide('no-query-match', { report, alreadyPresentRecords, retrievalTraced }); return undefined
         }
-        note.decide(report.activeRecords === 0 ? 'empty-store' : 'no-candidates',
+        note?.decide(report.activeRecords === 0 ? 'empty-store' : 'no-candidates',
           { report, retrievalTraced })
-        return decision
+        return undefined
       }
       if (selector === undefined) {
         const candidates = fresh.filter(candidate => candidate.score > 0)
@@ -708,29 +987,38 @@ export function installContinuumMemoryControllerContext(
         const selection = selectionFactsOf('controller_without_selector', fresh, matched, zeroScore
           .map((candidate, index) => ({ recordId: String(candidate.id), inputRank: fresh.length + index + 1, reason: 'no-query-match' as const })))
         if (matched.candidates.length === 0) {
-          note.decide('no-query-match', {
+          note?.decide('no-query-match', {
             report, alreadyPresentRecords, selectionFacts: selection, retrievalTraced,
-          }); return decision
+          }); return undefined
         }
         const message = recallMessage(matched)
         guardCurrent(String(message.id))
         restrictRecall?.(String(message.id))
-        note.decide('injected', {
+        note?.decide('injected', {
           report, injectedRecords: matched.candidates.length, alreadyPresentRecords,
           resultMessageId: String(message.id), selectionFacts: selection, retrievalTraced,
         })
-        return { ...decision, messages: [...decision.messages, message] }
+        return { kind: 'recall', message, text: matched.text }
       }
-      const authorizedCorpus = hybridStage !== undefined || ranker === undefined ? undefined : prefix ?? controller.authorizedCorpus(ticket)
+      const authorizedCorpus = hybrid !== undefined || ranker === undefined ? undefined : prefix ?? controller.authorizedCorpus(ticket)
       const added = new Map<string, MemoryCandidate>()
       const taxonomy = selectorSettings?.taxonomy
       const captured = authorizedCorpus === undefined ? undefined
         : new Map(authorizedCorpus.map(record => [record.id, tagsOf(agent, record.id, record.revision, taxonomy)]))
-      const forSelector = (candidate: MemoryCandidate): ContinuumMemorySelectionCandidate => ({
-        ...evidenceOf(candidate, coverage && config.evidenceCoverageMode === 'active' ? agent.session : undefined),
-        label: candidate.record.kind, score: candidate.score,
-        ...(captured?.get(candidate.id) ?? tagsOf(agent, candidate.id, candidate.record.revision, taxonomy)),
-      })
+      const forSelector = (candidate: MemoryCandidate): ContinuumMemorySelectionCandidate => {
+        const { facets, ...topic } = captured?.get(candidate.record.id)
+          ?? tagsOf(agent, candidate.record.id, candidate.record.revision, taxonomy)
+        const linked = links?.get(candidate.record.id)
+        const visible = facets?.filter(span => span.start >= candidate.excerptStart && span.end <= candidate.excerptEnd)
+        return {
+          ...evidenceOf(candidate, config.evidenceRecall ? agent.session : undefined),
+          label: candidate.record.kind, revision: candidate.record.revision, score: candidate.score, ...topic,
+          sourceIdentity: JSON.stringify([candidate.record.scope, candidate.record.sourceRefs,
+            candidate.excerptStart, candidate.excerptEnd]),
+          ...(linked?.length ? { linked } : {}),
+          ...(visible?.length ? { facets: visible } : {}),
+        }
+      }
       const expandL1: ExpandContinuumL1 | undefined = hybridStage !== undefined && hybrid !== undefined
         ? async (categories) => {
           const visible = config.evidenceCoverageMode === 'active' && coverage && freshness.facts.excluded.length
@@ -762,30 +1050,40 @@ export function installContinuumMemoryControllerContext(
           if (config.evidenceCoverageMode === 'active' && coverage && hybridStage.currentSnapshot && (!await hybridStage.currentSnapshot() || !stillAuthorized())) {
             return { candidates: [], evidence: completed.evidence, gateEvidence: completed.gateEvidence, active: false }
           }
-          for (const candidate of freshL1) added.set(String(candidate.id), candidate)
+          const expandedRows = supplement(freshL1)
+          for (const candidate of expandedRows) added.set(String(candidate.id), candidate)
           return {
-            candidates: freshL1.map(forSelector), evidence: completed.evidence,
+            candidates: expandedRows.map(forSelector), evidence: completed.evidence,
             gateEvidence: completed.gateEvidence, candidateKeys: completed.candidateKeys, active: completed.active,
           }
         }
         : ranker === undefined || authorizedCorpus === undefined ? undefined : async (categories) => {
-          const expanded = await rankL1Corpus(ranker, authorizedCorpus, categories, query.text, config,
+          const expanded = await rankL1Corpus(ranker, authorizedCorpus, categories, query.text,
+            allHits ? { ...config, maxPool: requestedLimits.maxCandidates } : config,
             id => captured?.get(id) ?? { tags: [] }, l1IdsOf(agent, categories), signal)
           if (!isActive() || !controller.isCurrent(ticket)) return { candidates: [], evidence: expanded.evidence }
           const freshL1 = prioritize(filter(expanded.candidates).kept)
-          for (const candidate of freshL1) added.set(String(candidate.id), candidate)
-          return { candidates: freshL1.map(forSelector), evidence: expanded.evidence }
+          const expandedRows = supplement(freshL1)
+          for (const candidate of expandedRows) added.set(String(candidate.id), candidate)
+          return { candidates: expandedRows.map(forSelector), evidence: expanded.evidence }
         }
-      const isCurrent = (): boolean => (config.evidenceRecall ? stillAuthorized() : isActive() && controller.isCurrent(ticket))
-        && sameService(selectorOf(), selector)
       const selectionStartedAt = Date.now()
       const selection = await selector.select(agent, {
         query: query.text,
+        reuseScope,
+        ...(hybridStage?.request.selector.scopeFingerprint ? { snapshotIdentity: hybridStage.request.selector.scopeFingerprint } : {}),
         isCurrent,
+        ...(targets ? { targets } : {}),
+        ...(earlier?.targets && previousPositions.size && !survey ? { earlier: {
+          targets: earlier.targets,
+          candidates: priorRows.filter(row => previousPositions.has(row.id)).map(forSelector),
+        } } : {}),
+        ...(survey ? { incompleteRange: scan.incomplete
+          || !!hybridStage?.draft.unsettled.length || (hybridStage !== undefined && hybridStage.activeRecords !== corpus.length) } : {}),
         candidates: fresh.map(forSelector),
-        ...(expandL1 === undefined ? {} : { expandL1 }),
+        ...(survey || expandL1 === undefined ? {} : { expandL1 }),
         limits: {
-          maxCandidates: config.maxCandidates,
+          maxCandidates: cap,
           maxExcerptBytes: config.maxExcerptBytes,
           maxTotalBytes: config.maxTotalBytes,
           candidatePool: config.candidatePool ?? 'lexical',
@@ -793,12 +1091,17 @@ export function installContinuumMemoryControllerContext(
           ...(config.maxRerankCandidates === undefined ? {} : { maxRerankCandidates: config.maxRerankCandidates }),
           admission: config.admission ?? 'explicit',
         },
-        recallId: note.recallId,
+        recallId,
       }, signal)
+      if (selection.failure) lookups.delete(agent.session)
+      if (selection.evaluation?.annotations?.some(row => row.kind === 'classification-incomplete')) {
+        const window = lookups.get(agent.session)
+        if (window) window.remaining = 0
+      }
       selectionForTrace = selection
       signal.throwIfAborted()
-      if (!isActive()) { note.decide('consumer-inactive', { report }); return decision }
-      if (!controller.isCurrent(ticket)) { note.decide('stale', { report }); return decision }
+      if (!isActive()) { note?.decide('consumer-inactive', { report }); return undefined }
+      if (!controller.isCurrent(ticket)) { note?.decide('stale', { report }); return undefined }
       // A completed hybrid pool replaces the draft. The legacy L1 merge keeps the original lexical excerpts.
       const byId = hybridStage !== undefined && added.size > 0 && selection.mode === 'active'
         ? added : new Map([...added, ...fresh.map(candidate => [String(candidate.id), candidate] as const)])
@@ -809,30 +1112,30 @@ export function installContinuumMemoryControllerContext(
       const qualifiedIds = configuredMode === 'active' || selection.mode === 'active'
         ? settledSelections(selection) : undefined
       const uniqueIds = qualifiedIds === undefined ? proposedIds : proposedIds.filter(id => qualifiedIds.has(id))
-      const limitedIds = config.candidatePool === 'hybrid' ? uniqueIds.slice(0, config.maxCandidates) : uniqueIds
+      const limitedIds = config.candidatePool === 'hybrid' ? uniqueIds.slice(0, cap) : uniqueIds
       const missingEvidence = proposedIds.filter(id => byId.has(id) && qualifiedIds !== undefined && !qualifiedIds.has(id))
       const candidates = limitedIds.flatMap((id) => {
         const candidate = byId.get(id)
         return candidate === undefined ? [] : [candidate]
       })
       const k2Drops = config.candidatePool === 'hybrid'
-        ? uniqueIds.slice(config.maxCandidates).map(id => ({ id: MemoryId(id), reason: 'jev-k2' as const }))
+        ? uniqueIds.slice(cap).map(id => ({ id: MemoryId(id), reason: 'jev-k2' as const }))
         : []
-      const presentation = config.conflict?.presentation === true ? sourcePresentation(candidates) : undefined
+      const presentation = lookup || config.conflict?.presentation === true ? sourcePresentation(candidates) : undefined
       let bounded = coverage?.render(candidates, presentation)
         ?? budgetMemoryWorkingSetWithDrops(freshSet.query, candidates, config.maxTotalBytes, presentation)
       let requiredIds: readonly string[] = []
-      if (prefix === undefined && compareQuery !== undefined && bounded.workingSet.candidates.length > 0
+      if (!targets && prefix === undefined && compareQuery !== undefined && bounded.workingSet.candidates.length > 0
         && bounded.workingSet.candidates.length + recent.size > 1
         && (config.conflict?.queryMode !== 'active' || qualifiedIds !== undefined)) {
         const selected = bounded.workingSet.candidates
         const history = ctx.get('requestHistory') as RecallHistory | undefined
         const protect = history !== undefined && typeof history.guardRecall === 'function'
           ? history.guardRecall.bind(history) : undefined
-        const result = await compareQuery(agent, query.text, note.recallId, selected, isCurrent, signal,
+        const result = await compareQuery(agent, query.text, recallId, selected, isCurrent, signal,
           protect === undefined ? new Map() : recent)
         signal.throwIfAborted()
-        if (!isCurrent()) { note.decide('stale', { report }); return decision }
+        if (!isCurrent()) { note?.decide('stale', { report }); return undefined }
         if (result !== undefined && result.ordered.length === selected.length
           && new Set(result.ordered).size === selected.length && result.ordered.every(candidate => selected.includes(candidate))) {
           const labels = new Map(presentation)
@@ -842,13 +1145,66 @@ export function installContinuumMemoryControllerContext(
             note.requires !== undefined && refined.workingSet.text.includes(`\n${labels.get(id)}\n`) ? [note.requires] : [])
           if (refined.dropped.length === 0 && await result.confirm(refined.workingSet.text, requires)) {
             signal.throwIfAborted()
-            if (!isCurrent()) { note.decide('stale', { report }); return decision }
+            if (!isCurrent()) { note?.decide('stale', { report }); return undefined }
             if (config.conflict?.queryMode === 'active' && (!requires.length || (protect && sameService(history, ctx.get('requestHistory'))))) {
               bounded = { workingSet: refined.workingSet, dropped: bounded.dropped }
               requiredIds = requires
             }
           }
         }
+      }
+      const annotations = selection.evaluation?.annotations ?? []
+      const gaps = new Set(annotations.filter(item => !item.ids.length).map(item => `Goal ${item.target + 1}: ${item.kind}`))
+      if (targets && selection.failure) gaps.add('Judgement incomplete; do not infer absence.')
+      if (annotations.length || survey || gaps.size) {
+        const required = new Map<string, string[]>()
+        for (const entry of annotations) {
+          const [dependent, premise] = entry.ids
+          if (entry.kind === 'requires' && dependent && premise) required.set(dependent, [...required.get(dependent) ?? [], premise])
+        }
+        const excluded = new Set<MemoryId>()
+        const size = config.maxTotalBytes
+        let notice = ''
+        let available = size
+        // Range warnings are part of the result, even when no quote fits. Optional labels use spare bytes only.
+        for (;;) {
+          if ((survey || allHits) && bounded.dropped.length) gaps.add('delivery-incomplete')
+          const full = [...gaps].join('; ')
+          notice = full ? `${full}\n` : ''
+          if (Buffer.byteLength(notice) > size) notice = size >= 11 ? 'Incomplete\n' : ''
+          available = size - Buffer.byteLength(notice)
+          bounded = budgetMemoryWorkingSetWithDrops(query.text, candidates.filter(row => !excluded.has(row.id)), available)
+          const kept = new Set<string>(bounded.workingSet.candidates.map(row => row.id))
+          for (const row of bounded.workingSet.candidates) {
+            const premise = required.get(row.id)
+            if (premise?.some(id => !kept.has(id))) excluded.add(row.id)
+          }
+          if (bounded.workingSet.candidates.some(row => excluded.has(row.id))) {
+            gaps.add('delivery-incomplete')
+            continue
+          }
+          if (!(survey || allHits) || !bounded.dropped.length || gaps.has('delivery-incomplete')) break
+        }
+        const shown = bounded.workingSet.candidates
+        const positions = new Map(shown.map((row, index) => [String(row.id), index + 1]))
+        const labels = new Map(presentation)
+        for (const row of shown) {
+          const notes = annotations.flatMap(({ target, kind, ids }) => {
+            const left = ids[0] && previousPositions.get(ids[0])
+            const right = ids[1] && previousPositions.get(ids[1])
+            if (left && ids[1] === row.id) return [`Goal ${target + 1}: ${kind} for previous excerpt ${left}`]
+            if (right && ids[0] === row.id) return [`Goal ${target + 1}: ${kind} with previous excerpt ${right}`]
+            if (ids[0] !== row.id || !ids.every(id => positions.has(id))) return []
+            const peer = ids[1] && positions.get(ids[1])
+            return [`Goal ${target + 1}: ${kind}${peer ? ` with excerpt ${peer}` : ''}`]
+          })
+          if (notes.length) labels.set(row.id, [labels.get(row.id), ...notes].filter(Boolean).join('; '))
+        }
+        const annotated = coverage?.render(shown, labels, available)
+          ?? budgetMemoryWorkingSetWithDrops(query.text, shown, available, labels)
+        const text = notice + annotated.workingSet.text
+        bounded = { workingSet: { ...annotated.workingSet, text, bytes: Buffer.byteLength(text) },
+          dropped: [...bounded.dropped, ...[...excluded].map(id => ({ id, reason: 'byte-budget' as const }))] }
       }
       const budgeted = { workingSet: bounded.workingSet, dropped: [...k2Drops, ...bounded.dropped] }
       await traced({
@@ -865,41 +1221,113 @@ export function installContinuumMemoryControllerContext(
       const factsOfSelection = selectionFactsWithSelector(
         [...byId.values()], selection, limitedIds, missingEvidence, budgeted, selectionStartedAt,
       )
-      if (budgeted.workingSet.candidates.length === 0) {
-        note.decide('selection-empty', {
+      if (!budgeted.workingSet.text) {
+        note?.decide('selection-empty', {
           report, alreadyPresentRecords, selectionFacts: factsOfSelection, retrievalTraced,
-        }); return decision
+        }); return undefined
       }
-      if ((compareQuery !== undefined || config.evidenceRecall) && !isCurrent()) { note.decide('stale', { report }); return decision }
-      if (config.evidenceCoverageMode === 'active' && coverage && hybridStage?.currentSnapshot && (!await hybridStage.currentSnapshot() || !isCurrent())) {
-        note.decide('stale', { report }); return decision
+      if ((compareQuery !== undefined || config.evidenceRecall) && !isCurrent()) { note?.decide('stale', { report }); return undefined }
+      if (hybridStage?.currentSnapshot && (!await hybridStage.currentSnapshot() || !isCurrent())) {
+        note?.decide('stale', { report })
+        return lookup ? { kind: 'reject', reason: 'The memory snapshot changed during selection.' } : undefined
       }
       signal.throwIfAborted()
       const message = recallMessage(budgeted.workingSet)
       if (config.evidenceRecall && messageId && !prefix && qualifiedIds !== undefined && selection.failure === undefined) {
         prior.set(agent.session, {
-          controller, selector, ticket, turn, step, messageId, limits, question: query.text, recall: String(message.id),
-          candidates: budgeted.workingSet.candidates,
+          controller, selector, ticket, turn, step, messageId, limits, reuseScope, ...(readable ? { visible: readable } : {}),
+          question: query.text, recall: String(message.id),
+          candidates: budgeted.workingSet.candidates, ...(targets ? { targets } : {}),
+          ...(hybridStage?.currentSnapshot ? { currentSnapshot: hybridStage.currentSnapshot } : {}),
         })
       }
-      guardCurrent(String(message.id), requiredIds)
+      if (lookup && history?.guardLookup) {
+        const selected = [...budgeted.workingSet.candidates, ...priorRows.filter(row => previousPositions.has(row.id))]
+          .map(row => row.record)
+        if (earlier && !survey && !selection.failure && prior.get(agent.session) === earlier) {
+          const additions = new Map(earlier.additions?.map(row => [row.id, row]))
+          for (const row of budgeted.workingSet.candidates) additions.set(row.id, row)
+          let bytes = 0
+          const retained: MemoryCandidate[] = []
+          for (const row of [...additions.values()].reverse()) {
+            bytes += Buffer.byteLength(row.excerpt)
+            if (bytes > config.maxTotalBytes || retained.length >= config.maxCandidates) break
+            retained.push(row)
+          }
+          earlier.additions = retained.reverse()
+        }
+        history.guardLookup(agent.session, lookup.callId, () => {
+          if (!isCurrent()) return false
+          const visible = new Set(controller.authorizedCorpus(ticket))
+          return selected.every(record => visible.has(record))
+        })
+      }
+      if (auto) guardCurrent(String(message.id), requiredIds)
       restrictRecall?.(String(message.id))
-      note.decide('injected', {
+      note?.decide('injected', {
         report, injectedRecords: budgeted.workingSet.candidates.length, alreadyPresentRecords,
         resultMessageId: String(message.id), selectionFacts: factsOfSelection, retrievalTraced,
       })
-      return { ...decision, messages: [...decision.messages, message] }
+      return { kind: 'recall', message, text: budgeted.workingSet.text }
     } catch (error: unknown) {
-      if (signal.aborted) note.decide('cancelled')
-      else note.decide('error', error instanceof ContinuumSelectorRequiredError ? { failureCode: 'selector-required' } : {})
+      if (!signal.aborted && isSnapshotConflict(error)) {
+        // Selection has already started. Never combine a fresh ranking with the old candidate set.
+        note?.decide('stale')
+        return lookup ? { kind: 'reject', reason: 'The memory snapshot changed during selection.' } : undefined
+      }
+      if (signal.aborted) note?.decide('cancelled')
+      else note?.decide('error', error instanceof ContinuumSelectorRequiredError ? { failureCode: 'selector-required' } : {})
       throw error
     }
-  })
+  }
   const dispose = ctx.effect(() => () => {
     active = false
     stop()
   })
   return () => { void dispose() }
+}
+
+// Classification can nominate an authorized source without a word match. It never proves relevance.
+const facetCues: Record<string, readonly string[]> = {
+  preference: ['preference', 'habit', 'likes', 'adoption', 'rejection', 'feedback', 'use', 'resource limit', 'prohibition'],
+  interaction: ['request', 'unsolicited suggestion', 'requested suggestion', 'echo', 'follow-up', 'adoption', 'feedback'],
+  time: ['change', 'correction', 'experience', 'decision', 'commitment'],
+  compare: ['attribute', 'state', 'result', 'constraint', 'goal', 'resource limit'],
+  fact: ['identity', 'relationship', 'confirmation', 'requirement', 'decision', 'commitment', 'correction'],
+  quote: ['interaction', 'request', 'answer', 'procedure', 'solution', 'verification'],
+}
+
+// Fragment keys are private to selection. Source references and rendered offsets still point at the original record.
+function collectionFragments(records: readonly MemoryRecord[], maxBytes: number) {
+  const rows: MemoryCandidate[] = []
+  const ids = new Set(records.map(record => String(record.id)))
+  let incomplete = false
+  for (const record of records) {
+    const { content } = record
+    let start = 0
+    while (start < content.length) {
+      let end = start
+      let boundary = start
+      let bytes = 0
+      for (const char of content.slice(start, start + maxBytes + 1)) {
+        bytes += Buffer.byteLength(char)
+        if (bytes > maxBytes) break
+        end += char.length
+        if (/[。！？;；\n]/u.test(char) || char === '.' && /\s/u.test(content.charAt(end))) boundary = end
+      }
+      if (end === start) { incomplete = true; break }
+      if (end < content.length && boundary > start) end = boundary
+      let key = String(record.id)
+      if (start > 0) {
+        key = JSON.stringify([key, record.revision, start, end])
+        while (ids.has(key)) key += ':'
+        ids.add(key)
+      }
+      rows.push({ id: MemoryId(key), record, score: 0, excerpt: content.slice(start, end), excerptStart: start, excerptEnd: end })
+      start = end
+    }
+  }
+  return { rows, incomplete }
 }
 
 function sameReader(left: ContinuumMemoryPrincipal, right: ContinuumMemoryPrincipal): boolean {
@@ -1070,7 +1498,7 @@ function prioritizeEvidence(
 async function rankL1Corpus(
   ranker: ContinuumTextRanker, records: readonly MemoryRecord[], categories: L1QueryCategories,
   query: string, config: ContinuumMemoryContextConfig,
-  tagsOf: (id: MemoryId) => Pick<MemoryIndexEntry, 'tags' | 'taxonomy'>,
+  tagsOf: (id: MemoryId) => Pick<MemoryIndexEntry, 'tags' | 'taxonomy' | 'facets'>,
   posted: ReadonlySet<MemoryId> | undefined, signal: AbortSignal,
 ): Promise<{ candidates: readonly MemoryCandidate[]; evidence: L1RouteEvidence }> {
   const empty = (status: L1RouteEvidence['status'], matched = 0, compensated = 0) => ({
@@ -1406,9 +1834,21 @@ function settledSelections(selection: ContinuumMemorySelection): ReadonlySet<str
     return ids
   }
   const unscored = new Set(evidence.unscoredIds)
+  const answers = new Map<string, SelectionResponse['answers'][string]>(selection.reusedAnswers)
+  for (const { response } of [...evidence.batches ?? [], evidence]) {
+    for (const [key, answer] of Object.entries(response?.answers ?? {})) {
+      if (answers.has(key)) return ids
+      answers.set(key, answer)
+    }
+  }
   for (const binding of evidence.questionBindings ?? []) {
     if (binding.stage !== 'relevance' || unscored.has(binding.candidateId)) continue
-    const answer = evidence.response?.answers[binding.key]
+    const answer = answers.get(binding.key)
+    if (answer?.type === 'choice' && policy.selection === 'rank' && policy.evidenceSelection) {
+      if (answer.choice === 'keep' && answer.confidence !== undefined && Number.isFinite(answer.confidence)
+        && answer.confidence >= 0 && answer.confidence <= 1) ids.add(binding.candidateId)
+      continue
+    }
     // A probability outside [0,1] is not a usable relevance score; it proves nothing about this candidate.
     if (answer?.type === 'noul' && answer.noul !== undefined && Number.isFinite(answer.noul)
       && answer.noul >= 0 && answer.noul <= 1 && (!threshold || answer.noul >= policy.minRelevance)) {
@@ -1755,7 +2195,8 @@ export class ContinuumSelectorRequiredError extends Error {
 /** Numeric retrieval budgets only; observation switches must not reach budget validation. */
 function retrievalBudget(config: ContinuumMemoryContextConfig): Omit<ContinuumMemoryContextConfig, 'trace' | 'requireSelector' | 'conflict'> {
   const { trace: _trace, requireSelector: _requireSelector, conflict: _conflict, evidenceCoverageMode: _coverage,
-    maxEvidencePasses: _passes, maxSourceReads: _reads, ...budget } = config
+    maxEvidencePasses: _passes, maxSourceReads: _reads, linksFor: _links, memorySearchLimit: _lookups,
+    pendingOriginal: _original, ...budget } = config
   return budget
 }
 
@@ -1788,7 +2229,7 @@ async function abortable(promise: Promise<void>, signal: AbortSignal): Promise<v
 
 function recallMessage(workingSet: ReturnType<typeof retrieveMemoryWorkingSet>): UserMessage {
   return createUserMessage({
-    source: { kind: 'continuum-memory', form: 'recall', version: 1, recordIds: workingSet.candidates.map(candidate => String(candidate.id)) },
+    source: { kind: 'continuum-memory', form: 'recall', version: 1, recordIds: workingSet.candidates.map(candidate => String(candidate.record.id)) },
     content: [{ type: 'text', text: workingSet.text }],
   })
 }

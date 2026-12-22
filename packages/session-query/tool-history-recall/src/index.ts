@@ -61,6 +61,7 @@ const TEXT_OUTPUT = {
 
 /** Register both recall tools and their shared prompt guidance. */
 export function apply(ctx: Context, resolved: ResolvedConfig): void {
+  const crossSession = process.env.CONTINUUM_CROSS_SESSION_MEMORY === 'true'
   ctx.systemPrompt.section({
     name: 'tool:history-recall',
     order: ctx.systemPrompt.getSectionOrder('TOOL_HISTORY_RECALL'),
@@ -80,7 +81,7 @@ export function apply(ctx: Context, resolved: ResolvedConfig): void {
     output: TEXT_OUTPUT,
     isConcurrencySafe: () => true,
     execute: async (args, exec) => {
-      const events = await loadEvents(ctx, exec, args.session_id)
+      const events = await loadEvents(ctx, exec, crossSession, args.session_id)
       const checkpoint = args.checkpoint
       if (checkpoint !== undefined && args.event === undefined) {
         return readWithAttachments(ctx, exec.signal, resolved.pageChars, (chars, collect) =>
@@ -119,7 +120,7 @@ export function apply(ctx: Context, resolved: ResolvedConfig): void {
     output: TEXT_OUTPUT,
     isConcurrencySafe: () => true,
     execute: async (args, exec) => {
-      const events = await loadEvents(ctx, exec, args.session_id)
+      const events = await loadEvents(ctx, exec, crossSession, args.session_id)
       return args.checkpoint === undefined
         ? searchHistory(events, args.query, resolved)
         : searchCheckpoints(events, args.query, args.checkpoint, resolved)
@@ -138,6 +139,7 @@ type PageAttachment = (attachment: TranscriptAttachment) => void
 async function loadEvents(
   ctx: Context,
   exec: ToolRunContext,
+  crossSession: boolean,
   requestedSession?: string,
 ): Promise<readonly SessionEvent[]> {
   const agent = exec.agent
@@ -150,6 +152,7 @@ async function loadEvents(
   }
   const target = requestedSession === undefined ? current.id : requestedSession as Session['id']
   if (target !== current.id) {
+    if (!crossSession) throw new HarnessError('Cross-session history is disabled.', 'HISTORY_RECALL_UNAUTHORIZED')
     const cwd = current.header.cwd
     if (cwd === undefined) {
       throw new HarnessError('history recall target is not authorized for this workspace', 'HISTORY_RECALL_UNAUTHORIZED')

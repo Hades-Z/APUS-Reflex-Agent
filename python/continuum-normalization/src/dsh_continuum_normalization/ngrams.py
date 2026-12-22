@@ -93,13 +93,17 @@ def _validate(orders: Sequence[int], max_grams: int) -> None:
         raise ValueError('Expected unique window orders from 2 to 8 and a positive limit')
 
 
+class WindowBudgetExceeded(ValueError):
+    """The request needs more text windows than its budget permits."""
+
+
 def ngrams(text: str, orders: Sequence[int] = ORDERS, *, max_grams: int) -> list[Gram]:
     """Return complete windows, or reject the entire text when the limit is exceeded."""
     _validate(orders, max_grams)
     grams: list[Gram] = []
     for gram in _windows(text, orders):
         if len(grams) >= max_grams:
-            raise ValueError(f'Text exceeds {max_grams} windows at UTF-16 offset {gram.start}')
+            raise WindowBudgetExceeded(f'Text exceeds {max_grams} windows at UTF-16 offset {gram.start}')
         grams.append(gram)
     return grams
 

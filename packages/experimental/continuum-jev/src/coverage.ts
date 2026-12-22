@@ -124,7 +124,11 @@ function residenceDuration(question: string, evidence: readonly Evidence[]): Ret
 
 // Day arithmetic deliberately ignores clock and timezone; verify the day instead of accepting date rollover.
 const dayMs = 86_400_000
-function day(text: string | undefined): number | undefined {
+/** Parse a local calendar day, rejecting impossible dates rather than rolling them forward.
+ * @param text - ISO day, optionally followed by a statement time.
+ * @returns UTC midnight used for calendar comparisons, not a claimed time zone.
+ */
+export function day(text: string | undefined): number | undefined {
   const iso = text?.match(/^\d{4}[-/]\d{2}[-/]\d{2}(?=$|[ T])/u)?.[0].replaceAll('/', '-')
   if (!iso) return undefined
   const value = Date.parse(`${iso}T00:00:00Z`)
@@ -161,7 +165,7 @@ function elapsed(query: string, evidence: readonly Evidence[]): ReturnType<Asses
     if (event.done) return undefined
     const [date, id] = event.value
     const iso = (value: number) => new Date(value).toISOString().slice(0, 10)
-    notes.set(id, `${iso(asked)} − ${iso(date)} = ${(asked - date) / dayMs} days (elapsed calendar days).`)
+    notes.set(id, `Event date: ${iso(date)}; question date: ${iso(asked)}. Check the interval before answering.`)
     return { order: [id, ...order.filter(key => key !== id)], missing: [], notes }
   }
   if (order[0]) notes.set(order[0], 'The excerpts do not identify a unique event date before the question.')
@@ -194,14 +198,14 @@ function savingsGap(question: string, evidence: readonly Evidence[], uncovered: 
     + 'If only a general estimate from an earlier assistant is available, state that the savings cannot be determined and name the missing price.'
 }
 
-// Use exact hundredths. Only aggregate an explicitly enumerated set, not an open-ended activity log.
+// Bind stated prices to explicitly named items. The answering model performs the arithmetic.
 function itemTotal(query: string, evidence: readonly Evidence[]): ReturnType<Assess> | undefined {
   const list =
     /^(?:how much did (?:i|we) (?:spend|pay)(?: in total)? (?:on|for)|what (?:was|is) the total cost of) (.+?)\??$/iu.exec(query)?.[1]
   if (!list || !/\band\b/iu.test(list)) return undefined
   const items = list.toLowerCase().split(/,\s*(?:and\s+)?|\s+and\s+/u).map(part => part.replace(/^(?:a|an|the|my) /u, '').trim())
   if (new Set(items).size !== items.length || items.some(part => !part)) return undefined
-  const values = new Map<string, { id: string; currency: string; amount: string; cents: bigint }>()
+  const values = new Map<string, { id: string; currency: string; amount: string; product: string }>()
   const uncertain = new Set<string>()
   const seen = new Set<string>()
   for (const item of evidence) {
@@ -218,9 +222,7 @@ function itemTotal(query: string, evidence: readonly Evidence[]): ReturnType<Ass
         continue
       }
       if (values.has(product)) uncertain.add(product)
-      const [units = '0', fraction = ''] = amount.split('.')
-      const cents = BigInt(units) * 100n + BigInt(fraction.padEnd(2, '0'))
-      values.set(product, { id: item.id, currency, amount, cents })
+      values.set(product, { id: item.id, currency, amount, product })
     }
   }
   const currencies = new Set([...values.values()].map(value => value.currency))
@@ -233,9 +235,8 @@ function itemTotal(query: string, evidence: readonly Evidence[]): ReturnType<Ass
     const currency = prices[0]?.currency
     if (missing.length || !currency) notes.set(first, 'The excerpts do not establish a separate price in the same currency for each item.')
     else {
-      const total = prices.reduce((acc, price) => acc + price.cents, 0n)
-      const formula = prices.map(price => `${price.currency}${price.amount}`).join(' + ')
-      notes.set(first, `Listed purchases: ${formula} = ${currency}${total / 100n}.${String(total % 100n).padStart(2, '0')}.`)
+      const items = prices.map(price => `${price.product}: ${price.currency}${price.amount}`)
+      notes.set(first, `Listed purchases: ${items.join('; ')}.`)
     }
   }
   return { order, notes, missing }

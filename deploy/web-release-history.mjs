@@ -1,7 +1,8 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { MemoryId, MemoryRecordStore, retrieveMemoryWorkingSet } from '/workspace/packages/context/continuum/lib/index.js'
+import { symbols } from '/workspace/vendor/cordis/lib/index.js'
 import { defineTool } from '/workspace/packages/core/tools/lib/index.js'
 
 export const name = 'shared-readonly-history'
@@ -76,7 +77,19 @@ function webUserMessage(message) {
 }
 
 /** Mount the deployment-approved archive without seeding or altering a business Session. */
-export async function apply(ctx) {
+export async function apply(ctx, config = {}) {
+  ctx.sessionProjections.register(archiveExposure)
+  if (process.env.CONTINUUM_CROSS_SESSION_MEMORY !== 'true') {
+    // A previous shared answer may survive in a summary. Do not expose it after a restart with sharing disabled.
+    ctx.on('agent/pre-step', async ({ agent }, next) => {
+      const history = ctx.sessionProjections.stateOf(agent.session, name)
+      if (!history || history.exposed || history.pending.length) {
+        return { kind: 'reject', reason: '跨会话记忆已关闭。该会话使用过共享历史，请新建会话。' }
+      }
+      return next()
+    })
+    return
+  }
   const bytes = await readFile(archivePath)
   if (createHash('sha256').update(bytes).digest('hex') !== archiveDigest) throw new Error('共享历史摘要与发布清单不一致')
   const messages = JSON.parse(bytes.toString('utf8'))
@@ -103,11 +116,47 @@ export async function apply(ctx) {
   }))
 
   // Web 和 SDK 可以共用会话。按本轮实际领取的用户输入授权，不从历史消息或会话创建方推断。
-  ctx.sessionProjections.register(archiveExposure)
   const grants = new Map()
   function allowed(agent) {
     return agent !== undefined && grants.get(agent)?.allowed === true
       && ctx.agents.get(agent.id) === agent && ctx.tools.get(search, agent) !== undefined
+  }
+  // The ordinary workspace grant cannot authorize sending shared records to a classifier.
+  async function searchArchive(agent, visible, limits, query, text, signal) {
+    if (!allowed(agent) || /(?:不要|禁止|请勿)(?:使用|查询|参考)(?:历史|记忆)|\b(?:do not|never) use (?:history|memory)\b/iu.test(text)) return []
+    if (config.allowArchiveJev !== true) return find(visible, limits, query)
+    const selector = ctx.get('continuumMemorySelector')
+    const identity = service => service?.[symbols.original] ?? service
+    if (!selector?.direct || selector.runtimeConfiguration?.().mode !== 'active') return []
+    const grant = grants.get(agent)
+    const current = () => allowed(agent) && grants.get(agent) === grant && !signal?.aborted
+      && config.allowArchiveJev === true && identity(ctx.get('continuumMemorySelector')) === identity(selector)
+    const recallId = randomUUID()
+    const targets = await selector.direct(agent, text, recallId, current, signal)
+    if (!current() || !targets?.length) return []
+    const survey = targets.some(goal => goal.purposes.includes('collection'))
+    const pool = retrieveMemoryWorkingSet({ snapshot: () => visible }, {
+      ...limits, candidatePool: survey ? 'all' : 'lexical', maxCandidates: visible.length || 1, maxTotalBytes: Number.MAX_SAFE_INTEGER,
+    }, query)
+    const candidates = pool.candidates.map(row => ({ id: row.id, role: roles.get(row.id), score: row.score, excerpt: row.excerpt,
+      tags: [], label: 'fact', partial: row.excerptStart !== 0 || row.excerptEnd !== row.record.content.length,
+      sourceSeq: row.record.sourceRefs[0].eventSeq }))
+    if (!current() || !candidates.length) return []
+    const selected = await selector.select(agent, {
+      query: text, targets, recallId, candidates, isCurrent: current,
+      incompleteRange: survey && (candidates.some(row => row.partial) || candidates.length !== records.length),
+      limits: { ...limits, maxPool: Math.max(128, candidates.length), maxRerankCandidates: 128, admission: 'explicit', candidatePool: 'all' },
+    }, signal)
+    if (!current() || selected.mode !== 'active' || selected.outcome !== 'jev' || selected.evaluation?.phase !== 'settled') return []
+    const byId = new Map(candidates.map(row => [row.id, row]))
+    const shown = [...new Set(selected.selectedIds)].filter(id => byId.has(id)).slice(0, limits.maxCandidates)
+    return shown.map(id => {
+      const { role, excerpt, partial, sourceSeq } = byId.get(id)
+      const annotations = (selected.evaluation.annotations ?? []).flatMap(({ kind, target, ids }) =>
+        (!ids.length || ids[0] === id) && ids.every(key => shown.includes(key))
+          ? [{ kind, target, sources: ids.map(key => byId.get(key).sourceSeq) }] : [])
+      return { role, sourceSeq, excerpt, partial, annotations }
+    })
   }
   ctx.on('agent/pre-step', async ({ agent, step, signal }, next) => {
     // 归档可能已经参与摘要或回答，不能只剔除最新的摘录就继续向另一入口发送旧对话。
@@ -125,9 +174,10 @@ export async function apply(ctx) {
     const text = message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').slice(0, 1000)
     const query = archiveQuery(text)
     if (query.length === 0) return decision
-    const matches = hairColor.test(text) && hairCare.test(text)
-      ? find(directColorCare.length > 0 ? directColorCare : colorCareRecords, preStepRetrieval, colorCareTerms)
-      : find(records, preStepRetrieval, query)
+    const specific = hairColor.test(text) && hairCare.test(text)
+    const visible = specific && config.allowArchiveJev !== true ? (directColorCare.length ? directColorCare : colorCareRecords) : records
+    const matches = await searchArchive(agent, visible, preStepRetrieval, specific ? colorCareTerms : query, text, signal)
+    if (!allowed(agent)) return decision
     if (matches.length === 0) return decision
     // The SDK bridge synchronously loads this module during parallel plugin startup.
     const { createUserMessage } = await import('/workspace/packages/llm/llm/lib/index.js')
@@ -160,12 +210,13 @@ export async function apply(ctx) {
       role: { type: 'string', enum: ['user', 'assistant'], description: '只查某一种说话角色时填写；省略则查询两种角色。' },
     },
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
-    execute: (args, exec) => {
+    execute: async (args, exec) => {
       if (!allowed(exec.agent)) throw new Error('当前请求无权读取共享历史')
       const query = args.query.trim()
       if (!query || query.length > 240) throw new Error('请输入 1 至 240 字的查询关键词')
       const visible = args.role === undefined ? records : records.filter(record => roles.get(record.id) === args.role)
-      const matches = find(visible, retrieval, query)
+      const matches = await searchArchive(exec.agent, visible, retrieval, query, query, exec.signal)
+      if (!allowed(exec.agent)) throw new Error('当前请求无权读取共享历史')
       let value = JSON.stringify({ traceId, totalMessages: records.length, matches })
       while (Buffer.byteLength(value) > 8192) {
         matches.pop()

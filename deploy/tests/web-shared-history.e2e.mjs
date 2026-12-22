@@ -42,7 +42,7 @@ await mkdir(work, { recursive: true })
 const loader = pathToFileURL(createRequire('/workspace/package.json').resolve('tsx')).href
 const child = spawn(process.execPath, ['--import', loader, '/workspace/apps/cli/src/bin.ts', '--profile', 'web',
   '--patch', '/shared-history/web-history.patch.yml', '--host', '127.0.0.1', '--port', '19501', '--no-open'], {
-  cwd: work, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, DSH_HOME: '/candidate-state/home',
+  cwd: work, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CONTINUUM_CROSS_SESSION_MEMORY: 'true', DSH_HOME: '/candidate-state/home',
     DSH_AGENTS_HOME: '/candidate-state/agents', TSX_TSCONFIG_PATH: '/workspace/tsconfig.json',
     DEEPSEEK_API_KEY: 'local-fixture', DEEPSEEK_BASE_URL: `http://127.0.0.1:${endpoint.address().port}`, DSH_TELEMETRY_DISABLED: '1' },
 })

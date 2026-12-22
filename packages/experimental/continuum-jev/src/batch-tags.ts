@@ -398,8 +398,8 @@ async function dispatch(members: Member[]): Promise<void> {
         || now.executionDomain !== provider.executionDomain || (jev.nativeNoulBatch === true) !== native
         || jev.isEnabled?.() === false) return undefined
       const stop = AbortSignal.any([AbortSignal.timeout(config.timeoutMs), ...members.flatMap(m => m.signal ? [m.signal] : [])])
-      const result = 'single' in input ? await jev.scoreChoiceBatch?.(input, stop, first.lane, current)
-        : 'questions' in input ? await jev.scoreNoulBatch?.(input, stop, first.lane, current)
+      const result = 'single' in input ? await jev.scoreChoiceBatch?.(input, stop, first.lane, current, role !== 'query')
+        : 'questions' in input ? await jev.scoreNoulBatch?.(input, stop, first.lane, current, role !== 'query')
           : await jev.scorePositions?.(input, stop)
       stop.throwIfAborted()
       return result

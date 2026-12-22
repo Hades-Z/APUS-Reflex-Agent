@@ -77,8 +77,14 @@ interface SettledObservations {
 interface HistoryContinuumMemory {
   replayAdmissionLimit?(): number | undefined
   replayBatchSize?(): number
+  replayIndexOverlapBytes?(): number
+  admitReplayWindow?(agent: Agent, scope: { readonly replayId: string; readonly afterSeq: SessionSeq; readonly concurrency: number },
+    write: () => Promise<void>, signal: AbortSignal): Promise<{ indexed: Promise<void> }>
   admitReplayedHistory(agent: Agent, scope?: { readonly replayId: string; readonly afterSeq: SessionSeq; readonly concurrency?: number },
-    write?: () => Promise<void>, signal?: AbortSignal): Promise<void>
+    write?: () => Promise<void>, signal?: AbortSignal, nextWindow?: () => Promise<void>): Promise<void>
+  reconcileReplayIndexes?(
+    agent: Agent, events: readonly SessionEvent[], signal: AbortSignal,
+  ): Promise<{ complete: boolean; changed: boolean }>
   supportsReplayTurnAdmission?(): boolean
   bindReplaySourceTimes?(session: Session, lookup: ReturnType<typeof historySourceTimes>['lookup']): () => void
   state?(): { readonly enabled: boolean; readonly mode: string }
@@ -1465,22 +1471,42 @@ export class HarnessSdkJsonRpcServer {
       // A slot can cover several records only when the active provider batches them. The caller's slot count never changes.
       const collectionWindow = window === undefined ? undefined : window * (memory?.replayBatchSize?.() ?? 1)
       const admitTurn = active && memory && (window !== undefined || (prefix === undefined && memory.supportsReplayTurnAdmission?.()))
-        ? async (write: () => Promise<void>, storedAfter?: SessionSeq) => {
+        ? async (write: () => Promise<void>, storedAfter?: SessionSeq, next?: () => Promise<void>) => {
           continueReplay()
           const afterSeq = storedAfter ?? SessionSeq(Number(agent.session.seq) - 1)
-          await memory.admitReplayedHistory(agent, { replayId: params.replayId, afterSeq, ...requested }, write, signal)
+          await memory.admitReplayedHistory(agent, { replayId: params.replayId, afterSeq, ...requested }, write, signal, next)
           continueReplay()
         } : undefined
+      const overlapBytes = prefix === undefined && active && !pressureEnabled && window !== undefined && window > 1
+        ? memory?.replayIndexOverlapBytes?.() ?? 0 : 0
+      const windowAdmission = overlapBytes ? memory?.admitReplayWindow?.bind(memory) : undefined
+      const rolling = windowAdmission && ((write: () => Promise<void>, concurrency: number) => {
+        continueReplay()
+        return windowAdmission(agent, { replayId: params.replayId, afterSeq: SessionSeq(Number(agent.session.seq) - 1), concurrency },
+          write, signal).then(({ indexed }) => ({ indexed: indexed.catch(() => {
+          continueReplay()
+          // A failed derived write must reach the final readback, never an early progress checkpoint.
+          return false as const
+        }) }))
+      })
+      const checkpoint = async () => {
+        if (!rolling) return this.drainSettled(agent, params.sessionId)
+        // This turn's index is confirmed; never drain unrelated later admissions here.
+        const store = this.ctx.get('sessions')
+        if (!store || !await this.withSettlementDeadline(Promise.resolve(store.flush(agent.session)), params.sessionId)) {
+          throw new Error('Replay progress requires a durable source flush')
+        }
+      }
       await writer.write(agent.session, sourceEvents, async (nextMessageIndex, throughSeq, closedTurn, group) => {
         continueReplay()
         // The complete admission window has settled. Persist its sources before publishing any of its turn checkpoints.
-        if (!group || group.first) await this.drainSettled(agent, params.sessionId)
+        if (!group || group.first) await checkpoint()
         continueReplay()
         agent.session.append('debug/history-replay-progress', {
           version: 1, replayId: params.replayId, nextMessageIndex, throughSeq, closedTurn, ...pressure,
         }, { ignorable: true })
         pressure = undefined
-        if (!group || group.last) await this.drainSettled(agent, params.sessionId)
+        if (!group || group.last) await checkpoint()
         continueReplay()
       }, pressureEnabled ? async (turn, nextMessageIndex, stepEndSeq, closedThroughSeq) => {
         continueReplay()
@@ -1494,7 +1520,7 @@ export class HarnessSdkJsonRpcServer {
         }, { ignorable: true })
         failedAt = { turn, nextMessageIndex, progressSeq: progress.seq }
         return false
-      } : undefined, captureSource, admitTurn, collectionWindow)
+      } : undefined, captureSource, admitTurn, collectionWindow, overlapBytes, rolling, window)
       if (failedAt !== undefined) {
         await this.drainSettled(agent, params.sessionId)
         continueReplay()
@@ -1517,7 +1543,14 @@ export class HarnessSdkJsonRpcServer {
       continueReplay()
       sample?.('replay_sources_durable')
       // Reconstruct the completed replay from the stored sources and admission facts.
-      const events = await this.sessionEvents(SessionId(params.sessionId), true)
+      let events = await this.sessionEvents(SessionId(params.sessionId), true)
+      const indexes = active ? await memory?.reconcileReplayIndexes?.(agent, events, signal) : undefined
+      continueReplay()
+      if (indexes?.changed) {
+        await this.drainSettled(agent, params.sessionId)
+        continueReplay()
+        events = await this.sessionEvents(SessionId(params.sessionId), true)
+      }
       const lastSource = events.findLast(event => event.type === 'turn/end')
       const flushed = events.findLast(event => event.type === 'session/flushed')
       const sourcePersistence = flushed !== undefined
@@ -1535,7 +1568,7 @@ export class HarnessSdkJsonRpcServer {
       let indexPersistence: DebugHistoryReplayResult['indexPersistence'] = 'not-applicable'
       if (active && records.size > 0) {
         if (unconfirmed.some(id => !queued.has(id))) indexPersistence = 'unverified'
-        else if (unconfirmed.length > 0) indexPersistence = 'pending'
+        else if (unconfirmed.length > 0 || indexes?.complete === false) indexPersistence = 'pending'
         else if (flushed !== undefined && lastIndex !== undefined
           && Number(flushed.data.throughSeq) >= Number(lastIndex.seq)) indexPersistence = 'durable'
         else indexPersistence = 'unverified'

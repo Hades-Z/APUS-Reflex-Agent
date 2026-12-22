@@ -1,5 +1,8 @@
 """Compare SQLite snapshot scoring with direct offline traversal on a small file fixture."""
 
+from hashlib import sha256
+from io import BytesIO
+import json
 import os
 import sqlite3
 import tempfile
@@ -166,6 +169,57 @@ class SqliteReaderTest(unittest.TestCase):
     def test_stale_snapshot_version_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, 'not the committed snapshot'):
             self.reader.read(self.selector(snapshotVersion=6))
+
+    def test_scoped_ranking_accepts_only_unchanged_authorized_rows(self) -> None:
+        from dsh_continuum_normalization.worker import serve
+
+        self.connection.executescript('ALTER TABLE bm25_documents ADD COLUMN complete INTEGER DEFAULT 1;'
+                                      'ALTER TABLE bm25_documents ADD COLUMN supersedes TEXT;')
+        self.connection.execute("UPDATE bm25_documents SET status = 'deactivated' WHERE record_id = 'z'")
+        self.connection.execute("UPDATE bm25_users SET snapshot_version = 8 WHERE user_id = 'user'")
+        self.connection.commit()
+        # Independent canonical bytes for the three records in work; no rows from private or other users.
+        rows = [['user', 'v1'], ['work']]
+        for seq, name in enumerate('abc', start=1):
+            rows.append([name, 1, name, 'fact', 'user-message', 1000, 1, None,
+                         0, 's', seq, 1000, None, None, None, None, None, None, None, None])
+        fingerprint = sha256(''.join(json.dumps(row, separators=(',', ':')) + '\n' for row in rows).encode()).hexdigest()
+
+        def rank(**overrides: object) -> dict:
+            selector = dict(userPartition='user', algorithmVersion='v1', indexPath=self.path, scopes=['work'],
+                            snapshotVersion=7, scopeFingerprint=fingerprint)
+            selector.update(overrides)
+            limits = dict(maxPool=16, rrfK=60, bm25K1=1.2, bm25B=0.75, maxQueryTermsPerStatement=32,
+                          queryCacheEntries=64, maxPostingRows=1000, maxSourceSpansPerTerm=8)
+            params = dict(version=1, selector=selector, query='red green', candidateGroups={'metadata': []}, limits=limits)
+            frame = dict(jsonrpc='2.0', id=1, method='continuum.rankStored', params=params)
+            reply = BytesIO()
+            serve(BytesIO(json.dumps(frame).encode() + b'\n'), reply, max_frame_bytes=65536, max_grams=1000)
+            return json.loads(reply.getvalue())
+
+        result = rank()['result']
+        self.assertEqual(result['snapshotVersion'], 7)
+        self.assertEqual({row['recordId'] for row in result['candidateKeys']}, set('abc'))
+        stale = {'code': -32041, 'message': 'Continuum snapshot changed'}
+        self.assertEqual(rank(scopes=['work', 'empty'])['error'], stale)
+        self.assertEqual(rank(snapshotVersion=9)['error'], stale)
+        self.assertEqual(rank(snapshotVersion=8, scopeFingerprint='0' * 64)['error'], stale)
+        for invalid in [None, True, -1, 2 ** 53, '7']:
+            self.assertEqual(rank(snapshotVersion=invalid)['error']['code'], -32602)
+        for invalid in [None, 0, fingerprint.upper(), fingerprint[:-1]]:
+            self.assertEqual(rank(scopeFingerprint=invalid)['error']['code'], -32602)
+        for change in ["UPDATE bm25_sources SET event_seq = 12 WHERE record_id = 'b'",
+                       "UPDATE bm25_documents SET status = 'deactivated' WHERE record_id = 'b'",
+                       "INSERT INTO bm25_tags VALUES ('user','work','b',1,'hash','v1','[]',1)"]:
+            self.connection.execute(change)
+            self.connection.commit()
+            self.assertEqual(rank()['error'], stale)
+            # Restore the fixture before testing the next independent change.
+            self.connection.execute("UPDATE bm25_sources SET event_seq = 2 WHERE record_id = 'b'")
+            self.connection.execute("UPDATE bm25_documents SET status = 'active' WHERE record_id = 'b'")
+            self.connection.execute("DELETE FROM bm25_tags WHERE record_id = 'b'")
+            self.connection.commit()
+            self.assertEqual(rank()['result']['snapshotVersion'], 7)
 
     def test_unknown_user_algorithm_or_scope_fails_loudly(self) -> None:
         with self.assertRaisesRegex(ValueError, 'No index snapshot'):

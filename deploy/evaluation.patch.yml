@@ -18,6 +18,7 @@
         baseURL: !!js 'process.env.LLM_BASE_URL?.trim()'
         apiKeyEnv: LLM_API_KEY
         timeoutMs: !!js 'Number(process.env.LLM_REQUEST_TIMEOUT_MS || 900000)'
+        omitEmptyTools: true
         models:
           - id: !!js 'process.env.LLM_MODEL?.trim()'
             name: !!js 'process.env.LLM_MODEL?.trim()'
@@ -145,6 +146,9 @@
       config:
         python: !!js 'process.env.CONTINUUM_RANKING_PYTHON || "/workspace/.python-venv/bin/python"'
         maxPendingRequests: !!js 'Number(process.env.CONTINUUM_RANKING_MAX_PENDING_REQUESTS || 16)'
+        workerCount: !!js 'Number(process.env.CONTINUUM_RANKING_WORKERS || 3)'
+        reservedQueryWorkers: !!js 'Number(process.env.CONTINUUM_RANKING_QUERY_WORKERS ?? 1)'
+        queueTimeoutMs: !!js 'Number(process.env.CONTINUUM_RANKING_QUEUE_TIMEOUT_MS || 3000)'
     - id: continuum-memory
       name: /workspace/packages/context/continuum/lib/index.js
       config:
@@ -164,9 +168,10 @@
         protectLexicalRecall: true
         userPartition: !!js 'process.env.CONTINUUM_MEMORY_USER_PARTITION?.trim()'
         indexPath: !!js 'process.env.CONTINUUM_MEMORY_INDEX_PATH?.trim()'
-        maxRerankCandidates: 16
-        maxCandidates: 8
+        maxCandidates: 128
+        maxRerankCandidates: 128
         maxPool: 200
+        maxTotalBytes: 262144
         # The schema default is an empty list, and admission returns early
         # without a scope — nothing is stored even with `user-message` set.
         scopes: !!js 'JSON.parse(process.env.CONTINUUM_MEMORY_SCOPES || "[\"workspace\"]")'

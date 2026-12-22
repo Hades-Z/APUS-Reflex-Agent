@@ -56,6 +56,36 @@ describe('Continuum compaction admission judgement', () => {
     ...config, tags: [{ id: 'people', label: '人物', description: 'people in their life' }, { id: 'work', label: '工作', description: 'their work' }],
   } satisfies ContinuumJevConfig
 
+  it('binds content and interaction decisions to precise source spans without changing topic labels', async () => {
+    const row = memory('item', 'I use it two hours, but I want thirty minutes.')
+    const provider = fake()
+    const result = await admitContinuumMemory({ ...provider, decide: async (request) => {
+      provider.calls.push(request)
+      return { kind: 'ok', spec: provider.resolve(request), response: { model: 'fake-model',
+        answers: Object.fromEntries(Object.keys(request.questions).map(key => [key,
+          { type: 'noul', noul: ['s0_0_state', 's0_0_use', 's0_1_goal'].includes(key) ? 1 : 0 }])) } }
+    } }, { ...tagged, evidenceSelection: true }, { candidates: [row], preserveRecord: true })
+    expect(result.admittedTags).toEqual([[]])
+    const spans = result.facets?.[0] ?? []
+    expect(spans.map(span => [row.content.slice(span.start, span.end), span.labels])).toEqual([
+      ['I use it two hours,', ['state', 'use']], ['but I want thirty minutes.', ['goal']],
+    ])
+    expect(provider.calls.every(call => Object.keys(call.questions).length <= 16)).toBe(true)
+    expect(provider.calls.slice(1)).toHaveLength(1)
+  })
+
+  it('reports incomplete facets separately from a successful topic judgement', async () => {
+    const provider = fake([1, 0])
+    const result = await admitContinuumMemory({ ...provider, decide: async (request) => {
+      if (request.questions.m0t0) return provider.decide(request)
+      return { kind: 'ok', spec: provider.resolve(request), response: { model: 'fake-model', answers: {} } }
+    } }, { ...tagged, evidenceSelection: true }, { candidates: [memory('a', 'I like tea.')], preserveRecord: true })
+    expect(result.facetDecision).toMatchObject({ kind: 'fallback', failure: 'invalid-response' })
+    expect(result.admittedTags).toEqual([['people']])
+    expect(result.failure).toBe('invalid-response')
+    expect(result.outcome).toBe('unknown')
+  })
+
   it('indexes every candidate untagged without a provider call when off, and without a provider', async () => {
     const provider = fake()
     const input = { candidates: [memory('a'), memory('b')] }
@@ -518,12 +548,12 @@ describe('Continuum Reflex admitter service', () => {
     ]
     const results = await ctx.get('continuumMemoryAdmitter')!.judgeExecution!(agent,
       { candidates, writeId: 'mixed', isCurrent: () => true }, new AbortController().signal)
-    expect(batches).toEqual([23, 23])
+    expect(batches).toEqual([23])
     expect(results).toEqual([])
     expect(provider.calls).toEqual([])
     const settled = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-admission')
       .filter(event => event.data.phase === 'settled')
-    expect(settled.map(event => event.data.failure)).toEqual(['invalid-response', 'invalid-response'])
+    expect(settled.map(event => event.data.failure)).toEqual(['invalid-response'])
   })
 
   it('does not treat a settled binary judgement as a paired-choice judgement for the same source', async () => {
@@ -931,6 +961,28 @@ describe('Continuum Reflex admitter service', () => {
       .toEqual([[0, 2, 3], [0, 2, 3], [1, 1, 3], [1, 1, 3]])
   })
 
+  it('recovers a user classification from its receipt and never resends an unresolved or revoked write', async () => {
+    const provider = fake([1, 0, 0, 0, 0, 0, 0, 0])
+    const { ctx } = await mount('active', { jev: provider, persistence: true })
+    const agent = await ctx.agentLoop.create(SessionId('recover-user'), { provider: 'recording', model: 'recording' })
+    const admitter = ctx.get('continuumMemoryAdmitter')!
+    const classify = admitter.classifyStoredMessage!.bind(admitter)
+    const row = { id: 'recover-user:1', content: 'I saw the painting.' }
+    const signal = new AbortController().signal
+    const original = await classify(agent, row, 'write-1', () => true, signal)
+    expect(original?.tags).toEqual(['社会关系'])
+    const events = agent.session.snapshotEvents()
+    const pending = events.filter(e => e.type === 'continuum/memory-admission' && e.data.phase === 'prepared')
+    expect(pending).toHaveLength(1)
+    expect(await classify(agent, row, 'write-1', () => true, signal, events)).toEqual(original)
+    expect(await classify(agent, row, 'write-1', () => true, signal, pending)).toBeUndefined()
+    const prepared = pending[0]!
+    const later = { ...prepared, seq: SessionSeq(events.length + 1) }
+    expect(await classify(agent, row, 'write-1', () => true, signal, [...events, later])).toBeUndefined()
+    expect(await classify(agent, row, 'write-1', () => false, signal, events)).toBeUndefined()
+    expect(provider.calls).toHaveLength(1)
+  })
+
   it('persists both category requests before publishing the bundled taxonomy result', async () => {
     const provider = fake([0])
     const decide = vi.fn<ContinuumJev['decide']>(async (request, options) => {
@@ -1004,12 +1056,24 @@ describe('Continuum Reflex admitter service', () => {
     const { events } = await handle.read()
     const prior = events.filter(event => event.type === 'continuum/memory-admission')
     expect(prior.map(event => event.data.phase)).toEqual(preparedOnly ? ['prepared'] : ['prepared', 'settled'])
-    const recovered = await admitter.judgeExecution!(agent, { ...input, recoveryEvents: events }, new AbortController().signal)
+    const recovery = admitter.judgeExecution!(agent, { ...input, recoveryEvents: events }, new AbortController().signal)
+    if (preparedOnly) {
+      await expect(recovery).rejects.toThrow('unconfirmed')
+      expect(decide).toHaveBeenCalledOnce()
+      expect(agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-admission')).toEqual(prior)
+      return
+    }
+    const recovered = await recovery
     expect(recovered).toMatchObject([{ id: 'source-1', tags: ['社会关系'] }])
     expect(recovered[0]?.taxonomy?.version).toBe('legacy-natural-upper-2')
     expect(recovered[0]?.taxonomy?.sha256).toMatch(/^[0-9a-f]{64}$/u)
     expect(recovered[0]?.judgementSeq).toEqual(expect.any(Number))
-    expect(decide).toHaveBeenCalledTimes(preparedOnly ? 2 : 1)
+    const later = { ...prior[0]!, seq: SessionSeq(events.length + 1) }
+    for (const recoveryEvents of [[...events, later], [...events, later, { ...prior[1]!, seq: SessionSeq(events.length + 2) }]]) {
+      await expect(admitter.judgeExecution!(agent, { ...input, recoveryEvents }, new AbortController().signal))
+        .rejects.toThrow('unconfirmed')
+    }
+    expect(decide).toHaveBeenCalledOnce()
     const final = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-admission')
     expect(final.map(event => event.data.phase)).toEqual(['prepared', 'settled'])
     expect(final[1]?.data.preparedSeq).toBe(prior[0]?.seq)

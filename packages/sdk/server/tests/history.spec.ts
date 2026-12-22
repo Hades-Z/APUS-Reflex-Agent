@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import { buildHistorySeed, type StandardHistoryMessage } from '../src/history.ts'
+import { buildHistorySeed, HistoryReplayWriter, type StandardHistoryMessage } from '../src/history.ts'
 
 const history: StandardHistoryMessage[] = [
   { role: 'user', content: 'My brother is 28.' },
@@ -31,6 +31,102 @@ describe('standard history replay', () => {
     expect(turns.map(event => event.data.turn)).toEqual([1, 2])
     expect(assistants.map(event => event.data.turn)).toEqual([1])
     expect(session.deriveMessages().map(message => message.role)).toEqual(['user', 'assistant', 'user'])
+  })
+
+  it('pairs at most two fresh windows before publishing ordered progress and falls back on a byte limit', async () => {
+    for (const budget of [8192, 1, 0]) {
+      const session = Session.create(SessionId(`pair-${budget}`))
+      const messages = Array.from({ length: 5 }, (_, i) => ({ role: 'user' as const, content: `row ${i}` }))
+      const order: string[] = []
+      await new HistoryReplayWriter('paired', messages).write(session, [], async (n) => {
+        order.push(`point-${n}`)
+      }, undefined, undefined, async (write, _after, next) => {
+        await write()
+        order.push('first')
+        if (next) {
+          await next()
+          order.push('second')
+        }
+      }, 2, budget)
+      expect(order).toEqual(budget === 8192
+        ? ['first', 'second', 'point-1', 'point-2', 'point-3', 'point-4', 'first', 'point-5']
+        : ['first', 'point-1', 'point-2', 'first', 'point-3', 'point-4', 'first', 'point-5'])
+      expect(session.deriveMessages().map(m => m.role)).toEqual(messages.map(m => m.role))
+    }
+  })
+
+  it('refills a released judgement slot before an earlier index completes and checkpoints in source order', async () => {
+    const session = Session.create(SessionId('rolling'))
+    const messages = Array.from({ length: 6 }, (_, i) => ({ role: 'user' as const, content: `row ${i}` }))
+    const held = Promise.withResolvers<undefined>()
+    const slow = Promise.withResolvers<undefined>()
+    const started: number[] = []
+    const published: number[] = []
+    let active = 0
+    let peak = 0
+    const result = new HistoryReplayWriter('rolling', messages).write(session, [], async (n) => {
+      published.push(n)
+    }, undefined, undefined, async (write, _after, next) => { await write(); await next?.() }, 2, 8192, async (write) => {
+      const id = started.push(started.length + 1)
+      peak = Math.max(peak, ++active)
+      await write()
+      if (id === 1) await slow.promise
+      active--
+      return { indexed: id === 1 ? held.promise : Promise.resolve() }
+    })
+    try {
+      await new Promise(resolve => setImmediate(resolve))
+      expect(started).toEqual([1, 2, 3, 4])
+      expect(peak).toBe(2)
+      expect(published).toEqual([])
+      slow.resolve(undefined)
+      await new Promise(resolve => setImmediate(resolve))
+      expect(published).toEqual([])
+    } finally {
+      slow.resolve(undefined)
+      held.resolve(undefined)
+      await result
+    }
+    expect(published).toEqual([1, 2, 3, 4, 5, 6])
+    expect(started).toEqual(published)
+    expect(textOf(session)).toBe(messages.map(row => row.content).join('\n'))
+  })
+
+  it('limits queued bytes and does not report failed or later indexes as durable', async () => {
+    const session = Session.create(SessionId('rolling-failure'))
+    const held = Promise.withResolvers<undefined>()
+    const messages = Array.from({ length: 6 }, () => ({ role: 'user' as const, content: '界'.repeat(120) }))
+    const progress: number[] = []
+    let started = 0
+    const result = new HistoryReplayWriter('rolling', messages).write(session, [], async (n) => {
+      progress.push(n)
+    }, undefined, undefined, undefined, 4, 900, async (write) => {
+      await write()
+      started++
+      return { indexed: started === 1 ? held.promise : Promise.reject(new Error('unconfirmed document')) }
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    expect(started).toBe(1)
+    held.resolve(undefined)
+    await expect(result).rejects.toThrow('unconfirmed document')
+    expect(started).toBe(2)
+    expect(progress).toEqual([1])
+  })
+
+  it('keeps a repairable index failure out of progress while preserving every source for final reconciliation', async () => {
+    const session = Session.create(SessionId('rolling-missing'))
+    const messages = Array.from({ length: 6 }, (_, i) => ({ role: 'user' as const, content: `source ${i}` }))
+    const progress: number[] = []
+    let calls = 0
+    await new HistoryReplayWriter('rolling', messages).write(session, [], async (n) => {
+      progress.push(n)
+    }, undefined, undefined, undefined, 2, 8192, async (write) => {
+      await write()
+      return { indexed: ++calls === 2 ? Promise.resolve(false as const) : Promise.resolve() }
+    })
+    expect(calls).toBe(6)
+    expect(progress).toEqual([1])
+    expect(textOf(session)).toBe(messages.map(row => row.content).join('\n'))
   })
 
   it('preserves empty historical text without generating replacement content', () => {

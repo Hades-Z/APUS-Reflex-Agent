@@ -8,4 +8,6 @@
 
 hybrid 召回使用 `continuum.indexDocument` 推导单条记录的窗口长度、posting 和原文区间；`continuum.rankStored` 读取调用方指定的派生 SQLite 索引的一份固定快照，返回直接窗口、元数据和可选 L1 路，以及未评分和预算证据；`continuum.fuse` 按同一套名次规则融合传入的各路结果。这些操作使用请求中的授权 scope 和算法版本，不把 Session 或另一份语料加载进进程。
 
+调用 `continuum.rankStored` 时，可以同时提供 `selector.scopeFingerprint` 和 `snapshotVersion`。排序进程在同一事务内核对授权范围中的有效记录版本、来源和标签。其他范围写入导致用户版本前进时，结果仍保留本次读取开始时的版本号。范围指纹不符或请求版本超前时返回 `-32041`。不传指纹时，指定的版本号仍须完全相等。输入无效、窗口超限、响应过大均返回 `-32602`，`data.reason` 分别为 `invalid-input`、`window-budget`、`response-frame-budget`。输入帧过大或不完整时，进程关闭通信流。
+
 源码测试位于 [tests](tests/)。本包需要 Python 3.11 或更新版本，使用 [pyproject.toml](pyproject.toml) 声明的分词依赖。排序进程不会把输入文本写到诊断输出。

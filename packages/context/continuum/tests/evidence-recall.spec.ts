@@ -15,6 +15,22 @@ function facts(...texts: string[]): MemoryRecordStore {
 }
 
 describe('Evidence retrieval before candidate truncation', () => {
+  it('keeps the verified session header out of body terms without shifting source positions', () => {
+    const store = new MemoryRecordStore()
+    const source = { sessionId: SessionId('a'), eventSeq: SessionSeq(5) }
+    const content = 'Time: 2026-09-12\nLocation: Boston\n' + 'More context. '.repeat(20) + 'Meeting in Austin.'
+    store.create({ id: MemoryId('header'), kind: 'fact', scope: 'workspace', content, sourceRefs: [source],
+      sourceTimes: [{ source, role: 'user', sourceSessionIndex: 0, messageIndex: 0, rawMessageIndex: 0,
+        statementTime: { raw: '2026-09-12', value: '2026-09-12', precision: 'day', granularity: 'session', zone: 'unspecified' } }] })
+    const index = new MemoryRecordIndex()
+    index.rebuild(store.snapshot())
+    const read = (query: string) => retrieveMemoryWorkingSetWithReport(store, { ...limits, index, evidenceRecall: true }, query).workingSet
+    expect(read('Boston').candidates).toHaveLength(0)
+    const [match] = read('Austin').candidates
+    expect(match?.excerpt).toContain('Austin')
+    expect(match?.excerpt).toEqual(content.slice(match?.excerptStart, match?.excerptEnd))
+  })
+
   it('finds inflections and initialisms at token boundaries without promoting partial alternatives over exact names', () => {
     const store = facts('My exhibition was called Nimbus.', 'At exhibitions I spotted baskets.',
       'My MSc was in HCI.', 'The exhibit is in a library.', 'The HCI accelerator opened.')

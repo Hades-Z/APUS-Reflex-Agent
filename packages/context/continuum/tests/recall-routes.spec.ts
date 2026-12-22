@@ -120,6 +120,19 @@ function recordsOf(...items: readonly MemoryRecord[]): ReadonlyMap<string, Memor
 }
 
 describe('recall route orchestration', () => {
+  it('does not gate or truncate the full recall union before keep/drop decisions', async () => {
+    const ids = Array.from({ length: 201 }, (_, i) => `row-${i}`)
+    const draft = draftWith(route('metadata'), directRoutes(ids.map(id => row(id, 1))))
+    const rank = ranker({ draft, fusion: () => ({ fusedCases: ids.map((id, i) => fused(id, 201 - i)), unranked: [] }) })
+    const plan = await completeHybridRecall(rank, draft, completion({
+      limits: limits({ maxPool: 201, maxRerankCandidates: 128, maxCandidates: 128, rankAll: true }),
+      categories: categories([]),
+    }), new AbortController().signal)
+    expect(plan.jevCandidates.map(key => key.recordId)).toEqual(ids)
+    expect(plan.capacityDrops).toEqual([])
+    expect(plan.gateEvidence.triggered).toBe(false)
+  })
+
   it('reserves at most one unprotected slot for a linked record in the same fusion snapshot', async () => {
     const draft = draftWith(route('metadata', row('a', 4), row('b', 2)), directRoutes([row('c', 2), row('d', 1)]))
     const rank = ranker({ draft, fusion: () => ({ fusedCases: ['a', 'b', 'c', 'd'].map((id, i) => fused(id, 4 - i)), unranked: [] }) })
@@ -357,6 +370,21 @@ describe('recall route orchestration', () => {
     expect(widePlan.capacityDrops.map(item => item.recordId)).toEqual(['r16', 'r17'])
   })
 
+  it('ranks a sorted route without recounting higher scores for each revision', () => {
+    let reads = 0
+    const rows = Array.from({ length: 500 }, (_, i) => ({
+      ...row(`r${i}`, 1), get score() { reads++; return 500 - i },
+    }))
+    const outcome = applyL1Gate([route('2', row('r0', 501), row('b', 501), ...rows)], {
+      status: 'unavailable', selectedTagIds: [], selector, tags: [], limits: limits({ rankAll: true, maxPool: 502 }),
+    })
+    const ranked = outcome.routes[0]!.rows
+    expect(ranked).toHaveLength(501)
+    expect(ranked.slice(0, 3).map(r => [r.key.recordId, r.rank])).toEqual([['b', 1], ['r0', 1], ['r1', 4]])
+    expect(ranked.at(-1)?.rank).toBe(502)
+    expect(reads).toBeLessThan(rows.length * 32)
+  })
+
   it('orders all-equal route scores by record ID without adding a duplicate contribution', async () => {
     const draft = draftWith(route('metadata', row('b', 2), row('a', 2)), directRoutes([row('a', 2), row('b', 2)]))
     const rank = ranker({
@@ -411,9 +439,47 @@ describe('recall route orchestration', () => {
     expect(outcome.evidence.excludedKeys).toEqual([key('mine')])
   })
 
+  it('selects the best contributing span without scanning every route again for each fused record', async () => {
+    let reads = 0
+    const ids = Array.from({ length: 500 }, (_, i) => `hit-${i}`)
+    const routes = directRoutes().map(({ routeId }, index) => route(routeId, ...ids.map((id, i) => ({
+      ...row(id, index === 1 ? i + 1 : ids.length - i),
+      key: { get recordId() { reads++; return id }, revision: 1 },
+      sourceSpans: [{ start: index * 2, end: index * 2 + 2 }],
+    }))))
+    const draft = draftWith(route('metadata'), routes)
+    const fusedCases = ids.map((id, i) => ({
+      ...fused(id, ids.length - i), routeContributions: { 2: 0, 3: 0.1, 4: 0.1, 5: 0.1 },
+      ...(i === 1 ? { matchSpan: { start: 12, end: 14 } } : {}),
+    }))
+    const plan = await completeHybridRecall(ranker({ draft, fusion: () => ({ fusedCases, unranked: [] }) }), draft, completion({
+      authorized: ids.map(id => record(id)), limits: limits({ rankAll: true, maxPool: ids.length }),
+    }), new AbortController().signal)
+    expect(plan.jevCandidates.map(item => item.recordId)).toEqual(ids)
+    expect(plan.jevCandidates[0]?.matchSpan).toEqual({ start: 4, end: 6 })
+    expect(plan.jevCandidates[1]?.matchSpan).toEqual({ start: 12, end: 14 })
+    expect(plan.jevCandidates.at(-1)?.matchSpan).toEqual({ start: 2, end: 4 })
+    expect(reads).toBeLessThan(routes.length * ids.length * 16)
+  })
+
+  it('counts overlapping source windows once but keeps disjoint spans for fusion', async () => {
+    const spy = calls()
+    const draft = draftWith(route('metadata'), [
+      route('2', row('b', 3), { ...row('a', 1), sourceSpans: [{ start: 7, end: 12 }] }),
+      route('3', { ...row('a', 4), sourceSpans: [{ start: 6, end: 14 }] }),
+      route('4', { ...row('a', 5), sourceSpans: [{ start: 40, end: 55 }] }),
+    ])
+    await completeHybridRecall(ranker({ draft, calls: spy }), draft, completion({ authorized: [record('a'), record('b')] }),
+      new AbortController().signal)
+    expect(spy.fuse[0]?.routes.flatMap(route => route.rows.map(item => [route.routeId, item.key.recordId])))
+      .toEqual([['2', 'b'], ['3', 'a'], ['4', 'a']])
+  })
+
   it('validates K1, K2 and route capacity before any work', () => {
     expect(() => { assertHybridLimits(limits({ maxCandidates: 9, maxRerankCandidates: 8 })) }).toThrow(TypeError)
-    expect(() => { assertHybridLimits(limits({ maxRerankCandidates: 17, maxPool: 32 })) }).toThrow(TypeError)
+    expect(() => { assertHybridLimits(limits({ maxRerankCandidates: 17, maxPool: 32 })) }).not.toThrow()
+    expect(() => { assertHybridLimits(limits({ maxRerankCandidates: 128, maxPool: 200 })) }).not.toThrow()
+    expect(() => { assertHybridLimits(limits({ maxRerankCandidates: 129, maxPool: 200 })) }).toThrow(TypeError)
     expect(() => { assertHybridLimits(limits({ maxRerankCandidates: 8, maxPool: 4 })) }).toThrow(TypeError)
     expect(() => { assertHybridLimits(limits({ maxCandidates: 0 })) }).toThrow(TypeError)
     expect(() => { assertHybridLimits(limits({ bm25B: 1.5 })) }).toThrow(TypeError)

@@ -1,5 +1,5 @@
 /** Rank already-authorized source records without rewriting the text sent to the selector. */
-import { memorySearchTerms } from './memory-index.ts'
+import { indexedBody, memorySearchTerms } from './memory-index.ts'
 import type { MemoryRecord } from './records.ts'
 import { memoryDomain } from './sharing.ts'
 
@@ -61,7 +61,7 @@ export function evidenceTerms(query: string): readonly string[] {
  * @returns Exact words eligible to anchor a source excerpt.
  */
 export function evidenceMatches(record: MemoryRecord, terms: readonly string[]): readonly string[] {
-  return matchesText(record.content.toLowerCase(), terms)
+  return matchesText(indexedBody(record).toLowerCase(), terms)
 }
 
 function matchesText(haystack: string, terms: readonly string[]): readonly string[] {
@@ -85,7 +85,7 @@ export interface EvidenceHit {
  */
 export function evidenceSpan(hit: EvidenceHit): { start: number; end: number } | undefined {
   const terms = hit.anchor ? [hit.anchor] : hit.matchedTerms
-  for (const token of hit.record.content.matchAll(/[\p{L}\p{N}_-]+/gu)) {
+  for (const token of indexedBody(hit.record).matchAll(/[\p{L}\p{N}_-]+/gu)) {
     const value = token[0].toLowerCase()
     const parts = value.split('-')
     for (const term of terms) {

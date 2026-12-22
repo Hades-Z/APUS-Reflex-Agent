@@ -36,6 +36,7 @@ const user = (text: string) => createUserMessage({ source: { kind: 'user' }, con
 
 interface HarnessOptions {
   readonly admitter?: ContinuumMemoryAdmitter
+  readonly fullTextSources?: ('assistant' | 'tool')[]
   readonly executionAdmission?: Config['executionAdmission']
   readonly historyReplayConcurrency?: Config['historyReplayConcurrency']
   readonly admission?: Config['admission']
@@ -65,6 +66,7 @@ async function harness(options: HarnessOptions = {}) {
   await ctx.plugin(ContinuumMemory, {
     enabled: true, mode: 'active', admission: options.admission ?? 'explicit', candidatePool: 'all', scopes: ['workspace'],
     maxCandidates: 8, maxExcerptBytes: 2048, maxTotalBytes: 8192, executionAdmission: options.executionAdmission ?? 'off',
+    ...(options.fullTextSources ? { sharing: 'session' as const, fullTextSources: options.fullTextSources } : {}),
     ...(options.historyReplayConcurrency === undefined ? {} : { historyReplayConcurrency: options.historyReplayConcurrency }),
   })
   return { ctx, adapter, admitterFiber }
@@ -193,6 +195,31 @@ describe('Continuum execution admission', () => {
     expect(records.map(event => event.data.record.content)).toContain('Recorded answer.')
     expect(candidateEntries(agent.session).map(event => event.origin)).toContain('execution')
     expect(h.adapter.requests).toEqual([])
+  })
+
+  it('indexes only an explicitly authorized original before Jev and preserves it without any semantic labels', async () => {
+    const original = `${'abc '.repeat(4500)}\n27. Ultramarine\n${'xyz '.repeat(500)}end`
+    const seen: number[] = []
+    const h = await harness({
+      executionAdmission: 'verified', fullTextSources: ['assistant'],
+      admitter: keepAllExecution(async (agent) => {
+        const controller = h.ctx.continuumMemory.controller(agent)
+        const ticket = controller.beginRead({ scopes: ['workspace'] })!
+        seen.push(controller.authorizedCorpus(ticket)!.filter(row => row.content === original).length)
+        return []
+      }),
+    })
+    const agent = await seededAgent(h.ctx, 'indexed-original', 'What is on the list?', original)
+    await h.ctx.continuumMemory.admitReplayedHistory(agent)
+    await h.ctx.continuumMemory.admitReplayedHistory(agent)
+    expect(seen).toEqual([1])
+    const controller = h.ctx.continuumMemory.controller(agent)
+    const ticket = controller.beginRead({ scopes: ['workspace'] })!
+    const result = controller.readWithReport(ticket, {
+      maxCandidates: 1, maxTotalBytes: 1024, maxExcerptBytes: 90, candidatePool: 'lexical',
+    }, 'Ultramarine')
+    expect(result?.workingSet.text).toContain('27. Ultramarine')
+    expect(controller.authorizedCorpus(ticket)).toHaveLength(1)
   })
 
   it('bounds an admitted execution record while retaining its conclusion and final verification', async () => {
@@ -400,9 +427,13 @@ describe('Continuum execution admission', () => {
   })
 
   it('does not create a new fact from an identified history readback', async () => {
+    const offered: string[] = []
     const { ctx } = await harness({
       executionAdmission: 'verified',
-      admitter: keepAllExecution(async (_agent, { candidates }) => candidates.map(({ id }) => ({ id, tags: ['history'] }))),
+      admitter: keepAllExecution(async (_agent, { candidates }) => {
+        offered.push(...candidates.map(candidate => candidate.content))
+        return candidates.map(({ id }) => ({ id, tags: ['history'] }))
+      }),
     })
     const agent = await ctx.agentLoop.create(SessionId('history-readback'), { provider: 'recording', model: 'recording' })
     const session = agent.session
@@ -411,25 +442,28 @@ describe('Continuum execution admission', () => {
     const cases = [
       { name: 'history_read', hasCallReference: true }, { name: 'history_search', hasCallReference: true },
       { name: 'verify_budget', hasCallReference: true }, { name: 'history_read', hasCallReference: false },
+      { name: 'memory_search', hasCallReference: true }, { name: 'memory_search', hasCallReference: false },
       { name: 'search_shared_history', hasCallReference: true }, { name: 'search_shared_history', hasCallReference: false },
     ]
     for (const [index, { name, hasCallReference }] of cases.entries()) {
       const callId = ToolCallId(`budget-${index}`)
       const call = session.append('tool/call', { turn: 1, step: 1, name, callId, arguments: '{}' })
       session.append('tool/result', {
-        turn: 1, step: 1, message: createToolResultMessage({ callId, content: [{ type: 'text', text: 'The budget is 100.' }], isError: false }),
+        turn: 1, step: 1, message: createToolResultMessage({ callId, content: [{ type: 'text', text: `Output of ${name}` }], isError: false }),
       }, { surfaceOp: 'append', ...(hasCallReference ? { sourceEventSeqs: [call.seq] } : {}) })
     }
     session.append('step/end', { turn: 1, step: 1 })
     await ctx.continuumMemory.whenSettled(agent)
+    expect(offered).toEqual(['Output of verify_budget'])
     const events = session.snapshotEvents()
-    expect(events.filter(event => event.type === 'tool/result')).toHaveLength(6)
+    expect(events.filter(event => event.type === 'tool/result')).toHaveLength(8)
     const result = events.find(event => event.type === 'continuum/memory-write-result')
     expect(result?.data.candidateResults.map(({ status, reason }) => [status, reason])).toEqual([
-      ['rejected', 'history-readback'], ['rejected', 'history-readback'], ['record_accepted', undefined], ['record_accepted', undefined],
+      ['rejected', 'history-readback'], ['rejected', 'history-readback'], ['record_accepted', undefined], ['rejected', 'history-readback'],
+      ['rejected', 'history-readback'], ['rejected', 'history-readback'],
       ['rejected', 'history-readback'], ['rejected', 'history-readback'],
     ])
-    expect(events.filter(event => event.type === 'continuum/memory-record')).toHaveLength(2)
+    expect(events.filter(event => event.type === 'continuum/memory-record')).toHaveLength(1)
   })
 
   it('lets the next pre-step wait for the execution judgement queued by the last step', async () => {
@@ -624,6 +658,23 @@ describe('Continuum execution admission', () => {
     })
   })
 
+  it('indexes the authorized 33rd original without enlarging the judgement window', async () => {
+    const judge = vi.fn<NonNullable<ContinuumMemoryAdmitter['judgeExecution']>>(async () => [])
+    const h = await harness({ admitter: keepAllExecution(judge), executionAdmission: 'verified', fullTextSources: ['assistant'] })
+    const agent = await h.ctx.agentLoop.create(SessionId('authorized-overflow'), { provider: 'recording', model: 'recording' })
+    agent.followup(user('First turn.'))
+    await agent.whenIdle()
+    await h.ctx.continuumMemory.whenSettled(agent)
+    const texts = Array.from({ length: 33 }, (_, index) => `step fact ${index}`)
+    appendStep(agent, 2, texts)
+    await h.ctx.continuumMemory.whenSettled(agent)
+    const ctrl = h.ctx.continuumMemory.controller(agent)
+    const read = ctrl.beginRead({ scopes: ['workspace'] })!
+    expect(ctrl.authorizedCorpus(read)?.map(row => row.content).filter(text => texts.includes(text))).toEqual(texts)
+    expect(judge.mock.calls.at(-1)?.[1].candidates.map(row => row.content)).toEqual(texts.slice(0, 32))
+    expect(candidateEntries(agent.session).at(-1)?.unexaminedSourceRefs).toHaveLength(1)
+  })
+
   it('reports an exact 32-source step as a complete window', async () => {
     const judge = vi.fn<NonNullable<ContinuumMemoryAdmitter['judgeExecution']>>(async () => [])
     const h = await harness({ admitter: keepAllExecution(judge), executionAdmission: 'verified' })
@@ -719,6 +770,9 @@ describe('Continuum execution admission', () => {
     await agent.whenIdle()
     await h.ctx.continuumMemory.whenSettled(agent)
     expect(agent.session.snapshotEvents().some(event => event.type === 'continuum/memory-record')).toBe(false)
+    const ctrl = h.ctx.continuumMemory.controller(agent)
+    const ticket = ctrl.beginRead({ scopes: ['workspace'] })!
+    expect(ctrl.authorizedCorpus(ticket)).toEqual([])
     const decision = decisions(agent.session).at(-1)
     expect(decision).toMatchObject({ outcome: 'failed', reason: 'error' })
     expect(decision).not.toHaveProperty('writtenRecords')

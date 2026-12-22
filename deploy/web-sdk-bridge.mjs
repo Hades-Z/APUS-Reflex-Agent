@@ -114,7 +114,7 @@ export async function apply(ctx, config) {
       child.once('error', reject)
     })
     for (const [path, kind] of [['/v1/runs', 'prefix'], ['/v1/capabilities', 'exact']]) {
-      routes.push(ctx.webServer.register({ path, kind, handler: (req, res) => proxy(req, res, httpPath) }))
+      routes.push(ctx.webServer.register({ path, kind, handler: (req, res) => proxy(req, res, httpPath, ctx) }))
     }
     if (benchmarkRoute !== undefined) routes.push(ctx.connection.fetch.register(benchmarkRoute))
     if (traceRoute !== undefined) routes.push(ctx.connection.fetch.register(traceRoute))
@@ -125,7 +125,7 @@ export async function apply(ctx, config) {
   }
 }
 
-function proxy(req, res, socketPath) {
+function proxy(req, res, socketPath, ctx) {
   const path = new URL(req.url, 'http://localhost').pathname
   if (path !== '/v1/runs' && path !== '/v1/capabilities' && !/^\/v1\/runs\/[0-9a-f]+(?:\/cancel)?$/.test(path)) {
     res.writeHead(404).end()
@@ -140,11 +140,24 @@ function proxy(req, res, socketPath) {
   // without duplicating work. A POST may already have reached the adapter, so
   // it is forwarded once and a connect failure stays a visible 503.
   const retries = req.method === 'GET' ? 3 : 0
-  forward(req, res, socketPath, path, headers, retries)
+  forward(req, res, socketPath, path, headers, retries, ctx)
 }
 
-function forward(req, res, socketPath, path, headers, retriesLeft) {
+function forward(req, res, socketPath, path, headers, retriesLeft, ctx) {
   const upstream = httpRequest({ socketPath, method: req.method, path, headers, agent: false }, reply => {
+    // Only the Web process owns the live Jev state. Let the SDK authenticate first.
+    delete reply.headers['x-apus-jev-ready']
+    if (path === '/v1/capabilities' && req.method === 'GET' && reply.statusCode === 200 && headers.authorization) {
+      let ready = false
+      try {
+        const jev = ctx.get('jev')
+        ready = jev?.isReady?.() === true && Boolean(jev.providerInfo?.())
+      } catch {
+        // Missing or unresolved providers must not authorize new evaluation jobs.
+      }
+      reply.headers['x-apus-jev-ready'] = ready ? '1' : '0'
+      reply.headers['cache-control'] = 'no-store'
+    }
     res.writeHead(reply.statusCode ?? 502, reply.headers)
     reply.on('error', () => res.destroy())
     reply.pipe(res)
@@ -155,7 +168,7 @@ function forward(req, res, socketPath, path, headers, retriesLeft) {
       return
     }
     if (retriesLeft > 0 && error?.code === 'ECONNREFUSED') {
-      setTimeout(() => forward(req, res, socketPath, path, headers, retriesLeft - 1), 50)
+      setTimeout(() => forward(req, res, socketPath, path, headers, retriesLeft - 1, ctx), 50)
       return
     }
     res.writeHead(503, { 'content-type': 'application/json' }).end('{"error":{"message":"SDK adapter unavailable"}}')

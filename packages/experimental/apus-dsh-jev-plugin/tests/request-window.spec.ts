@@ -56,3 +56,27 @@ it('removes a cancelled group from the waiting list and releases permits after e
     expect(result).toMatchObject([{ value: { kind: 'unknown' } }, { status: 'rejected' }, { value: { kind: 'ok' } }])
   } finally { release.resolve(undefined); dispose(); await ctx.fiber.dispose() }
 })
+
+it('rechecks a queued provider registration before sending the pinned request', async () => {
+  const ctx = new Context()
+  await ctx.plugin(Jev, { maxConcurrentRequests: 1 })
+  const gate = Promise.withResolvers<undefined>()
+  const ready = Promise.withResolvers<undefined>()
+  const seen: string[] = []
+  const dispose = ctx.jev.register({ info: { id: 'probe', model: 'test', endpoint: 'http://localhost' }, decide: async (request) => {
+    seen.push(...Object.keys(request.questions))
+    ready.resolve(undefined)
+    await gate.promise
+    return { model: 'test', answers: {} }
+  } })
+  try {
+    const active = ctx.jev.decide(decision('first', 1))
+    await ready.promise
+    const pending = ctx.jev.decide(decision('next', 1))
+    dispose()
+    gate.resolve(undefined)
+    await active
+    await expect(pending).resolves.toMatchObject({ kind: 'unknown' })
+    expect(seen).toEqual(['first0'])
+  } finally { gate.resolve(undefined); dispose(); await ctx.fiber.dispose() }
+})

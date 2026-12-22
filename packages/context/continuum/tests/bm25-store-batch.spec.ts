@@ -3,7 +3,7 @@
  * ContinuumMemoryIndexStore: transaction/WAL reduction, per-write isolation,
  * commit-before-resolve, read barrier, identity/version order and recovery.
  */
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -105,6 +105,203 @@ function txCounter(): { immediate: number; commits: number; restore: () => void 
 }
 
 describe('ContinuumMemoryIndexStore write batching', () => {
+  it('reads the three checkpoint tails once per transaction and shares concurrent query state reads', async () => {
+    const { store } = await newStore()
+    await store.open()
+    const prepares = vi.spyOn(DatabaseSync.prototype, 'prepare')
+    try {
+      await Promise.all(Array.from({ length: 16 }, (_, i) => store.enqueue(write(`burst-${i}`, `item ${i}`, `s${i}`, i), contribution(`item ${i}`))))
+      const query = await Promise.all(Array.from({ length: 16 }, () => store.readQueryState(['scope-a'])))
+      expect(query.every(result => result.activeRecords === 16)).toBe(true)
+      expect(prepares.mock.calls.filter(([sql]) => sql.includes('ORDER BY source_seq DESC'))).toHaveLength(1)
+      expect(prepares.mock.calls.filter(([sql]) => sql.includes('COUNT(*) AS count FROM bm25_documents'))).toHaveLength(0)
+      expect(prepares.mock.calls.filter(([sql]) => sql.includes('SUM(document_count)'))).toHaveLength(1)
+    } finally { prepares.mockRestore() }
+  })
+
+  it('reads the scoped fingerprint off the caller thread and invalidates it after another connection writes', async () => {
+    const { store, path } = await newStore({ threadedReads: true })
+    await store.open()
+    await store.enqueue(write('one', 'original'), contribution('original'))
+    const other = new ContinuumMemoryIndexStore({ path, userPartition: 'user-a', algorithm: ALGORITHM })
+    stores.push(other)
+    await other.open()
+    const sql = vi.spyOn(DatabaseSync.prototype, 'prepare')
+    try {
+      const snapshot = await store.readScopedQueryState(['scope-a'])
+      expect(snapshot.activeRecords).toBe(1)
+      expect(await store.isQueryCurrent(['scope-a'], snapshot)).toBe(true)
+      await other.enqueue(write('two', 'changed', 's-2'), contribution('changed'))
+      expect(await store.isQueryCurrent(['scope-a'], snapshot)).toBe(false)
+      expect((await store.readScopedQueryState(['other'])).activeRecords).toBe(0)
+      expect(sql.mock.calls.some(([text]) => text.includes('t.complete AS tag_complete'))).toBe(false)
+    } finally { sql.mockRestore() }
+  })
+
+  it('keeps candidate and category reads off the caller thread and behind committed writes', async () => {
+    const { store } = await newStore({ threadedReads: true })
+    await store.open()
+    const key = { recordId: MemoryId('visible'), revision: 1 }
+    const tags = { key, scope: 'scope-a', userPartition: 'user-a', taxonomy: TAXONOMY, tags: ['meeting'], complete: true }
+    const sql = vi.spyOn(DatabaseSync.prototype, 'prepare')
+    try {
+      const created = store.enqueue(write('visible', 'red green', 'local', 7), contribution('red green'))
+      const label = store.applyTags(tags)
+      const sources = store.readSources(['scope-a'], [key, key, { ...key, revision: 2 }])
+      await Promise.all([created, label])
+      expect(await sources).toMatchObject([{ key, sessionId: 'local', eventSeq: 7 }])
+      const selected = { taxonomy: TAXONOMY, tags: ['meeting'], limit: 5 }
+      expect(await store.readTags(['scope-a'], [key])).toEqual([tags])
+      expect(await store.readTags(['scope-a'], [], selected)).toEqual([tags])
+      expect(await store.readTags(['other'], [key], selected)).toEqual([])
+      expect(await store.readSources(['other'], [key])).toEqual([])
+      expect(sql.mock.calls.filter(([text]) => text.includes('json_each('))).toHaveLength(0)
+    } finally { sql.mockRestore() }
+  })
+
+  it('seeks checkpoint tails within each user and status rather than scanning user history', async () => {
+    const { store, path } = await newStore()
+    await store.open()
+    const reader = new DatabaseSync(path, { readOnly: true })
+    const calls = vi.spyOn(DatabaseSync.prototype, 'prepare')
+    try {
+      await store.enqueue(write('plan', 'first'), contribution('first'))
+      const sql = calls.mock.calls.map(([text]) => text).find(text => /^\s*(SELECT|WITH)\b[\s\S]*source_seq/i.test(text))
+      expect(sql).toBeDefined()
+      const plan = reader.prepare(`EXPLAIN QUERY PLAN ${sql}`).all()
+      const lookups = plan.map(row => String(row['detail'])).filter(detail => detail.includes('bm25_checkpoints'))
+      expect(lookups.length).toBeGreaterThan(0)
+      for (const detail of lookups) expect(detail).toMatch(/SEARCH .*\(user_id=\? AND status=\?\)/)
+    } finally {
+      calls.mockRestore()
+      reader.close()
+    }
+  })
+
+  it('resumes the user sequence across pending, failed and committed checkpoints without consuming rollbacks', async () => {
+    const { store, path } = await newStore()
+    await store.enqueue(write('pending', 'old'), contribution('old'))
+    const other = new ContinuumMemoryIndexStore({ userPartition: 'user-b', algorithm: ALGORITHM, path })
+    stores.push(other)
+    await other.enqueue({ ...write('other', 'other'), userPartition: 'user-b' }, contribution('other'))
+    const db = new DatabaseSync(path)
+    try {
+      db.exec(`
+        UPDATE bm25_checkpoints SET status = 'pending', source_seq = 50 WHERE user_id = 'user-a';
+        UPDATE bm25_checkpoints SET source_seq = 800 WHERE user_id = 'user-b';
+      `)
+      const results = await Promise.allSettled([
+        store.enqueue(write('incomplete', 'short'), { ...contribution('short'), complete: false }),
+        store.enqueue(write('rolled-back', 'broken'), {
+          ...contribution('broken'), postings: [{ order: 2, term: 'br', tf: 0, spans: [] }],
+        }),
+        store.enqueue(write('success', 'full'), contribution('full')),
+      ])
+      expect(results.map(r => r.status)).toEqual(['rejected', 'rejected', 'fulfilled'])
+      await store.close()
+      const reopened = new ContinuumMemoryIndexStore({ userPartition: 'user-a', algorithm: ALGORITHM, path })
+      stores.push(reopened)
+      await reopened.enqueue(write('last', 'after'), contribution('after'))
+      expect(db.prepare(`
+        SELECT record_id, status, source_seq FROM bm25_checkpoints WHERE user_id = 'user-a' ORDER BY source_seq
+      `).all()).toEqual([
+        { record_id: 'pending', status: 'pending', source_seq: 50 },
+        { record_id: 'incomplete', status: 'failed', source_seq: 51 },
+        { record_id: 'success', status: 'committed', source_seq: 52 },
+        { record_id: 'last', status: 'committed', source_seq: 53 },
+      ])
+    } finally {
+      db.close()
+    }
+  })
+
+  it('bounds SQL preparation per revision even for many postings and sources', async () => {
+    const { store } = await newStore()
+    await store.open()
+    const content = 'abcdefghijklmnop'
+    const input = write('many', content)
+    const sources: IndexWrite['sources'] = [input.sources[0], ...Array.from({ length: 7 }, (_, i) => ({
+      ...source('s-1', i + 2, 1_002 + i), partition: 'scope-a',
+    }))]
+    const calls = vi.spyOn(DatabaseSync.prototype, 'prepare')
+    try {
+      await store.enqueue({ ...input, sources, record: { ...input.record, sourceRefs: sources } }, contribution(content))
+      const first = await store.readSnapshot(['scope-a'])
+      expect(first.postings).toHaveLength(16)
+      expect(first.sources.map(row => row.eventSeq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+      const expectPreparedOnce = (prefix: string) => {
+        expect(calls.mock.calls.filter(([sql]) => sql.trimStart().startsWith(prefix)), prefix).toHaveLength(1)
+      }
+      expectPreparedOnce('INSERT INTO bm25_postings')
+      expectPreparedOnce('INSERT INTO bm25_doc_freq')
+      expectPreparedOnce('INSERT INTO bm25_sources')
+      calls.mockClear()
+      await store.transition(write('many', content, 's-1', 9, { record: { revision: 2, status: 'deactivated' } }),
+        undefined, { recordId: 'many', revision: 1 })
+      expect((await store.readSnapshot(['scope-a'])).postings).toEqual([])
+      expectPreparedOnce('INSERT INTO bm25_sources')
+      expectPreparedOnce('UPDATE bm25_doc_freq')
+      expectPreparedOnce('DELETE FROM bm25_postings')
+    } finally {
+      calls.mockRestore()
+    }
+  })
+
+  it('pins exactly the authorized scopes across other sessions, tag changes and deactivation', async () => {
+    const { store } = await newStore()
+    await store.open()
+    await store.enqueue(write('a', 'red green'), contribution('red green'))
+    const first = await store.readScopedQueryState(['scope-a'])
+    await store.enqueue(write('b', 'blue', 's-2', 2, { record: { scope: 'scope-b' } }), contribution('blue'))
+    const after = await store.readScopedQueryState(['scope-a'])
+    expect(after.snapshotVersion).toBeGreaterThan(first.snapshotVersion)
+    expect(after.scopeFingerprint).toBe(first.scopeFingerprint)
+    expect(await store.isQueryCurrent(['scope-a'], first)).toBe(true)
+    expect(await store.isQueryCurrent(['scope-b'], after)).toBe(false)
+    const both = await store.readScopedQueryState(['scope-b', 'scope-a'])
+    expect(await store.isQueryCurrent(['scope-a', 'scope-b'], both)).toBe(true)
+    await store.applyTags({ userPartition: 'user-a', scope: 'scope-a', key: { recordId: 'a', revision: 1 },
+      taxonomy: TAXONOMY, tags: ['test'], complete: true })
+    expect(await store.isQueryCurrent(['scope-a'], after)).toBe(false)
+    expect(await store.isQueryCurrent(['scope-a', 'scope-b'], both)).toBe(false)
+    const tagged = await store.readScopedQueryState(['scope-a'])
+    await store.transition(write('a', 'red green', 's-1', 3, { record: { revision: 2, status: 'deactivated' } }),
+      undefined, { recordId: 'a', revision: 1 })
+    expect(await store.isQueryCurrent(['scope-a'], tagged)).toBe(false)
+  })
+
+  it('yields between slow index writes without separating a document from its ready tags', async () => {
+    const { store, path } = await newStore({ writeSliceMs: 1 })
+    await store.open()
+    const reader = new DatabaseSync(path, { readOnly: true })
+    let visible: number | undefined
+    let scheduled = false
+    const guard = () => {
+      if (!scheduled) {
+        scheduled = true
+        setImmediate(() => {
+          visible = Number(reader.prepare('SELECT COUNT(*) AS n FROM bm25_tags').get()?.['n'])
+        })
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)
+      }
+      return true
+    }
+    try {
+      const first = store.enqueue(write('a', 'first'), contribution('first'), guard)
+      const label = store.applyTags({ userPartition: 'user-a', scope: 'scope-a', key: { recordId: MemoryId('a'), revision: 1 },
+        taxonomy: TAXONOMY, tags: ['meeting'], complete: true })
+      let beforeSecond: number | undefined
+      const second = store.enqueue(write('b', 'second'), contribution('second'), () => { beforeSecond = visible; return true })
+      const checkpoint = store.readQueryState(['scope-a'])
+      expect((await Promise.all([first, label, second])).map(row => row.snapshotVersion)).toEqual([1, 2, 3])
+      expect(await checkpoint).toEqual({ activeRecords: 2, snapshotVersion: 3 })
+      expect(beforeSecond).toBe(1)
+    } finally {
+      await new Promise<void>(resolve => setImmediate(resolve))
+      reader.close()
+    }
+  })
+
   it('coalesces concurrent multi-session writes issued in the same event-loop turn', async () => {
     const { store, path } = await newStore()
     await store.open()
@@ -294,6 +491,22 @@ describe('ContinuumMemoryIndexStore write batching', () => {
     expect(between).toEqual({ snapshotVersion: 1, activeRecords: 1 })
     expect(r2.snapshotVersion).toBe(2)
     expect(after).toEqual({ snapshotVersion: 2, activeRecords: 2 })
+  })
+
+  it('yields the event loop while a second writer holds the database lock', async () => {
+    const { store, path } = await newStore({ lockWaitMs: 500 })
+    await store.open()
+    const holder = new DatabaseSync(path)
+    holder.exec('BEGIN IMMEDIATE')
+    const release = setTimeout(() => { holder.exec('ROLLBACK') }, 30)
+    try {
+      const row = await store.enqueue(write('waiting', 'release'), contribution('release'))
+      expect(row.recordId).toBe('waiting')
+      expect((await store.readQueryState(['scope-a'])).activeRecords).toBe(1)
+    } finally {
+      clearTimeout(release)
+      holder.close()
+    }
   })
 
   it('rejects every write of a batch that cannot begin and leaves prior state intact', async () => {

@@ -21,15 +21,25 @@ Mount this provider to add an independent L1 classification route to Continuum w
 <a id="configuration"></a>
 ## Configuration
 
-Mount `@deepseek-ai/dsh-continuum-normalization` in a profile with a local `subprocess` provider, Continuum, and a taxonomy-aware Jev selector. `python` names a deployment-controlled executable with `dsh-continuum-normalization` installed. One worker serves the profile. Requests wait in arrival order when queuing is enabled. Cancelling a waiting request removes it without interrupting the active request. Cancelling an active request or breaking the protocol stops the worker; a later request can start a fresh one. The provider does not log the corpus.
+Mount `@deepseek-ai/dsh-continuum-normalization` in a profile with a local `subprocess` provider, Continuum, and a taxonomy-aware Jev selector. `python` names a deployment-controlled executable with `dsh-continuum-normalization` installed. Workers start on demand and serve one request at a time. Indexing and queries each wait in arrival order. Shared slots alternate between waiting classes, starting with a query. Cancelling a waiter leaves running work alone. Cancelling an active request or losing its transport stops only the affected worker; a later request can start a fresh one. Disposal cancels queued and running calls and waits for every worker to exit. A snapshot conflict (`-32041`) releases the slot without restarting the worker. Continuum can rebuild the initial local draft once while the read is still authorized. If the draft changes during selection, Continuum discards it rather than repeating the model call or combining versions. The provider does not log the corpus.
+
+On Linux, a worker that supports timing reports its monotonic finish time even when diagnostics are off. If the execution timer fires first, Node checks the pipe for an already available reply in one I/O cycle. A late reply needs proof that the worker finished before the execution deadline. Receipt and decoding must still fit the total request budget. A complete response leaves the worker available; an unanswered timeout stops it.
+
+Only a stored read that exceeds its execution limit can retry, once within the remaining request budget, with its original scope, version and inputs. The retry keeps the same admission and byte reservation but queues again. Caller cancellation, queue and startup timeouts, protocol failures and snapshot conflicts do not trigger retries.
 
 | Configuration | Default | Purpose |
 | --- | --- | --- |
 | `python` | `python3` | Interpreter that loads the installed worker. |
 | `maxFrameBytes` | `4194304` | Maximum bytes in each complete protocol frame. |
 | `maxGrams` | `250000` | Total windows allowed across one query and its corpus. |
-| `timeoutMs` | `3000` | Total time for waiting, startup and execution in milliseconds. |
-| `maxPendingRequests` | `1` | Limit on active and waiting requests combined, shared across indexing and retrieval. For 16 concurrent sessions with one request each, set `16`. A value of `1` disables waiting. |
+| `workerCount` | `1` | Maximum persistent workers, from 1 to 64 and no more than `maxPendingRequests`. |
+| `reservedQueryWorkers` | `0` | Slots dedicated to ranking and fusion, fewer than `workerCount`. Reserves the same number of admissions and a proportional share of request bytes. |
+| `timeoutMs` | `3000` | Milliseconds per execution after the worker is ready. |
+| `startupTimeoutMs` | `timeoutMs` | Milliseconds per worker start and handshake. |
+| `requestTimeoutMs` | `queueTimeoutMs + timeoutMs` | Total milliseconds for queuing, startup, execution, receiving and decoding results, including a read retry. |
+| `queueTimeoutMs` | `3000` | Milliseconds to wait for a slot. Caller deadlines still cover both stages. |
+| `maxPendingRequests` | `1` | Maximum number of active and waiting requests combined. |
+| `maxPendingBytes` | `67108864` | Total serialized UTF-8 parameter bytes for active and waiting requests, including a per-request envelope allowance. |
 | `untaggedLimit` | `2` | Maximum compensation candidates without comparable tags; `0` disables compensation. |
 
 <a id="model-experience"></a>
@@ -53,9 +63,9 @@ Mounting the provider adds no text to the system prompt. The per-query recall ca
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- One worker processes requests serially. A full queue, timeout or oversized corpus leaves the affected route unavailable. A failed index write does not produce a completion receipt. The provider does not truncate the corpus or substitute another tokenizer. It needs no invariant companion because the caller owns candidate membership and the process owns its protocol state.
+- Each worker processes requests serially. A full queue, timeout or oversized corpus leaves the affected route unavailable. A failed index write does not produce a completion receipt. The provider does not truncate the corpus or substitute another tokenizer. It needs no invariant companion because the caller owns candidate membership and the process owns its protocol state.
 
 <a id="dev-note"></a>
 ### Dev Note
 
-None.
+With `DSH_HISTORY_DIAGNOSTICS=1`, `DSH_HISTORY_DIAG_RANKER` reports per-attempt queue, startup, round-trip, Node decode and cumulative times, input bytes and slot restarts without logging text. Compatible workers report Python processing time. On Linux, `returnMs` includes response serialization, transport and event-loop wait after Python processing. If the execution timer fires for a timing-capable worker, `timerLagMs` measures how late Node ran the timeout callback. These durations overlap the round trip and must not be added to it. Older workers and responses without frame space omit unavailable metrics.

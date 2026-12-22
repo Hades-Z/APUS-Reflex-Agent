@@ -5,14 +5,15 @@ from collections.abc import Mapping, Sequence
 import json
 from math import isfinite
 import sys
+from time import monotonic_ns
 from typing import BinaryIO
 from unicodedata import unidata_version
 
 import regex
 
-from .ngrams import document_windows, ngrams
+from .ngrams import WindowBudgetExceeded, document_windows, ngrams
 from .ranking import ORDERS, Gram, RecordKey, Ranking, fuse_routes, rank_documents
-from .sqlite_reader import SqliteSnapshotReader
+from .sqlite_reader import SnapshotChanged, SqliteSnapshotReader
 
 PROTOCOL_VERSION = 1
 ALGORITHM_VERSION = 'bm25-rrf-v1'
@@ -54,7 +55,7 @@ def _rank(params: Mapping, max_grams: int) -> Ranking:
             raise ValueError('Duplicate corpus revision')
         grams = ngrams(_text(record.get('content')), max_grams=max(1, remaining))
         if len(grams) > remaining:
-            raise ValueError('Corpus exceeds the window budget')
+            raise WindowBudgetExceeded('Corpus exceeds the window budget')
         corpus[key] = grams
         remaining -= len(grams)
     return rank_documents(query, corpus, (_record_key(_object(item)) for item in candidates), top_k=top_k)
@@ -112,8 +113,9 @@ def _selector(value: object, query: Sequence[Gram]) -> dict:
         'userPartition': _text(selector.get('userPartition')),
         'algorithmVersion': selector.get('algorithmVersion'),
         'indexPath': _text(selector.get('indexPath')),
-        'scopes': scopes,
+        'scopes': list(dict.fromkeys(scopes)),
         'snapshotVersion': selector.get('snapshotVersion'),
+        **({'scopeFingerprint': selector['scopeFingerprint']} if 'scopeFingerprint' in selector else {}),
         'queryNgrams': query,
         'recallNgrams': list({(gram.order, gram.text): gram for gram in query}.values()),
     }
@@ -192,9 +194,13 @@ def serve(source: BinaryIO, output: BinaryIO, *, max_frame_bytes: int, max_grams
             params = _object(message.get('params'))
             if params.get('version') != PROTOCOL_VERSION:
                 raise ValueError('Unsupported Continuum ranking protocol version')
+            measure = params.get('measureTiming') is True
+            started = monotonic_ns() if measure else 0
             if message.get('method') == 'continuum.normalizerInfo':
                 result: dict = {'version': PROTOCOL_VERSION, 'unicodeVersion': unidata_version,
                                 'regexVersion': regex.__version__, 'algorithmVersion': ALGORITHM_VERSION}
+                if params.get('timing') is True:
+                    result['timing'] = True
             elif message.get('method') == 'continuum.rank':
                 result = _rank_payload(params, max_grams)
             elif message.get('method') == 'continuum.indexDocument':
@@ -206,14 +212,30 @@ def serve(source: BinaryIO, output: BinaryIO, *, max_frame_bytes: int, max_grams
             else:
                 send({**envelope, 'error': {'code': -32601, 'message': 'Unknown Continuum method'}})
                 continue
+            if measure:
+                finished = monotonic_ns()
+                result['_timing'] = {'pythonMs': (finished - started) / 1_000_000,
+                                     'finishedMs': finished / 1_000_000}
             encoded = json.dumps({**envelope, 'result': result}, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
+            if len(encoded) + 1 > max_frame_bytes and measure:
+                # Telemetry must not push a previously valid response over the frame limit.
+                result.pop('_timing')
+                encoded = json.dumps({**envelope, 'result': result}, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
             if len(encoded) + 1 > max_frame_bytes:
-                raise ValueError('Ranking response exceeds the frame budget')
+                send({**envelope, 'error': {'code': -32602, 'message': 'Continuum response exceeds the frame budget',
+                                            'data': {'reason': 'response-frame-budget'}}})
+                continue
             output.write(encoded + b'\n')
             output.flush()
+        except SnapshotChanged:
+            send({**envelope, 'error': {'code': -32041, 'message': 'Continuum snapshot changed'}})
+        except WindowBudgetExceeded:
+            send({**envelope, 'error': {'code': -32602, 'message': 'Continuum input exceeds the window budget',
+                                        'data': {'reason': 'window-budget'}}})
         except (ValueError, UnicodeError):
-            # Invalid Unicode or text budgets must not echo record text into diagnostics.
-            send({**envelope, 'error': {'code': -32602, 'message': 'Invalid Continuum input or ranking budget exceeded'}})
+            # Neither input text nor the underlying parser exception belongs in the reply.
+            send({**envelope, 'error': {'code': -32602, 'message': 'Invalid Continuum input',
+                                        'data': {'reason': 'invalid-input'}}})
 
 
 def main() -> None:

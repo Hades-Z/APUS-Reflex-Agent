@@ -9,6 +9,9 @@
  * @module @deepseek-ai/dsh-continuum/bm25-store
  */
 import { createHash } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
 import type { DatabaseSync } from 'node:sqlite'
 import type { MemoryTagProjection, DocumentContribution, IndexSource, IndexWrite, RecordKey, WindowOrder } from './bm25-types.ts'
 import type { MemoryId } from './records.ts'
@@ -31,11 +34,15 @@ export interface Bm25WriteResult {
 
 /** Bounded queue and connection settings owned by the deployment. */
 export interface Bm25StoreOptions {
+  /** Offload snapshot, candidate source and tag queries to one ordered read-only connection. */
+  readonly threadedReads?: boolean
   readonly userPartition: string
   readonly algorithm: Bm25AlgorithmVersions
   readonly path: string
   readonly journalMode?: Bm25JournalMode
   readonly busyTimeoutMs?: number
+  /** Soft time budget per transaction between independent writes. Omit to keep direct callers' original batching. */
+  readonly writeSliceMs?: number
   /** Maximum accepted-but-unfinished writes per user; excess rejects with `queue-saturated`. */
   readonly maxPendingWrites?: number
   /** Maximum SQL terms per `IN (...)` block; keeps statements under SQLite's variable limit. */
@@ -158,7 +165,20 @@ interface Clock {
   readonly now: () => number
 }
 
+type ScopedState = Bm25QueryState & { scopeFingerprint: string }
+type ReaderQuery =
+  | { kind: 'snapshot'; scopes: readonly string[] }
+  | { kind: 'sources'; scopes: readonly string[]; keys: readonly RecordKey[] }
+  | { kind: 'tags'; scopes: readonly string[]; keys: readonly RecordKey[]; selected: Bm25TagQuery | undefined }
+interface ReaderResults {
+  snapshot: ScopedState
+  sources: readonly Bm25StoredSource[]
+  tags: readonly MemoryTagProjection[]
+}
+
 interface QueuedWrite {
+  readonly document?: RecordKey
+  readonly tag?: RecordKey
   run(): void
   commit(): void
   abort(error: unknown): void
@@ -191,6 +211,10 @@ export class ContinuumMemoryIndexStore {
   private tail: Promise<void> = Promise.resolve()
   private collecting?: QueuedWrite[] | undefined
   private batchDepth = 0
+  private snapshotWorker: Worker | undefined
+  private scopedCache: { dataVersion: number; version: number; scopes: string; value: ScopedState } | undefined
+  private sequenceTail: number | undefined
+  private readonly stateReads = new Map<string, Promise<Bm25QueryState>>()
   private savepointCounter = 0
   private pending = 0
   private closing: Promise<void> | undefined
@@ -204,9 +228,12 @@ export class ContinuumMemoryIndexStore {
   constructor(options: Bm25StoreOptions, clock?: Clock) {
     this.options = {
       path: options.path,
+      threadedReads: options.threadedReads ?? false,
       userPartition: options.userPartition,
-      algorithm: options.algorithm,
+      algorithm: { algorithmVersion: options.algorithm.algorithmVersion, unicodeVersion: options.algorithm.unicodeVersion,
+        regexVersion: options.algorithm.regexVersion },
       journalMode: options.journalMode ?? 'wal',
+      writeSliceMs: options.writeSliceMs ?? 0,
       busyTimeoutMs: options.busyTimeoutMs ?? 5_000,
       maxPendingWrites: options.maxPendingWrites ?? 256,
       maxQueryTermsPerStatement: options.maxQueryTermsPerStatement ?? 500,
@@ -274,7 +301,7 @@ export class ContinuumMemoryIndexStore {
       requireCurrent(verify)
       if (!contribution.complete) return this.rejectIncomplete(write, contribution)
       return this.applyCreate(write, contribution, verify)
-    })
+    }, { document: { recordId: write.record.id, revision: write.record.revision } })
   }
 
   /**
@@ -301,7 +328,7 @@ export class ContinuumMemoryIndexStore {
    * @returns the resulting snapshot version and publication signal.
    */
   applyTags(projection: MemoryTagProjection, verify?: () => boolean): Promise<{ snapshotVersion: number }> {
-    return this.schedule(() => this.writeTags(projection, verify))
+    return this.schedule(() => this.writeTags(projection, verify), { tag: projection.key })
   }
 
   /**
@@ -319,16 +346,151 @@ export class ContinuumMemoryIndexStore {
    * @returns the current snapshot version and active-record count, without corpus rows.
    */
   readQueryState(scopes: readonly string[]): Promise<Bm25QueryState> {
-    return this.read((db) => {
+    const key = JSON.stringify(scopes)
+    const pending = this.stateReads.get(key)
+    if (pending) return pending
+    const result = this.read((db) => {
       const rows = selectChunked<{ count: number }>(db, scopes, this.options.maxQueryTermsPerStatement, chunk => `
-        SELECT COUNT(*) AS count FROM bm25_documents
-        WHERE user_id = ? AND algorithm_version = ? AND status = 'active' AND scope IN (${chunk.placeholders})
+        SELECT COALESCE(SUM(document_count), 0) AS count FROM bm25_corpus
+        WHERE user_id = ? AND algorithm_version = ? AND scope IN (${chunk.placeholders})
       `, [this.options.userPartition, this.options.algorithm.algorithmVersion])
       return {
         snapshotVersion: this.readUserState().snapshotVersion,
         activeRecords: rows.reduce((total, row) => total + row.count, 0),
       }
+    }).finally(() => {
+      if (this.stateReads.get(key) === result) this.stateReads.delete(key)
     })
+    this.stateReads.set(key, result)
+    return result
+  }
+
+  /** Pin active revisions, source coordinates and labels in one SQLite read transaction.
+   * @param scopes - The authorized scopes, including any empty ones.
+   * @returns A global trace anchor and the identity of the scoped ranking input.
+   */
+  readScopedQueryState(scopes: readonly string[]): Promise<Bm25QueryState & { scopeFingerprint: string }> {
+    const ordered = [...new Set(scopes)].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+    if (this.options.threadedReads) return this.offloadRead({ kind: 'snapshot', scopes: ordered })
+    return this.read((db) => {
+      const { snapshotVersion } = this.readUserState()
+      const dataVersion = Number(db.prepare('PRAGMA data_version').get()?.['data_version'])
+      const key = JSON.stringify(ordered)
+      const cached = this.scopedCache
+      if (cached && cached.dataVersion === dataVersion && cached.version === snapshotVersion && cached.scopes === key) return cached.value
+      const user = this.options.userPartition
+      const algorithm = this.options.algorithm.algorithmVersion
+      const hash = createHash('sha256')
+      // Match the worker's compact JSON lines. Revisions own immutable postings; repairs and tag changes do not change revision.
+      hash.update(JSON.stringify([user, algorithm]) + '\n')
+      const rows = db.prepare(`
+        SELECT d.record_id, d.revision, d.dedup_key, d.kind, d.origin, d.created_at, d.complete, d.supersedes,
+               s.ordinal, s.session_id, s.event_seq, s.time, s.turn, s.step, s.root_session_id, s.partition,
+               t.taxonomy_hash, t.taxonomy_version, t.tags_json, t.complete AS tag_complete
+        FROM bm25_documents d
+        LEFT JOIN bm25_sources s ON s.user_id=d.user_id AND s.record_id=d.record_id AND s.revision=d.revision AND s.scope=d.scope
+        LEFT JOIN bm25_tags t ON t.user_id=d.user_id AND t.record_id=d.record_id AND t.revision=d.revision AND t.scope=d.scope
+        WHERE d.user_id=? AND d.algorithm_version=? AND d.scope=? AND d.status='active'
+        ORDER BY d.record_id COLLATE BINARY, d.revision, s.ordinal
+      `)
+      let activeRecords = 0
+      for (const scope of ordered) {
+        hash.update(JSON.stringify([scope]) + '\n')
+        let previous: string | undefined
+        for (const row of rows.iterate(user, algorithm, scope)) {
+          const key = JSON.stringify([row['record_id'], row['revision']])
+          if (key !== previous) activeRecords++
+          previous = key
+          hash.update(JSON.stringify(Object.values(row)) + '\n')
+        }
+      }
+      const value = Object.freeze({ snapshotVersion, activeRecords, scopeFingerprint: hash.digest('hex') })
+      this.scopedCache = { dataVersion, version: snapshotVersion, scopes: key, value }
+      return value
+    })
+  }
+
+  private offloadRead<Q extends ReaderQuery>(query: Q): Promise<ReaderResults[Q['kind']]> {
+    type Result = ReaderResults[Q['kind']]
+    if (!this.accepting || this.closed) return Promise.reject(closedError())
+    if (this.pending >= this.options.maxPendingWrites) return Promise.reject(new Bm25StoreError('Snapshot queue full', 'queue-saturated'))
+    this.pending++
+    this.collecting = undefined
+    const run = async () => {
+      await this.ensureOpen()
+      if (this.closed) throw closedError()
+      if (!this.snapshotWorker) {
+        const url = import.meta.url
+        const loader = url.endsWith('.ts')
+          ? `import { register } from ${JSON.stringify(pathToFileURL(createRequire(url).resolve('tsx/esm/api')).href)}; register();` : ''
+        const source = `${loader} await import(${JSON.stringify(url)})`
+        const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(source)}`), {
+          execArgv: [], workerData: { continuumSnapshot: true, options: { ...this.options, threadedReads: false } },
+        })
+        worker.on('exit', () => { if (this.snapshotWorker === worker) this.snapshotWorker = undefined })
+        this.snapshotWorker = worker
+      }
+      const worker = this.snapshotWorker
+      return new Promise<Result>((resolve, reject) => {
+        const cleanup = () => {
+          worker.off('message', receive)
+          worker.off('error', fail)
+          worker.off('exit', exited)
+          clearTimeout(timer)
+        }
+        const fail = (error: Error) => {
+          cleanup()
+          if (this.snapshotWorker === worker) this.snapshotWorker = undefined
+          void worker.terminate()
+          reject(error)
+        }
+        const exited = () => { fail(new Error('Snapshot reader exited before returning its result')) }
+        const receive = (state: Result | Error) => {
+          cleanup()
+          if (state instanceof Error) reject(state)
+          else resolve(state)
+        }
+        const timer = setTimeout(() => { fail(new Error('Snapshot read exceeded its deadline')) }, this.options.busyTimeoutMs || 5000)
+        worker.once('message', receive).once('error', fail).once('exit', exited)
+        try {
+          worker.postMessage(query)
+        } catch (error) {
+          cleanup()
+          reject(error instanceof Error ? error : new Error('Cannot send index query', { cause: error }))
+        }
+      })
+    }
+    const result = this.tail.then(run, run)
+    this.tail = result.then(() => undefined, () => undefined)
+    return result.finally(() => { this.pending-- })
+  }
+
+  /** Open only the read side in the store's dedicated worker. The parent serializes requests. */
+  static async serveSnapshotReader(): Promise<void> {
+    const port = parentPort
+    if (isMainThread || !port) throw new Error('Snapshot reads require an index worker')
+    const { options } = workerData as { options: Bm25StoreOptions }
+    const store = new ContinuumMemoryIndexStore(options)
+    const { DatabaseSync } = await import('node:sqlite')
+    store.db = new DatabaseSync(options.path, { readOnly: true })
+    port.on('message', (query: ReaderQuery) => {
+      const result = query.kind === 'snapshot' ? store.readScopedQueryState(query.scopes)
+        : query.kind === 'sources' ? store.readSources(query.scopes, query.keys)
+          : store.readTags(query.scopes, query.keys, query.selected)
+      void result.then((state) => { port.postMessage(state) }, (error: unknown) => {
+        port.postMessage(error instanceof Error ? error : new Error('Index read failed'))
+      })
+    })
+  }
+
+  /** Check the original read without accepting a rollback or an unrelated scope set.
+   * @param scopes - Current authorized scopes.
+   * @param pinned - Metadata returned by readScopedQueryState.
+   * @returns Whether these scopes still describe the same ranking input.
+   */
+  async isQueryCurrent(scopes: readonly string[], pinned: { snapshotVersion: number; scopeFingerprint: string }): Promise<boolean> {
+    const now = await this.readScopedQueryState(scopes)
+    return now.snapshotVersion >= pinned.snapshotVersion && now.scopeFingerprint === pinned.scopeFingerprint
   }
 
   /**
@@ -339,6 +501,7 @@ export class ContinuumMemoryIndexStore {
    */
   readSources(scopes: readonly string[], keys: readonly RecordKey[]): Promise<readonly Bm25StoredSource[]> {
     if (scopes.length === 0 || keys.length === 0) return Promise.resolve([])
+    if (this.options.threadedReads) return this.offloadRead({ kind: 'sources', scopes, keys })
     return this.read(db => this.sourceRows(db, scopes, keys))
   }
 
@@ -358,17 +521,13 @@ export class ContinuumMemoryIndexStore {
       partition: string | null
     }>(db, scopes, this.options.maxQueryTermsPerStatement, chunk => `
       SELECT s.record_id, s.revision, s.scope, s.session_id, s.event_seq, s.time, s.turn, s.step, s.root_session_id, s.partition
-      FROM bm25_sources s
-      JOIN bm25_documents d ON d.user_id = s.user_id AND d.scope = s.scope
+      FROM (SELECT DISTINCT json_extract(value, '$[0]') AS id, json_extract(value, '$[1]') AS rev FROM json_each(?)) requested
+      CROSS JOIN bm25_sources s ON s.record_id = requested.id AND s.revision = requested.rev
+      CROSS JOIN bm25_documents d ON d.user_id = s.user_id AND d.scope = s.scope
         AND d.record_id = s.record_id AND d.revision = s.revision
       WHERE s.user_id = ? AND d.algorithm_version = ? AND d.status = 'active' AND s.scope IN (${chunk.placeholders})
-        AND EXISTS (
-          SELECT 1 FROM json_each(?) requested
-          WHERE json_extract(requested.value, '$[0]') = s.record_id
-            AND json_extract(requested.value, '$[1]') = s.revision
-        )
       ORDER BY s.record_id, s.revision, s.ordinal
-    `, [this.options.userPartition, this.options.algorithm.algorithmVersion], [JSON.stringify(keys.map(key => [key.recordId, key.revision]))])
+    `, [JSON.stringify(keys.map(key => [key.recordId, key.revision])), this.options.userPartition, this.options.algorithm.algorithmVersion])
     return rows.map(row => ({
       key: { recordId: row.record_id as MemoryId, revision: row.revision }, scope: row.scope,
       sessionId: row.session_id as IndexSource['sessionId'], eventSeq: row.event_seq as IndexSource['eventSeq'], time: row.time,
@@ -387,6 +546,7 @@ export class ContinuumMemoryIndexStore {
    */
   readTags(scopes: readonly string[], keys: readonly RecordKey[], selected?: Bm25TagQuery): Promise<readonly MemoryTagProjection[]> {
     if (scopes.length === 0 || (keys.length === 0 && (selected === undefined || selected.tags.length === 0))) return Promise.resolve([])
+    if (this.options.threadedReads) return this.offloadRead({ kind: 'tags', scopes, keys, selected })
     return this.read(db => this.tagRows(db, scopes, keys, selected))
   }
 
@@ -406,16 +566,13 @@ export class ContinuumMemoryIndexStore {
     if (keys.length > 0) {
       rows.push(...selectChunked<TagRow>(db, scopes, this.options.maxQueryTermsPerStatement, chunk => `
         SELECT t.record_id, t.revision, t.scope, t.taxonomy_hash, t.taxonomy_version, t.tags_json, t.complete
-        FROM bm25_tags t JOIN bm25_documents d
-          ON d.user_id = t.user_id AND d.scope = t.scope AND d.record_id = t.record_id AND d.revision = t.revision
+        FROM (SELECT DISTINCT json_extract(value, '$[0]') AS id, json_extract(value, '$[1]') AS rev FROM json_each(?)) requested
+        CROSS JOIN bm25_tags t ON t.record_id = requested.id AND t.revision = requested.rev
+        CROSS JOIN bm25_documents d ON d.user_id = t.user_id AND d.scope = t.scope AND d.record_id = t.record_id AND d.revision = t.revision
         WHERE t.user_id = ? AND d.algorithm_version = ? AND d.status = 'active'
-          AND t.scope IN (${chunk.placeholders}) AND EXISTS (
-            SELECT 1 FROM json_each(?) requested
-            WHERE json_extract(requested.value, '$[0]') = t.record_id
-              AND json_extract(requested.value, '$[1]') = t.revision
-          )
-      `, [this.options.userPartition, this.options.algorithm.algorithmVersion],
-      [JSON.stringify(keys.map(key => [key.recordId, key.revision]))]))
+          AND t.scope IN (${chunk.placeholders})
+      `, [JSON.stringify(keys.map(key => [key.recordId, key.revision])),
+        this.options.userPartition, this.options.algorithm.algorithmVersion]))
     }
     if (selected !== undefined && selected.tags.length > 0) {
       rows.push(...selectChunked<TagRow>(db, scopes, this.options.maxQueryTermsPerStatement, chunk => `
@@ -561,7 +718,7 @@ export class ContinuumMemoryIndexStore {
     return this.readUserState()
   }
 
-  private schedule<T>(operation: () => T): Promise<T> {
+  private schedule<T>(operation: () => T, pair?: Pick<QueuedWrite, 'document' | 'tag'>): Promise<T> {
     if (!this.accepting || this.closed) return Promise.reject(closedError())
     if (this.pending >= this.options.maxPendingWrites) {
       return Promise.reject(new Bm25StoreError(
@@ -569,6 +726,7 @@ export class ContinuumMemoryIndexStore {
         'queue-saturated',
       ))
     }
+    this.stateReads.clear()
     this.pending += 1
     if (this.collecting === undefined) {
       const batch: QueuedWrite[] = []
@@ -584,6 +742,7 @@ export class ContinuumMemoryIndexStore {
     const { promise, resolve, reject } = Promise.withResolvers<T>()
     let settle: () => void
     this.collecting.push({
+      ...pair,
       run: () => {
         try {
           const result = operation()
@@ -631,18 +790,32 @@ export class ContinuumMemoryIndexStore {
       for (const task of batch) task.abort(error)
       return
     }
+    const diagnostics = process.env.DSH_HISTORY_DIAGNOSTICS === '1'
+    const waiting = diagnostics ? performance.now() : 0
     try {
-      this.beginImmediate(db)
+      await this.waitForWriter(db)
     } catch (error: unknown) {
       for (const task of batch) task.abort(error)
+      if (diagnostics) process.stderr.write(`DSH_HISTORY_DIAG_SQLITE ${JSON.stringify({
+        phase: 'lock', operations: batch.length, lockMs: performance.now() - waiting, committed: false,
+      })}\n`)
       return
     }
+    const acquired = diagnostics || this.options.writeSliceMs ? performance.now() : 0
+    const until = acquired + this.options.writeSliceMs
+    this.sequenceTail = undefined
     this.batchDepth += 1
     let fatal: unknown
+    let processed = 0
     try {
       for (const task of batch) {
         try {
           task.run()
+          processed++
+          if (this.options.writeSliceMs && performance.now() >= until) {
+            const tag = batch[processed]?.tag
+            if (!tag || tag.recordId !== task.document?.recordId || tag.revision !== task.document.revision) break
+          }
         } catch (error: unknown) {
           // task.run only rethrows fatal transaction errors; normal per-write
           // failures are captured on the task and do not abort the batch.
@@ -651,6 +824,7 @@ export class ContinuumMemoryIndexStore {
         }
       }
     } finally {
+      this.sequenceTail = undefined
       this.batchDepth -= 1
     }
     if (fatal !== undefined) {
@@ -662,6 +836,7 @@ export class ContinuumMemoryIndexStore {
       for (const task of batch) task.abort(fatal)
       return
     }
+    const committing = diagnostics ? performance.now() : 0
     try {
       db.exec('COMMIT')
     } catch (commitError: unknown) {
@@ -673,7 +848,16 @@ export class ContinuumMemoryIndexStore {
       for (const task of batch) task.abort(commitError)
       return
     }
-    for (const task of batch) task.commit()
+    for (const task of processed === batch.length ? batch : batch.slice(0, processed)) task.commit()
+    if (diagnostics) process.stderr.write(`DSH_HISTORY_DIAG_SQLITE ${JSON.stringify({
+      phase: 'commit', operations: processed, lockMs: acquired - waiting, writeMs: committing - acquired,
+      commitMs: performance.now() - committing, committed: true, pending: this.pending,
+    })}\n`)
+    if (processed < batch.length) {
+      // Keep the original read barrier and release the write lock before yielding to pending I/O.
+      await new Promise<void>(resolve => setImmediate(resolve))
+      await this.runBatch(batch.slice(processed))
+    }
   }
 
   private async ensureOpen(): Promise<DatabaseSync> {
@@ -1033,6 +1217,7 @@ export class ContinuumMemoryIndexStore {
       ])
     }
     this.closed = true
+    if (this.snapshotWorker) await this.snapshotWorker.terminate()
     const db = this.db
     this.db = undefined
     db?.close()
@@ -1114,6 +1299,7 @@ export class ContinuumMemoryIndexStore {
       result = operation()
     } catch (error: unknown) {
       try {
+        this.sequenceTail = undefined
         db.exec(`ROLLBACK TO SAVEPOINT ${name}`)
         db.exec(`RELEASE SAVEPOINT ${name}`)
       } catch (rollbackError: unknown) {
@@ -1127,6 +1313,28 @@ export class ContinuumMemoryIndexStore {
       throw fatalTransactionError(error)
     }
     return result
+  }
+
+  // Retry only acquisition, before a transaction or any user callback has run. Never retry COMMIT.
+  private async waitForWriter(db: DatabaseSync): Promise<void> {
+    const started = performance.now()
+    const deadline = started + this.options.lockWaitMs
+    let pause = 1
+    db.exec('PRAGMA busy_timeout = 0')
+    for (;;) {
+      if (this.closed) throw closedError()
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        return
+      } catch (error: unknown) {
+        if (!isBusy(error)) throw error
+        const remaining = deadline - performance.now()
+        if (remaining <= 0) throw new Bm25StoreError('BM25 database stayed locked past the wait budget', 'busy-timeout', { cause: error })
+        await new Promise<void>(resolve => setTimeout(resolve, Math.min(pause, remaining)))
+        if (performance.now() >= deadline) throw new Bm25StoreError('BM25 writer wait deadline elapsed', 'busy-timeout')
+        pause = Math.min(pause * 2, this.options.lockWaitMs / 8)
+      }
+    }
   }
 
   private beginImmediate(db: DatabaseSync): void {
@@ -1150,9 +1358,15 @@ export class ContinuumMemoryIndexStore {
     dedupKey: string,
     checkpointId: string,
   ): void {
-    const sourceSeq = db.prepare(`
-      SELECT COALESCE(MAX(source_seq), 0) + 1 AS next FROM bm25_checkpoints WHERE user_id = ?
-    `).get(this.options.userPartition) as { next: number }
+    // Each status allowed by the schema has a separate tail in (user_id, status, source_seq).
+    // Read all three under the write lock so rollbacks and other connections need no counter repair.
+    const sourceSeq = this.sequenceTail === undefined ? (db.prepare(`
+      WITH states(value) AS (VALUES ('pending'), ('committed'), ('failed'))
+      SELECT COALESCE(MAX((
+        SELECT source_seq FROM bm25_checkpoints WHERE user_id = ? AND status = states.value
+        ORDER BY source_seq DESC LIMIT 1
+      )), 0) + 1 AS next FROM states
+    `).get(this.options.userPartition) as { next: number }).next : this.sequenceTail + 1
     db.prepare(`
       INSERT INTO bm25_checkpoints (
         user_id, checkpoint_id, write_id, attempt_id, dedup_key, record_id, revision,
@@ -1161,7 +1375,7 @@ export class ContinuumMemoryIndexStore {
       ON CONFLICT(user_id, checkpoint_id) DO UPDATE SET status = 'pending'
     `).run(
       this.options.userPartition, checkpointId, write.attribution.writeId, write.attribution.attemptId,
-      dedupKey, write.record.id, write.record.revision, sourceSeq.next,
+      dedupKey, write.record.id, write.record.revision, sourceSeq,
       JSON.stringify({
         algorithm: this.options.algorithm,
         complete: contribution?.complete ?? true,
@@ -1171,6 +1385,7 @@ export class ContinuumMemoryIndexStore {
       }),
       this.clock.now(),
     )
+    if (this.batchDepth) this.sequenceTail = sourceSeq
   }
 
   private markCheckpoint(db: DatabaseSync, checkpointId: string, status: 'committed' | 'failed'): void {
@@ -1230,6 +1445,17 @@ export class ContinuumMemoryIndexStore {
       this.options.userPartition, write.record.scope, this.options.algorithm.algorithmVersion,
       ...lengthValues(contribution),
     )
+    const insertPosting = db.prepare(`
+      INSERT INTO bm25_postings (
+        user_id, scope, algorithm_version, window_order, term, record_id, revision, tf, spans_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    const incrementFrequency = db.prepare(`
+      INSERT INTO bm25_doc_freq (user_id, scope, algorithm_version, window_order, term, document_count)
+      VALUES (?, ?, ?, ?, ?, 1)
+      ON CONFLICT(user_id, scope, algorithm_version, window_order, term)
+      DO UPDATE SET document_count = document_count + 1
+    `)
     for (const posting of contribution.postings) {
       if (!WINDOW_SET.has(posting.order)) {
         throw new Bm25StoreError(`posting window ${String(posting.order)} is outside 2..8`, 'settle-failed')
@@ -1237,21 +1463,12 @@ export class ContinuumMemoryIndexStore {
       if (!Number.isSafeInteger(posting.tf) || posting.tf < 1) {
         throw new Bm25StoreError(`term "${posting.term}" must have a positive safe integer tf`, 'settle-failed')
       }
-      db.prepare(`
-        INSERT INTO bm25_postings (
-          user_id, scope, algorithm_version, window_order, term, record_id, revision, tf, spans_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
+      insertPosting.run(
         this.options.userPartition, write.record.scope, this.options.algorithm.algorithmVersion,
         posting.order, posting.term, write.record.id, write.record.revision, posting.tf,
         JSON.stringify(posting.spans),
       )
-      db.prepare(`
-        INSERT INTO bm25_doc_freq (user_id, scope, algorithm_version, window_order, term, document_count)
-        VALUES (?, ?, ?, ?, ?, 1)
-        ON CONFLICT(user_id, scope, algorithm_version, window_order, term)
-        DO UPDATE SET document_count = document_count + 1
-      `).run(
+      incrementFrequency.run(
         this.options.userPartition, write.record.scope, this.options.algorithm.algorithmVersion,
         posting.order, posting.term,
       )
@@ -1357,15 +1574,17 @@ export class ContinuumMemoryIndexStore {
       || left.total_len_6 < 0 || left.total_len_7 < 0 || left.total_len_8 < 0) {
       throw new Bm25StoreError(`deduction made corpus statistics negative in scope "${document.scope}"`, 'corrupt')
     }
+    const decrementFrequency = db.prepare(`
+      UPDATE bm25_doc_freq SET document_count = document_count - 1
+      WHERE user_id = ? AND scope = ? AND algorithm_version = ? AND window_order = ? AND term = ?
+    `)
+    const deletePosting = db.prepare(`
+      DELETE FROM bm25_postings
+      WHERE user_id = ? AND record_id = ? AND revision = ? AND window_order = ? AND term = ?
+    `)
     for (const posting of postings) {
-      db.prepare(`
-        UPDATE bm25_doc_freq SET document_count = document_count - 1
-        WHERE user_id = ? AND scope = ? AND algorithm_version = ? AND window_order = ? AND term = ?
-      `).run(this.options.userPartition, document.scope, document.algorithm_version, posting.window_order, posting.term)
-      db.prepare(`
-        DELETE FROM bm25_postings
-        WHERE user_id = ? AND record_id = ? AND revision = ? AND window_order = ? AND term = ?
-      `).run(this.options.userPartition, previous.recordId, previous.revision, posting.window_order, posting.term)
+      decrementFrequency.run(this.options.userPartition, document.scope, document.algorithm_version, posting.window_order, posting.term)
+      deletePosting.run(this.options.userPartition, previous.recordId, previous.revision, posting.window_order, posting.term)
     }
     db.prepare(`
       DELETE FROM bm25_doc_freq
@@ -1382,14 +1601,15 @@ export class ContinuumMemoryIndexStore {
   }
 
   private insertSources(db: DatabaseSync, write: IndexWrite, fillMissing = false): void {
+    const insert = db.prepare(`
+      INSERT INTO bm25_sources (
+        user_id, scope, record_id, revision, ordinal, session_id, event_seq, time,
+        turn, step, root_session_id, partition
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ${fillMissing ? 'ON CONFLICT(user_id, record_id, revision, ordinal) DO NOTHING' : ''}
+    `)
     write.sources.forEach((source, ordinal) => {
-      db.prepare(`
-        INSERT INTO bm25_sources (
-          user_id, scope, record_id, revision, ordinal, session_id, event_seq, time,
-          turn, step, root_session_id, partition
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ${fillMissing ? 'ON CONFLICT(user_id, record_id, revision, ordinal) DO NOTHING' : ''}
-      `).run(
+      insert.run(
         this.options.userPartition, write.record.scope, write.record.id, write.record.revision, ordinal,
         source.sessionId, source.eventSeq, source.time, source.turn ?? null, source.step ?? null,
         source.rootSessionId ?? null, source.partition ?? null,
@@ -1685,4 +1905,8 @@ function selectChunked<T>(
     rows.push(...(db.prepare(sql(chunk)).all(...head, ...chunk.values, ...extras) as T[]))
   }
   return rows
+}
+
+if (!isMainThread && (workerData as { continuumSnapshot?: boolean } | null)?.continuumSnapshot) {
+  void ContinuumMemoryIndexStore.serveSnapshotReader()
 }

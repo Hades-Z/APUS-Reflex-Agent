@@ -6,14 +6,21 @@ import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import { makePairs } from '../src/conflict.ts'
 import SessionStore, { SessionId, type RequestHistory } from '@deepseek-ai/dsh-session'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import Jev from '../../../experimental/apus-dsh-jev-plugin/src/index.ts'
 import { ContinuumMemory, MemoryId, memoryPublication, type MemoryPublication } from '../src/index.ts'
 
 const contexts: Context[] = []
-afterEach(async () => { await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose())) })
+afterEach(async () => { vi.unstubAllEnvs(); await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose())) })
 
-async function setup(grants: { sharing?: 'session' | 'scoped'; taskGrant?: string; projectGrant?: string; sharedGrant?: string } = {}) {
+async function setup(grants: {
+  sharing?: 'session' | 'scoped'
+  taskGrant?: string
+  projectGrant?: string
+  sharedGrant?: string
+  accessPolicy?: { version: string; expiresAt: number; index: boolean; recall: boolean; readback: boolean; sendToJev: boolean }
+} = {}, flag: string | null = 'true') {
+  vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', flag ?? undefined)
   const ctx = new Context()
   contexts.push(ctx)
   await ctx.plugin(SessionStore)
@@ -35,6 +42,42 @@ async function setup(grants: { sharing?: 'session' | 'scoped'; taskGrant?: strin
   }
   return { ctx, agent, service, create }
 }
+
+it.each([null, 'false', '1', 'on'])('keeps even scoped grants local at startup with %s', async (flag) => {
+  const { agent, service, create } = await setup({ projectGrant: 'p', sharedGrant: 'archive' }, flag)
+  vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
+  const writer = agent('writer')
+  const row = create(writer, 'ink', 'I prefer green ink.')
+  expect(memoryPublication(row)?.audience).toBe('session')
+  for (const who of [writer, agent('reader')]) {
+    const ctrl = service.controller(who)
+    const ticket = ctrl.beginRead({ scopes: ['workspace'] })!
+    expect(ctrl.authorizedCorpus(ticket)).toEqual(who === writer ? [row] : [])
+  }
+})
+
+it('rechecks the host policy at delivery and denies indexing under a retention-only policy', async () => {
+  const accessPolicy = { version: 'v1', expiresAt: Date.now() + 60_000, index: true, recall: true, readback: false, sendToJev: false }
+  const h = await setup({ accessPolicy })
+  const owner = h.agent('owner')
+  const row = h.create(owner, 'a', 'I prefer black ink.')
+  const controller = h.service.controller(owner)
+  const ticket = controller.beginRead({ scopes: ['workspace'] })!
+  expect(controller.authorizedCorpus(ticket)).toEqual([row])
+  const other = await setup({ accessPolicy: { ...accessPolicy, version: 'v2' } })
+  const next = other.create(other.agent('owner'), 'a', 'I prefer black ink.')
+  expect(row.scope).not.toEqual(next.scope)
+  const retain = await setup({ accessPolicy: { ...accessPolicy, index: false } })
+  expect(() => retain.create(retain.agent('owner'), 'a', 'I prefer black ink.')).toThrow('index')
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(accessPolicy.expiresAt)
+  try {
+    expect(controller.isCurrent(ticket)).toBe(false)
+    expect(controller.authorizedCorpus(ticket)).toBeUndefined()
+    expect(controller.beginRead({ scopes: ['workspace'] })).toBeUndefined()
+  } finally {
+    clock.mockRestore()
+  }
+})
 
 it('keeps an isolated read in flight when another session closes but revokes the closing session', async () => {
   const { ctx, agent, service, create } = await setup({ sharing: 'session' })

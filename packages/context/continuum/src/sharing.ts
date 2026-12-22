@@ -15,6 +15,16 @@ export interface MemoryPublication {
 
 /** Deployment grants for a single authenticated partition. They never come from the query or an LLM. */
 export interface MemoryGrants {
+  /** Host-issued restrictions. Omitted for historical unversioned deployments. */
+  readonly accessPolicy?: {
+    readonly version: string
+    readonly expiresAt: number
+    readonly index: boolean
+    readonly recall: boolean
+    readonly readback: boolean
+    readonly sendToJev: boolean
+  } | undefined
+  readonly fullTextSources?: readonly ('assistant' | 'tool')[] | undefined
   readonly sharing?: 'legacy' | 'session' | 'scoped' | undefined
   readonly userPartition?: string | undefined
   readonly projectGrant?: string | undefined
@@ -117,15 +127,30 @@ export class MemoryAccess {
       if (config.taskGrant?.trim()) this.grants.set('task', config.taskGrant)
       if (config.sharedGrant?.trim()) this.grants.set('shared', config.sharedGrant)
     }
+    const policy = config.accessPolicy
+    const epoch = policy ? [policy.version, policy.expiresAt, policy.index, policy.recall, policy.readback, policy.sendToJev] : []
     for (const base of config.scopes) {
       if (base.startsWith(prefix)) throw new TypeError('A generated memory scope cannot grant access to a corpus')
       const encoded = new Map<string, string>()
       for (const [audience, owner] of this.grants) {
-        const digest = createHash('sha256').update(JSON.stringify([base, this.principal, audience, owner])).digest('hex')
+        const digest = createHash('sha256').update(JSON.stringify([base, this.principal, audience, owner, ...epoch])).digest('hex')
         for (const subject of subjects) encoded.set(`${subject}:${audience}`, `${prefix}${subject}:${audience}:${digest}`)
+      }
+      for (const role of config.fullTextSources ?? []) {
+        const digest = createHash('sha256').update(JSON.stringify([base, this.principal, 'original', role, session, ...epoch])).digest('hex')
+        encoded.set(`original:${role}`, `${prefix}execution:session:${digest}`)
       }
       this.scopes.set(base, encoded)
     }
+  }
+
+  /** Resolve a dedicated session-local grant, distinct from verified execution excerpts.
+   * @param base - Host namespace.
+   * @param role - Original source type supplied by the session log.
+   * @returns No scope without an explicit full-text grant for this role.
+   */
+  original(base: string, role: 'assistant' | 'tool'): string | undefined {
+    return this.scopes.get(base)?.get(`original:${role}`)
   }
 
   /** Resolve the effective scope at write time. A missing grant never widens the requested audience.

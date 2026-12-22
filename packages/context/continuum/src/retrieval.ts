@@ -328,7 +328,7 @@ function renderCandidate(candidate: MemoryCandidate, presentation?: string): str
   const after = candidate.excerptEnd < (candidate.sourceLength ?? candidate.record.content.length)
   const origin = candidate.sourceLength === undefined ? 'record-content' : 'assistant-source'
   const omitted = before ? (after ? 'both' : 'before') : (after ? 'after' : 'none')
-  const header = `[memory:${JSON.stringify(candidate.id)} revision:${candidate.record.revision} sources:${JSON.stringify(candidate.record.sourceRefs)} ${origin}-utf16:[${candidate.excerptStart},${candidate.excerptEnd}) omitted:${omitted}]`
+  const header = `[memory:${JSON.stringify(candidate.record.id)} revision:${candidate.record.revision} sources:${JSON.stringify(candidate.record.sourceRefs)} ${origin}-utf16:[${candidate.excerptStart},${candidate.excerptEnd}) omitted:${omitted}]`
   const line = normalizePresentation(presentation)
   return line === '' ? `${header}\n${candidate.excerpt}` : `${header}\n${line}\n${candidate.excerpt}`
 }

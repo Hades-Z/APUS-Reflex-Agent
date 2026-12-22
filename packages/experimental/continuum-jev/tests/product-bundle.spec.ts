@@ -150,14 +150,17 @@ it.each(['full', 'lite'] as const)('loads active Continuum defaults in the %s pr
     executionAdmission: 'verified',
     candidatePool: 'lexical',
     scopes: ['workspace'],
-    maxCandidates: 8,
+    maxCandidates: 128,
+    maxRerankCandidates: 128,
+    sharing: 'session', evidenceRecall: true, protectLexicalRecall: true,
     maxPool: 200,
     maxExcerptBytes: 2048,
-    maxTotalBytes: 8192,
+    maxTotalBytes: 262144,
   })
   expect(effectiveConfig(entries.find(entry => entry.options.id === 'continuum-jev'))).toMatchObject({
     mode: 'active',
     selection: 'rank',
+    evidenceSelection: true, protectLexicalRecall: true,
     privacyPolicy: {
       mode: 'controlled',
       approvedRemoteIds: ['system-one'],
@@ -168,7 +171,8 @@ it.each(['full', 'lite'] as const)('loads active Continuum defaults in the %s pr
   expect(entries.find(entry => entry.options.id === 'continuum-memory')?.options.name).toBe('cordis:memory')
   expect(entries.find(entry => entry.options.id === 'continuum-jev')?.options.name).toBe('cordis:selector')
   expect(ctx.continuumMemory.state()).toEqual({ enabled: true, mode: 'active', reason: 'ready' })
-  expect(ctx.get('continuumMemorySelector')).toBeDefined()
+  expect(ctx.tools.get('memory_search')).toBeDefined()
+  expect(typeof ctx.get('continuumMemorySelector')?.direct).toBe('function')
   expect(ctx.get('continuumMemoryAdmitter')).toBeDefined()
 })
 
@@ -188,10 +192,10 @@ it('loads active Continuum defaults and the system-one Provider in the Web runti
     executionAdmission: 'verified',
     candidatePool: 'lexical',
     scopes: ['workspace'],
-    maxCandidates: 8,
+    maxCandidates: 128,
     maxPool: 200,
     maxExcerptBytes: 2048,
-    maxTotalBytes: 8192,
+    maxTotalBytes: 262144,
   })
   expect(effectiveConfig(entries.find(entry => entry.options.id === 'continuum-jev'))).toMatchObject({
     mode: 'active',
@@ -207,6 +211,165 @@ it('loads active Continuum defaults and the system-one Provider in the Web runti
   expect(ctx.continuumMemory.state()).toEqual({ enabled: true, mode: 'active', reason: 'ready' })
   expect(ctx.get('continuumMemorySelector')).toBeDefined()
   expect(ctx.get('continuumMemoryAdmitter')).toBeDefined()
+})
+
+it.each([undefined, 'false', 'true'])('limits the Web Loader to the startup sharing grant (%s)', async (flag) => {
+  stubWebEnvironment()
+  vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', flag)
+  vi.stubEnv('CONTINUUM_MEMORY_SHARING', 'scoped')
+  vi.stubEnv('CONTINUUM_MEMORY_USER_PARTITION', 'one-authorized-owner')
+  const h = await fixture('lite', false, true, true)
+  const { ctx } = await h.open()
+  const { MemoryId } = await import('@deepseek-ai/dsh-continuum')
+  vi.spyOn(ctx.jev, 'decide').mockRejectedValue(new Error('This read must not require a provider'))
+  const agent = (id: string) => ctx.agentLoop.create(SessionId(id), { provider: 'recording', model: 'recording' })
+  const writer = await agent('web-scope-writer')
+  const reader = await agent('web-scope-reader')
+  const content = 'I prefer cobalt ink.'
+  const event = writer.session.append('user/message', user(content), { surfaceOp: 'append' })
+  ctx.continuumMemory.create(writer, { id: MemoryId('ink'), scope: 'workspace', kind: 'fact', content,
+    sourceRefs: [{ sessionId: writer.session.id, eventSeq: event.seq }] })
+  for (const owner of [writer, reader]) {
+    const controller = ctx.continuumMemory.controller(owner)
+    const ticket = controller.beginRead({ scopes: ['workspace'] })!
+    const visible = controller.authorizedCorpus(ticket)?.some(row => row.content === content)
+    expect(visible).toBe(owner === writer || flag === 'true')
+  }
+})
+
+it('hands off unfinished user tagging across real Loader turns without losing its settled receipt', async () => {
+  const h = await fixture('lite')
+  const { ctx, adapter } = await h.open()
+  await ctx.settings.mutate('jev', [{ op: 'set', path: ['endpoint'], value: 'http://127.0.0.1:1' }, { op: 'set', path: ['model'], value: 'fixture' }])
+  const release = Promise.withResolvers<undefined>()
+  let waiting = false
+  vi.spyOn(ctx.jev, 'decide').mockImplementation(async (request) => {
+    if (!waiting && request.questions.m0t0) {
+      waiting = true
+      await release.promise
+    }
+    const answers: Record<string, import('@deepseek-ai/dsh-experimental-apus-dsh-jev-plugin').JevAnswer> = {}
+    for (const [key, question] of Object.entries(request.questions)) {
+      answers[key] = question.type === 'choice'
+        ? { type: 'choice', choice: 'keep', confidence: 0.9, probabilities: { keep: 0.9, drop: 0.1 } }
+        : { type: 'noul', noul: key === 'm0t0' || key === 'd0_fact' ? 0.9 : 0.1 }
+    }
+    return { kind: 'ok', spec: ctx.jev.resolve(request), response: { model: 'fixture', answers } }
+  })
+  const agent = await ctx.agentLoop.create(SessionId('online-handoff'), { provider: 'recording', model: 'recording' })
+  try {
+    agent.followup(user('Our meeting is now on Tuesday.'))
+    await vi.waitFor(() => { expect(waiting).toBe(true) })
+    await vi.waitFor(() => { expect(agent.session.snapshotEvents().some(e => e.type === 'turn/end')).toBe(true) })
+    agent.followup(user('What is the capital of Spain?'))
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
+    await vi.waitFor(() => {
+      expect(agent.session.snapshotEvents().some(e => e.type === 'assistant/message' && e.data.turn === 2)).toBe(true)
+    })
+  } finally {
+    release.resolve(undefined)
+    await agent.whenIdle()
+    await ctx.continuumMemory.whenSettled(agent)
+  }
+  expect(await ctx.sessions.flush(agent.session)).toBe(true)
+  await using handle = await ctx.sessionPersistence.open(agent.session.id, 'read')
+  const { events } = await handle.read()
+  expect(events.filter(row => row.type === 'turn/end')).toHaveLength(2)
+  expect(events.filter(row => row.type === 'continuum/memory-admission' && row.data.phase === 'settled'
+    && row.data.userMessage && row.data.outcome === 'jev')).toHaveLength(2)
+})
+
+it('lets a late keep beyond the first 512 questions enter the product request', async () => {
+  const h = await fixture('lite')
+  const { ctx } = await h.open()
+  await ctx.settings.mutate('jev', [{ op: 'set', path: ['endpoint'], value: 'http://127.0.0.1:1' }, { op: 'set', path: ['model'], value: 'fixture' }])
+  const offered: string[] = []
+  vi.spyOn(ctx.jev, 'decide').mockImplementation(async (request) => {
+    const answers: Record<string, { type: 'noul'; noul: number } | {
+      type: 'choice'
+      choice: string
+      probabilities: Record<string, number>
+      confidence: number
+    }> = {}
+    for (const [key, value] of Object.entries(request.questions)) {
+      if (value.type !== 'choice') {
+        answers[key] = { type: 'noul', noul: 0 }
+        continue
+      }
+      offered.push(key)
+      const keep = key === 'm519'
+      answers[key] = { type: 'choice', choice: keep ? 'keep' : 'drop', confidence: 0.8,
+        probabilities: keep ? { keep: 0.8, drop: 0.2 } : { keep: 0.2, drop: 0.8 } }
+    }
+    return { kind: 'ok', spec: ctx.jev.resolve(request), response: { model: 'fixture', answers } }
+  })
+  const agent = await ctx.agentLoop.create(SessionId('decision-budget'), { provider: 'recording', model: 'recording' })
+  const selector = ctx.get('continuumMemorySelector')!
+  const query = 'What is the deployment code?'
+  const signal = new AbortController().signal
+  const targets = await selector.direct!(agent, query, 'test', () => true, signal)
+  const result = await selector.select(agent, { query, targets: targets ?? [], isCurrent: () => true,
+    candidates: Array.from({ length: 520 }, (_, i) => ({ id: `r${i}`, label: 'fact', score: 1, excerpt: `release ${i}`, tags: [] })),
+    limits: { maxCandidates: 128, maxPool: 200, maxRerankCandidates: 128, maxExcerptBytes: 2048,
+      maxTotalBytes: 262144, candidatePool: 'lexical', admission: 'user-message' }, recallId: 'test' }, signal)
+  expect(offered).toHaveLength(520)
+  expect(result.selectedIds).toEqual(['r519'])
+  expect(result.evaluation?.unscoredIds).toEqual([])
+})
+
+it('reuses an identical scoped decision within the turn but never under a different grant or source revision', async () => {
+  const h = await fixture('lite')
+  const { ctx } = await h.open()
+  await ctx.settings.mutate('jev', [{ op: 'set', path: ['endpoint'], value: 'http://127.0.0.1:1' }, { op: 'set', path: ['model'], value: 'fixture' }])
+  const calls: string[] = []
+  vi.spyOn(ctx.jev, 'decide').mockImplementation(async (request) => {
+    const keys = Object.keys(request.questions)
+    calls.push(...keys)
+    const answers = Object.fromEntries(keys.map(key => [key, key.startsWith('m')
+      ? { type: 'choice' as const, choice: 'keep', confidence: 0.8, probabilities: { keep: 0.8, drop: 0.2 } }
+      : { type: 'noul' as const, noul: key === 'd0_fact' || key === 'q0_direct0' ? 1 : 0 }]))
+    return { kind: 'ok', spec: ctx.jev.resolve(request), response: { model: 'fixture', answers } }
+  })
+  const agent = await ctx.agentLoop.create(SessionId('same-judgement'), { provider: 'recording', model: 'recording' })
+  const selector = ctx.get('continuumMemorySelector')!
+  const query = 'When is the release?'
+  const signal = new AbortController().signal
+  const run = async (reuseScope: object, revision: number, current = true, append = false, expand = false,
+    question = query, snapshotIdentity = 'snapshot-1') => {
+    const started = performance.now()
+    const before = calls.length
+    const recallId = `read-${calls.length}`
+    const targets = await selector.direct!(agent, question, recallId, () => current, signal, reuseScope)
+    if (!targets) return
+    const result = await selector.select(agent, { query: question, targets, reuseScope, snapshotIdentity, isCurrent: () => current,
+      ...(expand ? { expandL1: async () => ({
+        candidates: [{ id: 'r3', label: 'fact', revision: 1, score: 1, excerpt: 'A fresh L1 match.', tags: [] }],
+        evidence: { status: 'ranked' as const, offered: 1, matched: 1, compensated: 0, rows: [] },
+      }) } : {}),
+      candidates: [{ id: 'r1', label: 'fact', revision, score: 1, excerpt: 'Release date is Friday.', tags: [] },
+        ...(append ? [{ id: 'r2', label: 'fact', revision: 1, score: 1, excerpt: 'The release date was approved.', tags: [] }] : [])],
+      limits: { maxCandidates: 128, maxPool: 200, maxRerankCandidates: 128, maxExcerptBytes: 2048,
+        maxTotalBytes: 262144, candidatePool: 'lexical', admission: 'user-message' }, recallId }, signal)
+    expect(result.selectedIds).toEqual([...(expand ? ['r3'] : []), 'r1', ...(append ? ['r2'] : [])])
+    expect(result.evaluation?.annotations).toContainEqual({ target: 0, kind: 'direct', ids: [expand ? 'r3' : 'r1'] })
+    if (process.env.DSH_HISTORY_DIAGNOSTICS === '1') console.log('reuse sample', calls.length - before, performance.now() - started)
+    return calls.slice(before)
+  }
+  const scope = {}
+  const original = await run(scope, 1)
+  expect(original).toContain('m0')
+  expect(await run(scope, 1)).toEqual([])
+  expect(await run(scope, 1, false)).toBeUndefined()
+  const delta = await run(scope, 1, true, true)
+  expect(delta?.filter(key => /^m\d+$/u.test(key))).toEqual(['m1'])
+  expect(delta).not.toContain('q0_direct0')
+  expect(await run(scope, 1, true, true)).toEqual([])
+  expect((await run(scope, 1, true, true, true))?.filter(key => /^m\d+$/u.test(key))).toEqual(['m0'])
+  expect((await run(scope, 1, true, true, true))?.filter(key => /^m\d+$/u.test(key))).toEqual([])
+  expect(await run(scope, 1, true, false, false, query, 'snapshot-2')).toContain('m0')
+  expect(await run(scope, 2)).toContain('m0')
+  expect(await run(scope, 2, true, false, false, 'When was the previous release?')).toEqual(original)
+  expect(await run({}, 2)).toEqual(original)
 })
 
 it('honors an explicit Web Continuum disable', async () => {

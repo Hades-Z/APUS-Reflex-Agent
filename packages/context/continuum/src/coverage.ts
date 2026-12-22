@@ -6,7 +6,7 @@ import type { ContinuumMemoryContextConfig, ContinuumMemorySelector } from './co
 import type { MemoryId, MemoryRecord } from './records.ts'
 import { durationPeer, evidenceMatches, evidenceSpan, evidenceTerms, rankEvidence } from './evidence-recall.ts'
 import {
-  budgetMemoryWorkingSetWithDrops, rankedMemoryCandidate, type MemoryBudgetOutcome, type MemoryCandidate, type MemoryDroppedRecord,
+  budgetMemoryWorkingSetWithDrops, rankedMemoryCandidate, type MemoryBudgetOutcome, type MemoryCandidate,
 } from './retrieval.ts'
 
 type Assess = NonNullable<ContinuumMemorySelector['assessCoverage']>
@@ -176,40 +176,24 @@ export class EvidencePass {
    * Reassess exactly what fits, without letting commentary displace evidence.
    * @param candidates - Candidates selected for the final model request.
    * @param labels - Optional one-line presentation metadata keyed by record id.
+   * @param available - Bytes left after mandatory coverage warnings.
    * @returns The byte-bounded recall and any candidates the budget excluded.
    */
-  render(candidates: readonly MemoryCandidate[], labels?: ReadonlyMap<MemoryId, string>): MemoryBudgetOutcome {
-    const check = this.assess(this.query, candidates.map(item => evidenceOf(item, this.active ? this.session : undefined)))
-    const ordered = this.active ? arrange(candidates, check.order) : candidates
-    const rejected: MemoryDroppedRecord[] = []
-    // Every retry removes at least one qualified record. Refill from the original order, never from rejected IDs.
-    let eligible = ordered
-    let final = check
-    let bounded: ReturnType<typeof budgetMemoryWorkingSetWithDrops>
-    for (;;) {
-      const blocked = new Set(this.active ? final.blocked : undefined)
-      eligible = eligible.filter((item) => {
-        if (!blocked.has(item.id)) return true
-        rejected.push({ id: item.id, reason: 'no-query-match' })
-        return false
-      })
-      bounded = budgetMemoryWorkingSetWithDrops(this.query, eligible, this.config.maxTotalBytes, labels)
-      const visible = bounded.workingSet.candidates
-      if (visible.length === ordered.length) break
-      final = this.assess(this.query, visible.map(item => evidenceOf(item, this.active ? this.session : undefined)))
-      if (!this.active || !visible.some(item => final.blocked?.includes(item.id))) break
-    }
-    const { dropped } = bounded
+  render(candidates: readonly MemoryCandidate[], labels?: ReadonlyMap<MemoryId, string>,
+    available = this.config.maxTotalBytes): MemoryBudgetOutcome {
+    const bounded = budgetMemoryWorkingSetWithDrops(this.query, candidates, available, labels)
+    const kept = bounded.workingSet.candidates
+    const final = this.assess(this.query, kept.map(item => evidenceOf(item, this.active ? this.session : undefined)))
     this.missing = final.missing
     if (!this.active) return bounded
-    const kept = bounded.workingSet.candidates
     const presentation = new Map(labels)
     for (const item of kept) {
       const note = final.notes.get(item.id)
       const advice = item === kept[0] ? final.advice : undefined
-      if (note || advice) presentation.set(item.id, [labels?.get(item.id), note, advice].filter(Boolean).join(' '))
+      const warning = final.blocked?.includes(item.id) ? 'Attribution unconfirmed. Check the subject before using this value.' : undefined
+      if (warning || note || advice) presentation.set(item.id, [labels?.get(item.id), warning, note, advice].filter(Boolean).join(' '))
     }
-    const { workingSet } = budgetMemoryWorkingSetWithDrops(this.query, kept, this.config.maxTotalBytes, presentation)
-    return { workingSet, dropped: [...rejected, ...dropped] }
+    const { workingSet } = budgetMemoryWorkingSetWithDrops(this.query, kept, available, presentation)
+    return { workingSet, dropped: bounded.dropped }
   }
 }

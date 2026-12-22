@@ -24,7 +24,7 @@ const RELATION_TABLE = 'relations'
 const ADJACENCY_TABLE = 'adjacency'
 const KEY_RE = /^[a-f0-9]{64}$/
 const HASH_RE = /^[a-f0-9]{64}$/
-const RELATIONS = ['retelling', 'coexist', 'correction', 'update', 'unresolved', 'complementary'] as const
+const RELATIONS = ['retelling', 'coexist', 'correction', 'update', 'unresolved', 'complementary', 'answer', 'support', 'cause', 'derivation'] as const
 type Relation = EvidenceRelation
 
 /** Stable failures for the private comparison ledger. */
@@ -210,7 +210,9 @@ function validSelection(keys: readonly string[], value: unknown): value is Choic
   if (!value || typeof value !== 'object' || !('choice' in value) || !('probabilities' in value)) return false
   const options: readonly string[] = comparisonOptions[step]
   if (typeof value.choice !== 'string' || !options.includes(value.choice)) return false
-  const scores = probabilitiesFor(options, value.probabilities)
+  // Prior relation receipts ended with unknown after the five original alternatives.
+  const scores = probabilitiesFor(options, value.probabilities) ?? (step === 'relation' && !['answer', 'support', 'cause', 'derivation'].includes(value.choice)
+    ? probabilitiesFor(['retelling', 'coexist', 'correction', 'update', 'unresolved', 'unknown'], value.probabilities) : undefined)
   return scores !== undefined && Math.abs(Object.values(scores).reduce((total, p) => total + p, 0) - 1) <= 0.001
 }
 

@@ -105,7 +105,7 @@ export interface ComparisonStatement {
 /** Closed choices shared by the comparison transport and its durable consumer. */
 export const comparisonOptions = {
   scope: ['comparable', 'complementary', 'independent', 'unknown'],
-  relation: ['retelling', 'coexist', 'correction', 'update', 'unresolved', 'unknown'],
+  relation: ['retelling', 'coexist', 'correction', 'update', 'unresolved', 'answer', 'support', 'cause', 'derivation', 'unknown'],
   use: ['left', 'right', 'both', 'dispute', 'insufficient', 'unknown'],
 } as const
 

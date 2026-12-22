@@ -2,8 +2,10 @@
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 from math import log1p
+import re
 import sqlite3
 
 from .ranking import Fused, Gram, Match, ORDERS, RecordKey, Term, competition, fuse_records, score_windows
@@ -77,6 +79,40 @@ def _cap_internal_route(route: dict, max_pool: int) -> list[dict]:
             for row in rows[max_pool:]]
 
 
+class SnapshotChanged(ValueError):
+    """The caller must discard the old draft before reading a new snapshot."""
+
+
+def _scope_fingerprint(connection: sqlite3.Connection, user: str, algorithm: str, scopes: Sequence[str]) -> str:
+    """Hash the same ordered UTF-8 JSON lines as the store, inside the ranking transaction."""
+    digest = sha256()
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+
+    def append(row: Sequence[object]) -> None:
+        digest.update(encoder.encode(row).encode('utf-8'))
+        digest.update(b'\n')
+
+    append((user, algorithm))
+    for scope in sorted(set(scopes), key=str.encode):
+        append((scope,))
+        for row in connection.execute(
+            """
+            SELECT d.record_id, d.revision, d.dedup_key, d.kind, d.origin, d.created_at, d.complete, d.supersedes,
+                   s.ordinal, s.session_id, s.event_seq, s.time, s.turn, s.step, s.root_session_id, s.partition,
+                   t.taxonomy_hash, t.taxonomy_version, t.tags_json, t.complete
+            FROM bm25_documents d
+            LEFT JOIN bm25_sources s ON s.user_id = d.user_id AND s.scope = d.scope
+                AND s.record_id = d.record_id AND s.revision = d.revision
+            LEFT JOIN bm25_tags t ON t.user_id = d.user_id AND t.scope = d.scope
+                AND t.record_id = d.record_id AND t.revision = d.revision
+            WHERE d.user_id = ? AND d.algorithm_version = ? AND d.scope = ? AND d.status = 'active'
+            ORDER BY d.record_id COLLATE BINARY, d.revision, s.ordinal
+            """, (user, algorithm, scope),
+        ):
+            append(row)
+    return digest.hexdigest()
+
+
 class SqliteSnapshotReader:
     """Open a read-only database and answer each query from one consistent snapshot."""
 
@@ -106,8 +142,17 @@ class SqliteSnapshotReader:
             raise ValueError('No index snapshot exists for this user and algorithm version')
         snapshot_version = int(found[0])
         requested = selector.get('snapshotVersion')
-        if requested is not None and int(requested) != snapshot_version:
-            raise ValueError('Requested snapshotVersion is not the committed snapshot')
+        if 'scopeFingerprint' in selector:
+            fingerprint = selector['scopeFingerprint']
+            if (type(requested) is not int or not 0 <= requested < 2**53
+                    or not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint)):
+                raise ValueError('Expected a scoped fingerprint and a nonnegative safe integer snapshot version')
+            if requested > snapshot_version or fingerprint != _scope_fingerprint(connection, user, algorithm, scopes):
+                raise SnapshotChanged('Requested scope no longer matches the committed snapshot')
+            # Keep both ranking stages anchored to the same authorized view, not to unrelated writes.
+            snapshot_version = requested
+        elif requested is not None and int(requested) != snapshot_version:
+            raise SnapshotChanged('Requested snapshotVersion is not the committed snapshot')
         count = 0
         totals = {order: 0 for order in ORDERS}
         for chunk in _chunks(scopes, self._max_variables - 3):

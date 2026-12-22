@@ -62,6 +62,7 @@ export class ContinuumMemoryController {
   private generation = 0
   private readonly issued = new WeakSet<ContinuumMemoryReadTicket>()
   private readonly authority?: {
+    current?(): boolean
     resolve(principal: ContinuumMemoryPrincipal): ContinuumMemoryPrincipal | undefined
     visible(): readonly MemoryRecord[]
   } | undefined
@@ -123,12 +124,20 @@ export class ContinuumMemoryController {
     return this.state()
   }
 
+  /** Track invalidation while an admission waits, without requesting or granting read access.
+   * @returns A freshness check. The caller must separately authorize indexing and any external decision.
+   */
+  captureAdmissionGeneration(): () => boolean {
+    const generation = this.generation
+    return () => generation === this.generation && this.state().enabled
+  }
+
   /** Start an authorized read, or return undefined when the feature is off.
    * @param principal - Exact scopes visible to the request.
    * @returns A generation-bound read ticket when enabled.
    */
   beginRead(principal: ContinuumMemoryPrincipal): ContinuumMemoryReadTicket | undefined {
-    if (!this.state().enabled) return undefined
+    if (!this.state().enabled || this.authority?.current?.() === false) return undefined
     const resolved = this.authority ? this.authority.resolve(principal) : principal
     if (!resolved) return undefined
     const ticket = Object.freeze({ generation: this.generation, principal: Object.freeze({
@@ -214,7 +223,7 @@ export class ContinuumMemoryController {
    * @returns Whether the ticket remains current.
    */
   isCurrent(ticket: ContinuumMemoryReadTicket): boolean {
-    return ticket.generation === this.generation && this.state().enabled && (!this.authority || this.issued.has(ticket))
+    return ticket.generation === this.generation && this.state().enabled && this.issued.has(ticket) && this.authority?.current?.() !== false
   }
 
   /** Invalidate pending results when an authorized source is withdrawn or its identity changes. */

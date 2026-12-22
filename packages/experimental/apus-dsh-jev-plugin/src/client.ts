@@ -1,4 +1,5 @@
 /** HTTP System One provider for a local or remote vLLM-compatible Jev gateway. */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { TypeSafeClient, APIError, APITimeoutError, type Questions } from '@typesafe-ai/sdk'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
@@ -33,12 +34,58 @@ const positionsReply = z.object({
 /** Fetch seam used by tests and by the built-in provider. */
 export type JevFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 
+/** One local scheduling group may make zero, one or several inference requests. */
+export const jevTiming = new AsyncLocalStorage<{
+  httpRequests: number
+  httpResponses: number
+  firstSend?: number
+  lastBody?: number
+  headersMs: number
+  bodies: number
+  inputTokens: number | null
+  outputTokens: number | null
+  encodedSequences: number | null
+}>()
+
+// Only accept explicit usage counters. A sequence count cannot be derived from the number of HTTP calls or questions.
+function recordBody(value: unknown): void {
+  const timing = jevTiming.getStore()
+  if (!timing) return
+  timing.lastBody = performance.now()
+  timing.bodies++
+  const usage = value && typeof value === 'object' && 'usage' in value ? value.usage : undefined
+  const counters = usage && typeof usage === 'object' ? usage : {}
+  const sum = (prior: number | null, n: unknown) => prior !== null && typeof n === 'number' && Number.isSafeInteger(n)
+    && n >= 0 && Number.isSafeInteger(prior + n) ? prior + n : null
+  timing.inputTokens = sum(timing.inputTokens, 'input_tokens' in counters ? counters.input_tokens
+    : 'prompt_tokens' in counters ? counters.prompt_tokens : undefined)
+  timing.outputTokens = sum(timing.outputTokens, 'output_tokens' in counters ? counters.output_tokens
+    : 'completion_tokens' in counters ? counters.completion_tokens : undefined)
+  timing.encodedSequences = sum(timing.encodedSequences, 'encoded_sequences' in counters ? counters.encoded_sequences : undefined)
+}
+
+// A Web profile can load the built provider and resolve its consumer's import to source.
+// Share only genuine instances, not errors with a matching name or user-supplied fields.
+const providerErrorKey = Symbol.for('dsh.jev.provider-errors.v1')
+const registry: typeof globalThis & { [providerErrorKey]?: WeakSet<Error> } = globalThis
+const providerErrors = registry[providerErrorKey] ?? new WeakSet<Error>()
+registry[providerErrorKey] = providerErrors
+
 /** Provider error with a public Jev failure class. */
 export class JevProviderError extends Error {
   override name = 'JevProviderError'
 
   constructor(readonly failure: JevFailure, options?: ErrorOptions) {
     super(failure.message, options)
+    providerErrors.add(this)
+  }
+
+  /** Recognize provider failures across copies without widening checks on subclasses.
+   * @param value - The thrown value.
+   * @returns Whether the value belongs to the requested error class.
+   */
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return this === JevProviderError ? value instanceof Error && providerErrors.has(value) : super[Symbol.hasInstance](value)
   }
 }
 
@@ -149,6 +196,18 @@ export class SystemOneProvider implements JevProvider {
     if (this.options.protocol !== 'chat-completions') return Buffer.byteLength(JSON.stringify(this.systemOneBody(request)))
     return Math.max(...Object.entries(request.questions).map(([name, question]) =>
       Buffer.byteLength(this.chatBody(request.state, name, question).body)))
+  }
+
+  private async postHttp(input: RequestInfo | URL, init: RequestInit): Promise<Response> {
+    const timing = jevTiming.getStore()
+    if (!timing) return this.fetcher(input, init)
+    const sent = performance.now()
+    timing.firstSend ??= sent
+    timing.httpRequests++
+    const response = await this.fetcher(input, init)
+    timing.httpResponses++
+    timing.headersMs += performance.now() - sent
+    return response
   }
 
   private positionBody({ instruction, prefill, count }: JevPositionRequest): string {
@@ -324,7 +383,7 @@ export class SystemOneProvider implements JevProvider {
         fetch: async (input, init) => {
           const headers = new Headers(init?.headers)
           if (key === undefined) headers.delete('authorization')
-          const response = await this.fetcher(input, { ...init, headers })
+          const response = await this.postHttp(input, { ...init, headers })
           // Keep the network body locked until drained; cloning it in the SDK races Node's abort cleanup.
           const body = response.body === null ? null : await response.arrayBuffer()
           return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
@@ -332,6 +391,7 @@ export class SystemOneProvider implements JevProvider {
       })
       const raw = await Promise.race([client.systemOne(body, { signal: combined }), cancelled.promise])
       combined.throwIfAborted()
+      recordBody(raw)
       try {
         return parseJevResponse(raw, normalized)
       } catch (error) {
@@ -444,6 +504,7 @@ export class SystemOneProvider implements JevProvider {
       const response = await Promise.race([this.post(body, key, stop, 'error', path), cancelled.promise])
       const raw: unknown = await Promise.race([response.json(), cancelled.promise])
       stop.throwIfAborted()
+      recordBody(raw)
       return raw
     } catch (error) {
       signal?.throwIfAborted()
@@ -461,7 +522,7 @@ export class SystemOneProvider implements JevProvider {
     path: 'chat/completions' | 'systemone' = 'chat/completions',
   ): Promise<Response> {
     const base = this.options.endpoint.replace(/\/v1$/, '')
-    const response = await this.fetcher(`${base}/v1/${path}`, {
+    const response = await this.postHttp(`${base}/v1/${path}`, {
       method: 'POST', body, signal, ...redirect === undefined ? {} : { redirect },
       headers: { 'content-type': 'application/json', ...key === undefined ? {} : { authorization: `Bearer ${key}` } },
     })
@@ -483,6 +544,7 @@ export class SystemOneProvider implements JevProvider {
     const { body, options } = this.chatBody(state, name, question)
     const response = await this.post(body, key, signal)
     const payload = await response.json() as ChatCompletionPayload
+    recordBody(payload)
     const usage = payload.usage === undefined ? undefined : {
       ...payload.usage.prompt_tokens === undefined ? {} : { inputTokens: payload.usage.prompt_tokens },
       ...payload.usage.completion_tokens === undefined ? {} : { outputTokens: payload.usage.completion_tokens },

@@ -752,8 +752,20 @@ export interface Config {
   readonly maxFrameBytes: number
   /** Maximum total query and document windows in one request. */
   readonly maxGrams: number
-  /** Maximum time for queuing, starting and using the worker, in milliseconds. */
+  /** One execution deadline after the worker is ready. */
   readonly timeoutMs: number
+  /** Limit for starting a worker and completing its handshake. Defaults to timeoutMs. */
+  readonly startupTimeoutMs?: number
+  /** Absolute request budget shared by both attempts; defaults to queueTimeoutMs plus timeoutMs. */
+  readonly requestTimeoutMs?: number
+  /** Independent time limit for waiting for a slot. */
+  readonly queueTimeoutMs?: number
+  /** Number of lazily started, independently cancellable local workers. */
+  readonly workerCount?: number
+  /** Slots reserved for ranking and fusion, not document indexing. */
+  readonly reservedQueryWorkers?: number
+  /** Combined serialized request budget, including queue entries and envelope allowances. */
+  readonly maxPendingBytes?: number
   /** Active and waiting requests combined. One preserves immediate rejection while busy. */
   readonly maxPendingRequests?: number
   /** Maximum number of compensation candidates without comparable tags. */
@@ -991,6 +1003,10 @@ export interface Config {
   readonly maxRequestBytes?: number
   /** Total input bytes reserved by active requests on this service. Protected default: 64 KiB. */
   readonly maxInFlightBytes?: number
+  /** Total input reservations of waiting groups, separate from active requests. */
+  readonly maxQueuedBytes?: number
+  /** Maximum consecutive online grants before an eligible background group takes a turn. */
+  readonly maxOnlineBurst?: number
   /** Stop built-in calls after a gateway failure until plugin reload. Defaults to four permits when enabled. */
   readonly stopOnProviderFailure?: boolean
   /** Use the three-field native request and reserve shared state once per question. */
@@ -1107,7 +1123,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-continuum-jev`
 
 - `refs`: [`System3DataClass`](../packages/experimental/system3-policy/src/index.ts) · [`System3PrivacyPolicy`](../packages/experimental/system3-policy/src/index.ts)
-- `source`: [`packages/experimental/continuum-jev/src/index.ts:340`](../packages/experimental/continuum-jev/src/index.ts)
+- `source`: [`packages/experimental/continuum-jev/src/index.ts:386`](../packages/experimental/continuum-jev/src/index.ts)
 
 ```ts config-catalog
 /** Profile settings resolve the same explicit configuration used by direct consumers. */
@@ -1133,6 +1149,12 @@ export interface ContinuumJevConfig {
   readonly evidenceSelection?: boolean
   /** Lowest probability for `threshold` or evidence selection, from 0 to 1. Omitted means 0.7. */
   readonly minRelevance?: number
+  /** Legacy threshold scoring depth. Product keep/drop decisions do not use this cap. */
+  readonly initialCandidates?: number
+  /** Total question budget per turn for direction, ranking, classification and search. */
+  readonly maxRecallQuestions?: number | undefined
+  /** Total memory decision time per turn, including queue time and checkpoint waits. */
+  readonly recallTimeoutMs?: number
   /** Candidate count above which category matching controls eligibility. Omitted means 16. */
   readonly routeAbove?: number
   /** Keep positive lexical matches eligible when L1 does not confirm them. Off by default. */
@@ -1166,7 +1188,7 @@ export interface ContinuumJevConfig {
   /** Process-wide tag batch ceiling. Omission allows four native batches or one legacy position batch. */
   readonly batchTagConcurrency?: number
   /**
-   * Candidate count at most sent to Reflex relevance (K1), from 1 to 16.
+   * Candidate count at most sent to Reflex relevance (K1), from 1 to 128.
    * Omitted means the protocol limit when the caller supplies no limits.
    */
   readonly maxRerankCandidates?: number
@@ -2355,7 +2377,7 @@ export interface Config extends ProtocolConfig {
 
 - `inject`: `llm`
 - `refs`: `Api` (`@earendil-works/pi-ai`) · `CacheRetention` (`@earendil-works/pi-ai`) · `Model` (`@earendil-works/pi-ai`) · `ModelThinkingLevel` (`@earendil-works/pi-ai`) · `OpenAICompletionsCompat` (`@earendil-works/pi-ai`) · [`RetryPolicyConfig`](../packages/llm/llm/src/index.ts) · `ThinkingBudgets` (`@earendil-works/pi-ai`) · `Transport` (`@earendil-works/pi-ai`) · `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/llm/llm-pi-ai/src/config.ts:229`](../packages/llm/llm-pi-ai/src/config.ts)
+- `source`: [`packages/llm/llm-pi-ai/src/config.ts:235`](../packages/llm/llm-pi-ai/src/config.ts)
 
 ```ts config-catalog
 /** Plugin configuration: the provider routes this instance owns. */
@@ -2436,6 +2458,12 @@ export interface PiAiProviderProfile {
   thinkingBudgets?: ThinkingBudgets
   /** Prompt-cache retention preference. */
   cacheRetention?: CacheRetention
+  /**
+   * Omit an empty `tools` array before sending an `openai-completions`
+   * request. Gateways that reject `tools: []` still receive the historical
+   * tool messages unchanged.
+   */
+  omitEmptyTools?: boolean
   /** Streaming transport preference. */
   transport?: Transport
   /** HTTP/provider SDK timeout in milliseconds. */

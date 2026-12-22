@@ -329,6 +329,8 @@ export function historySourceTimes(replayId: string, messages: readonly Standard
   }
 }
 
+type RollingAdmission = (write: () => Promise<void>, slots: number) => Promise<{ indexed: Promise<void | false> }>
+
 /** Append a replay's missing historical source events without delivering messages to an Agent or model. */
 export class HistoryReplayWriter {
   constructor(private readonly replayId: string, private readonly messages: readonly StandardHistoryMessage[]) {}
@@ -362,6 +364,9 @@ export class HistoryReplayWriter {
    * @param captureSource - optional synchronous wrapper for an original source append.
    * @param admitTurn - admits newly appended turns before their durable progress checkpoints.
    * @param window - optional per-request budget for user and assistant judgements across whole turns.
+   * @param overlapBytes - maximum source bytes awaiting confirmation on a fresh replay.
+   * @param rolling - synchronous source publication, then separate judgement and ordered index settlement.
+   * @param slots - independent per-session judgement capacity, without the transport batch multiplier.
    */
   async write(
     session: Session,
@@ -369,12 +374,82 @@ export class HistoryReplayWriter {
     checkpoint: (index: number, throughSeq: SessionSeq, turn: number, group?: { first: boolean; last: boolean }) => Promise<void>,
     settleTurn?: (turn: number, nextMessageIndex: number, stepEndSeq: SessionSeq, closedThroughSeq?: SessionSeq) => Promise<boolean>,
     captureSource?: (append: () => SessionEvent) => SessionEvent,
-    admitTurn?: (write: () => Promise<void>, afterSeq?: SessionSeq) => Promise<void>,
+    admitTurn?: (write: () => Promise<void>, afterSeq?: SessionSeq, next?: () => Promise<void>) => Promise<void>,
     window?: number,
+    overlapBytes = 0,
+    rolling?: RollingAdmission,
+    slots = window,
   ): Promise<void> {
     const publish = (entry: SourceEntry) => {
       const append = () => appendSource(session, entry, this.replayId)
       return captureSource === undefined ? append() : captureSource(append)
+    }
+    if (rolling && !events.length && !settleTurn && slots !== undefined && slots > 1 && overlapBytes > 0) {
+      const active = new Set<Promise<void>>()
+      const pending: Promise<void>[] = []
+      let missingIndex = false
+      let occupied = 0
+      let bytes = 0
+      let count = 0
+      let failure: { error: unknown } | undefined
+      let ordered = Promise.resolve()
+      let turn: SourceEntry[] = []
+      const fail = (error: unknown) => { failure ??= { error } }
+      const stopOnError = () => { if (failure) throw failure.error }
+      const ceiling = 2 * (window ?? slots)
+      try {
+        for (const entry of sourceEntries(this.messages)) {
+          turn.push(entry)
+          if (entry.type !== 'turn/end') continue
+          const rows = turn
+          turn = []
+          const records = rows.filter(row => 'content' in row).length
+          const weight = Number(rows.some(row => row.type === 'user/message')) + Number(rows.some(row => row.type === 'assistant/message'))
+          const size = Buffer.byteLength(JSON.stringify(rows))
+          if (records > ceiling || size > overlapBytes) throw new RangeError('Replay turn exceeds the configured admission window')
+          while (count + records > ceiling || bytes + size > overlapBytes) {
+            await pending[0]
+            stopOnError()
+          }
+          while (occupied + weight > slots) {
+            await Promise.race(active)
+            stopOnError()
+          }
+          stopOnError()
+          let throughSeq: SessionSeq | undefined
+          bytes += size
+          count += records
+          occupied += weight
+          const began = performance.now()
+          const admission = rolling(() => {
+            for (const row of rows) throughSeq = publish(row).seq
+            return Promise.resolve()
+          }, weight)
+          const judged = admission.then(() => {
+            if (throughSeq === undefined) throw new Error('replay turn was not appended')
+          }).catch(fail).finally(() => {
+            occupied -= weight
+            active.delete(judged)
+          })
+          active.add(judged)
+          const indexed = admission.then(async result => result.indexed).catch(fail)
+          ordered = ordered.then(async () => {
+            if (await indexed === false) missingIndex = true
+            stopOnError()
+            if (missingIndex) return
+            if (throughSeq === undefined) throw new Error('replay turn was not appended')
+            await checkpoint(entry.index, throughSeq, entry.turn)
+            if (process.env.DSH_HISTORY_DIAGNOSTICS === '1') process.stderr.write(`DSH_HISTORY_DIAG_ROLLING ${JSON.stringify({
+              turn: entry.turn, bytes, count, occupied, elapsedMs: performance.now() - began,
+            })}\n`)
+          }).catch(fail).finally(() => { count -= records; bytes -= size; void pending.shift() })
+          pending.push(ordered)
+        }
+      } finally {
+        await ordered
+      }
+      stopOnError()
+      return
     }
     let alreadyStored = this.verifyPrefix(events)
     const storedTurnEnds = events.filter(event => event.type === 'turn/end')
@@ -390,25 +465,45 @@ export class HistoryReplayWriter {
       const batch: SourceEntry[] = []
       const turn: SourceEntry[] = []
       let cost = 0
-      const flush = async () => {
-        if (!batch.length) return
+      const canPair = window !== undefined && window > 1 && overlapBytes > 0 && events.length === 0
+      let held: SourceEntry[] | undefined
+      let heldBytes = 0
+      const commit = async (entries: SourceEntry[], next?: SourceEntry[]) => {
         const first = stored[position]
         const points: [number, SessionSeq, number][] = []
-        await admitTurn(() => {
-          for (const entry of batch) {
+        const append = (rows: SourceEntry[]) => () => {
+          for (const entry of rows) {
             const event = stored[position++] ?? publish(entry)
             if (entry.type === 'turn/end') points.push([entry.index, event.seq, entry.turn])
           }
           return Promise.resolve()
-        }, first === undefined ? undefined : SessionSeq(Number(first.seq) - 1))
-        if (!points.length) throw new Error('replay turn was not appended')
+        }
+        await admitTurn(append(entries), first === undefined ? undefined : SessionSeq(Number(first.seq) - 1),
+          next === undefined ? undefined : append(next))
+        if (!points.length || points.at(-1)?.[0] !== (next ?? entries).at(-1)?.index) {
+          throw new Error('replay turn was not appended')
+        }
         // A progress flush drains admission and would deadlock inside its own admission callback.
         for (const [index, point] of points.entries()) {
           if (points.length === 1) await checkpoint(...point)
           else await checkpoint(...point, { first: index === 0, last: index === points.length - 1 })
         }
-        batch.length = 0
+      }
+      const flush = async () => {
+        if (!batch.length) return
+        const rows = batch.splice(0)
         cost = 0
+        if (!canPair) return commit(rows)
+        const bytes = Buffer.byteLength(JSON.stringify(rows), 'utf8')
+        if (held) {
+          const prior = held
+          held = undefined
+          if (heldBytes + bytes <= overlapBytes) return commit(prior, rows)
+          await commit(prior)
+        }
+        if (bytes >= overlapBytes) return commit(rows)
+        held = rows
+        heldBytes = bytes
       }
       for (const entry of sourceEntries(this.messages)) {
         turn.push(entry)
@@ -427,6 +522,7 @@ export class HistoryReplayWriter {
         turn.length = 0
       }
       await flush()
+      if (held) await commit(held)
       return
     }
     let closedTurns = 0

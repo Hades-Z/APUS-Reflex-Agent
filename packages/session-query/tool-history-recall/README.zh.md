@@ -141,7 +141,7 @@ The session log preserves original conversation behind checkpoints and source-ev
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **仅限当前会话** — 工具读取调用者自己的会话；其他会话由 `dsh-tool-session-query` 覆盖。
+- **会话范围** — 默认只读当前会话。仅在插件启动时设置 `CONTINUUM_CROSS_SESSION_MEMORY=true` 才允许指定其他 `session_id`，仍需通过工作区授权。即使开启共享，Continuum 仍可将原文回读限制在当前会话。
 - **整份日志读取** — 每次调用通过 `ctx.sessionQuery.readSession` 读取完整会话日志，耗时与日志长度成线性。
 - **字面搜索** — 匹配为不区分大小写的字面文本，不支持正则或语义匹配。
 

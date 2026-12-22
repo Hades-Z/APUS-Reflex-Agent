@@ -9,6 +9,14 @@ import type { MemoryRecord } from './records.ts'
 import { rankedMemoryCandidate, type MemoryCandidate } from './retrieval.ts'
 import { evidenceMatches, evidenceSpan, evidenceTerms, rankEvidence, searchSubject, withSourcePeers } from './evidence-recall.ts'
 
+/** Identify the worker's scoped read conflict without relying on a shared module instance.
+ * @param error - Failure returned by the ranking transport.
+ * @returns True only for the snapshot conflict response, not for invalid input or a timeout.
+ */
+export function isSnapshotConflict(error: unknown): boolean {
+  return error instanceof Error && error.name === 'JsonRpcResponseError' && 'code' in error && error.code === -32041
+}
+
 /** One recall request shared by the draft and completion stages. */
 export interface HybridRecallRequest {
   /** Revisions already present in this request. Remove them before route depth truncation, not before gating. */
@@ -233,19 +241,29 @@ export async function completeHybridRecall(
   const fusionInput = single
     ? gate.routes.map(route => route.rows[0] === firstDirect ? route : { ...route, rows: [] })
     : gate.routes
-  const fusion = await ranker.fuse(selector, fusionInput, completion.limits, signal)
+  const contributions = completion.authorized ? distinctWindows(fusionInput) : fusionInput
+  const fusionLimits = completion.limits.rankAll
+    ? { ...completion.limits, maxRerankCandidates: Math.max(1, contributions.reduce((n, route) => n + route.rows.length, 0)) }
+    : completion.limits
+  const fusion = await ranker.fuse(selector, contributions, fusionLimits, signal)
   signal.throwIfAborted()
-  const ordered = dedupeFused([...fusion.fusedCases]
+  const fused = dedupeFused([...fusion.fusedCases]
     .filter(item => Number.isFinite(item.fusedScore) && item.fusedScore > 0)
-    .sort(compareFused)).map((item) => {
-    if (completion.authorized === undefined || item.matchSpan !== undefined) return item
-    const contributing = gate.routes.filter(route => (item.routeContributions[route.routeId] ?? 0) > 0)
-      .flatMap(route => route.rows.filter(row => keyOf(row.key) === keyOf(item) && row.sourceSpans.length > 0))
-      .sort((a, b) => a.rank - b.rank)
-    const matchSpan = contributing[0]?.sourceSpans[0]
+    .sort(compareFused))
+  const byRoute = completion.authorized && fused.some(item => item.matchSpan === undefined)
+    ? gate.routes.map(route => ({ id: route.routeId, rows: new Map(route.rows.map(row => [keyOf(row.key), row])) })) : []
+  const ordered = fused.map((item) => {
+    if (!byRoute.length || item.matchSpan !== undefined) return item
+    const key = keyOf(item)
+    let best: RankedRouteRow | undefined
+    for (const route of byRoute) {
+      const row = route.rows.get(key)
+      if (row?.sourceSpans.length && (item.routeContributions[route.id] ?? 0) > 0 && (!best || row.rank < best.rank)) best = row
+    }
+    const matchSpan = best?.sourceSpans[0]
     return matchSpan ? { ...item, matchSpan } : item
   })
-  const k1 = completion.limits.maxRerankCandidates
+  const k1 = completion.limits.rankAll ? ordered.length : completion.limits.maxRerankCandidates
   // A verified readback can advance only inside this snapshot's gated, positive fusion.
   // Preserve the best direct result and never manufacture a score or a second binding.
   const readbackKeys = new Set(completion.readbacks?.map(item => keyOf({ recordId: item.id, revision: item.record.revision })))
@@ -322,11 +340,12 @@ export interface L1GateOutcome {
 export function applyL1Gate(routes: readonly RankedRoute[], input: L1GateInput): L1GateOutcome {
   const unique = new Set<string>()
   for (const route of routes) for (const row of route.rows) unique.add(keyOf(row.key))
-  const triggered = unique.size > input.limits.routeAbove
+  const triggered = !input.limits.rankAll && unique.size > input.limits.routeAbove
   const selectedTagIds = input.status === 'settled' ? input.selectedTagIds : []
   if (!triggered) {
     return {
-      routes: routes.map(route => truncateRoute(route, input.limits.maxRerankCandidates, input.visible)),
+      routes: routes.map(route => truncateRoute(route,
+        input.limits.rankAll ? route.rows.length : input.limits.maxRerankCandidates, input.visible)),
       evidence: Object.freeze({ triggered: false, status: 'not-triggered', selectedTagIds, excludedKeys: [] }),
       active: true,
     }
@@ -428,6 +447,9 @@ export function toMemoryCandidates(
   return Object.freeze({ candidates: Object.freeze(candidates), dropped: Object.freeze(dropped) })
 }
 
+/** Upper bound on logical reranking, independent of each provider's transport limits. */
+export const MAX_RERANK_CANDIDATES = 128
+
 /** Validate the hybrid ranking limits frozen by the plan.
  * @param limits - deployment settings for K1, K2, route capacity and fusion.
  */
@@ -444,7 +466,7 @@ export function assertHybridLimits(limits: HybridRankingLimits): void {
   positive('queryCacheEntries', limits.queryCacheEntries)
   positive('maxPostingRows', limits.maxPostingRows)
   positive('maxSourceSpansPerTerm', limits.maxSourceSpansPerTerm)
-  if (limits.maxRerankCandidates > 16) throw new TypeError('maxRerankCandidates must not exceed 16')
+  if (limits.maxRerankCandidates > MAX_RERANK_CANDIDATES) throw new TypeError(`maxRerankCandidates must not exceed ${MAX_RERANK_CANDIDATES}`)
   if (limits.maxCandidates > limits.maxRerankCandidates) throw new TypeError('maxCandidates must not exceed maxRerankCandidates')
   if (limits.maxRerankCandidates > limits.maxPool) throw new TypeError('maxRerankCandidates must not exceed maxPool')
   if (!Number.isFinite(limits.bm25K1) || limits.bm25K1 <= 0) throw new TypeError('bm25K1 must be positive')
@@ -457,15 +479,35 @@ function truncateRoute(route: RankedRoute, depth: number, visible?: ReadonlyMap<
     .sort(compareRows)
   const ranked: RankedRouteRow[] = []
   const seen = new Set<string>()
-  for (const row of rows) {
+  let rank = 0
+  for (const [index, row] of rows.entries()) {
+    // Equal scores share their first position. Even duplicate revisions count towards lower ranks.
+    if (row.score !== rows[index - 1]?.score) rank = index + 1
+    if (rank > depth) break
     const key = keyOf(row.key)
     if (seen.has(key)) continue
     seen.add(key)
-    const rank = 1 + rows.filter(other => other.score > row.score).length
-    if (rank > depth) continue
     ranked.push(Object.freeze({ ...row, rank }))
   }
   return Object.freeze({ routeId: route.routeId, rows: Object.freeze(ranked) })
+}
+
+// Count overlapping direct-window evidence at its best rank. Preserve the unmodified routes for source attribution.
+function distinctWindows(routes: readonly RankedRoute[]): readonly RankedRoute[] {
+  const windows = routes.filter(route => DIRECT_ROUTES.includes(route.routeId)).flatMap(route => route.rows)
+    .sort((a, b) => a.rank - b.rank)
+  const accepted = new Map<string, RankedRouteRow['sourceSpans']>()
+  const redundant = new Set<RankedRouteRow>()
+  for (const row of windows) {
+    if (!row.sourceSpans.length) continue
+    const id = keyOf(row.key)
+    const prior = accepted.get(id) ?? []
+    const remaining = row.sourceSpans.filter(span => !prior.some(old => old.start < span.end && span.start < old.end))
+    if (!remaining.length) redundant.add(row)
+    else accepted.set(id, [...prior, ...remaining])
+  }
+  return routes.map(route => DIRECT_ROUTES.includes(route.routeId)
+    ? { ...route, rows: route.rows.filter(row => !redundant.has(row)) } : route)
 }
 
 function compareRows(left: RankedRouteRow, right: RankedRouteRow): number {

@@ -8,18 +8,18 @@ import SessionStore, { SessionId, SessionLogOffset, SessionSeq, type SessionEven
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
 import { mkdtemp, readdir, rm, readFile, writeFile, copyFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import { JsonStorageBackend } from '../../../storage/storage-json/src/index.ts'
 import { comparisonOptions, type ComparisonInput, type ComparisonResult } from '../src/conflict.ts'
 import { thresholdEvidence } from './threshold-evidence.ts'
 import Jev from '../../../experimental/apus-dsh-jev-plugin/src/index.ts'
-import ContinuumMemory from '../src/service.ts'
+import ContinuumMemory, { type ContinuumConfig } from '../src/service.ts'
 import { MemoryId, type MemoryAttachmentDerivation, type MemorySourceRef } from '../src/records.ts'
 import { MemoryRecordIndex } from '../src/memory-index.ts'
 import { ContinuumMemoryIndexStore } from '../src/bm25-store.ts'
@@ -167,6 +167,7 @@ const contexts: Context[] = []
 const readers: ContinuumMemoryIndexStore[] = []
 const roots: string[] = []
 afterEach(async () => {
+  vi.unstubAllEnvs()
   await Promise.all(readers.splice(0).map(store => store.close(50)))
   await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose()))
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
@@ -187,6 +188,12 @@ async function harness(
     }
     readonly algorithm?: typeof ALGORITHM
     readonly executionAdmission?: 'verified'
+    readonly online?: 'lexical' | 'hybrid'
+    readonly windowSlots?: number
+    readonly windowBytes?: number
+    readonly maxPendingWrites?: number
+    readonly accessPolicy?: ContinuumConfig['accessPolicy']
+    readonly withTool?: boolean
     readonly sharing?: 'scoped' | 'session'
     readonly projectGrant?: string
     readonly coverage?: boolean
@@ -213,9 +220,16 @@ async function harness(
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(AgentLoop, { agents: [] })
-  ctx.llm.registerAdapter(['recording'], new MockAdapter([textResponse('unused')]))
+  const adapter = new MockAdapter([
+    ...(reopen?.withTool ? [toolCallResponse('tool-1', 'check', {})] : []), textResponse('first answer'), textResponse('second answer'),
+  ])
+  ctx.llm.registerAdapter(['recording'], adapter)
+  if (reopen?.withTool) ctx.tools.register(defineContentToolFixture({
+    name: 'check', description: 'Check the local calendar.', parameters: {},
+    async execute() { return [{ type: 'text' as const, text: 'tool confirmation' }] },
+  }))
   await ctx.plugin(Jev, { endpoint: 'http://127.0.0.1:1', model: 'jev-test' })
-  const ranker = new TestRanker(ctx, gate, fail)
+  const ranker = new TestRanker(reopen?.online === 'lexical' ? ctx.isolate('continuumTextRanker') : ctx, gate, fail)
   ranker.algorithm = reopen?.algorithm ?? ALGORITHM
   if (withTags) await ctx.plugin(TestAdmitter)
   let selector!: TestSelector
@@ -226,11 +240,16 @@ async function harness(
     ctx.effect(() => () => backend.close())
   }
   await ctx.plugin(ContinuumMemory, {
+    ...(reopen?.online ? { historyRetainTokens: 1 } : {}),
+    ...(reopen?.windowSlots ? { historyReplayConcurrency: reopen.windowSlots } : {}),
+    ...(reopen?.windowBytes ? { historyReplayOverlapBytes: reopen.windowBytes } : {}),
+    ...(reopen?.accessPolicy ? { accessPolicy: reopen.accessPolicy } : {}),
+    ...(reopen?.maxPendingWrites ? { maxPendingWrites: reopen.maxPendingWrites } : {}),
     ...(reopen?.coverage ? { evidenceCoverageMode: 'active' as const, historyRetainTokens: 1 } : {}),
     ...(reopen?.compare ? { conflict: { queryMode: 'active' as const, writeMode: 'active' as const, singleWriter: true,
       calibrationVersion: 'test', minChoiceConfidence: 0.8, comparisonTimeoutMs: 5000 } } : {}),
     enabled: true, mode: 'active', admission, executionAdmission: reopen?.executionAdmission ?? 'off', scopes: ['workspace'],
-    candidatePool: 'hybrid', userPartition: 'user-a', indexPath,
+    candidatePool: reopen?.online ?? 'hybrid', userPartition: 'user-a', indexPath,
     ...(reopen?.sharing ? { sharing: reopen.sharing, projectGrant: reopen.projectGrant } : {}),
     maxCandidates: reopen?.limits?.maxCandidates ?? 8,
     maxPool: reopen?.limits?.maxPool ?? 16,
@@ -249,7 +268,7 @@ async function harness(
       sessionId, agentOptions: { provider: 'recording', model: 'recording' }, seed: reopen.seed,
       meta: { isSeeded: true }, inheritedEventCount: SessionLogOffset(reopen.seed.length),
     })).agent
-  return { ctx, agent, service: ctx.continuumMemory, indexPath, persistenceRoot, ranker, selector }
+  return { ctx, agent, adapter, service: ctx.continuumMemory, indexPath, persistenceRoot, ranker, selector }
 }
 
 async function readSnapshot(path: string, algorithm = ALGORITHM) {
@@ -394,6 +413,7 @@ describe('hybrid create indexing', () => {
   })
 
   it('reopens the existing SQLite snapshot instead of restarting its version', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
     const first = await harness(Promise.resolve())
     const firstSource = sourceMessage(first.agent)
     first.service.create(first.agent, {
@@ -418,7 +438,33 @@ describe('hybrid create indexing', () => {
     expect(snapshot.documents.map(document => document.key.recordId).sort()).toEqual(['record-a', 'record-b'])
   })
 
+  it('isolates the same SQLite index at startup without a cross-session grant', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', undefined)
+    const writer = await harness(Promise.resolve(), false, 'explicit', false, { sessionId: 'local-writer', sharing: 'scoped' })
+    const event = sourceMessage(writer.agent)
+    const created = writer.service.create(writer.agent, {
+      id: MemoryId('local-ink'), kind: 'fact', scope: 'workspace', content: 'red green',
+      sourceRefs: [{ sessionId: writer.agent.session.id, eventSeq: event.seq }],
+    })
+    await writer.service.whenSettled(writer.agent)
+    const keys = [{ recordId: String(created.id), revision: 1 }]
+    const signal = new AbortController().signal
+    expect((await writer.service.resolveRecordKeys(writer.agent, keys, signal))[0]?.record?.content).toBe('red green')
+    expect(await writer.ctx.sessions.flush(writer.agent.session)).toBe(true)
+    await writer.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(writer.ctx), 1)
+    const reader = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'isolated-reader', indexPath: writer.indexPath, persistenceRoot: writer.persistenceRoot, sharing: 'scoped',
+    })
+    expect((await reader.service.resolveRecordKeys(reader.agent, keys, signal))[0]?.record).toBeUndefined()
+    const ticket = reader.service.controller(reader.agent).beginRead({ scopes: ['workspace'] })!
+    const draft = await reader.service.beginHybridRecall(reader.agent, ticket, 'red green', 1, 1, signal)
+    expect(draft?.activeRecords).toBe(0)
+    expect(draft?.candidates).toEqual([])
+  })
+
   it('resolves a record from a closed source Session without substituting another revision', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
     const first = await harness(Promise.resolve())
     const source = sourceMessage(first.agent)
     const created = first.service.create(first.agent, {
@@ -443,6 +489,7 @@ describe('hybrid create indexing', () => {
   })
 
   it('applies owner and project grants before cold readback and refuses another session’s private records', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
     const first = await harness(Promise.resolve(), false, 'explicit', false, {
       sessionId: 'scope-writer', sharing: 'scoped', projectGrant: 'project-1',
     })
@@ -482,6 +529,7 @@ describe('hybrid create indexing', () => {
   })
 
   it('links a change between two source sessions at write time and uses both originals at question time', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
     const h = await harness(Promise.resolve(), false, 'explicit', false, {
       sessionId: 'scope-reader', sharing: 'scoped', compare: true,
     })
@@ -526,6 +574,7 @@ describe('hybrid create indexing', () => {
   })
 
   it('keeps legal derived text but rejects mismatched attachment evidence', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
     const first = await harness(Promise.resolve())
     const definitions = [
       { id: 'missing', status: 'missing' as const, bytes: 3, text: 'item settled' },
@@ -558,6 +607,7 @@ describe('hybrid create indexing', () => {
   })
 
   it('replays a missing SQLite index and its settled tags without reclassifying', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
     const first = await harness(Promise.resolve(), true, 'user-message', true)
     sourceMessage(first.agent)
     await Promise.resolve()
@@ -666,6 +716,7 @@ describe('hybrid create indexing', () => {
   })
 
   it('recovers a record whose source refs span sessions', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
     const first = await harness(Promise.resolve(), true, 'explicit')
     const primarySource = sourceMessage(first.agent)
     const secondary = await first.ctx.agentLoop.create(SessionId('hybrid-secondary-source'), {
@@ -736,6 +787,61 @@ describe('hybrid create indexing', () => {
     expect(new Set(snapshot.sources.map(source => String(source.sessionId)))).toEqual(
       new Set([String(first.agent.session.id), String(secondary.session.id)]))
   })
+
+  it('rebuilds a stale draft once and never retries a ranking budget failure', async () => {
+    const h = await harness(Promise.resolve())
+    const source = sourceMessage(h.agent)
+    h.service.create(h.agent, {
+      id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content: 'red green',
+      sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }],
+    })
+    await h.service.whenSettled(h.agent)
+    const ticket = h.service.controller(h.agent).beginRead({ userPartition: 'user-a', scopes: ['workspace'] })!
+    const begin = () => h.service.beginHybridRecall(h.agent, ticket, 'red green', 1, 1, new AbortController().signal)
+    const stale = Object.assign(new Error('Continuum snapshot changed'), { code: -32041, name: 'JsonRpcResponseError' })
+    const rank = vi.spyOn(h.ranker, 'rankStored').mockRejectedValueOnce(stale)
+    const stage = await begin()
+    expect(rank).toHaveBeenCalledTimes(2)
+    expect(stage?.request.selector.scopeFingerprint).toMatch(/^[a-f0-9]{64}$/u)
+    rank.mockRejectedValueOnce(stale).mockRejectedValueOnce(stale)
+    await expect(begin()).resolves.toBeUndefined()
+    expect(rank).toHaveBeenCalledTimes(4)
+    const invalid = Object.assign(new Error('Invalid Continuum input'), { code: -32602 })
+    rank.mockRejectedValueOnce(invalid)
+    await expect(begin()).rejects.toBe(invalid)
+    expect(rank).toHaveBeenCalledTimes(5)
+  })
+
+  it('matches seven routes to exact revisions without rescanning all rows per candidate', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'wide-query', limits: { maxPool: 500, maxCandidates: 8, maxRerankCandidates: 8 },
+    })
+    const keys = Array.from({ length: 500 }, (_, i) => {
+      const source = sourceMessage(h.agent)
+      const id = MemoryId(`wide-${String(i).padStart(3, '0')}`)
+      h.service.create(h.agent, { id, kind: 'fact', scope: 'workspace', content: 'red green',
+        sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }] })
+      return { recordId: id, revision: 1 }
+    })
+    await h.service.whenSettled(h.agent)
+    const ticket = h.service.controller(h.agent).beginRead({ userPartition: 'user-a', scopes: ['workspace'] })!
+    let visits = 0
+    const directRoutes = (['2', '3', '4', '5', '6', '7', '8'] as const).map(routeId => ({
+      routeId, rows: keys.map((key, index) => ({
+        get key() { visits++; return routeId === '8' ? { ...key, revision: 2 } : key },
+        rank: index + 1, score: Number(routeId), matchedTerms: ['red'], sourceSpans: [{ start: 0, end: 3 }],
+      })),
+    }))
+    vi.spyOn(h.ranker, 'rankStored').mockImplementationOnce(async selector => ({
+      snapshotVersion: selector.snapshotVersion!, candidateKeys: keys, directRoutes, metadataRoute: { routeId: 'metadata', rows: [] },
+      unranked: [], budgetDrops: [], unsettled: [],
+    }))
+    const start = performance.now()
+    const stage = await h.service.beginHybridRecall(h.agent, ticket, 'red', 1, 1, new AbortController().signal)
+    if (process.env.DSH_HISTORY_DIAGNOSTICS === '1') console.log('wide-query', visits, performance.now() - start)
+    expect(stage?.candidates.map(c => [c.id, c.score])).toEqual(keys.map(k => [k.recordId, 7]))
+    expect(visits).toBeLessThanOrEqual(2 * keys.length * directRoutes.length)
+  }, 20_000)
 
   it('builds and completes one hybrid recall against the same snapshot', async () => {
     const h = await harness(Promise.resolve())
@@ -921,6 +1027,30 @@ describe('hybrid create indexing', () => {
     expect(h.selector.scoredBatches).toBe(0)
   })
 
+  it('discards a draft invalidated during category expansion without rerunning selection or failing the turn', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'hybrid-expansion-conflict', limits: { maxCandidates: 1, maxPool: 2, maxRerankCandidates: 2 },
+    })
+    const source = sourceMessage(h.agent)
+    h.service.create(h.agent, {
+      id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content: 'red green alpha',
+      sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }],
+    })
+    await h.service.whenSettled(h.agent)
+    const read = h.ranker.rankStored.bind(h.ranker)
+    const stale = Object.assign(new Error('Continuum snapshot changed'), { code: -32041, name: 'JsonRpcResponseError' })
+    const rank = vi.spyOn(h.ranker, 'rankStored').mockImplementationOnce(read).mockRejectedValueOnce(stale)
+    const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '当前会话 red green' }] })
+    const result = await agentEvents(h.ctx, h.agent).waterfall('agent/pre-step', {
+      messages: [user], turn: 1, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [user] }))
+    expect(result).toMatchObject({ kind: 'enter', messages: [user] })
+    expect(rank).toHaveBeenCalledTimes(2)
+    expect(h.selector.calls).toBe(1)
+    expect(h.selector.scoredBatches).toBe(0)
+    expect(h.ranker.fuseCalls).toBe(0)
+  })
+
   it('drops a hybrid result when the read generation is invalidated before selection returns', async () => {
     const h = await harness(Promise.resolve(), false, 'explicit', false, {
       sessionId: 'hybrid-stale', limits: { maxCandidates: 1, maxPool: 2, maxRerankCandidates: 2 },
@@ -944,6 +1074,7 @@ describe('hybrid create indexing', () => {
   })
 
   it('settles only after the same record reaches SQLite and records its rebuild', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
     let release!: () => void
     const gate = new Promise<void>((resolve) => { release = resolve })
     const h = await harness(gate)
@@ -970,6 +1101,7 @@ describe('hybrid create indexing', () => {
   })
 
   it('chains automatic user-message admission through the same queue without self-waiting', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
     let release!: () => void
     const gate = new Promise<void>((resolve) => { release = resolve })
     const h = await harness(gate, false, 'user-message')
@@ -990,6 +1122,7 @@ describe('hybrid create indexing', () => {
   })
 
   it('supersedes and deactivates exact revisions in the shared SQLite projection', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
     const h = await harness(Promise.resolve())
     const source = sourceMessage(h.agent)
     const sourceRefs = [{ sessionId: h.agent.session.id, eventSeq: source.seq }] as const
@@ -1022,7 +1155,313 @@ describe('hybrid create indexing', () => {
     expect(afterDeactivate.corpus.filter(row => row.order === 2).map(row => [row.documentCount, row.totalLength])).toEqual([[0, 0]])
   })
 
+  it('admits the next window while the prior index is blocked, then settles both in order', async () => {
+    const gate = Promise.withResolvers<undefined>()
+    const h = await harness(gate.promise, false, 'user-message', true, {
+      sessionId: 'paired-replay', executionAdmission: 'verified', sharing: 'session',
+    })
+    const { session } = h.agent
+    const boundary = session.append('turn/start', { turn: 1 })
+    const classify = vi.spyOn(TestAdmitter.prototype, 'classifyStoredMessage')
+    const index = vi.spyOn(h.ranker, 'indexDocument')
+    const append = async () => { sourceMessage(h.agent) }
+    const pair = h.service.admitReplayedHistory(h.agent, {
+      replayId: 'paired', afterSeq: boundary.seq, concurrency: 2,
+    }, append, new AbortController().signal, append)
+    try {
+      await vi.waitFor(() => { expect(index).toHaveBeenCalledTimes(1) })
+      expect(classify).toHaveBeenCalledTimes(2)
+      expect(session.snapshotEvents().some(e => e.type === 'continuum/memory-index-rebuilt')).toBe(false)
+    } finally {
+      gate.resolve(undefined)
+      await pair
+      await h.service.whenSettled(h.agent)
+    }
+    const events = session.snapshotEvents()
+    const records = events.flatMap(e => e.type === 'continuum/memory-record' ? [e.data.record.id] : [])
+    const applied = events.flatMap(e => e.type === 'continuum/memory-index-rebuilt'
+      ? (e.data.appliedRecords ?? []).map(r => r.recordId) : [])
+    expect(records).toHaveLength(2)
+    expect(applied).toEqual(records.flatMap(id => [id, id]))
+    expect(index).toHaveBeenCalledTimes(2)
+    expect(classify).toHaveBeenCalledTimes(2)
+    const db = new DatabaseSync(h.indexPath, { readOnly: true })
+    try {
+      for (const table of ['bm25_documents', 'bm25_tags']) {
+        const rows = db.prepare(`SELECT record_id FROM ${table} WHERE complete = 1`).all()
+        expect(rows.map(row => row.record_id).sort()).toEqual([...records].sort())
+      }
+    } finally { db.close() }
+    expect((await readSnapshot(h.indexPath)).documents).toHaveLength(0)
+  })
+
+  it.each([true, false])('keeps live indexing independent of recall and respects sendToJev=%s', async (sendToJev) => {
+    const h = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'index-only', sharing: 'session', online: 'lexical', executionAdmission: 'verified',
+      accessPolicy: { version: 'v1', expiresAt: Date.now() + 60_000, index: true, recall: false, readback: false, sendToJev },
+    })
+    const users = vi.spyOn(TestAdmitter.prototype, 'classifyStoredMessage')
+    const steps = vi.spyOn(TestAdmitter.prototype, 'judgeExecution')
+    h.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Meeting on Tuesday.' }] }))
+    await h.agent.whenIdle()
+    await h.service.whenSettled(h.agent)
+    expect(h.service.controller(h.agent).beginRead({ scopes: ['workspace'] })).toBeUndefined()
+    expect(h.adapter.requests).toHaveLength(1)
+    expect(h.adapter.requests[0]!.messages.some(m => m.source?.kind === 'continuum-memory')).toBe(false)
+    const events = h.agent.session.snapshotEvents()
+    expect(users.mock.calls.length).toBe(sendToJev ? 1 : 0)
+    expect(steps.mock.calls.length).toBe(sendToJev ? 1 : 0)
+    expect(events.some(e => e.type === 'continuum/memory-record' && e.data.record.content === 'Meeting on Tuesday.')).toBe(true)
+    expect(events.filter(e => e.type === 'continuum/memory-index' && e.data.entry.tags.includes('preference'))).toHaveLength(sendToJev ? 2 : 0)
+  })
+
+  it.each([1, 2])('rejects queued work after invalidation with a %i-record allowance', async (maxPendingWrites) => {
+    const h = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'grant-withdrawal', executionAdmission: 'verified', sharing: 'session', online: 'lexical', windowSlots: 1, maxPendingWrites,
+    })
+    const hold = Promise.withResolvers<undefined>()
+    const classify = vi.spyOn(TestAdmitter.prototype, 'classifyStoredMessage').mockImplementationOnce(async (_agent, row) => {
+      await hold.promise
+      return { id: row.id, tags: ['preference'], taxonomy: { version: 'taxonomy-1', sha256: 'a'.repeat(64) } }
+    })
+    const judge = vi.spyOn(TestAdmitter.prototype, 'judgeExecution')
+    h.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Held.' }] }))
+    try {
+      const cutoff = maxPendingWrites === 1 ? 'step/end' : 'turn/end'
+      await vi.waitFor(() => { expect(h.agent.session.snapshotEvents().some(event => event.type === cutoff)).toBe(true) })
+      expect(classify).toHaveBeenCalledOnce()
+      h.service.controller(h.agent).invalidate()
+    } finally {
+      hold.resolve(undefined)
+      await h.agent.whenIdle()
+      await h.service.whenSettled(h.agent)
+    }
+    expect(judge.mock.calls.length).toBe(0)
+    const events = h.agent.session.snapshotEvents()
+    expect(events.some(e => e.type === 'continuum/memory-index' && e.data.entry.tags.length > 0)).toBe(false)
+    expect(events.filter(e => e.type === 'continuum/memory-record')).toHaveLength(1)
+  })
+
+  it.each([
+    { limit: 'bytes', windowBytes: 15, windowSlots: 4, maxPendingWrites: 8 },
+    { limit: 'records', windowBytes: 128, windowSlots: 4, maxPendingWrites: 3 },
+    { limit: 'slots', windowBytes: 128, windowSlots: 1, maxPendingWrites: 8 },
+  ])('bounds online $limit while another session replays independently', async (limits) => {
+    const h = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: `online-${limits.limit}-limit`, executionAdmission: 'verified', sharing: 'session', online: 'hybrid', ...limits,
+    })
+    vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '1')
+    const stderr = vi.spyOn(process.stderr, 'write')
+    h.ranker.empty = true
+    const gate = Promise.withResolvers<undefined>()
+    const users = vi.spyOn(TestAdmitter.prototype, 'classifyStoredMessage').mockImplementationOnce(async (_agent, row) => {
+      await gate.promise
+      return { id: row.id, tags: ['preference'], taxonomy: { version: 'taxonomy-1', sha256: 'a'.repeat(64) } }
+    })
+    const steps = vi.spyOn(TestAdmitter.prototype, 'judgeExecution')
+    const peer = await h.ctx.agentLoop.create(SessionId('separate-replay'), { provider: 'recording', model: 'recording' })
+    const boundary = peer.session.append('turn/start', { turn: 1 })
+    try {
+      h.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '第一轮问题' }] }))
+      await vi.waitFor(() => { expect(users).toHaveBeenCalledOnce() })
+      const { indexed } = await h.service.admitReplayWindow(peer, { replayId: 'separate', afterSeq: boundary.seq, concurrency: 1 },
+        async () => { sourceMessage(peer) }, new AbortController().signal)
+      await indexed
+      expect(peer.session.snapshotEvents().some(e => e.type === 'continuum/memory-index-rebuilt')).toBe(true)
+      await vi.waitFor(() => { expect(h.agent.session.snapshotEvents().some(e => e.type === 'turn/end')).toBe(true) })
+      h.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Next.' }] }))
+      await vi.waitFor(() => { expect(h.agent.session.snapshotEvents().filter(e => e.type === 'step/end')).toHaveLength(2) })
+      expect(h.adapter.requests).toHaveLength(2)
+      expect(steps.mock.calls.length).toBe(limits.limit === 'records' ? 1 : 0)
+      expect(users).toHaveBeenCalledTimes(limits.limit === 'records' ? 3 : 2)
+    } finally {
+      gate.resolve(undefined)
+      await h.agent.whenIdle()
+      await h.service.whenSettled(h.agent)
+    }
+    expect(steps.mock.calls.map(([, input]) => input.candidates.map(row => row.content))).toEqual([['first answer'], ['second answer']])
+    expect(users).toHaveBeenCalledTimes(3)
+    const events = h.agent.session.snapshotEvents()
+    expect(events.filter(e => e.type === 'continuum/memory-record')).toHaveLength(4)
+    const prefix = 'DSH_HISTORY_DIAG_ONLINE '
+    const loads = stderr.mock.calls.map(([line]) => String(line)).filter(line => line.startsWith(prefix))
+      .map(line => JSON.parse(line.slice(prefix.length)) as { slots: number; records: number; bytes: number })
+    expect(loads.at(-1)).toEqual({ slots: 0, records: 0, bytes: 0 })
+    expect(Math.max(...loads.map(load => load.records))).toBe(limits.limit === 'records' ? 3 : 4)
+    expect(Math.max(...loads.map(load => load.slots))).toBe(limits.limit === 'records' ? 2 : 1)
+    expect(Math.max(...loads.map(load => load.bytes))).toBeLessThanOrEqual(limits.windowBytes)
+    expect(loads).toContainEqual({ slots: 1, records: 1, bytes: 15 })
+  })
+
+  it('queues optional execution behind one busy decision slot without blocking the next live turn', async () => {
+    const gate = Promise.withResolvers<undefined>()
+    const h = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'limited-live', executionAdmission: 'verified', sharing: 'session', online: 'hybrid', windowSlots: 1,
+    })
+    h.ranker.empty = true
+    const users = vi.spyOn(TestAdmitter.prototype, 'classifyStoredMessage').mockImplementationOnce(async (_agent, row) => {
+      await gate.promise
+      return { id: row.id, tags: ['preference'], taxonomy: { version: 'taxonomy-1', sha256: 'a'.repeat(64) } }
+    })
+    const steps = vi.spyOn(TestAdmitter.prototype, 'judgeExecution')
+    try {
+      h.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'First question.' }] }))
+      await vi.waitFor(() => { expect(users).toHaveBeenCalledOnce() })
+      await vi.waitFor(() => { expect(h.agent.session.snapshotEvents().some(event => event.type === 'turn/end')).toBe(true) })
+      h.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Next question.' }] }))
+      await vi.waitFor(() => { expect(h.adapter.requests).toHaveLength(2) })
+      expect(steps).not.toHaveBeenCalled()
+      expect(users).toHaveBeenCalledOnce()
+    } finally {
+      gate.resolve(undefined)
+      await h.agent.whenIdle()
+      await h.service.whenSettled(h.agent)
+    }
+    expect(users).toHaveBeenCalledTimes(2)
+    expect(steps).toHaveBeenCalledTimes(2)
+    const applied = h.agent.session.snapshotEvents().filter(e => e.type === 'continuum/memory-index-rebuilt')
+    expect(applied.length).toBeGreaterThanOrEqual(4)
+  })
+
+  it.each(['lexical', 'hybrid'] as const)('recalls the confirmed correction before indexing finishes in %s', async (online) => {
+    const release = Promise.withResolvers<undefined>()
+    const h = await harness(release.promise, false, 'user-message', true, {
+      sessionId: `fresh-${online}`, executionAdmission: 'verified', sharing: 'session', online,
+    })
+    const seen = vi.spyOn(h.selector, 'select')
+    h.ranker.empty = true
+    const ask = (text: string) => {
+      h.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+    }
+    try {
+      ask('The meeting moved from Monday to Tuesday.')
+      await vi.waitFor(() => { expect(h.agent.session.snapshotEvents().some(e => e.type === 'turn/end')).toBe(true) })
+      ask('When is the meeting?')
+      await vi.waitFor(() => { expect(h.adapter.requests).toHaveLength(2) })
+      const messages = h.adapter.requests[1]!.messages
+      expect(messages.some(m => m.source?.kind === 'user' && JSON.stringify(m.content).includes('Tuesday'))).toBe(false)
+      expect(seen.mock.calls.at(-1)?.[1].candidates.filter(c => c.excerpt.includes('Tuesday'))).toHaveLength(1)
+      const recall = messages.find(m => m.source?.kind === 'continuum-memory')
+      expect(JSON.stringify(recall?.content)).toContain('The meeting moved from Monday to Tuesday.')
+      if (online === 'hybrid') expect(h.agent.session.snapshotEvents().some(e => e.type === 'continuum/memory-index-rebuilt')).toBe(false)
+    } finally {
+      release.resolve(undefined)
+      await h.agent.whenIdle()
+      await h.service.whenSettled(h.agent)
+    }
+  })
+
+  for (const online of ['lexical', 'hybrid'] as const) {
+    it.each(['user', 'assistant', 'tool'])('answers the next turn before pending %s work settles in ' + online, async (kind) => {
+      const gate = Promise.withResolvers<undefined>()
+      const h = await harness(Promise.resolve(), false, 'user-message', true, {
+        sessionId: `live-${online}-${kind}`, executionAdmission: 'verified', sharing: 'session', online, withTool: kind === 'tool',
+      })
+      h.ranker.empty = true
+      let waiting = false
+      const hold = async () => { waiting = true; await gate.promise }
+      if (kind === 'user') {
+        const classify = TestAdmitter.prototype.classifyStoredMessage.bind(h.ctx.continuumMemoryAdmitter)
+        vi.spyOn(TestAdmitter.prototype, 'classifyStoredMessage').mockImplementationOnce(async function (this: TestAdmitter, ...args) {
+          await hold()
+          return classify.apply(this, args)
+        })
+      } else {
+        const judge = TestAdmitter.prototype.judgeExecution.bind(h.ctx.continuumMemoryAdmitter)
+        vi.spyOn(TestAdmitter.prototype, 'judgeExecution').mockImplementation(async function (this: TestAdmitter, ...args) {
+          if (args[1].candidates.some(c => c.content === (kind === 'tool' ? 'tool confirmation' : 'first answer'))) await hold()
+          return judge.apply(this, args)
+        })
+      }
+      const ask = (text: string) => {
+        h.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+      }
+      try {
+        ask('The meeting moved to Tuesday.')
+        await vi.waitFor(() => { expect(waiting).toBe(true) })
+        await vi.waitFor(() => { expect(h.agent.session.snapshotEvents().some(e => e.type === 'turn/end')).toBe(true) })
+        ask('What is the capital of Spain?')
+        await vi.waitFor(() => {
+          expect(h.agent.session.snapshotEvents().some(e => e.type === 'assistant/message'
+            && e.data.message.content.some(block => block.type === 'text' && block.text === 'second answer'))).toBe(true)
+        })
+        expect(h.adapter.requests).toHaveLength(kind === 'tool' ? 3 : 2)
+        let done = false
+        void h.service.whenSettled(h.agent).then(() => { done = true })
+        await Promise.resolve()
+        expect(done).toBe(false)
+      } finally {
+        gate.resolve(undefined)
+        await h.agent.whenIdle()
+        await h.service.whenSettled(h.agent)
+      }
+      const events = h.agent.session.snapshotEvents()
+      expect(events.filter(e => e.type === 'turn/end')).toHaveLength(2)
+      expect(events.some(e => e.type === 'continuum/memory-record' && e.data.record.content === 'first answer')).toBe(true)
+    })
+  }
+
+  it('replenishes fresh windows while SQLite waits, never publishing progress out of order', async () => {
+    const gate = Promise.withResolvers<undefined>()
+    const h = await harness(gate.promise, false, 'user-message', true, {
+      sessionId: 'rolling-replay', executionAdmission: 'verified', sharing: 'session',
+    })
+    const { session } = h.agent
+    const classify = vi.spyOn(TestAdmitter.prototype, 'classifyStoredMessage')
+    session.append('turn/start', { turn: 1 })
+    const signal = new AbortController().signal
+    const order: number[] = []
+    const begins = vi.spyOn(DatabaseSync.prototype, 'exec')
+    const jobs = Array.from({ length: 3 }, (_, i) => h.service.admitReplayWindow(h.agent, {
+      replayId: 'rolling', afterSeq: SessionSeq(Number(session.seq) - 1), concurrency: 1,
+    }, async () => { sourceMessage(h.agent) }, signal).then(({ indexed }) => {
+      return indexed.then(() => { order.push(i) })
+    }))
+    try {
+      await vi.waitFor(() => { expect(classify).toHaveBeenCalledTimes(3) })
+      expect(order).toEqual([])
+    } finally {
+      gate.resolve(undefined)
+      await Promise.all(jobs)
+    }
+    const transactions = begins.mock.calls.filter(([sql]) => sql === 'BEGIN IMMEDIATE').length
+    begins.mockRestore()
+    expect(order).toEqual([0, 1, 2])
+    // One store initialization and one transaction per record, including its settled tags.
+    expect(transactions).toBeLessThanOrEqual(4)
+    expect(classify).toHaveBeenCalledTimes(3)
+    expect(session.snapshotEvents().filter(e => e.type === 'continuum/memory-index-rebuilt')).toHaveLength(6)
+  })
+
+  it('resumes a rejected second writer without reclassifying or rebuilding a committed first window', async () => {
+    const h = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'paired-interrupted', executionAdmission: 'verified', sharing: 'session', coverage: true,
+    })
+    const boundary = h.agent.session.append('turn/start', { turn: 1 })
+    const scope = { replayId: 'retry-pair', afterSeq: boundary.seq, concurrency: 2 }
+    const index = vi.spyOn(h.ranker, 'indexDocument')
+    const classify = vi.spyOn(TestAdmitter.prototype, 'classifyStoredMessage')
+    const first = async () => { sourceMessage(h.agent) }
+    const fail = async () => { throw new Error('second window interrupted') }
+    await expect(h.service.admitReplayedHistory(h.agent, scope, first, undefined, fail)).rejects.toThrow('second window interrupted')
+    expect(index).toHaveBeenCalledTimes(1)
+    await h.service.admitReplayedHistory(h.agent, scope, async () => {})
+    await h.service.whenSettled(h.agent)
+    expect(index).toHaveBeenCalledTimes(1)
+    expect(classify).toHaveBeenCalledTimes(1)
+    const db = new DatabaseSync(h.indexPath)
+    try {
+      db.exec('DELETE FROM bm25_tags')
+      await h.service.admitReplayedHistory(h.agent, scope, async () => {})
+      await h.service.whenSettled(h.agent)
+      expect(db.prepare('SELECT complete FROM bm25_tags').all()).toEqual([{ complete: 1 }])
+      expect(index).toHaveBeenCalledTimes(1)
+      expect(classify).toHaveBeenCalledTimes(1)
+    } finally { db.close() }
+  })
+
   it('indexes both sources of a fresh replay turn in source order before advancing', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
     const h = await harness(Promise.resolve(), false, 'user-message', true, {
       sessionId: 'hybrid-replay-order', executionAdmission: 'verified',
     })
@@ -1076,6 +1515,31 @@ describe('hybrid create indexing', () => {
     })])
   })
 
+  it.each(['document', 'tags'] as const)('repairs only the missing replay %s without reclassification', async (failure) => {
+    const h = await harness(Promise.resolve(), false, 'user-message', true)
+    const index = vi.spyOn(h.ranker, 'indexDocument')
+    const tags = vi.spyOn(ContinuumMemoryIndexStore.prototype, 'applyTags')
+    const classify = vi.spyOn(TestAdmitter.prototype, 'classifyStoredMessage')
+    sourceMessage(h.agent)
+    await h.service.whenSettled(h.agent)
+    if (failure === 'document') index.mockRejectedValueOnce(new Error('index wait timeout'))
+    else tags.mockRejectedValueOnce(new Error('tag write unavailable'))
+    sourceMessage(h.agent)
+    await h.service.whenSettled(h.agent)
+    expect(await h.ctx.sessions.flush(h.agent.session)).toBe(true)
+    const signal = new AbortController().signal
+    const check = () => h.service.reconcileReplayIndexes!(h.agent, h.agent.session.snapshotEvents(), signal)
+    expect(await check()).toEqual({ complete: true, changed: true })
+    expect(await check()).toEqual({ complete: true, changed: false })
+    expect(index).toHaveBeenCalledTimes(failure === 'document' ? 3 : 2)
+    expect(classify).toHaveBeenCalledTimes(2)
+    const db = new DatabaseSync(h.indexPath, { readOnly: true })
+    try {
+      expect(db.prepare('SELECT record_id FROM bm25_documents WHERE complete = 1').all()).toHaveLength(2)
+      expect(db.prepare('SELECT record_id FROM bm25_tags WHERE complete = 1').all()).toHaveLength(2)
+    } finally { db.close() }
+  })
+
   it('projects settled tags after the hybrid record is committed', async () => {
     const h = await harness(Promise.resolve(), false, 'user-message', true)
     expect(h.ctx.get('continuumMemoryAdmitter')).toBeInstanceOf(TestAdmitter)
@@ -1114,6 +1578,7 @@ describe('hybrid create indexing', () => {
   })
 
   it('replays an incomplete record exactly once after reopening its Session', async () => {
+    vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
     const first = await harness(Promise.resolve(), false, 'user-message')
     first.ranker.incompleteNext = true
     sourceMessage(first.agent)

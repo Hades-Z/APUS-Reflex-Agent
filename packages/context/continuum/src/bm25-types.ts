@@ -71,6 +71,8 @@ export interface SnapshotSelector {
   readonly indexPath: string
   readonly scopes: readonly string[]
   readonly snapshotVersion?: number
+  /** Scoped input identity at snapshotVersion. Without it the worker requires exact global version equality. */
+  readonly scopeFingerprint?: string
   readonly currentSessionId?: MemorySourceRef['sessionId']
   readonly rootSessionId?: MemorySourceRef['sessionId']
 }
@@ -110,6 +112,8 @@ export type RouteId = 'metadata' | 'l1' | `${WindowOrder}`
 
 /** Ranking, fusion and bounded-query settings supplied by the owning deployment. */
 export interface HybridRankingLimits {
+  /** Preserve every authorized route hit for the keep/drop selector. */
+  readonly rankAll?: boolean
   readonly maxPool: number
   readonly maxRerankCandidates: number
   readonly maxCandidates: number

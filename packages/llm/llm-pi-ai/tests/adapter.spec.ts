@@ -9,7 +9,7 @@ import type {
   SaveImageAttachment,
   StoredImageAttachment,
 } from '@deepseek-ai/dsh-attachment'
-import LlmRuntime, { createToolResultMessage, createUserMessage, CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, ReasoningEffortId, userAgent } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { createAssistantMessage, createToolResultMessage, createUserMessage, CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, ReasoningEffortId, ToolCallId, userAgent } from '@deepseek-ai/dsh-llm'
 import * as LlmPiAi from '@deepseek-ai/dsh-llm-pi-ai'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
@@ -1074,4 +1074,96 @@ it.each([
     auth: memoryAuth(),
   })
   expect(await adapter.listModels('deepseek')).not.toHaveLength(0)
+})
+
+describe('empty tool list wire compatibility', () => {
+  it('omits an empty tools array on an openai-completions route that opts in', async () => {
+    vi.stubEnv('PI_TEST_KEY', 'test-key')
+    const server = await mockServer([{ events: textEvents }])
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        gateway: {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'openai-completions',
+          baseURL: `${server.url}/v1`,
+          omitEmptyTools: true,
+          models: [{ id: 'gateway-model', contextWindow: 65_536, maxTokens: 4096 }],
+        },
+      },
+    })
+    const callId = ToolCallId('call-1')
+    await assemble(ctx, {
+      provider: 'gateway',
+      model: 'gateway-model',
+      messages: [
+        createAssistantMessage({
+          content: [{ type: 'tool-call', id: callId, name: 'lookup', arguments: '{}' }],
+          source: { provider: 'gateway', model: 'gateway-model' },
+        }),
+        createToolResultMessage({ callId, content: [{ type: 'text', text: 'result' }], isError: false }),
+        createUserMessage({ content: [{ type: 'text', text: 'answer now' }], source: { kind: 'user' } }),
+      ],
+    })
+    expect(server.requests[0]).not.toHaveProperty('tools')
+  })
+
+  it('keeps the empty tools array for routes that do not opt in', async () => {
+    vi.stubEnv('PI_TEST_KEY', 'test-key')
+    const server = await mockServer([{ events: textEvents }])
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        gateway: {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'openai-completions',
+          baseURL: `${server.url}/v1`,
+          models: [{ id: 'gateway-model', contextWindow: 65_536, maxTokens: 4096 }],
+        },
+      },
+    })
+    const callId = ToolCallId('call-1')
+    await assemble(ctx, {
+      provider: 'gateway',
+      model: 'gateway-model',
+      messages: [
+        createAssistantMessage({
+          content: [{ type: 'tool-call', id: callId, name: 'lookup', arguments: '{}' }],
+          source: { provider: 'gateway', model: 'gateway-model' },
+        }),
+        createToolResultMessage({ callId, content: [{ type: 'text', text: 'result' }], isError: false }),
+        createUserMessage({ content: [{ type: 'text', text: 'answer now' }], source: { kind: 'user' } }),
+      ],
+    })
+    expect(server.requests[0]).toHaveProperty('tools', [])
+  })
+
+  it('keeps non-empty tools on routes that opt in', async () => {
+    vi.stubEnv('PI_TEST_KEY', 'test-key')
+    const server = await mockServer([{ events: textEvents }])
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        gateway: {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'openai-completions',
+          baseURL: `${server.url}/v1`,
+          omitEmptyTools: true,
+          models: [{ id: 'gateway-model', contextWindow: 65_536, maxTokens: 4096 }],
+        },
+      },
+    })
+    await assemble(ctx, {
+      provider: 'gateway',
+      model: 'gateway-model',
+      tools: [{ name: 'lookup', description: 'Look up', parameters: { type: 'object' } }],
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })],
+    })
+    expect(server.requests[0]).toHaveProperty('tools')
+    expect((server.requests[0] as { tools: unknown[] }).tools).toHaveLength(1)
+    expect((server.requests[0] as { tools: { function: { name: string } }[] }).tools[0]?.function.name).toBe('lookup')
+  })
 })

@@ -5,7 +5,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-agent'
 
-const lookups = new Set(['history_search', 'history_read', 'reflex_memory'])
+const lookups = new Set(['history_search', 'history_read', 'reflex_memory', 'memory_search'])
 const finalInstruction = 'History lookup is finished. Answer now from the available evidence. State what is known and what is missing. '
   + 'Do not infer a total from only some of its parts or treat a missing value as zero. A failed lookup does not establish absence.'
 
@@ -60,6 +60,10 @@ class LookupWindow {
       if (message.isError) return
       for (const block of message.content) {
         if (block.type !== 'text') continue
+        if (tool === 'memory_search') {
+          for (const row of block.text.matchAll(/^\[memory:(.+?) revision:(\d+) sources:/gmu)) this.mark(`record:${row[1]}:${row[2]}`)
+          continue
+        }
         if (tool === 'reflex_memory') {
           this.observeFragments(block.text)
           continue

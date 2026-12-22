@@ -8,6 +8,8 @@
       config:
         mode: active
         selection: rank
+        evidenceSelection: true
+        protectLexicalRecall: true
         minRelevance: 0.7
         routeAbove: 16
         minRouteProbability: 0.5
@@ -27,8 +29,12 @@
         admission: user-message
         executionAdmission: verified
         candidatePool: lexical
+        sharing: session
+        evidenceRecall: true
+        protectLexicalRecall: true
+        maxRerankCandidates: 128
         scopes: [workspace]
-        maxCandidates: 8
+        maxCandidates: 128
         maxPool: 200
         maxExcerptBytes: 2048
-        maxTotalBytes: 8192
+        maxTotalBytes: 262144

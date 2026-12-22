@@ -141,7 +141,7 @@ Recalled text lands at the request tail and does not invalidate earlier cache en
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **Current session only** — the tools read the caller's own session; `dsh-tool-session-query` covers other sessions.
+- **Session scope** — default to the current session. Only `CONTINUUM_CROSS_SESSION_MEMORY=true` at plugin startup allows a different `session_id`, subject to workspace authorization. Continuum may restrict raw history to the current session even when sharing is enabled.
 - **Whole-log reads** — each call reads the complete session log through `ctx.sessionQuery.readSession`, which costs time linear in log length.
 - **Literal search** — matching is case-insensitive literal text, without regex or semantic matching.
 

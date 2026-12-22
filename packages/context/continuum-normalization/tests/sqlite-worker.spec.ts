@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
@@ -22,11 +23,11 @@ afterEach(async () => {
 
 /** Launch the real source worker under Python isolated mode without installing a package. */
 async function pythonLauncher(root: string): Promise<string> {
-  const source = '/home/Project/Harness/APUS-Reflex-Agent/python/continuum-normalization/src'
-  const dependencies = '/tmp/lm-judge-venv/lib/python3.12/site-packages'
-  const program = `import sys; sys.path[:0] = [${JSON.stringify(source)}, ${JSON.stringify(dependencies)}]; from dsh_continuum_normalization.worker import main; main()`
+  const source = fileURLToPath(new URL('../../../../python/continuum-normalization/src/', import.meta.url))
+  const program = `import sys; sys.path.insert(0, ${JSON.stringify(source)}); from dsh_continuum_normalization.worker import main; main()`
+  await writeFile(join(root, 'worker.py'), program)
   const launcher = join(root, 'python-worker')
-  await writeFile(launcher, `#!/bin/sh\nshift 4\nexec /usr/local/bin/python3 -I -B -c '${program}' "$@"\n`, { mode: 0o755 })
+  await writeFile(launcher, '#!/bin/sh\nshift 4\nexec python3 -I -B "$(dirname "$0")/worker.py" "$@"\n', { mode: 0o755 })
   return launcher
 }
 
@@ -37,7 +38,7 @@ const limits: HybridRankingLimits = {
 }
 
 describe('real Python worker and Node SQLite store', () => {
-  it('commits all sixteen concurrent session writes with the correct per-record terms', async () => {
+  it.each([1, 3])('commits sixteen session writes with the correct terms using %i workers', async (workerCount) => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-continuum-parallel-'))
     roots.push(root)
     const ctx = new Context()
@@ -45,7 +46,7 @@ describe('real Python worker and Node SQLite store', () => {
     await ctx.plugin(LocalSubprocessRuntime)
     await ctx.plugin(ContinuumNormalization, {
       python: await pythonLauncher(root), maxFrameBytes: 1024 * 1024, maxGrams: 10_000,
-      timeoutMs: 3_000, untaggedLimit: 2, maxPendingRequests: 16,
+      timeoutMs: 3_000, untaggedLimit: 2, maxPendingRequests: 16, workerCount,
     })
     const ranker = ctx.get('continuumTextRanker')
     if (!(ranker instanceof ContinuumNormalization)) throw new Error('provider did not register')
@@ -76,6 +77,107 @@ describe('real Python worker and Node SQLite store', () => {
       expect(await store.enqueue(write, outcome.value)).toMatchObject({ recordId: write.record.id, revision: 1, snapshotVersion: i + 1 })
     }
     expect((await store!.readQueryState(['workspace'])).activeRecords).toBe(16)
+  })
+
+  it('measures actual Python work apart from startup, transfer and decoding on reused workers', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-continuum-timing-'))
+    roots.push(root)
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(LocalSubprocessRuntime)
+    await ctx.plugin(ContinuumNormalization, { python: await pythonLauncher(root), maxPendingRequests: 3,
+      workerCount: 2, reservedQueryWorkers: 1 })
+    const ranker = ctx.get('continuumTextRanker')
+    if (!(ranker instanceof ContinuumNormalization)) throw new Error('provider did not register')
+    const signal = new AbortController().signal
+    const document: MemoryRecord = { id: MemoryId('timing'), revision: 1, kind: 'fact', scope: 'workspace',
+      content: 'violet ink', status: 'active', sourceRefs: [{ sessionId: SessionId('private'), eventSeq: SessionSeq(1) }] }
+    const calls = vi.spyOn(process.stderr, 'write')
+    vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '1')
+    try {
+      const rank = () => ranker.rank({ query: 'violet ink', topK: 1, corpus: [{ recordId: 'timing', revision: 1, content: document.content }],
+        candidates: [{ recordId: 'timing', revision: 1 }] }, signal)
+      const [indexed, ranked] = await Promise.all([ranker.indexDocument(document, signal), rank()])
+      expect(indexed.complete).toBe(true)
+      expect(ranked[0]?.recordId).toBe('timing')
+      await rank()
+      const reports = calls.mock.calls.map(args => String(args[0])).filter(text => text.startsWith('DSH_HISTORY_DIAG_RANKER '))
+      expect(reports).toHaveLength(3)
+      for (const report of reports) {
+        expect(report).not.toContain(document.content)
+        const timing = JSON.parse(report.slice(report.indexOf('{'))) as Record<string, number | string>
+        expect(timing).toMatchObject({ outcome: 'ok', restarts: 0 })
+        for (const field of ['pythonMs', 'decodeMs', 'queueMs', 'startupMs', 'totalMs']) expect(timing[field]).toBeGreaterThanOrEqual(0)
+        if (process.platform === 'linux') expect(timing.returnMs).toBeGreaterThanOrEqual(0)
+      }
+      expect(reports.at(-1)).toContain('"startupMs":0')
+    } finally {
+      calls.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it.runIf(process.platform === 'linux')('uses the worker finish time after a Node pause without bypassing the total budget', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-continuum-paused-'))
+    roots.push(root)
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(LocalSubprocessRuntime)
+    await ctx.plugin(ContinuumNormalization, {
+      python: await pythonLauncher(root), timeoutMs: 200, startupTimeoutMs: 1000, requestTimeoutMs: 1200,
+    })
+    const ranker = ctx.get('continuumTextRanker')
+    if (!(ranker instanceof ContinuumNormalization)) throw new Error('provider did not register')
+    const signal = new AbortController().signal
+    const sessionId = SessionId('paused')
+    const eventSeq = SessionSeq(1)
+    const record: MemoryRecord = { id: MemoryId('r'), revision: 1, kind: 'fact', scope: 'workspace',
+      status: 'active', content: 'violet ink', sourceRefs: [{ sessionId, eventSeq }] }
+    const algorithm = await ranker.indexDocument(record, signal)
+    const indexPath = join(root, 'index.sqlite')
+    const store = new ContinuumMemoryIndexStore({ path: indexPath, userPartition: 'u', algorithm })
+    stores.push(store)
+    await store.open()
+    const { snapshotVersion } = await store.enqueue({ userPartition: 'u', record,
+      attribution: { writeId: 'w', attemptId: 'a', origin: 'user-message' },
+      sources: [{ sessionId, eventSeq, time: 1000, turn: 1, step: 1, rootSessionId: sessionId, partition: 'workspace' }],
+    }, algorithm)
+    const read = (owner = signal) => ranker.rankStored({ userPartition: 'u', indexPath, snapshotVersion, scopes: ['workspace'],
+      algorithmVersion: algorithm.algorithmVersion }, 'violet ink', { metadata: [] }, limits, owner)
+    const paused = async (ms: number) => {
+      // Block in the check phase so the overdue timer runs before the next poll of the worker pipe.
+      await new Promise<void>(resolve => setImmediate(resolve))
+      const pending = read()
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+      return pending
+    }
+    const started = vi.spyOn(LocalSubprocessRuntime.prototype, 'spawn')
+    const calls = vi.spyOn(process.stderr, 'write')
+    vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '1')
+    try {
+      expect((await paused(350)).candidateKeys).toEqual([{ recordId: 'r', revision: 1 }])
+      expect(started.mock.calls.length).toBe(0)
+      const reports = calls.mock.calls.map(args => String(args[0])).filter(line => line.startsWith('DSH_HISTORY_DIAG_RANKER '))
+      expect(reports).toHaveLength(1)
+      const timing = JSON.parse(reports[0]!.slice(reports[0]!.indexOf('{'))) as Record<string, number | string>
+      expect(timing).toMatchObject({ outcome: 'ok', attempt: 1, restarts: 0 })
+      expect(timing.pythonMs).toBeLessThan(200)
+      expect(timing.returnMs).toBeGreaterThan(100)
+      expect(timing.timerLagMs).toBeGreaterThan(100)
+      vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '0')
+      expect((await paused(350)).candidateKeys).toEqual([{ recordId: 'r', revision: 1 }])
+      await expect(paused(1250)).rejects.toThrow('overall deadline')
+      expect((await read()).candidateKeys).toEqual([{ recordId: 'r', revision: 1 }])
+      expect(started.mock.calls.length).toBe(0)
+      const owner = new AbortController()
+      const cancelled = read(owner.signal)
+      owner.abort()
+      await expect(cancelled).rejects.toThrow('cancelled')
+    } finally {
+      started.mockRestore()
+      calls.mockRestore()
+      vi.unstubAllEnvs()
+    }
   })
 
   it('indexes, persists, recalls and fuses the same record revision', async () => {
@@ -141,5 +243,24 @@ describe('real Python worker and Node SQLite store', () => {
     expect(fused.fusedCases[0]).toMatchObject({ recordId: 'record-a', revision: 1, fusedRank: 1 })
     expect(fused.fusedCases[0]?.routeContributions).toHaveProperty('2')
     expect(fused.fusedCases[0]?.routeContributions).toHaveProperty('metadata')
+
+    const pinned = await store.readScopedQueryState(['workspace'])
+    const starts = vi.spyOn(LocalSubprocessRuntime.prototype, 'spawn')
+    const scoped = { ...selector, scopeFingerprint: pinned.scopeFingerprint }
+    const third = { ...write, record: { ...record, id: MemoryId('outside'), scope: 'private' } }
+    await store.enqueue(third, contribution)
+    const current = await ranker.rankStored(scoped, 'red green', { metadata: [{ kinds: ['fact'] }] }, limits, signal)
+    expect(current).toEqual(draft)
+    const stale = { code: -32041, message: 'Continuum snapshot changed' }
+    await expect(ranker.rankStored(selector, 'red green', { metadata: [] }, limits, signal)).rejects.toMatchObject(stale)
+    await store.applyTags({ key: { recordId: 'record-a', revision: 1 }, userPartition: 'user-a', scope: 'workspace',
+      tags: ['new'], taxonomy: { version: 'v1', sha256: 'a'.repeat(64) }, complete: true })
+    await expect(ranker.rankStored(scoped, 'red green', { metadata: [] }, limits, signal)).rejects.toMatchObject(stale)
+    const fresh = await store.readScopedQueryState(['workspace'])
+    const retry = await ranker.rankStored({ ...selector, ...fresh }, 'red green', { metadata: [] }, limits, signal)
+    expect(retry.snapshotVersion).toBe(fresh.snapshotVersion)
+    expect(retry.candidateKeys).toEqual(draft.candidateKeys)
+    expect(starts).not.toHaveBeenCalled()
+    starts.mockRestore()
   })
 })

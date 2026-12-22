@@ -55,8 +55,16 @@ export interface MemoryTaxonomyIdentity {
   readonly sha256: string
 }
 
+/** Semantic labels over a half-open UTF-16 range of one original source, separate from topic keys. */
+export interface MemoryFacet {
+  readonly start: number
+  readonly end: number
+  readonly labels: readonly string[]
+}
+
 /** One L1 index entry: Reflex tags and a pointer to the original Session event, never the event text. */
 export interface MemoryIndexEntry {
+  readonly facets?: readonly MemoryFacet[]
   readonly id: MemoryId
   readonly scope: string
   /** Tags Reflex assigned; empty when the event was kept without a Reflex judgement. */

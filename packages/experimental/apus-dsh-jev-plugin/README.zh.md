@@ -63,14 +63,16 @@ kind: "package-bundle"
 | `protocol` | `openjev` | 决策协议：OpenJev（`openjev`）、Typesafe（`typesafe`），或面向任意 OpenAI 兼容端点的 `chat-completions`。后者把每个问题写成文字提问——`noul` 问是非，`choice` 为每个选项给出一个字母——并从 `logprobs` 读取答案 token 的概率；`score` 没有这种问法，会被拒绝 |
 | `effort` | `low` | OpenJev 推理 effort：`low` 或 `high`；Typesafe 不发送该扩展 |
 | `timeoutMs` | `30000` | 每组发出后适用的服务超时，单位为毫秒。使用 `chat-completions` 时，同组问题依次请求，共用一次计时。调用方的取消信号也覆盖排队时间。 |
-| `maxConcurrentRequests` | 保护模式下为 `4` | 同一 Jev 实例的判定共用在途名额。最多另有上限 16 倍的问题组按提交顺序等待，排队时不占名额或在途字节。超出队列上限返回 `rate-limited`。没有启用故障保护或字节限制时，省略此项表示直接发送。 |
+| `maxConcurrentRequests` | 保护模式下为 `4` | 同一实例共用在途名额，另有最多 16 倍数量的请求组可排队。超出上限返回 `rate-limited`。未启用保护且未设置并发限制时直接发送。 |
+| `maxQueuedBytes` | 在途字节预算的 16 倍，未设在途预算时为 1 MiB | 单独限制队列中预留的输入字节。取得执行名额或取消后归还等待额度。 |
+| `maxOnlineBurst` | `4` | 后台有符合条件的请求时，在线请求连续获准次数不超过此值。回放与索引分类按后台优先级排队，各优先级内按会话轮转。 |
 | `maxConcurrentPerSession` | 不设置 | 按本地会话分别排队。每次给一个会话放行一份请求，再轮到其他会话。每个会话的上限和所有会话共用的上限同时生效。 |
 | `maxInputTokens` | 不设置 | D3 文本请求的单次预留上限。按完整请求体字节、每个问题重复的状态和每问 256 个额外词元估算，非精确分词；不用于多模态输入。 |
 | `maxBatchTokens` | 不设置 | 同一 Jev 实例在途请求的预留总和上限。与 `maxInputTokens` 一起设置，启用 `strictStructuredDecision`。上限不得超过 131,072；每份请求最多 64 问。服务端仍会为每问独立编码。 |
 | `maxRequestBytes` | 保护模式下为 `32768` | 按内置提供方实际序列化的 UTF-8 请求体计量，包括问题、模型名、封装和转义。超过上限时在本地拒绝，不触发网关故障保护。不设此项时，默认值不超过在途总上限。 |
 | `maxInFlightBytes` | 保护模式下为 `65536` | 同一实例的内置决策和批量评分共用输入预算。按单次请求计量；旧聊天协议逐问串行，按组内最大请求预留。字节数不是模型词元数或显存用量。 |
 | `strictStructuredDecision` | `false` | 严格的原生网关只接收模型、状态和问题，不传 `effort`。除完整请求体外，在途预算还为第二个及后续问题各预留一份共享状态的 UTF-8 字节数。该预留不等于服务端实际词元数。 |
-| `stopOnProviderFailure` | `false` | 启用此项或指定任一字节限制时，应用表中的保护模式默认上限。只有启用此项时，首次网关报错、超时或响应无效后才会拦截排队及后续的内置决策、批量评分和预热，直到重新加载插件。已发出的请求仍可完成。调用方主动取消不会触发保护。 |
+| `stopOnProviderFailure` | `false` | 启用此项或指定任一字节限制时，应用表中的保护模式默认上限。只有启用此项时，首次网关报错、服务请求超时或响应无效后才会拦截排队及后续的内置决策、批量评分和预热，直到重新加载插件。已发出的请求仍可完成。调用方主动取消或用尽自己的等待时间，只结束本次操作。 |
 | `apiKeyEnv` | 无 | 每次请求解析的凭据引用 |
 | `keepAliveMs` | 无 | 专用直连连接空闲后保留复用的时长；省略时使用进程级传输。经已配置 HTTP 代理的请求始终使用代理的传输 |
 | `http2` | `false` | 在专用连接上协商 HTTP/2；需要 `keepAliveMs` |
@@ -81,6 +83,8 @@ kind: "package-bundle"
 | `defaultProviderId` | 不设置 | 请求未指定 provider 时选用的 id，例如由其他插件注册的本机 Reflex 引擎（`@deepseek-ai/dsh-experimental-reflex-local`）。修改后下一次判断即切换，不重命名、不重载内置 provider；`enabled: false` 仍会停止所有 provider |
 
 endpoint 可以是本地 SSH tunnel 或受控服务 URL。配置 URL 不以 `/v1` 结尾时，provider 会补上 `/v1/systemone`；只有 `apiKeyEnv` 解析出值时才会发送 Bearer credential。
+
+启用 `DSH_HISTORY_DIAGNOSTICS=1` 后，`DSH_HISTORY_DIAG_JEV` 按调度组记录本地等待、获准后到首次调用传输、获取响应头、读完响应至校验结算的耗时（毫秒），以及队列与在途预留量。`httpRequests` 和 `httpResponses` 只计内置推理传输的实际调用与收到的响应头，不代表网关已经接受或模型已编码。`responseMs` 是首次调用至最后一份响应体读完的经过时间，不能与响应头耗时相加。用量仅取服务端返回值；缺失、无完整响应或未提供 `usage.encoded_sequences` 时，相应计数为 `null`。取消排队不算发送。日志不含地址、凭据、会话标识或问题正文。
 
 ### 提交类型化问题
 

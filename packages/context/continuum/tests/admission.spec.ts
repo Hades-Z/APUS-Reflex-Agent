@@ -44,6 +44,37 @@ async function harness(admission: 'explicit' | 'user-message' = 'user-message', 
 const user = (text: string) => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
 
 describe('Continuum automatic admission', () => {
+  it('delivers the online request while optional tags are pending but waits for them at settlement', async () => {
+    const h = await harness()
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    h.ctx.provide('continuumMemoryAdmitter', {
+      admit: async () => ({ admitted: [] }),
+      classifyStoredMessage: async () => {
+        entered.resolve(undefined)
+        await release.promise
+        return undefined
+      },
+    })
+    h.agent.session.append('user/message', user('The migration cutover moved to Monday.'), { surfaceOp: 'append' })
+    await entered.promise
+    h.agent.followup(user('When is the migration cutover?'))
+    let settled = false
+    const done = h.ctx.continuumMemory.whenSettled(h.agent).then(() => { settled = true })
+    try {
+      await vi.waitFor(() => { expect(h.adapter.requests).toHaveLength(1) }, { timeout: 1000 })
+      const ctrl = h.ctx.continuumMemory.controller(h.agent)
+      const ticket = ctrl.beginRead({ scopes: ['workspace'] })!
+      expect(ctrl.authorizedCorpus(ticket)?.map(row => row.content)).toContain('The migration cutover moved to Monday.')
+      expect(settled).toBe(false)
+    } finally {
+      release.resolve(undefined)
+      await done
+      await h.agent.whenIdle()
+    }
+    expect(settled).toBe(true)
+  })
+
   it('records committed human input and keeps it visible without a duplicate recall', async () => {
     const h = await harness()
     h.agent.followup(user('The migration cutover moved to Monday.'))

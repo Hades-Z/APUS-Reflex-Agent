@@ -139,7 +139,7 @@ it('settles scope and relation without a question, then asks only for evidence u
 
 const options = {
   scope: ['comparable', 'complementary', 'independent', 'unknown'],
-  relation: ['retelling', 'coexist', 'correction', 'update', 'unresolved', 'unknown'],
+  relation: ['retelling', 'coexist', 'correction', 'update', 'unresolved', 'answer', 'support', 'cause', 'derivation', 'unknown'],
   use: ['left', 'right', 'both', 'dispute', 'insufficient', 'unknown'],
 }
 
@@ -187,7 +187,7 @@ it('does not advance below a choice-specific confidence limit', async () => {
   expect(calls).toHaveLength(1)
 })
 
-it.each(['retelling', 'coexist', 'correction', 'update', 'unresolved', 'unknown'])('keeps a %s decision separate from use', async (relation) => {
+it.each(['retelling', 'coexist', 'correction', 'update', 'unresolved', 'answer', 'support', 'cause', 'derivation', 'unknown'])('keeps a %s decision separate from use', async (relation) => {
   const calls: ComparisonInput[] = []
   const result = await compareAndSettle({} as Agent, 'written', {
     purpose: 'write', left: material.left, right: material.right, isCurrent: () => true,

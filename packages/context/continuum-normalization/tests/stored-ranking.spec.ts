@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -28,7 +28,8 @@ async function peerScript(answers: Record<string, unknown>): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'dsh-continuum-adapter-'))
   roots.push(root)
   const body = join(root, 'peer.mjs')
-  await writeFile(body, `const answers = ${JSON.stringify(answers)}
+  await writeFile(body, `import { appendFileSync, readFileSync } from 'node:fs'
+const answers = ${JSON.stringify(answers)}
 let buffer = ''
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', chunk => {
@@ -39,13 +40,24 @@ process.stdin.on('data', chunk => {
     if (line.length === 0) continue
     const message = JSON.parse(line)
     if (message.method === 'continuum.normalizerInfo') {
-      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { version: 1 } }) + '\\n')
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: answers[message.method] ?? { version: 1 } }) + '\\n')
       continue
     }
-    const answer = answers[message.method]
+    let answer = answers[message.method]
+    if (Array.isArray(answer)) {
+      const trace = new URL('./calls.jsonl', import.meta.url)
+      appendFileSync(trace, JSON.stringify(message.params) + '\\n')
+      answer = answer[readFileSync(trace, 'utf8').trim().split('\\n').length - 1]
+    }
     if (answer === undefined) {
       process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'unknown' } }) + '\\n')
       continue
+    }
+    if (answer.pauseMs) {
+      const began = Number(process.hrtime.bigint()) / 1e6
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, answer.pauseMs)
+      const finishedMs = Number(process.hrtime.bigint()) / 1e6
+      answer._timing = { finishedMs, pythonMs: finishedMs - began }
     }
     if (answer === 'exit') { process.exit(0) }
     if (answer === 'hang') { continue }
@@ -66,13 +78,22 @@ interface Adapter {
 }
 
 /** Mount the provider against a fresh local subprocess runtime and one protocol double. */
-async function adapter(answers: Record<string, unknown>, timeoutMs = 3_000, maxPendingRequests?: number): Promise<Adapter> {
+async function adapter(answers: Record<string, unknown>, timeoutMs = 3_000, maxPendingRequests?: number,
+  pool: {
+    requestTimeoutMs?: number
+    startupTimeoutMs?: number
+    workerCount?: number
+    queueTimeoutMs?: number
+    reservedQueryWorkers?: number
+    maxPendingBytes?: number
+  } = {},
+): Promise<Adapter> {
   const ctx = new Context()
   contexts.push(ctx)
   await ctx.plugin(LocalSubprocessRuntime)
   await ctx.plugin(ContinuumNormalization, {
     python: await peerScript(answers), maxFrameBytes: 4096, maxGrams: 1_000, timeoutMs, untaggedLimit: 2,
-    ...(maxPendingRequests === undefined ? {} : { maxPendingRequests }),
+    ...(maxPendingRequests === undefined ? {} : { maxPendingRequests }), ...pool,
   })
   const ranker = ctx.get('continuumTextRanker')
   if (ranker === undefined) throw new Error('provider did not register')
@@ -121,6 +142,72 @@ describe('stored ranking adapter', () => {
   it('indexes a document and keeps the worker unexamined range', async () => {
     const { ranker } = await adapter({ 'continuum.indexDocument': contribution })
     await expect(ranker.indexDocument(record, new AbortController().signal)).resolves.toEqual(contribution)
+  })
+
+  it('retries a timed-out local read once with the original scope, snapshot and groups', async () => {
+    const { ranker } = await adapter({ 'continuum.rankStored': ['hang', draft] }, 800)
+    const pinned = { ...selector, scopeFingerprint: 'a'.repeat(64) }
+    const groups = { metadata: [{ kinds: ['fact' as const] }] }
+    const result = await ranker.rankStored(pinned, 'migration', groups, limits, new AbortController().signal)
+    expect({ version: 1, ...result }).toEqual(draft)
+    const calls = await readFile(join(roots[0]!, 'calls.jsonl'), 'utf8')
+    const expected = { version: 1, selector: pinned, query: 'migration', candidateGroups: groups, limits }
+    expect(calls).toBe(`${JSON.stringify(expected)}\n`.repeat(2))
+  })
+
+  it.each([0, 250])('does not accept a delayed reply without a timely completion timestamp (worker pause %i ms)', async (pauseMs) => {
+    const { ranker } = await adapter({
+      'continuum.normalizerInfo': { version: 1, timing: true },
+      'continuum.indexDocument': contribution,
+      'continuum.rankStored': [{ ...draft, pauseMs, snapshotVersion: 6 }, draft],
+    }, 150, 1, { startupTimeoutMs: 1000, requestTimeoutMs: 2000 })
+    const signal = new AbortController().signal
+    await ranker.indexDocument(record, signal)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const pending = ranker.rankStored(selector, 'migration', { metadata: [] }, limits, signal)
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400)
+    expect((await pending).snapshotVersion).toBe(7)
+    const calls = await readFile(join(roots[0]!, 'calls.jsonl'), 'utf8')
+    expect(calls.trim().split('\n')).toHaveLength(2)
+  })
+
+  it.runIf(process.platform === 'linux')('does not retry a malformed response recovered after a timer delay', async () => {
+    const { ranker } = await adapter({
+      'continuum.normalizerInfo': { version: 1, timing: true },
+      'continuum.indexDocument': contribution,
+      'continuum.rankStored': [{ ...draft, snapshotVersion: undefined }, draft],
+    }, 150, 1, { startupTimeoutMs: 1000, requestTimeoutMs: 2000 })
+    const signal = new AbortController().signal
+    await ranker.indexDocument(record, signal)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const pending = ranker.rankStored(selector, 'migration', { metadata: [] }, limits, signal)
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300)
+    await expect(pending).rejects.toThrow('Invalid Continuum snapshot version')
+    expect((await readFile(join(roots[0]!, 'calls.jsonl'), 'utf8')).trim().split('\n')).toHaveLength(1)
+  })
+
+  it('surfaces a second execution timeout without a third request and releases the reservation', async () => {
+    const { ranker } = await adapter({ 'continuum.rankStored': ['hang', 'hang', draft] }, 800)
+    const read = () => ranker.rankStored(selector, 'migration', { metadata: [] }, limits, new AbortController().signal)
+    await expect(read()).rejects.toThrow('stored ranking request timed out after 800 ms')
+    const calls = await readFile(join(roots[0]!, 'calls.jsonl'), 'utf8')
+    expect(calls.trim().split('\n')).toHaveLength(2)
+    await expect(read()).resolves.toMatchObject({ snapshotVersion: 7 })
+  })
+
+  it('shares one absolute deadline across a stored read and its single retry', async () => {
+    const { ranker } = await adapter({ 'continuum.rankStored': ['hang', 'hang', draft] }, 500, 1, { requestTimeoutMs: 800 })
+    const read = () => ranker.rankStored(selector, 'migration', { metadata: [] }, limits, new AbortController().signal)
+    await expect(read()).rejects.toThrow('overall deadline')
+    expect((await readFile(join(roots[0]!, 'calls.jsonl'), 'utf8')).trim().split('\n')).toHaveLength(2)
+    await expect(read()).resolves.toMatchObject({ snapshotVersion: 7 })
+  })
+
+  it('times startup independently and never retries a request not sent to the worker', async () => {
+    const { ranker } = await adapter({ 'continuum.rankStored': [draft] }, 800, 1, { startupTimeoutMs: 1 })
+    await expect(ranker.rankStored(selector, 'q', { metadata: [] }, limits, new AbortController().signal))
+      .rejects.toThrow('startup timed out')
+    await expect(readFile(join(roots[0]!, 'calls.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
   it('decodes every direct route and the unranked bookkeeping', async () => {
@@ -183,6 +270,67 @@ describe('stored ranking adapter', () => {
     const next = ranker.rankStored(selector, 'migration', { metadata: [] }, limits, signal)
     await expect(active).resolves.toEqual(contribution)
     await expect(next).resolves.toMatchObject({ snapshotVersion: 7 })
+  })
+
+  it('reserves a worker and an admission slot for a query even when indexing is stalled', async () => {
+    const { ranker } = await adapter({ 'continuum.indexDocument': 'hang', 'continuum.rankStored': draft }, 2000, 3,
+      { workerCount: 2, reservedQueryWorkers: 1, queueTimeoutMs: 700 })
+    const jobs = new AbortController()
+    const active = Promise.allSettled([ranker.indexDocument(record, jobs.signal), ranker.indexDocument(record, jobs.signal)])
+    try {
+      await expect(ranker.indexDocument(record, jobs.signal)).rejects.toThrow('busy')
+      await expect(ranker.rankStored(selector, 'q', { metadata: [] }, limits, jobs.signal)).resolves.toMatchObject({ snapshotVersion: 7, candidateKeys: draft.candidateKeys })
+    } finally {
+      jobs.abort()
+      expect((await active).map(r => r.status)).toEqual(['rejected', 'rejected'])
+    }
+    await expect(ranker.rankStored(selector, 'q', { metadata: [] }, limits, new AbortController().signal)).resolves.toMatchObject({ snapshotVersion: 7, candidateKeys: draft.candidateKeys })
+  })
+
+  it('expires a queued request without touching the running worker or starting its execution timer', async () => {
+    const { ranker } = await adapter({ 'continuum.indexDocument': 'hang', 'continuum.rankStored': draft }, 1000, 2,
+      { queueTimeoutMs: 40 })
+    const owner = new AbortController()
+    const active = Promise.allSettled([ranker.indexDocument(record, owner.signal)])
+    try {
+      await expect(ranker.rankStored(selector, 'q', { metadata: [] }, limits, new AbortController().signal))
+        .rejects.toThrow('queue timed out after 40 ms')
+    } finally {
+      owner.abort()
+      expect(await active).toMatchObject([{ status: 'rejected', reason: new Error('Continuum document indexing request was cancelled') }])
+    }
+    await expect(ranker.rankStored(selector, 'q', { metadata: [] }, limits, new AbortController().signal)).resolves.toMatchObject({ snapshotVersion: 7, candidateKeys: draft.candidateKeys })
+  })
+
+  it('bounds the total request bytes and returns the reservation after completion', async () => {
+    const { ranker } = await adapter({ 'continuum.indexDocument': contribution }, 3000, 3, { maxPendingBytes: 1100 })
+    const signal = new AbortController().signal
+    const large = { ...record, content: '界'.repeat(200) }
+    const running = ranker.indexDocument(large, signal)
+    await expect(ranker.indexDocument(large, signal)).rejects.toThrow('busy')
+    await expect(running).resolves.toEqual(contribution)
+    await expect(ranker.indexDocument(large, signal)).resolves.toEqual(contribution)
+  })
+
+  it('admits a query beside a busy indexer without allowing documents to consume the reserved bytes', async () => {
+    const { ranker } = await adapter({ 'continuum.indexDocument': contribution, 'continuum.rankStored': draft }, 3000, 4,
+      { maxPendingBytes: 2400, workerCount: 2, reservedQueryWorkers: 1 })
+    const signal = new AbortController().signal
+    const large = { ...record, content: '界'.repeat(200) }
+    const first = ranker.indexDocument(large, signal)
+    await expect(ranker.indexDocument(large, signal)).rejects.toThrow('busy')
+    await expect(ranker.rankStored(selector, 'q', { metadata: [] }, limits, signal)).resolves.toMatchObject({ snapshotVersion: 7 })
+    await expect(first).resolves.toEqual(contribution)
+  })
+
+  it('gives waiting queries the next shared slot and alternates when both queues are occupied', async () => {
+    const { ranker } = await adapter({ 'continuum.indexDocument': contribution, 'continuum.rankStored': draft }, 3000, 5)
+    const signal = new AbortController().signal
+    const finished: string[] = []
+    const index = (id: string) => ranker.indexDocument(record, signal).then(() => finished.push(id))
+    const read = (id: string) => ranker.rankStored(selector, id, { metadata: [] }, limits, signal).then(() => finished.push(id))
+    await Promise.all([index('busy'), index('first'), index('second'), read('online'), read('followup')])
+    expect(finished).toEqual(['busy', 'online', 'first', 'followup', 'second'])
   })
 
   it('closes queued requests without starting a replacement after disposal', async () => {

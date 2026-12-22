@@ -115,11 +115,13 @@ export class MemoryRecordStore {
   /**
    * Create an active record at revision one; reject a previously used ID.
    * @param record - source-backed content admitted by the caller.
+   * @param publish - Append the validated transition synchronously before exposing the snapshot. Throw to reject.
    * @returns the immutable created record.
    */
-  create(record: NewMemoryRecord): MemoryRecord {
+  create(record: NewMemoryRecord, publish?: (record: MemoryRecord) => void): MemoryRecord {
     if (this.records.has(record.id)) throw new MemoryRecordError(`memory ${record.id} already exists`, 'MEMORY_REVISION_CONFLICT')
     const created: MemoryRecord = freezeRecord({ ...record, revision: 1, status: 'active' })
+    publish?.(created)
     this.records.set(created.id, created)
     return created
   }
@@ -131,9 +133,10 @@ export class MemoryRecordStore {
    * @param id - active record to retire.
    * @param expectedRevision - version observed by the caller.
    * @param replacement - new content with a never-used ID and the same scope.
+   * @param publish - Append the validated transition before retiring its predecessor.
    * @returns the immutable successor carrying its predecessor ID.
    */
-  supersede(id: MemoryId, expectedRevision: number, replacement: NewMemoryRecord): MemoryRecord {
+  supersede(id: MemoryId, expectedRevision: number, replacement: NewMemoryRecord, publish?: (record: MemoryRecord) => void): MemoryRecord {
     const previous = this.require(id)
     this.assertRevision(previous, expectedRevision)
     this.assertActive(previous)
@@ -145,6 +148,7 @@ export class MemoryRecordStore {
     }
     const retired = freezeRecord({ ...previous, revision: previous.revision + 1, status: 'superseded' })
     const next: MemoryRecord = freezeRecord({ ...replacement, revision: 1, status: 'active', supersedes: id })
+    publish?.(next)
     this.records.set(id, retired)
     this.records.set(next.id, next)
     return next
@@ -154,13 +158,15 @@ export class MemoryRecordStore {
    * Retire one active record without removing its source references.
    * @param id - record to deactivate.
    * @param expectedRevision - version observed by the caller.
+   * @param publish - Append the validated transition before retiring the record.
    * @returns the immutable retired record at its next revision.
    */
-  deactivate(id: MemoryId, expectedRevision: number): MemoryRecord {
+  deactivate(id: MemoryId, expectedRevision: number, publish?: (record: MemoryRecord) => void): MemoryRecord {
     const previous = this.require(id)
     this.assertRevision(previous, expectedRevision)
     this.assertActive(previous)
     const next = freezeRecord({ ...previous, revision: previous.revision + 1, status: 'deactivated' })
+    publish?.(next)
     this.records.set(id, next)
     return next
   }

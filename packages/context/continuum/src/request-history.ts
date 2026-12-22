@@ -37,7 +37,7 @@ function historyPairKey(group: readonly Message[]): string | undefined {
   if (group.length !== 2 || assistant?.role !== 'assistant' || assistant.content.length !== 1
     || result?.role !== 'tool' || result.isError || !result.content.every(block => block.type === 'text')) return undefined
   const call = assistant.content[0]
-  if (call?.type !== 'tool-call' || (call.name !== 'history_read' && call.name !== 'history_search')) return undefined
+  if (call?.type !== 'tool-call' || (call.name !== 'history_read' && call.name !== 'history_search' && call.name !== 'memory_search')) return undefined
   return JSON.stringify([call.name, call.arguments, result.content])
 }
 
@@ -54,6 +54,7 @@ function estimateRequestWithoutMeter(request: GenerateOptions): number {
 /** Continuum's bounded per-request history without changing the Session log. */
 export class ContinuumRequestHistory extends RequestHistory {
   private readonly meter: TokenMeter | undefined
+  private readonly lookupGrants = new WeakMap<Session, Map<ToolCallId, () => boolean>>()
   private readonly limits = new WeakMap<Session, { turn: number; step: number; allowed: ReadonlySet<number>; recall?: string }>()
   private readonly dependencies = new WeakMap<Session, {
     id: string
@@ -62,6 +63,17 @@ export class ContinuumRequestHistory extends RequestHistory {
     step?: number
     isCurrent?: () => boolean
   }>()
+
+  /** Recheck the actual lookup grant before projecting the tool result and its matching call.
+   * @param session - Owning session.
+   * @param callId - Original memory search invocation.
+   * @param current - Live read and version check; a restored session has no implicit grant.
+   */
+  guardLookup(session: Session, callId: ToolCallId, current: () => boolean): void {
+    const checks = this.lookupGrants.get(session) ?? new Map<ToolCallId, () => boolean>()
+    checks.set(callId, current)
+    this.lookupGrants.set(session, checks)
+  }
 
   /** Restrict this step to the pre-authorized historical source positions.
    * @param session - actual native Session.
@@ -104,6 +116,9 @@ export class ContinuumRequestHistory extends RequestHistory {
   ) {
     super(ctx)
     this.meter = ctx.get('tokenMeter')
+    ctx.on('session/event', (session, event) => {
+      if (event.type === 'turn/end') this.lookupGrants.delete(session)
+    })
   }
 
   /**
@@ -145,6 +160,18 @@ export class ContinuumRequestHistory extends RequestHistory {
     position: { readonly turn: number; readonly step: number },
   ): Message[] {
     const state = this.memory.state()
+    const checks = this.lookupGrants.get(session)
+    const revoked = new Set<ToolCallId>()
+    const failed = new Set(messages.flatMap(row => row.role === 'tool' && row.isError ? [row.toolCallId] : []))
+    for (const message of messages) {
+      if (message.role !== 'assistant') continue
+      if (message.content.some(block => block.type === 'tool-call' && block.name === 'memory_search' && !failed.has(block.id)
+        && (!state.enabled || state.mode !== 'active' || !checks?.get(block.id)?.()))) {
+        for (const id of toolCallIds(message)) revoked.add(id)
+      }
+    }
+    if (revoked.size) messages = messages.filter(message => message.role === 'tool' ? !revoked.has(message.toolCallId)
+      : message.role !== 'assistant' || !toolCallIds(message).some(id => revoked.has(id)))
     if (!state.enabled || state.mode !== 'active') {
       return this.config.evidenceRecall ? messages.filter(message => message.source.kind !== 'continuum-memory') : [...messages]
     }

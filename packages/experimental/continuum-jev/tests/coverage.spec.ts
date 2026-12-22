@@ -123,7 +123,7 @@ it('keeps completed clauses despite a future plan or negative claim elsewhere in
   expect(selector.assessCoverage!('What furniture did I order?', []).preference).toBeUndefined()
 })
 
-it('adds only separately supported item amounts and does not equate list size with coverage', () => {
+it('lists only separately supported item amounts and does not equate list size with coverage', () => {
   const query = 'How much did I spend in total on pens, paper and labels?'
   const pens = { id: 'p', role: 'user', excerpt: 'I paid $4.10 for pens.' } as const
   const paper = { id: 's', role: 'user', excerpt: 'I spent $4.10 on paper.' } as const
@@ -133,7 +133,8 @@ it('adds only separately supported item amounts and does not equate list size wi
   const full = selector.assessCoverage!(query, [pens, { ...pens, id: 'copy' }, paper, labels])
   expect(full.missing).toEqual([])
   expect(full.order).toEqual(['p', 's', 'l', 'copy'])
-  expect(full.notes.get('p')).toContain('$4.10 + $4.10 + $6 = $14.20')
+  expect(full.notes.get('p')).toContain('pens: $4.10; paper: $4.10; labels: $6')
+  expect(full.notes.get('p')).not.toContain('$14.20')
   for (const excerpt of ['I paid €6 for labels.', 'I spent $6 on paper and labels.', 'Labels cost $6 per month.', 'I never paid $6 for labels.', 'I almost paid $6 for labels.']) {
     const uncertain = selector.assessCoverage!(query, [pens, paper, { ...labels, excerpt }])
     expect([...uncertain.notes.values()].join(' ')).not.toContain(' = ')
@@ -182,7 +183,8 @@ it('binds stated relative dates to the original session, not to the latest quest
   const event = { id: 'milo', role: 'user', date: '2026-05-04T18:30', excerpt: 'I adopted Milo yesterday.' } as const
   const checked = selector.assessCoverage!(query, [event])
   expect(checked.notes.get('milo')).toContain('2026-05-03')
-  expect(checked.notes.get('milo')).toContain('9 days')
+  expect(checked.notes.get('milo')).toContain('2026-05-12')
+  expect(checked.notes.get('milo')).not.toContain('9 days')
   expect(checked.missing).toEqual([])
   for (const date of ['2026-02-31', '2026-05-16', 'unknown']) {
     const ambiguous = selector.assessCoverage!(query, [{ ...event, date }])

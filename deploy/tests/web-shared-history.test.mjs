@@ -20,7 +20,7 @@ const harness = new URL('../../', import.meta.url)
 const prompt = '暖棕色染了三周发尾发干，朋友让用紫色洗发水，手头的护发素还能用吗？'
 const search = 'search_shared_history'
 
-async function fixture(t) {
+async function fixture(t, config = {}, enabled = true) {
   const path = await mkdtemp(join(tmpdir(), 'apus-web-history-'))
   const hooks = registerHooks({
     resolve(specifier, context, next) {
@@ -46,7 +46,7 @@ async function fixture(t) {
   const code = (await readFile(pluginUrl, 'utf8')).replace(/(?<=const archiveDigest = ')[a-f0-9]{64}/u, digest)
   const file = join(path, 'plugin.mjs')
   await writeFile(file, code)
-  await writeFile(join(path, 'history.json'), archive)
+  if (enabled) await writeFile(join(path, 'history.json'), archive)
   for (const plugin of [LlmRuntime, SessionStore, SessionProjectionRegistry, SystemPrompt, ToolRuntime, AgentRegistry]) {
     await ctx.plugin(plugin, {})
   }
@@ -75,7 +75,16 @@ async function fixture(t) {
       yield { type: 'finish', reason: { kind: 'stop' } }
     }
   }())
-  const plugin = await ctx.plugin(await import(pathToFileURL(file).href))
+  const previous = process.env.CONTINUUM_CROSS_SESSION_MEMORY
+  if (enabled) process.env.CONTINUUM_CROSS_SESSION_MEMORY = 'true'
+  else delete process.env.CONTINUUM_CROSS_SESSION_MEMORY
+  let plugin
+  try {
+    plugin = await ctx.plugin(await import(pathToFileURL(file).href), config)
+  } finally {
+    if (previous === undefined) delete process.env.CONTINUUM_CROSS_SESSION_MEMORY
+    else process.env.CONTINUUM_CROSS_SESSION_MEMORY = previous
+  }
   async function open(sessionId, seed) {
     const { agent } = await ctx.agents.create({ sessionId, seed, agentOptions: { provider: 'mock', model: 'mock' } })
     return agent
@@ -127,6 +136,48 @@ function assertNoArchive(request) {
   assert.equal(request.tools?.some(tool => tool.name === search) ?? false, false, '非 Web 请求不应获得共享工具定义')
   assert.ok(!JSON.stringify(request.messages).includes(search), '非 Web 请求不应获得共享搜索提示')
   assert.ok(!request.messages.some(message => message.source?.kind === 'shared-readonly-history'), '非 Web 请求不应自动包含共享原文')
+}
+
+test('未开启共享时，独立的 Jev 许可也不能挂载归档或发布查询工具', async t => {
+  const { ctx, open, ask } = await fixture(t, { allowArchiveJev: true }, false)
+  assert.equal(ctx.tools.get(search), undefined)
+  assertNoArchive(await ask(await open('default-off'), web))
+  assertNoArchive(await ask(await open('isolated-sdk'), sdk))
+})
+
+for (const enabled of [false, true]) {
+  test(`共享归档调用 Jev 必须有独立的显式授权：${enabled}`, async t => {
+    const { ctx, open, ask } = await fixture(t, enabled ? { allowArchiveJev: true } : {})
+    const calls = []
+    ctx.provide('continuumMemorySelector', {
+      runtimeConfiguration: () => ({ mode: 'active' }),
+      async direct(agent, query) {
+        calls.push('direct')
+        return [{ text: query, purposes: ['fact'] }]
+      },
+      async select(agent, input) {
+        assert.ok(input.isCurrent())
+        assert.equal(input.targets[0].text, prompt)
+        const selected = input.candidates.find(item => item.role === 'user')
+        assert.ok(selected)
+        calls.push('select')
+        return { mode: 'active', outcome: 'jev', selectedIds: [selected.id], evaluation: {
+          annotations: [{ target: 0, kind: 'direct', ids: [selected.id] }],
+          phase: 'settled', strategy: 'batch-relevance', policy: { selection: 'rank', minRelevance: 0.7 },
+          questionBindings: [{ key: 'm0', candidateId: selected.id, stage: 'relevance' }], unscoredIds: [],
+          response: { answers: { m0: { type: 'noul', noul: 1 } } },
+        } }
+      },
+    })
+    const request = await ask(await open('archive-web'), web)
+    const message = request.messages.find(row => row.source?.kind === 'shared-readonly-history')
+    assert.deepEqual(calls, enabled ? ['direct', 'select'] : [])
+    assert.ok(message)
+    const matches = JSON.parse(message.content[0].text.split('\n')[1]).matches
+    assert.deepEqual(matches.map(row => row.sourceSeq).sort((a, b) => a - b), enabled ? [32] : [32, 33])
+    assertNoArchive(await ask(await open('archive-sdk'), sdk))
+    assert.deepEqual(calls, enabled ? ['direct', 'select'] : [])
+  })
 }
 
 test('首次 Web 请求补入染后护发的两个历史出处，不召回空调或向 SDK 注入', async t => {
@@ -206,6 +257,8 @@ test('Web 工具搜索的成功回执与自动摘录具有相同的使用范围'
   stop()
   await expectBlocked(agent, sdk)
   await expectBlocked(await open('restored', seed), sdk)
+  const disabled = await fixture(t, {}, false)
+  await disabled.expectBlocked(await disabled.open('closed-after-restart', seed), web)
 })
 
 test('同一轮先领取 SDK 输入再领取 Web 输入时，不得把共享归档提供给这批混合请求', async t => {

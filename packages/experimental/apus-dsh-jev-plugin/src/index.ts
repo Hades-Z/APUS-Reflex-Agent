@@ -6,7 +6,7 @@ import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { parseReflexConnectionInput, testReflexConnection } from './settings.ts'
 import type { ReflexCapabilityId, ReflexCapabilityState, ReflexConnectionInput, ReflexConnectionResult, ReflexStatus } from './types.ts'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
-import { JevProviderError, SystemOneProvider, nativeBatchBody, resolveJevApiKey, normalizeJevEndpoint } from './client.ts'
+import { jevTiming, JevProviderError, SystemOneProvider, nativeBatchBody, resolveJevApiKey, normalizeJevEndpoint } from './client.ts'
 import { createPooledFetch } from './pool.ts'
 import { JevProtocolError, MAX_JEV_QUESTIONS, validateJevRequest } from './protocol.ts'
 import type { JevFailure, JevOutcome, JevProvider, JevProviderInfo, JevRequest, JevResponse, JevSpec } from './types.ts'
@@ -107,6 +107,10 @@ export interface Config {
   readonly maxRequestBytes?: number
   /** Total input bytes reserved by active requests on this service. Protected default: 64 KiB. */
   readonly maxInFlightBytes?: number
+  /** Total input reservations of waiting groups, separate from active requests. */
+  readonly maxQueuedBytes?: number
+  /** Maximum consecutive online grants before an eligible background group takes a turn. */
+  readonly maxOnlineBurst?: number
   /** Stop built-in calls after a gateway failure until plugin reload. Defaults to four permits when enabled. */
   readonly stopOnProviderFailure?: boolean
   /** Use the three-field native request and reserve shared state once per question. */
@@ -153,6 +157,8 @@ export default class Jev extends TypertRemoteService {
     maxBatchTokens: z.number().step(1).min(1).max(131_072),
     maxRequestBytes: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
     maxInFlightBytes: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
+    maxOnlineBurst: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(4),
+    maxQueuedBytes: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
     stopOnProviderFailure: z.boolean().default(false),
     strictStructuredDecision: z.boolean().default(false),
     chatTemplateKwargs: z.dict(z.union([z.string(), z.number(), z.boolean()])).volatile(),
@@ -172,13 +178,17 @@ export default class Jev extends TypertRemoteService {
   private readonly maxRequestBytes: number | undefined
   private readonly maxInFlightBytes: number | undefined
   private activeBytes = 0
+  private readonly maxQueuedBytes: number
+  private queuedBytes = 0
+  private onlineBurst = 0
+  private readonly maxOnlineBurst: number
   private readonly perSession: number | undefined
   private readonly maxInputTokens: number | undefined
   private readonly maxBatchTokens: number | undefined
   private activeTokens = 0
   private queued = 0
   private readonly activeBySession = new Map<object, number>()
-  private readonly waiting = new Map<object, Map<() => void, { bytes: number; tokens: number }>>()
+  private readonly waiting = new Map<object, Map<() => void, { bytes: number; tokens: number; background: boolean }>>()
   private readonly lifetime = new AbortController()
   private activeRequests = 0
   private readonly enabled: () => boolean
@@ -193,13 +203,15 @@ export default class Jev extends TypertRemoteService {
     this.stopOnProviderFailure = config.stopOnProviderFailure === true
     this.strictStructuredDecision = config.strictStructuredDecision === true
     const bounded = this.strictStructuredDecision || this.stopOnProviderFailure
-      || config.maxInFlightBytes !== undefined || config.maxRequestBytes !== undefined
+      || config.maxInFlightBytes !== undefined || config.maxRequestBytes !== undefined || config.maxQueuedBytes !== undefined
     this.maxConcurrentRequests = config.maxConcurrentRequests ?? (bounded ? 4 : undefined)
     this.maxInFlightBytes = config.maxInFlightBytes ?? (bounded ? 65_536 : undefined)
     this.maxRequestBytes = config.maxRequestBytes ?? (bounded ? Math.min(32_768, this.maxInFlightBytes ?? 32_768) : undefined)
     if (this.maxInFlightBytes !== undefined && this.maxRequestBytes !== undefined && this.maxRequestBytes > this.maxInFlightBytes) {
       throw new JevConfigurationError('maxRequestBytes cannot exceed maxInFlightBytes')
     }
+    this.maxQueuedBytes = config.maxQueuedBytes ?? Math.min(Number.MAX_SAFE_INTEGER, (this.maxInFlightBytes ?? 65_536) * MAX_JEV_QUESTIONS)
+    this.maxOnlineBurst = config.maxOnlineBurst ?? 4
     this.perSession = config.maxConcurrentPerSession
     this.maxInputTokens = config.maxInputTokens
     this.maxBatchTokens = config.maxBatchTokens
@@ -437,13 +449,15 @@ export default class Jev extends TypertRemoteService {
    * @param request - One complete set of binary decisions.
    * @param signal - Caller cancellation, including queue time.
    * @param session - Local queue owner, never serialized. Omission preserves ordinary scheduling.
+   * @param background - True for replay and indexing, false for online queries.
    * @param current - Final permission and source check after queueing.
    * @returns Validated class probabilities. No fallback is attempted if the provider changes or fails.
    */
   async scoreNoulBatch(
-    request: JevNoulBatchRequest, signal?: AbortSignal, session?: object, current?: () => boolean,
+    request: JevNoulBatchRequest, signal?: AbortSignal, session?: object, current?: () => boolean, background: boolean = false,
   ): Promise<JevNoulBatchResponse> {
-    return this.dispatchNative(request, (provider, input, stop) => provider.scoreNoulBatch(input, stop), signal, session, current)
+    return this.dispatchNative(request,
+      (provider, input, stop) => provider.scoreNoulBatch(input, stop), signal, session, current, background)
   }
 
   /**
@@ -451,18 +465,20 @@ export default class Jev extends TypertRemoteService {
    * @param request - Native choices, one question per message.
    * @param signal - Caller cancellation including queue time.
    * @param session - Local session for fair scheduling; never serialized.
+   * @param background - True for replay and indexing, false for online queries.
    * @param current - Source and permission check at dispatch.
    * @returns Complete per-question distributions with one usage record.
    */
   async scoreChoiceBatch(
-    request: JevChoiceBatchRequest, signal?: AbortSignal, session?: object, current?: () => boolean,
+    request: JevChoiceBatchRequest, signal?: AbortSignal, session?: object, current?: () => boolean, background: boolean = false,
   ): Promise<JevChoiceBatchResponse> {
-    return this.dispatchNative(request, (provider, input, stop) => provider.scoreChoiceBatch(input, stop), signal, session, current)
+    return this.dispatchNative(request,
+      (provider, input, stop) => provider.scoreChoiceBatch(input, stop), signal, session, current, background)
   }
 
   private async dispatchNative<T extends JevNoulBatchRequest | JevChoiceBatchRequest, R>(
     request: T, send: (provider: SystemOneProvider, input: T, stop?: AbortSignal) => Promise<R>,
-    signal?: AbortSignal, session?: object, current?: () => boolean,
+    signal?: AbortSignal, session?: object, current?: () => boolean, background = false,
   ): Promise<R> {
     signal?.throwIfAborted()
     const provider = this.provider(this.defaultProviderId())
@@ -477,7 +493,7 @@ export default class Jev extends TypertRemoteService {
       if (!this.nativeNoulBatch || selected?.id !== provider.info.id || selected.endpoint !== provider.info.endpoint
         || selected.model !== provider.info.model) throw new JevConfigurationError('The native batch provider changed while queued')
       return send(provider, pinned, stop)
-    }, signal, undefined, session, count)
+    }, signal, undefined, session, count, background)
   }
 
   /**
@@ -493,7 +509,7 @@ export default class Jev extends TypertRemoteService {
       throw new JevConfigurationError('Selective scoring requires the built-in chat provider')
     }
     const pinned = { ...request }
-    const bytes = this.maxRequestBytes === undefined ? 0 : provider.inputBytes(pinned)
+    const bytes = this.maxConcurrentRequests === undefined ? 0 : provider.inputBytes(pinned)
     return this.dispatchProvider(provider, bytes, stop => provider.scorePositions(pinned, stop), signal)
   }
 
@@ -509,10 +525,16 @@ export default class Jev extends TypertRemoteService {
   private dispatchGroup(
     provider: JevProvider, spec: JevSpec, signal?: AbortSignal, siblings?: AbortController, session?: object,
   ): Promise<JevResponse> {
-    const bytes = this.maxRequestBytes !== undefined && provider instanceof SystemOneProvider ? provider.inputBytes(spec) : 0
+    const bytes = this.maxConcurrentRequests === undefined ? 0
+      : provider instanceof SystemOneProvider ? provider.inputBytes(spec) : Buffer.byteLength(JSON.stringify(spec))
     const reserved = this.reserveInput(bytes, spec)
-    return this.dispatchProvider(provider, reserved, stop => provider.decide(spec, stop), signal, siblings, session,
-      Object.keys(spec.questions).length)
+    return this.dispatchProvider(provider, reserved, (stop) => {
+      const selected = this.lookup(spec.providerId)
+      if (provider.info.id === this.builtinProviderId
+        ? selected?.info.endpoint !== provider.info.endpoint || selected.info.model !== provider.info.model
+        : selected !== provider) throw new JevConfigurationError('The decision provider changed while queued')
+      return provider.decide(spec, stop)
+    }, signal, siblings, session, Object.keys(spec.questions).length)
   }
 
   // Bytes bound the text contribution for byte-level BPE. Reserve extra room for each D3 prompt and its options.
@@ -531,12 +553,12 @@ export default class Jev extends TypertRemoteService {
   // Close the gate before the shared permit passes to another group, including a different kind of request.
   private dispatchProvider<T>(
     provider: JevProvider, bytes: number, execute: (stop?: AbortSignal) => Promise<T>, signal?: AbortSignal, siblings?: AbortController,
-    session?: object, count = 0,
+    session?: object, count = 0, background = false,
   ): Promise<T> {
     const tokens = this.checkCost(bytes, count)
     const lane = this.perSession === undefined ? this.waiting : session ?? this.waiting
     if (!this.stopOnProviderFailure || provider.info.id !== this.builtinProviderId) {
-      return this.dispatch(lane, bytes, tokens, execute, signal, siblings)
+      return this.dispatch(lane, bytes, tokens, count, background, execute, signal, siblings)
     }
     const check = () => {
       if (this.gatewayStopped) throw new JevProviderError({
@@ -544,42 +566,52 @@ export default class Jev extends TypertRemoteService {
       })
     }
     check()
-    return this.dispatch(lane, bytes, tokens, async (stop) => {
+    return this.dispatch(lane, bytes, tokens, count, background, async (stop) => {
       check()
       try {
         return await execute(stop)
       } catch (error) {
-        const withdrawn = stop?.aborted && !(stop.reason instanceof Error && stop.reason.name === 'TimeoutError')
+        // The caller's deadline aborts this signal. The provider owns a separate timer.
+        const withdrawn = stop?.aborted && error === stop.reason
         if (!withdrawn && !(error instanceof JevConfigurationError) && !(error instanceof JevProtocolError)) this.gatewayStopped = true
         throw error
       }
     }, signal, siblings)
   }
 
-  // Each lane is FIFO. Rotate a granted lane to the tail; a saturated lane cannot block another session.
+  // Rotate sessions after each grant. Each priority keeps FIFO order within a session.
   private grantWaiting(): void {
     while (this.activeRequests < (this.maxConcurrentRequests ?? Infinity) && this.waiting.size) {
       let granted = false
-      for (const [lane, queue] of this.waiting) {
-        const active = this.activeBySession.get(lane) ?? 0
-        if (lane !== this.waiting && active >= (this.perSession ?? Infinity)) continue
-        const first = queue.entries().next()
-        if (first.done) continue
-        const [resume, { bytes, tokens }] = first.value
-        // Do not let later small requests perpetually consume the space needed by the oldest eligible lane.
-        if (bytes > (this.maxInFlightBytes ?? Infinity) - this.activeBytes
-          || tokens > (this.maxBatchTokens ?? Infinity) - this.activeTokens) return
-        this.waiting.delete(lane)
-        queue.delete(resume)
-        if (queue.size) this.waiting.set(lane, queue)
-        this.queued--
-        this.activeRequests++
-        this.activeBytes += bytes
-        this.activeTokens += tokens
-        this.activeBySession.set(lane, active + 1)
-        resume()
-        granted = true
-        break
+      const replayFirst = this.onlineBurst >= this.maxOnlineBurst
+      for (const background of [replayFirst, !replayFirst]) {
+        if (granted) break
+        for (const [lane, queue] of this.waiting) {
+          const active = this.activeBySession.get(lane) ?? 0
+          if (lane !== this.waiting && active >= (this.perSession ?? Infinity)) continue
+          let first: [() => void, { bytes: number; tokens: number; background: boolean }] | undefined
+          for (const entry of queue) {
+            if (entry[1].background === background) { first = entry; break }
+          }
+          if (!first) continue
+          const [resume, { bytes, tokens }] = first
+          // Do not let later small requests perpetually consume the space needed by the oldest eligible lane.
+          if (bytes > (this.maxInFlightBytes ?? Infinity) - this.activeBytes
+            || tokens > (this.maxBatchTokens ?? Infinity) - this.activeTokens) return
+          this.waiting.delete(lane)
+          queue.delete(resume)
+          if (queue.size) this.waiting.set(lane, queue)
+          this.queued--
+          this.queuedBytes -= bytes
+          this.onlineBurst = background ? 0 : Math.min(this.maxOnlineBurst, this.onlineBurst + 1)
+          this.activeRequests++
+          this.activeBytes += bytes
+          this.activeTokens += tokens
+          this.activeBySession.set(lane, active + 1)
+          resume()
+          granted = true
+          break
+        }
       }
       if (!granted) break
     }
@@ -587,20 +619,58 @@ export default class Jev extends TypertRemoteService {
 
   /** Queue whole groups before the provider starts its timer. Caller cancellation also covers the queue. */
   private async dispatch<T>(
-    lane: object, bytes: number, tokens: number,
+    lane: object, bytes: number, tokens: number, questions: number, background: boolean,
     execute: (stop?: AbortSignal) => Promise<T>,
     signal?: AbortSignal,
     siblings?: AbortController,
   ): Promise<T> {
     const limit = this.maxConcurrentRequests
-    if (limit === undefined) return execute(signal)
+    const timing = process.env.DSH_HISTORY_DIAGNOSTICS === '1' ? {
+      httpRequests: 0, httpResponses: 0, headersMs: 0, bodies: 0, inputTokens: 0, outputTokens: 0, encodedSequences: 0,
+    } : undefined
+    if (!timing) return limit === undefined ? execute(signal) : this.withPermit(lane, bytes, tokens, background, execute, signal, siblings)
+    const start = performance.now()
+    let admitted: number | undefined
+    let outcome = 'failed'
+    const traced = (stop?: AbortSignal) => {
+      admitted = performance.now()
+      return jevTiming.run(timing, execute, stop)
+    }
+    try {
+      const result = await (limit === undefined ? traced(signal)
+        : this.withPermit(lane, bytes, tokens, background, traced, signal, siblings))
+      outcome = 'ok'
+      return result
+    } finally {
+      const end = performance.now()
+      const stats: NonNullable<ReturnType<typeof jevTiming.getStore>> = timing
+      const complete = stats.httpRequests > 0 && stats.httpRequests === stats.bodies
+      process.stderr.write(`DSH_HISTORY_DIAG_JEV ${JSON.stringify({
+        background, bytes, tokens, questions, outcome: signal?.aborted || this.lifetime.signal.aborted ? 'cancelled' : outcome,
+        waitMs: (admitted ?? end) - start, runMs: admitted === undefined ? 0 : end - admitted,
+        prepareMs: admitted !== undefined && stats.firstSend !== undefined ? stats.firstSend - admitted : null,
+        httpRequests: stats.httpRequests, httpResponses: stats.httpResponses, headersMs: stats.headersMs,
+        responseMs: complete && stats.lastBody !== undefined && stats.firstSend !== undefined ? stats.lastBody - stats.firstSend : null,
+        settleMs: complete && stats.lastBody !== undefined ? end - stats.lastBody : null,
+        inputTokens: complete ? stats.inputTokens : null, outputTokens: complete ? stats.outputTokens : null,
+        encodedSequences: complete ? stats.encodedSequences : null,
+        queued: this.queued, queuedBytes: this.queuedBytes, activeRequests: this.activeRequests, activeBytes: this.activeBytes,
+      })}\n`)
+    }
+  }
+
+  private async withPermit<T>(
+    lane: object, bytes: number, tokens: number, background: boolean, execute: (stop?: AbortSignal) => Promise<T>,
+    signal?: AbortSignal, siblings?: AbortController,
+  ): Promise<T> {
+    const limit = this.maxConcurrentRequests ?? Infinity
     const stop = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal
     stop.throwIfAborted()
-    if (this.queued >= limit * MAX_JEV_QUESTIONS) {
+    if (this.queued >= limit * MAX_JEV_QUESTIONS || bytes > this.maxQueuedBytes - this.queuedBytes) {
       throw new JevProviderError({ code: 'rate-limited', message: 'Jev request queue is full' })
     }
     await new Promise<void>((resolve, reject) => {
-      const queue = this.waiting.get(lane) ?? new Map<() => void, { bytes: number; tokens: number }>()
+      const queue = this.waiting.get(lane) ?? new Map<() => void, { bytes: number; tokens: number; background: boolean }>()
       const resume = () => {
         stop.removeEventListener('abort', cancel)
         resolve()
@@ -608,18 +678,21 @@ export default class Jev extends TypertRemoteService {
       const cancel = () => {
         queue.delete(resume)
         this.queued--
+        this.queuedBytes -= bytes
         if (!queue.size) this.waiting.delete(lane)
         reject(stop.reason instanceof Error ? stop.reason : new Error('Jev request aborted', { cause: stop.reason }))
         this.grantWaiting()
       }
-      queue.set(resume, { bytes, tokens })
+      queue.set(resume, { bytes, tokens, background })
       this.waiting.set(lane, queue)
       this.queued++
+      this.queuedBytes += bytes
       stop.addEventListener('abort', cancel, { once: true })
       this.grantWaiting()
     })
     try {
       stop.throwIfAborted()
+      if (!this.isEnabled()) throw new JevDisabledError('Reflex is turned off in settings')
       return await execute(stop)
     } catch (error) {
       siblings?.abort(error)

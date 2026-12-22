@@ -38,6 +38,83 @@ it.each([
   } finally { fetcher.mockRestore(); await ctx.fiber.dispose() }
 })
 
+it('counts transport calls independently of queue permits and never infers encodings from questions', async () => {
+  const ctx = new Context()
+  vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '1')
+  const lines: string[] = []
+  const sink = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+    if (typeof chunk === 'string' && chunk.startsWith('DSH_HISTORY_DIAG_JEV ')) lines.push(chunk)
+    return true
+  })
+  const gate = Promise.withResolvers<undefined>()
+  const ready = Promise.withResolvers<undefined>()
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+    ready.resolve(undefined)
+    await gate.promise
+    return Response.json(nativeReply)
+  })
+  try {
+    await ctx.plugin(Jev, { endpoint: config.endpoint, model: 'fixture', protocol: 'openjev', maxConcurrentRequests: 1 })
+    const first = ctx.jev.scoreNoulBatch(nativeInput)
+    await ready.promise
+    const stop = new AbortController()
+    const cancelled = ctx.jev.scoreNoulBatch(nativeInput, stop.signal)
+    stop.abort()
+    await expect(cancelled).rejects.toThrow()
+    gate.resolve(undefined)
+    await first
+    await ctx.jev.scoreNoulBatch(nativeInput)
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(lines).toHaveLength(3)
+    expect(lines[0]).toContain('"httpRequests":0')
+    expect(lines[0]).toContain('"outcome":"cancelled"')
+    expect(lines[1]).toContain('"questions":2')
+    expect(lines[1]).toContain('"httpRequests":1')
+    expect(lines[1]).toContain('"httpResponses":1')
+    expect(lines[1]).toContain('"inputTokens":204')
+    expect(lines[1]).toContain('"encodedSequences":null')
+    expect(lines[2]).toContain('"activeRequests":0')
+    expect(lines.join('')).not.toContain('Ordered rows')
+    expect(lines.join('')).not.toContain('localhost')
+  } finally {
+    gate.resolve(undefined)
+    sink.mockRestore()
+    fetcher.mockRestore()
+    vi.unstubAllEnvs()
+    await ctx.fiber.dispose()
+  }
+})
+
+it('reports two physical chat posts and sums only explicitly supplied usage fields', async () => {
+  const ctx = new Context()
+  vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '1')
+  const lines: string[] = []
+  const sink = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+    if (typeof chunk === 'string' && chunk.startsWith('DSH_HISTORY_DIAG_JEV ')) lines.push(chunk)
+    return true
+  })
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({
+    choices: [{ logprobs: { content: [{ token: 'YES', logprob: Math.log(0.9) }] } }],
+    usage: { prompt_tokens: 42, completion_tokens: 1, encoded_sequences: 3, internal: 'do-not-log' },
+  }))
+  try {
+    await ctx.plugin(Jev, { endpoint: config.endpoint, model: 'fixture', protocol: 'chat-completions' })
+    const result = await ctx.jev.decide(nativeInput)
+    expect(result.kind).toBe('ok')
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('"httpRequests":2')
+    expect(lines[0]).toContain('"inputTokens":84')
+    expect(lines[0]).toContain('"encodedSequences":6')
+    expect(lines[0]).not.toContain('do-not-log')
+  } finally {
+    sink.mockRestore()
+    fetcher.mockRestore()
+    vi.unstubAllEnvs()
+    await ctx.fiber.dispose()
+  }
+})
+
 it('binds native probabilities by question ID even if the gateway changes JSON key order', async () => {
   const fetcher = vi.fn(async (_url: RequestInfo | URL, _options?: RequestInit) => Response.json(nativeReply))
   const provider = new SystemOneProvider({ ...config, model: 'fixture', protocol: 'openjev', fetcher, resolveApiKey: async () => 'fixture' })
@@ -254,6 +331,58 @@ it.each(['chat-completions', 'openjev', 'typesafe'] as const)('checks %s after w
   } finally { fetcher.mockRestore(); await ctx.fiber.dispose() }
 })
 
+it('bounds queued input bytes separately and refunds a cancelled reservation before the next request', async () => {
+  const ctx = new Context()
+  const gate = Promise.withResolvers<Response>()
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => gate.promise)
+    .mockImplementation(async () => Response.json(nativeReply))
+  const pending: Promise<unknown>[] = []
+  try {
+    await ctx.plugin(Jev, { endpoint: config.endpoint, model: 'fixture', protocol: 'openjev', stopOnProviderFailure: true,
+      maxConcurrentRequests: 1, maxRequestBytes: 1024, maxInFlightBytes: 2048, maxQueuedBytes: 1024 })
+    pending.push(ctx.jev.scoreNoulBatch(sizedInput(1024)))
+    const abort = new AbortController()
+    const waiting = ctx.jev.scoreNoulBatch(sizedInput(1024), abort.signal)
+    pending.push(waiting)
+    const extra = ctx.jev.scoreNoulBatch(sizedInput(512))
+    const extraResult = Promise.allSettled([extra])
+    await new Promise<void>(resolve => setImmediate(resolve))
+    abort.abort(new Error('withdrawn'))
+    await expect(waiting).rejects.toThrow('withdrawn')
+    const next = ctx.jev.scoreNoulBatch(sizedInput(1024))
+    pending.push(next)
+    gate.resolve(Response.json(nativeReply))
+    expect(await extraResult).toMatchObject([{ status: 'rejected', reason: { failure: { code: 'rate-limited' } } }])
+    await expect(next).resolves.toMatchObject({ model: 'fixture' })
+    expect(ctx.jev.isReady()).toBe(true)
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  } finally {
+    gate.resolve(Response.json(nativeReply))
+    await Promise.allSettled(pending)
+    fetcher.mockRestore()
+    await ctx.fiber.dispose()
+  }
+})
+
+it('gives interactive queries the next permit but bounds how long a replay can be bypassed', async () => {
+  const ctx = new Context()
+  const seen: string[] = []
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+    const raw = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { state: string }
+    seen.push(raw.state)
+    return Response.json(nativeReply)
+  })
+  try {
+    await ctx.plugin(Jev, { endpoint: config.endpoint, model: 'fixture', protocol: 'openjev', maxConcurrentRequests: 1,
+      maxConcurrentPerSession: 1, maxOnlineBurst: 2 })
+    const owner = {}
+    const send = (state: string, background = false) => ctx.jev.scoreNoulBatch({ ...nativeInput, state }, undefined,
+      owner, undefined, background)
+    await Promise.all([send('started', true), send('queued', true), send('now'), send('second'), send('later')])
+    expect(seen).toEqual(['started', 'now', 'second', 'queued', 'later'])
+  } finally { fetcher.mockRestore(); await ctx.fiber.dispose() }
+})
+
 it('rotates waiting sessions and keeps two independent permits for each instead of one global FIFO', async () => {
   const ctx = new Context()
   const gates = Array.from({ length: 8 }, () => Promise.withResolvers<Response>())
@@ -411,6 +540,36 @@ it('does not mark the gateway down when an in-flight caller withdraws', async ()
     await expect(first).rejects.toThrow('withdrawn')
     await expect(queued).resolves.toMatchObject({ model: 'fixture' })
     expect(fetcher).toHaveBeenCalledTimes(2)
+  } finally { fetcher.mockRestore(); await ctx.fiber.dispose() }
+})
+
+it('keeps other sessions available when the skill selector reaches its own deadline', async () => {
+  const ctx = new Context()
+  const started = Promise.withResolvers<undefined>()
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementationOnce((_url, init) => {
+    started.resolve(undefined)
+    return new Promise<Response>((_, reject) => {
+      const signal = init?.signal
+      signal?.addEventListener('abort', () => {
+        reject(signal.reason instanceof Error ? signal.reason : new Error('Request cancelled'))
+      }, { once: true })
+    })
+  }).mockImplementation(async () => Response.json({ ...nativeReply, answers: { m0: choiceAnswer } }))
+  try {
+    await ctx.plugin(Jev, { endpoint: config.endpoint, model: 'fixture', protocol: 'openjev', stopOnProviderFailure: true,
+      strictStructuredDecision: true, maxConcurrentRequests: 1, maxConcurrentPerSession: 1 })
+    const deadline = new AbortController()
+    const reason = new DOMException('System3 Skill deadline exceeded', 'TimeoutError')
+    const first = ctx.jev.decide({ state: 'fixture', questions: { intent: choiceQuestion } }, deadline.signal)
+    await started.promise
+    const queued = ctx.jev.scoreChoiceBatch(choiceInput, undefined, {})
+    deadline.abort(reason)
+    const results = await Promise.allSettled([first, queued])
+    expect(results[0]).toMatchObject({ status: 'rejected', reason })
+    expect(results[1]).toMatchObject({ status: 'fulfilled', value: { model: 'fixture' } })
+    expect(ctx.jev.isReady()).toBe(true)
+    await expect(ctx.jev.scoreChoiceBatch(choiceInput, undefined, {})).resolves.toMatchObject({ model: 'fixture' })
+    expect(fetcher).toHaveBeenCalledTimes(3)
   } finally { fetcher.mockRestore(); await ctx.fiber.dispose() }
 })
 

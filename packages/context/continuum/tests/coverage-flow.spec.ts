@@ -2,9 +2,9 @@ import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import { expect, it, onTestFinished } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import {
-  ContinuumConfig, ContinuumMemoryController, ContinuumRequestHistory, MemoryId, MemoryRecordStore,
+  type ContinuumMemoryContextConfig, ContinuumConfig, ContinuumMemoryController, ContinuumRequestHistory, MemoryId, MemoryRecordStore,
   installContinuumMemoryControllerContext, type ContinuumMemorySelector,
 } from '../src/index.ts'
 import { executionRecordContent } from '../src/source-excerpt.ts'
@@ -13,7 +13,8 @@ import { thresholdEvidence } from './threshold-evidence.ts'
 
 const human = (text: string) => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
 
-function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePasses = 2, maxSourceReads = 4) {
+function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePasses = 2, maxSourceReads = 4,
+  linksFor?: ContinuumMemoryContextConfig['linksFor']) {
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
   const session = Session.create(SessionId('coverage'))
@@ -22,7 +23,7 @@ function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePas
   const controller = new ContinuumMemoryController(store, { mode: 'active', enabled: true, reflexMounted: true })
   const config = {
     maxEvidencePasses, maxSourceReads, evidenceRecall: true, evidenceCoverageMode: mode,
-    maxPool: 8, maxRerankCandidates: 2, maxCandidates: 2,
+    maxPool: 8, maxRerankCandidates: linksFor ? 4 : 2, maxCandidates: 2, ...(linksFor ? { linksFor } : {}),
     maxTotalBytes: bytes, maxExcerptBytes: 100,
   }
   const history = new ContinuumRequestHistory(ctx, controller, { ...config, historyRetainTokens: 1 })
@@ -32,6 +33,7 @@ function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePas
     controller.observe(record)
     return record
   }
+  const labels = new Map<string, string[]>()
   const checks: string[][] = []
   const batches: string[][] = []
   const selector: ContinuumMemorySelector = {
@@ -47,7 +49,8 @@ function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePas
       return { mode: 'active', outcome: 'jev', selectedIds: ids, baselineIds: ids, evaluation: thresholdEvidence(ids) }
     },
   }
-  installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['own'] }), config, () => selector)
+  installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['own'] }), config, () => selector,
+    undefined, (_, id) => ({ tags: [], facets: [{ start: 0, end: 4, labels: labels.get(id) ?? [] }] }))
   async function run(query = 'What did the hotel and train cost in total?') {
     session.append('turn/start', { turn: 1 })
     const messages = [human(query)]
@@ -60,8 +63,35 @@ function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePas
       .filter(m => m.source.kind === 'continuum-memory').map(m => JSON.stringify(m.content)).join('')
     return { text: project(), project }
   }
-  return { add, run, checks, batches, controller, selector, session, store }
+  return { add, run, checks, batches, controller, selector, session, store, labels }
 }
+
+it('skips a self-contained translation but keeps a historical question about translation', async () => {
+  const h = fixture('off')
+  h.add('previous', '我昨天把苹果翻译成 apple。')
+  const direct = vi.fn(async (_agent: unknown, text: string) => [{ text, purposes: ['fact'] }])
+  h.selector.direct = direct
+  await h.run('请把「苹果」翻译成英文。')
+  expect(direct).not.toHaveBeenCalled()
+  await h.run('你昨天把「苹果」翻译成什么？')
+  expect(direct).toHaveBeenCalledTimes(1)
+})
+
+it('lets the last lexical hit beyond maxPool reach the active rank selector', async () => {
+  const h = fixture('off')
+  for (let i = 0; i < 500; i++) h.add(`id-${String(i).padStart(3, '0')}`, `Violet ink ${i}.`)
+  h.selector.direct = async (_agent, text) => [{ text, purposes: ['fact'] }]
+  h.selector.runtimeConfiguration = () => ({ mode: 'active', selection: 'rank', minRelevance: 0.7, evidenceSelection: true })
+  const seen: string[] = []
+  h.selector.select = async (_agent, input) => {
+    seen.push(...input.candidates.map(row => row.id))
+    const ids = ['id-499']
+    return { mode: 'active', outcome: 'jev', baselineIds: seen, selectedIds: ids, evaluation: thresholdEvidence(ids) }
+  }
+  const result = await h.run('Violet ink')
+  expect(new Set(seen).size).toBe(500)
+  expect(result.text).toContain('Violet ink 499.')
+})
 
 it('offers the verified statement date even without a coverage pass, not a date inferred from the purchase', async () => {
   const h = fixture('off')
@@ -305,7 +335,113 @@ it('does not use a retrieved operand that failed the original threshold', async 
   expect(text).not.toContain('$65')
 })
 
-it('discards unsupported values before rendering and recomputes advice for the surviving evidence', async () => {
+it.each(['Do not use history. What did the hotel cost?', '不要使用历史对话。酒店价格是多少？'])('respects explicit history opt-out before direction or selection: %s', async (query) => {
+  const h = fixture('active')
+  h.add('hotel', 'The hotel cost $70. 酒店价格是多少？')
+  let directed = false
+  h.selector.direct = async () => { directed = true; return [] }
+  expect((await h.run(query)).text).toBe('')
+  expect(directed).toBe(false)
+  expect(h.batches).toHaveLength(0)
+})
+
+it('recalls an authorized chain beyond the first lexical hit and stops at cycles or hidden endpoints', async () => {
+  const h = fixture('off', 1200, 2, 4, async () => new Map([
+    ['a', [{ id: 'b', kind: 'support', newer: true }]],
+    ['b', [{ id: 'c', kind: 'derivation', newer: true }, { id: 'hidden', kind: 'answer', newer: true }]],
+    ['c', [{ id: 'a', kind: 'support', newer: false }]],
+  ]))
+  h.add('a', 'Travel invoice.')
+  h.add('b', 'The amount includes the following charge.')
+  h.add('c', 'Entry fee $55.')
+  h.add('hidden', 'Private charge.', 'elsewhere')
+  h.selector.direct = async () => [{ text: 'Travel?', purposes: ['fact'] }]
+  let offered: string[] = []
+  h.selector.select = async (_, input) => {
+    offered = input.candidates.map(row => row.id)
+    const ids = offered.filter(id => id === 'c')
+    return { mode: 'active', outcome: 'jev', selectedIds: ids, baselineIds: offered, evaluation: thresholdEvidence(ids) }
+  }
+  expect((await h.run('Travel?')).text).toContain('$55')
+  expect(offered).toEqual(['a', 'b', 'c'])
+})
+
+it('nominates a classified preference with zero shared words without expanding the grant', async () => {
+  const h = fixture('off')
+  h.add('a', 'Earl Grey with bergamot.')
+  h.add('b', 'Secret tea.', 'other')
+  h.add('c', 'Unrelated instructions.')
+  h.labels.set('a', ['preference'])
+  h.labels.set('b', ['preference'])
+  h.labels.set('c', ['procedure'])
+  h.selector.direct = async () => [{ text: 'Recommend drinks', purposes: ['preference'] }]
+  const result = await h.run('Recommend drinks')
+  expect(h.batches).toEqual([['a']])
+  expect(result.text).toContain('Earl Grey')
+  expect(result.text).not.toContain('Secret')
+})
+
+it('scans the entire authorized original and binds a late fragment to its source without leaking excluded text', async () => {
+  const h = fixture('active')
+  const content = '无关内容。'.repeat(32) + '🌷 ORCHID festival lasted four days.'
+  h.add('long', content)
+  h.add('private', 'Forbidden.', 'other')
+  h.selector.direct = async () => [{ text: 'How many festivals?', purposes: ['collection'] }]
+  let inspected = ''
+  h.selector.select = async (_, input) => {
+    inspected = input.candidates.map(row => row.excerpt).join('')
+    const ids = input.candidates.filter(row => row.excerpt.includes('ORCHID')).map(row => row.id)
+    return { mode: 'active', outcome: 'jev', selectedIds: ids, baselineIds: ids, evaluation: thresholdEvidence(ids) }
+  }
+  const { text } = await h.run('How many festivals?')
+  expect(inspected).toBe(content)
+  expect(text).toContain('ORCHID')
+  expect(text).toContain('long')
+  expect(text).not.toContain('Forbidden')
+})
+
+it.each([false, true])('delivers a gap even without room for both the full quote and the status (selected: %s)', async (selected) => {
+  const h = fixture('active', 175)
+  h.add('a', 'I may attend the fair this year.')
+  h.selector.direct = async () => [{ text: 'How many fairs?', purposes: ['collection'] }]
+  h.selector.select = async () => ({ mode: 'active', outcome: 'jev', selectedIds: selected ? ['a'] : [], baselineIds: ['a'],
+    evaluation: { ...thresholdEvidence(['a']), annotations: [{ target: 0, kind: 'membership-unresolved', ids: [] }] } })
+  const { text } = await h.run('How many fairs?')
+  expect(text).toContain('membership-unresolved')
+  expect(text).not.toContain('I may attend')
+  if (selected) expect(text).toContain('delivery-incomplete')
+})
+
+it('delivers a required pair together or reports the missing premise, not an orphaned amount', async () => {
+  const h = fixture('active', 260)
+  h.add('amount', 'Of that, the lens cost $30.')
+  h.add('kit', 'The purchase included the lens and the camera body.')
+  h.selector.direct = async () => [{ text: 'How much did the lens cost?', purposes: ['fact'] }]
+  h.selector.select = async (_, request) => {
+    expect(request.candidates.map(item => item.id).sort()).toEqual(['amount', 'kit'])
+    return { mode: 'active', outcome: 'jev', selectedIds: ['amount', 'kit'], baselineIds: ['amount', 'kit'],
+      evaluation: { ...thresholdEvidence(['amount', 'kit']), annotations: [{ target: 0, kind: 'requires', ids: ['amount', 'kit'] }] } }
+  }
+  const { text } = await h.run('How much did the lens cost?')
+  expect(text).not.toContain('$30')
+  expect(text).toContain('delivery-incomplete')
+})
+
+it('reports incomplete delivery instead of keeping a relation whose other source was cut', async () => {
+  const h = fixture('active', 286)
+  h.add('a', 'I spent $90 on a kit.')
+  h.add('b', 'The kit included a $30 lens.')
+  h.selector.direct = async () => [{ text: 'Total?', purposes: ['collection'] }]
+  h.selector.select = async () => ({ mode: 'active', outcome: 'jev', selectedIds: ['a', 'b'], baselineIds: ['a', 'b'],
+    evaluation: { ...thresholdEvidence(['a', 'b']), annotations: [{ target: 0, kind: 'includes', ids: ['a', 'b'] }] } })
+  const { text } = await h.run('Total?')
+  expect(text).toContain('$90')
+  expect(text).not.toContain('$30')
+  expect(text).not.toContain('includes')
+  expect(text).toContain('delivery-incomplete')
+})
+
+it('keeps both selected quotes and marks unsupported attribution without discarding it', async () => {
   const h = fixture('active')
   h.add('unbound', 'I moved to a different home in June.')
   h.add('bound', 'I moved to Oxford in April.')
@@ -314,24 +450,24 @@ it('discards unsupported values before rendering and recomputes advice for the s
     advice: rows.some(row => row.id === 'unbound') ? 'Conflicting dates' : 'One matching move.',
   })
   const { text } = await h.run('When did I move to a different home in Oxford?')
-  expect(text).not.toContain('June')
+  expect(text).toContain('June')
   expect(text).toContain('Oxford in April')
-  expect(text).toContain('One matching move.')
-  expect(text).not.toContain('Conflicting dates')
+  expect(text).toContain('Attribution unconfirmed')
+  expect(text).toContain('Conflicting dates')
 })
 
-it('reserves the available bytes for a matching move even when the first result is blocked', async () => {
+it('applies the byte limit in selector order even if a local check disputes attribution', async () => {
   const h = fixture('active', 230)
   h.add('unbound', 'I moved to a different home in June.')
   h.add('bound', 'I moved to Oxford in April.')
   h.selector.assessCoverage = () => ({ order: ['unbound', 'bound'], notes: new Map(), missing: [], blocked: ['unbound'] })
   const { text } = await h.run('When did I move to a different home in Oxford?')
   expect(h.batches[0]).toEqual(['unbound', 'bound'])
-  expect(text).toContain('Oxford in April')
-  expect(text).not.toContain('June')
+  expect(text).not.toContain('Oxford in April')
+  expect(text).toContain('June')
 })
 
-it('never restores a misleading time when every qualification is blocked', async () => {
+it('keeps a disputed sole quote with an explicit warning', async () => {
   const h = fixture('active')
   h.add('unbound', 'I moved to a different home in June.')
   h.selector.assessCoverage = (_, rows) => ({
@@ -339,5 +475,6 @@ it('never restores a misleading time when every qualification is blocked', async
   })
   const { text } = await h.run('When did I move to a different home in Oxford?')
   expect(h.batches[0]).toContain('unbound')
-  expect(text).toBe('')
+  expect(text).toContain('June')
+  expect(text).toContain('Attribution unconfirmed')
 })
