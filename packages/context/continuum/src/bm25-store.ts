@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
-import type { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import type { MemoryTagProjection, DocumentContribution, IndexSource, IndexWrite, RecordKey, WindowOrder } from './bm25-types.ts'
 import type { MemoryId } from './records.ts'
 import { Bm25StoreError, ensureUser, openBm25Database, type Bm25JournalMode } from './bm25-schema.ts'
@@ -208,6 +208,7 @@ export class ContinuumMemoryIndexStore {
   private readonly options: Required<Bm25StoreOptions>
   private readonly clock: Clock
   private db: DatabaseSync | undefined
+  private readonly termWrites = new Map<number, { postings: StatementSync; frequencies: StatementSync }>()
   private tail: Promise<void> = Promise.resolve()
   private collecting?: QueuedWrite[] | undefined
   private batchDepth = 0
@@ -1220,6 +1221,7 @@ export class ContinuumMemoryIndexStore {
     if (this.snapshotWorker) await this.snapshotWorker.terminate()
     const db = this.db
     this.db = undefined
+    this.termWrites.clear()
     db?.close()
   }
 
@@ -1445,33 +1447,44 @@ export class ContinuumMemoryIndexStore {
       this.options.userPartition, write.record.scope, this.options.algorithm.algorithmVersion,
       ...lengthValues(contribution),
     )
-    const insertPosting = db.prepare(`
-      INSERT INTO bm25_postings (
-        user_id, scope, algorithm_version, window_order, term, record_id, revision, tf, spans_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-    const incrementFrequency = db.prepare(`
-      INSERT INTO bm25_doc_freq (user_id, scope, algorithm_version, window_order, term, document_count)
-      VALUES (?, ?, ?, ?, ?, 1)
-      ON CONFLICT(user_id, scope, algorithm_version, window_order, term)
-      DO UPDATE SET document_count = document_count + 1
-    `)
-    for (const posting of contribution.postings) {
-      if (!WINDOW_SET.has(posting.order)) {
-        throw new Bm25StoreError(`posting window ${String(posting.order)} is outside 2..8`, 'settle-failed')
+    // Sixteen rows use at most 144 bindings. Keep both updates inside this document's savepoint.
+    const { postings } = contribution
+    const user = this.options.userPartition
+    const { scope, id, revision } = write.record
+    const version = this.options.algorithm.algorithmVersion
+    for (let start = 0; start < postings.length; start += 16) {
+      const count = Math.min(16, postings.length - start)
+      let statements = this.termWrites.get(count)
+      if (!statements) {
+        statements = {
+          postings: db.prepare(`
+            INSERT INTO bm25_postings (
+              user_id, scope, algorithm_version, window_order, term, record_id, revision, tf, spans_json
+            ) VALUES ${Array(count).fill('(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ')}
+          `),
+          frequencies: db.prepare(`
+            INSERT INTO bm25_doc_freq (user_id, scope, algorithm_version, window_order, term, document_count)
+            VALUES ${Array(count).fill('(?, ?, ?, ?, ?, 1)').join(', ')}
+            ON CONFLICT(user_id, scope, algorithm_version, window_order, term)
+            DO UPDATE SET document_count = document_count + 1
+          `),
+        }
+        this.termWrites.set(count, statements)
       }
-      if (!Number.isSafeInteger(posting.tf) || posting.tf < 1) {
-        throw new Bm25StoreError(`term "${posting.term}" must have a positive safe integer tf`, 'settle-failed')
+      const rows: Bindable[] = []
+      const terms: Bindable[] = []
+      for (const posting of postings.slice(start, start + count)) {
+        if (!WINDOW_SET.has(posting.order)) {
+          throw new Bm25StoreError(`posting window ${String(posting.order)} is outside 2..8`, 'settle-failed')
+        }
+        if (!Number.isSafeInteger(posting.tf) || posting.tf < 1) {
+          throw new Bm25StoreError(`term "${posting.term}" must have a positive safe integer tf`, 'settle-failed')
+        }
+        rows.push(user, scope, version, posting.order, posting.term, id, revision, posting.tf, JSON.stringify(posting.spans))
+        terms.push(user, scope, version, posting.order, posting.term)
       }
-      insertPosting.run(
-        this.options.userPartition, write.record.scope, this.options.algorithm.algorithmVersion,
-        posting.order, posting.term, write.record.id, write.record.revision, posting.tf,
-        JSON.stringify(posting.spans),
-      )
-      incrementFrequency.run(
-        this.options.userPartition, write.record.scope, this.options.algorithm.algorithmVersion,
-        posting.order, posting.term,
-      )
+      statements.postings.run(...rows)
+      statements.frequencies.run(...terms)
     }
   }
 

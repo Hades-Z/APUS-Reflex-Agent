@@ -295,13 +295,15 @@ export class SessionTelemetryCoordinator {
    * @param source - stored root header and its inherited event count.
    * @param event - original event whose ownership was established by the caller.
    * @param run - verified run identity for this root.
+   * @param historySource - whether the durable replay binding identifies this original source.
    * @returns the redacted copy without registering or opening a live Session.
    */
   projectRecoveredRootEvent(
     source: { header: SessionHeader; inheritedEventCount: SessionLogOffset }, event: SessionEvent, run: SessionRunContext,
+    historySource = false,
   ): SessionTelemetryRecord {
     return this.projectLedgerEvent({ id: source.header.id, header: source.header, inheritedEventCount: source.inheritedEventCount },
-      event, run, String(source.header.id), false)
+      event, run, String(source.header.id), historySource)
   }
 
   private projectLedgerEvent(

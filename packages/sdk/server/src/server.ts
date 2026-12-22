@@ -103,6 +103,7 @@ interface SdkNativePromptMonitor {
 }
 
 interface SdkNativeReplayMonitor extends SdkNativePromptMonitor {
+  assertReplayCapacity?(): void
   beginReplay(session: Session, identity: SessionMonitorContext): Promise<void>
   assertReplayRunAvailable(root: string, identity: SessionMonitorContext): void
   bindReplayTurn(session: Session, identity: SessionMonitorContext, messageId: string): Promise<void>
@@ -1397,6 +1398,7 @@ export class HarnessSdkJsonRpcServer {
       let sourceEvents: readonly SessionEvent[] = []
       let record: SessionRecord
       if (prefix === undefined) {
+        if (params.monitorContext?.triggerKind === 'evaluation') this.replayMonitor().assertReplayCapacity?.()
         record = await this.createSession(params.sessionId, cwd, params.agentPreset)
         continueReplay()
         record.handle.agent.session.append('debug/history-replay-intent', {

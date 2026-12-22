@@ -712,17 +712,52 @@ def test_python_client_forwards_monitoring_identity_and_queries_original_run(tmp
         "    if method == 'session/prompt': out = {'messageId': p['monitorContext']['runId']}\n"
         "    if method == 'session/monitor-status':\n"
         "        out = {'sessionId': p['sessionId'], 'runId':p['runId'], 'phase':'accepted', 'acceptedThrough':1, 'pending':0}\n"
+        "        if p['runId'] == 'stalled':\n"
+        "            out.update(phase='degraded', pending=8192, queuedBytes=35062023, deliveryFailure={\n"
+        "                'kind':'http','httpStatus':503,'batchItems':25,'batchBytes':12345,'attempts':3,'detail':'private'})\n"
         "    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':out}),flush=True)\n"
         "    if method == 'shutdown': break\n",
         encoding="utf-8",
     )
-    with HarnessClient(_launch_args=(sys.executable, str(script))) as client:
+    with HarnessClient(_launch_args=(sys.executable, '-B', str(script))) as client:
         client.initialize(provider="fixture", model="fixture", cwd=str(tmp_path))
         context = {"version": 1, "rootSessionId": "s", "runId": "run-1", "triggerKind": "sdk", "traceUserId": "qa"}
         assert client.session_prompt("s", [{"type": "text", "text": "current"}], monitor_context=context) == "run-1"
         assert client.session_monitor_status("s", "run-1") == {
             "sessionId": "s", "runId": "run-1", "phase": "accepted", "acceptedThrough": 1, "pending": 0,
         }
+        assert client.session_monitor_status("s", "stalled") == {
+            "sessionId": "s", "runId": "stalled", "phase": "degraded", "acceptedThrough": 1,
+            "pending": 8192, "queuedBytes": 35062023,
+            "deliveryFailure": {
+                "kind": "http", "httpStatus": 503, "batchItems": 25, "batchBytes": 12345, "attempts": 3,
+            },
+        }
+
+
+@pytest.mark.parametrize("invalid", [
+    {"kind": "private-detail"}, {"httpStatus": True}, {"httpStatus": None},
+    {"batchItems": 0}, {"batchBytes": "4096"}, {"attempts": -1},
+    {"queuedBytes": None}, {"deliveryFailure": None}, {"queuedBytes": True},
+])
+def test_native_monitor_rejects_invalid_diagnostics(monkeypatch, invalid) -> None:
+    from pydantic import ValidationError
+
+    status = {
+        "sessionId": "s", "runId": "r", "phase": "degraded", "acceptedThrough": 0,
+        "pending": 1, "queuedBytes": 300,
+        "deliveryFailure": {"kind": "http", "httpStatus": 503, "batchItems": 1,
+                            "batchBytes": 302, "attempts": 1},
+    }
+    if invalid.keys() & status.keys():
+        status.update(invalid)
+    else:
+        status["deliveryFailure"].update(invalid)
+    client = HarnessClient()
+    monkeypatch.setattr(client, "_request_raw", lambda *_args, **_kwargs: status)
+    with pytest.raises(ValidationError) as failure:
+        client.session_monitor_status("s", "r")
+    assert "private-detail" not in str(failure.value)
 
 
 def test_low_level_prompt_rejects_the_history_argument_without_starting() -> None:

@@ -26,7 +26,7 @@ kind: "package-reference"
 
 ### 公开 API
 
-- `ctx.userQuestions.ask(request): Promise<AskUserQuestionAnswer>` 派发回答者 waterfall，并等待首个被接受的回答。
+- `ctx.userQuestions.ask(request): Promise<AskUserQuestionAnswer>` 当前会话的运行标记为 `triggerKind: 'evaluation'` 时，服务在分发前直接返回 `UNATTENDED_EVALUATION`，计划审阅也不例外。不生成用户回答或答复回执。交互式请求仍等待首个被接受的回答。
 
 ### 关键类型
 

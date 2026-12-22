@@ -84,7 +84,7 @@ kind: "package-bundle"
 
 endpoint 可以是本地 SSH tunnel 或受控服务 URL。配置 URL 不以 `/v1` 结尾时，provider 会补上 `/v1/systemone`；只有 `apiKeyEnv` 解析出值时才会发送 Bearer credential。
 
-启用 `DSH_HISTORY_DIAGNOSTICS=1` 后，`DSH_HISTORY_DIAG_JEV` 按调度组记录本地等待、获准后到首次调用传输、获取响应头、读完响应至校验结算的耗时（毫秒），以及队列与在途预留量。`httpRequests` 和 `httpResponses` 只计内置推理传输的实际调用与收到的响应头，不代表网关已经接受或模型已编码。`responseMs` 是首次调用至最后一份响应体读完的经过时间，不能与响应头耗时相加。用量仅取服务端返回值；缺失、无完整响应或未提供 `usage.encoded_sequences` 时，相应计数为 `null`。取消排队不算发送。日志不含地址、凭据、会话标识或问题正文。
+启用 `DSH_HISTORY_DIAGNOSTICS=1` 后，`DSH_HISTORY_DIAG_JEV` 按调度组记录本地等待、获准后到首次调用传输、获取响应头、读完响应至校验结算的耗时（毫秒），以及队列与在途预留量。`httpInFlightAtSend` 是本组每次发出请求时观测到的本服务实例最大在途请求数。`httpInFlight` 是本组结算时仍未读完响应体的请求数，不计本地已失败或已取消的传输。`httpRequests` 和 `httpResponses` 只计内置推理传输的实际调用与收到的响应头，不代表网关已经接受或模型已编码。`responseMs` 是首次调用至最后一份响应体读完的经过时间，不能与响应头耗时相加。用量仅取服务端返回值；缺失、无完整响应或未提供 `usage.encoded_sequences` 时，相应计数为 `null`。取消排队不算发送。日志不含地址、凭据、会话标识或问题正文。
 
 ### 提交类型化问题
 

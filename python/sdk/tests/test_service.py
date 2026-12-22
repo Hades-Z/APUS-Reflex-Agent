@@ -2638,16 +2638,21 @@ def test_a_recovered_report_repeats_the_view_it_was_queued_with(
     harness = _FakeHarness()
     harness.client = _ViewClient(queued_view)
     harness.notifications = _dispatch_notifications()[:1]
-    harness.gate.set()
+    monkeypatch.setenv("DSH_DELIVERY_RECOVERY_ATTEMPTS", "0")
+    first_started = threading.Event()
+    fail_first = threading.Event()
 
     class _Unavailable:
         def post(self, url, payload, timeout):
+            first_started.set()
+            assert fail_first.wait(5)
             raise OSError("not available")
 
     config = DeepSeekHarnessConfig(dsh_home=str(tmp_path))
     service = HarnessService(
         config, harness_factory=lambda _: harness, event_callback=_Unavailable()
     )
+    harness.gate.clear()
     run_id = service.start_run(
         {
             "instruction": "do not refetch",
@@ -2655,14 +2660,18 @@ def test_a_recovered_report_repeats_the_view_it_was_queued_with(
             "event_url": "http://a.invalid/v1/events",
         }
     )
+    assert first_started.wait(2)
+    harness.gate.set()
     _wait_for(
         lambda: service.run_state(run_id)["status"] == "completed", "the original run"
     )
+    fail_first.set()
     _wait_for(
         lambda: service.run_state(run_id)["delivery_state"]["events"] == "failed",
         "the failed delivery",
     )
     service.close()
+    assert harness.client.calls == [("root-native", 9)]
     harness.client = _ViewClient({**_NATIVE_VIEW, "settlementSeq": 999})
 
     delivered: list[dict[str, Any]] = []
@@ -6000,6 +6009,7 @@ def test_run_state_reads_native_monitor_state_without_python_reporting(tmp_path:
             "stored_through": None,
             "trace_id": None,
             "source": "native",
+            "pending_events": 1,
         }
         harness.phase = "stored"
         assert service.run_state(run_id)["delivery_state"]["monitor"] == {
@@ -6008,6 +6018,7 @@ def test_run_state_reads_native_monitor_state_without_python_reporting(tmp_path:
             "stored_through": 4,
             "trace_id": "trace-native",
             "source": "native",
+            "pending_events": 0,
         }
         harness.phase = "closed"
         assert service.run_state(run_id)["delivery_state"]["monitor"] == {
@@ -6016,6 +6027,7 @@ def test_run_state_reads_native_monitor_state_without_python_reporting(tmp_path:
             "stored_through": 4,
             "trace_id": "trace-native",
             "source": "native",
+            "pending_events": 0,
         }
         assert calls and calls[-1][1] == run_id
 
@@ -6033,6 +6045,59 @@ def test_run_state_reads_native_monitor_state_without_python_reporting(tmp_path:
             "error": "RuntimeError",
         }
     finally:
+        service.close()
+
+
+def test_http_native_monitor_backlog_is_separate_from_python_delivery(tmp_path: Path) -> None:
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from deepseek_harness.service import _handler
+
+    class NativeHarness(_FakeHarness):
+        capabilities = ["session-monitor-v1"]
+
+        def run(self, instruction: str, **kwargs: Any):
+            kwargs.pop("monitor_context", None)
+            return super().run(instruction, **kwargs)
+
+        def monitor_status(self, session_id: str, run_id: str) -> dict[str, Any]:
+            return {
+                "sessionId": session_id, "runId": run_id, "phase": "degraded", "acceptedThrough": 27,
+                "pending": 8192, "queuedBytes": 35062023,
+                "deliveryFailure": {
+                    "kind": "http", "httpStatus": 503, "batchItems": 25, "batchBytes": 12345,
+                    "attempts": 3, "message": "private",
+                },
+            }
+
+    harness = NativeHarness()
+    harness.gate.set()
+    service = HarnessService(DeepSeekHarnessConfig(dsh_home=str(tmp_path)), harness_factory=lambda _: harness)
+    service._api_token = "test-token"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(service))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        run_id = service.start_run({"instruction": "demo", "event_url": "http://monitor.invalid/v1/events"})
+        _wait_for(lambda: service.run_state(run_id)["status"] == "completed", "the business outcome")
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_port}/v1/runs/{run_id}",
+            headers={"Authorization": "Bearer test-token"},
+        )
+        with urllib.request.urlopen(request, timeout=2) as response:
+            delivery = json.load(response)["delivery_state"]
+        assert delivery["pending_events"] == delivery["pending_bytes"] == 0
+        assert delivery["monitor"] == {
+            "source": "native", "state": "degraded", "accepted_through": 27,
+            "stored_through": None, "trace_id": None, "pending_events": 8192, "pending_bytes": 35062023,
+            "delivery_failure": {
+                "kind": "http", "http_status": 503, "batch_items": 25, "batch_bytes": 12345, "attempts": 3,
+            },
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
         service.close()
 
 
@@ -6427,6 +6492,76 @@ def test_a_crash_after_the_replay_receipt_records_the_query_as_unsent(tmp_path) 
     assert record["replay_id"]
 
 
+def test_cancel_of_recovered_query_reaches_its_owner_and_waits_for_worker(tmp_path):
+    home = _replay_pending_state(tmp_path)
+    path = home / 'evaluation-runs' / 'resume-run' / 'state.json'
+    record = json.loads(path.read_bytes())
+    record['lifecycle'] = 'query-pending'
+    path.write_text(json.dumps(record))
+    reached = threading.Event()
+    completed = threading.Event()
+
+    class SessionOwner(_FakeHarness):
+        def cancel_session(self, session_id: str) -> None:
+            self.cancelled.append(session_id)
+            reached.set()
+
+    harness = SessionOwner()
+    service = HarnessService(DeepSeekHarnessConfig(dsh_home=str(home)), harness_factory=lambda _: harness)
+    results = []
+
+    def cancel():
+        results.append(service.cancel('resume-run'))
+        completed.set()
+
+    thread = threading.Thread(target=cancel)
+    try:
+        assert harness.started_gate.wait(2)
+        thread.start()
+        assert reached.wait(1), 'recovery lost the runtime that owns the Session'
+        assert not completed.wait(0.1), 'cancellation acknowledged before the executing worker stopped'
+        assert service.run_state('resume-run')['status'] != 'cancelled'
+        harness.gate.set()
+        thread.join(timeout=3)
+        assert results == [True]
+        assert harness.cancelled == ['original-session']
+        assert service.run_state('resume-run')['status'] == 'cancelled'
+    finally:
+        harness.gate.set()
+        if thread.ident is not None:
+            thread.join(timeout=3)
+        service.close()
+
+
+def test_independent_recovered_queries_share_the_original_case_limit(tmp_path, monkeypatch) -> None:
+    """Two Sessions can ask at once, but a third must wait for one to finish."""
+    monkeypatch.setenv('DSH_MAX_RUNTIMES', '4')
+    monkeypatch.setenv('DSH_MAX_SESSIONS_PER_RUNTIME', '4')
+    home = _replay_pending_state(tmp_path)
+    root = home / 'evaluation-runs'
+    template = json.loads((root / 'resume-run' / 'state.json').read_bytes())
+    for i, name in enumerate(('resume-run', 'second-run', 'third-run')):
+        state = dict(template, run_id=name, session_id=f'session-{i}', request_id=f'request-{i}',
+                     lifecycle='query-pending', replay_id=f'replay-{i}', case_concurrency=2,
+                     history_replay_concurrency=1, instruction=f'question-{i}')
+        (root / name).mkdir(exist_ok=True)
+        (root / name / 'state.json').write_text(json.dumps(state))
+    harness = _FakeHarness()
+    service = HarnessService(DeepSeekHarnessConfig(dsh_home=str(home)), harness_factory=lambda _: harness)
+    try:
+        _wait_for(lambda: len(harness.prompts) >= 2, 'two recovered Sessions before either answer')
+        assert len(harness.prompts) == 2
+        harness.gate.set()
+        service._await_recovery(timeout=5)
+        assert sorted(harness.prompts) == [(f'question-{i}', f'session-{i}') for i in range(3)]
+        assert harness.histories == [None, None, None]
+        for name in ('resume-run', 'second-run', 'third-run'):
+            assert service.run_state(name)['status'] == 'completed'
+    finally:
+        harness.gate.set()
+        service.close()
+
+
 def test_a_query_pending_run_continues_the_query_without_replaying(tmp_path) -> None:
     """A restart at the query stage sends the current turn only.
 
@@ -6600,4 +6735,286 @@ def test_an_ordinary_question_with_a_timeline_is_rejected(task) -> None:
             service.start_run(task)
         assert harness.started == 0
     finally:
+        service.close()
+
+
+def _human_event(session_id: str, event: dict[str, Any]) -> Notification:
+    return Notification(
+        method="session.event",
+        payload={"sessionId": session_id, "event": event},
+    )
+
+
+class _HumanWaitHarness(_FakeHarness):
+    """Emits host-shaped session events for one ask_user_question call."""
+
+    def __init__(self, *, native: bool = False) -> None:
+        super().__init__()
+        if native:
+            self.capabilities = ["session-monitor-v1"]
+        self.ask_sent = threading.Event()
+        self.result_sent = threading.Event()
+        self.result_gate = threading.Event()
+        self.result_event: dict[str, Any] | None = None
+        self.deadline_event: dict[str, Any] | None = None
+        self.ask_arguments = '{"questions":[{"id":"q","question":"private question"}]}'
+        self.session_id = ""
+
+    def run(self, instruction: str, *, session_id=None, on_notification=None,
+            before_deliver=None, monitor_context=None, **kwargs: Any):
+        if before_deliver is not None:
+            before_deliver()
+        self.session_id = session_id or ""
+        self.prompts.append((instruction, self.session_id))
+        self.started_gate.set()
+        on_notification(_human_event(self.session_id, {
+            "type": "tool/call", "seq": 2,
+            "data": {"turn": 1, "step": 1, "callId": "call-q",
+                     "name": "ask_user_question", "arguments": self.ask_arguments},
+        }))
+        on_notification(_human_event(self.session_id, {"type": "tool/result", "seq": 3, "data": {}}))
+        on_notification(_human_event("other-session", {
+            "type": "user-question/answered", "data": {"callId": "call-q"},
+        }))
+        self.ask_sent.set()
+        self.gate.wait(timeout=5)
+        if self.deadline_event is not None:
+            on_notification(_human_event(self.session_id, self.deadline_event))
+        if self.result_event is not None:
+            on_notification(_human_event(self.session_id, self.result_event))
+        self.result_sent.set()
+        self.result_gate.wait(timeout=5)
+        notifications = [
+            _human_event(self.session_id, {"type": "turn/end", "seq": 5,
+                                           "data": {"turn": 1, "reason": {"kind": "completed"}}}),
+            Notification(method="session.status", payload={"sessionId": self.session_id, "status": "idle"}),
+        ]
+        for notification in notifications:
+            on_notification(notification)
+        return _FakeResult("done", "completed", self.session_id, [], notifications)
+
+    def monitor_status(self, session_id: str, run_id: str) -> dict[str, Any]:
+        return {"sessionId": session_id, "runId": run_id, "phase": "accepted",
+                "acceptedThrough": 1, "pending": 0}
+
+
+def test_ask_user_question_marks_waiting_human_alerts_and_clears_on_answer(
+    tmp_path: Path, capsys,
+) -> None:
+    """Unanswered ask_user_question is visible in state, readiness and a host log."""
+    harness = _HumanWaitHarness()
+    harness.result_event = {
+        "type": "tool/result", "seq": 3,
+        "data": {"message": {"toolCallId": "call-q", "source": {"kind": "tool", "callId": "call-q"}}},
+    }
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
+        harness_factory=lambda _config: harness,
+        api_token="configured-token",
+    )
+    try:
+        run_id = service.start_run({"instruction": "work", "session_id": "human-session"})
+        _wait_for(harness.ask_sent.is_set, "the question call event")
+        state = service.run_state(run_id)
+        assert state["status"] == "running"
+        assert state["execution_state"] == "waiting_human"
+        assert state["waiting_for_human"] == {"pending_calls": ["call-q"]}
+        progress = state["progress"]
+        assert progress["stage"] == "waiting_human"
+        assert progress["waiting_for_human"] is True
+        assert progress["pending_human_calls"] == ["call-q"]
+        assert progress["stuck"] is False
+        later = service.run_progress(run_id, now=time.monotonic() + 100000)
+        assert later["waiting_for_human"] is True
+        assert later["stuck"] is False
+        _ready, report = service.readiness()
+        assert report["waiting_for_human"] == [run_id]
+        assert report["runs"]["stuck"] == []
+        out = capsys.readouterr().out
+        assert "waiting for human input" in out
+        assert "call-q" in out
+        assert "private question" not in out
+
+        harness.gate.set()
+        _wait_for(harness.result_sent.is_set, "the matching tool result")
+        state = service.run_state(run_id)
+        assert state["status"] == "running"
+        assert "execution_state" not in state
+        assert "waiting_for_human" not in state
+        assert state["progress"]["stage"] == "executing"
+        assert state["progress"]["waiting_for_human"] is False
+        assert state["progress"]["pending_human_calls"] == []
+        assert service.readiness()[1]["waiting_for_human"] == []
+
+        harness.result_gate.set()
+        _wait_for(lambda: service.run_state(run_id)["status"] == "completed", "completion")
+    finally:
+        harness.gate.set()
+        harness.result_gate.set()
+        service.close()
+
+
+def test_native_monitor_observer_sees_question_and_clears_on_timeout(tmp_path: Path) -> None:
+    """Native monitor runs still observe host notifications before event reporting."""
+    harness = _HumanWaitHarness(native=True)
+    harness.deadline_event = {
+        "type": "tool/execute-deadline", "seq": 3,
+        "data": {"callId": "call-q", "selfTimerWon": True, "finalErrorCode": "TOOL_TIMEOUT"},
+    }
+    harness.result_event = {
+        "type": "tool/result", "seq": 4,
+        "data": {"message": {"toolCallId": "call-q"}, "error": {"code": "TOOL_TIMEOUT"}},
+    }
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)),
+        harness_factory=lambda _config: harness,
+        api_token="configured-token",
+    )
+    try:
+        run_id = service.start_run({
+            "instruction": "work", "session_id": "native-human",
+            "event_url": "http://monitor.invalid/v1/events",
+        })
+        _wait_for(harness.ask_sent.is_set, "the native question call")
+        state = service.run_state(run_id)
+        assert service._runs[run_id].monitor_owner == "native"
+        assert state["execution_state"] == "waiting_human"
+        assert service.readiness()[1]["waiting_for_human"] == [run_id]
+
+        harness.gate.set()
+        _wait_for(harness.result_sent.is_set, "the matching timeout result")
+        state = service.run_state(run_id)
+        assert "execution_state" not in state
+        assert state["progress"]["waiting_for_human"] is False
+        assert service.readiness()[1]["waiting_for_human"] == []
+        harness.result_gate.set()
+        _wait_for(lambda: service.run_state(run_id)["status"] == "completed", "completion")
+    finally:
+        harness.gate.set()
+        harness.result_gate.set()
+        service.close()
+
+
+@pytest.mark.parametrize("clear_event", [
+    {"type": "user-question/answered", "seq": 3, "data": {"callId": "call-q", "answeredBy": "unattributed"}},
+    {"type": "tool/result", "seq": 3, "data": {"message": {"toolCallId": "call-q"},
+                                                "error": {"code": "ASK_CANCELLED"}}},
+    {"type": "tool/result", "seq": 3, "data": {"message": {"source": {"callId": "call-q"}, "toolCallId": "call-q"},
+                                                "error": {"code": "ASK_ABORTED"}}},
+    {"type": "turn/end", "seq": 3, "data": {"turn": 1, "reason": {"kind": "aborted"}}},
+])
+def test_question_wait_clears_on_answer_cancel_abort_or_turn_end(tmp_path: Path, clear_event: dict[str, Any]) -> None:
+    harness = _HumanWaitHarness()
+    harness.result_event = clear_event
+    service = HarnessService(
+        DeepSeekHarnessConfig(), harness_factory=lambda _config: harness,
+    )
+    try:
+        run_id = service.start_run({"instruction": "work", "session_id": "clear-session"})
+        _wait_for(harness.ask_sent.is_set, "the question call")
+        assert service.run_progress(run_id)["waiting_for_human"] is True
+        harness.gate.set()
+        _wait_for(harness.result_sent.is_set, "the clearing event")
+        assert service.run_progress(run_id)["waiting_for_human"] is False
+        harness.result_gate.set()
+        _wait_for(lambda: service.run_state(run_id)["status"] == "completed", "completion")
+    finally:
+        harness.gate.set()
+        harness.result_gate.set()
+        service.close()
+
+
+def test_cancel_request_clears_human_wait_before_harness_confirms() -> None:
+    class _CancelGatedHarness(_HumanWaitHarness):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cancel_reached = threading.Event()
+            self.confirm_cancel = threading.Event()
+
+        def cancel_session(self, session_id: str) -> None:
+            self.cancelled.append(session_id)
+            self.cancel_reached.set()
+            self.confirm_cancel.wait(timeout=5)
+            self.gate.set()
+            self.result_gate.set()
+
+    harness = _CancelGatedHarness()
+    service = HarnessService(
+        DeepSeekHarnessConfig(), harness_factory=lambda _config: harness,
+    )
+    try:
+        run_id = service.start_run({"instruction": "work", "session_id": "cancel-session"})
+        _wait_for(harness.ask_sent.is_set, "the question call")
+        assert service.run_progress(run_id)["waiting_for_human"] is True
+        result: dict[str, Any] = {}
+
+        def run_cancel() -> None:
+            result["ok"] = service.cancel(run_id)
+
+        cancel = threading.Thread(target=run_cancel, daemon=True)
+        cancel.start()
+        _wait_for(harness.cancel_reached.is_set, "cancel to reach harness")
+        state = service.run_state(run_id)
+        assert state["status"] == "cancelling"
+        assert state["progress"]["waiting_for_human"] is False
+        assert service.readiness()[1]["waiting_for_human"] == []
+        harness.confirm_cancel.set()
+        cancel.join(timeout=5)
+        assert result["ok"] is True
+        assert service.run_state(run_id)["status"] == "cancelled"
+        assert service.run_progress(run_id)["pending_human_calls"] == []
+    finally:
+        harness.gate.set()
+        harness.result_gate.set()
+        service.close()
+
+
+def test_unrelated_tools_and_normal_runs_do_not_report_waiting_human(capsys) -> None:
+    class _OtherToolHarness(_HumanWaitHarness):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ask_arguments = "{}"
+
+        def run(self, instruction: str, *, session_id=None, on_notification=None,
+                before_deliver=None, **kwargs: Any):
+            if before_deliver is not None:
+                before_deliver()
+            self.session_id = session_id or ""
+            self.prompts.append((instruction, self.session_id))
+            self.started_gate.set()
+            on_notification(_human_event(self.session_id, {
+                "type": "tool/call", "seq": 2,
+                "data": {"turn": 1, "step": 1, "callId": "call-bash",
+                         "name": "bash", "arguments": "{}"},
+            }))
+            self.ask_sent.set()
+            self.gate.wait(timeout=5)
+            notifications = [
+                _human_event(self.session_id, {
+                    "type": "tool/result", "seq": 3,
+                    "data": {"message": {"toolCallId": "call-bash"}},
+                }),
+                Notification(method="session.status", payload={"sessionId": self.session_id, "status": "idle"}),
+            ]
+            for notification in notifications:
+                on_notification(notification)
+            return _FakeResult("done", "completed", self.session_id, [], notifications)
+
+    harness = _OtherToolHarness()
+    service = HarnessService(DeepSeekHarnessConfig(), harness_factory=lambda _config: harness)
+    try:
+        run_id = service.start_run({"instruction": "work", "session_id": "other-tool"})
+        _wait_for(harness.ask_sent.is_set, "the non-question call")
+        state = service.run_state(run_id)
+        assert state["progress"]["stage"] == "executing"
+        assert state["progress"]["waiting_for_human"] is False
+        assert "execution_state" not in state
+        assert service.readiness()[1]["waiting_for_human"] == []
+        out = capsys.readouterr().out
+        assert "waiting for human input" not in out
+        harness.gate.set()
+        _wait_for(lambda: service.run_state(run_id)["status"] == "completed", "completion")
+    finally:
+        harness.gate.set()
+        harness.result_gate.set()
         service.close()

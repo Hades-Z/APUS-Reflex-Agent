@@ -32,7 +32,7 @@ Only a stored read that exceeds its execution limit can retry, once within the r
 | `python` | `python3` | Interpreter that loads the installed worker. |
 | `maxFrameBytes` | `4194304` | Maximum bytes in each complete protocol frame. |
 | `maxGrams` | `250000` | Total windows allowed across one query and its corpus. |
-| `workerCount` | `1` | Maximum persistent workers, from 1 to 64 and no more than `maxPendingRequests`. |
+| `workerCount` | `1` | Maximum workers started on demand, from 1 to 160 including query-only slots and no more than `maxPendingRequests`. |
 | `reservedQueryWorkers` | `0` | Slots dedicated to ranking and fusion, fewer than `workerCount`. Reserves the same number of admissions and a proportional share of request bytes. |
 | `timeoutMs` | `3000` | Milliseconds per execution after the worker is ready. |
 | `startupTimeoutMs` | `timeoutMs` | Milliseconds per worker start and handshake. |

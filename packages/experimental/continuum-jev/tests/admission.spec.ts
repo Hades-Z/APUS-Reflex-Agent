@@ -751,6 +751,120 @@ describe('Continuum Reflex admitter service', () => {
     expect(scoreChoiceBatch).toHaveBeenCalledTimes(3)
   })
 
+  it('coalesces two same-role user messages only at compactBatchRows 2 while keeping each write independently attributed', async () => {
+    const tagsPath = new URL('../config/l1-memory-tags-interface-children.json', import.meta.url).pathname
+    const runs: { requests: number; questionsPerRequest: number[]; encodedQuestions: number }[] = []
+    const outcomes: {
+      id: string
+      tags: string[]
+      rowOffset: number | undefined
+      candidateIds: readonly string[] | undefined
+      answerKeys: string[]
+      usage: boolean
+    }[][] = []
+    for (const compactBatchRows of [1, 2] as const) {
+      const policy = { ...config, tagsPath, batchTagScoring: true, compactNativeTags: true,
+        singleQuestionTags: true, noMatchTags: true, compactBatchRows }
+      const questionsPerRequest: number[] = []
+      const scoreChoiceBatch = vi.fn(async (input: JevRequest) => {
+        const entries = Object.entries(input.questions)
+        questionsPerRequest.push(entries.length)
+        const answers = Object.fromEntries(entries.map(([key, question]) => {
+          if (question.type !== 'choice') throw new Error('Expected choice')
+          const ids = Object.keys(question.criteria)
+          // The first record supports tag index 5, the second tag index 9; no_match stays low.
+          const state = input.state
+          const sole = typeof state === 'object' && state !== null && 'text' in state && typeof state.text === 'string'
+            ? state.text : undefined
+          const winner = key === 'm1' || sole === 'I recorded second.' ? 9 : 5
+          const probabilities = Object.fromEntries(ids.map(id => [id, id === `t${winner}_yes` ? 0.75
+            : id === 'no_match' ? 0.01 : 0.24 / (ids.length - 2)] as const))
+          return [key, { type: 'choice' as const, probabilities, choice: `t${winner}_yes`, confidence: 0.75 }] as const
+        }))
+        return { model: 'fake-model', answers, usage: { inputTokens: 210 + 25 * entries.length, outputTokens: 0 } }
+      })
+      const jev = { ...fake(), nativeNoulBatch: true, fitsChoiceBatch: () => true, scoreChoiceBatch,
+        providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }) }
+      const owner = {} as Agent
+      const judged = await Promise.all(['first', 'second'].map(id => admitContinuumMemory(jev, policy,
+        { candidates: [memory(id, `I recorded ${id}.`)], writeId: id, preserveRecord: true }, undefined, undefined, owner)))
+      expect(judged.map(row => ({ reason: row.reason, admittedIds: row.admittedIds })))
+        .toEqual([{ reason: 'judged', admittedIds: ['first'] }, { reason: 'judged', admittedIds: ['second'] }])
+      runs.push({
+        requests: scoreChoiceBatch.mock.calls.length,
+        questionsPerRequest,
+        encodedQuestions: questionsPerRequest.reduce((sum, count) => sum + count, 0),
+      })
+      outcomes.push(judged.map((row) => {
+        const state = row.request?.state
+        const binding = typeof state === 'object' && state !== null && 'rowOffset' in state ? state : undefined
+        return {
+          id: String(row.admittedIds[0]),
+          tags: [...(row.admittedTags[0] ?? [])],
+          rowOffset: typeof binding?.rowOffset === 'number' ? binding.rowOffset : undefined,
+          candidateIds: typeof state === 'object' && state !== null && 'candidateIds' in state
+            ? state.candidateIds as readonly string[] : undefined,
+          answerKeys: Object.keys(row.response?.answers ?? {}),
+          usage: row.response?.usage !== undefined,
+        }
+      }))
+    }
+    expect(runs).toEqual([
+      { requests: 2, questionsPerRequest: [1, 1], encodedQuestions: 2 },
+      { requests: 1, questionsPerRequest: [2], encodedQuestions: 2 },
+    ])
+    expect(outcomes[0]!.map(row => row.id)).toEqual(['first', 'second'])
+    expect(outcomes[1]!.map(row => row.id)).toEqual(['first', 'second'])
+    // Each record keeps its own distribution, labels and receipt binding; only request count changes.
+    for (const rows of outcomes) {
+      expect(rows[0]!.tags).not.toEqual(rows[1]!.tags)
+      expect(rows.every(row => row.tags.length > 0)).toBe(true)
+    }
+    expect(outcomes[0]!.map(row => row.answerKeys)).toEqual([['m0'], ['m0']])
+    expect(outcomes[1]!.map(row => row.answerKeys)).toEqual([['m0'], ['m1']])
+    expect(outcomes[0]!.map(row => row.candidateIds)).toEqual([['first'], ['second']])
+    expect(outcomes[1]!.map(row => row.candidateIds)).toEqual([['first', 'second'], ['first', 'second']])
+    expect(outcomes[0]!.map(row => row.rowOffset)).toEqual([0, 0])
+    expect(outcomes[1]!.map(row => row.rowOffset)).toEqual([0, 1])
+    expect(outcomes[0]!.map(row => row.usage)).toEqual([true, true])
+    expect(outcomes[1]!.map(row => row.usage)).toEqual([true, false])
+  })
+
+  it('keeps compact pairs isolated across owners and keeps an oversized pair undecided without splitting', async () => {
+    const tagsPath = new URL('../config/l1-memory-tags-interface-children.json', import.meta.url).pathname
+    const policy = { ...config, tagsPath, batchTagScoring: true, compactNativeTags: true,
+      singleQuestionTags: true, noMatchTags: true, compactBatchRows: 2 }
+    const sizes: number[] = []
+    const scoreChoiceBatch = vi.fn(async (input: JevRequest) => {
+      const questions = Object.keys(input.questions)
+      sizes.push(questions.length)
+      const answers = Object.fromEntries(questions.map(key => [
+        key, { type: 'choice' as const, confidence: 0.75, choice: 't5_yes',
+          probabilities: Object.fromEntries(Object.keys((input.questions[key] as { criteria: object }).criteria)
+            .map(id => [id, id === 't5_yes' ? 0.75 : id === 'no_match' ? 0.01 : 0.24 / 24] as const)) },
+      ]))
+      return { model: 'fake-model', answers, usage: { inputTokens: 210, outputTokens: 0 } }
+    })
+    const jev = { ...fake(), nativeNoulBatch: true, fitsChoiceBatch: () => true, scoreChoiceBatch,
+      providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }) }
+    const firstOwner = {} as Agent
+    const secondOwner = {} as Agent
+    const results = await Promise.all([
+      admitContinuumMemory(jev, policy, { candidates: [memory('a', 'I recorded a.')], writeId: 'a', preserveRecord: true },
+        undefined, undefined, firstOwner),
+      admitContinuumMemory(jev, policy, { candidates: [memory('b', 'I recorded b.')], writeId: 'b', preserveRecord: true },
+        undefined, undefined, secondOwner),
+    ])
+    expect(sizes).toEqual([1, 1])
+    expect(results.map(row => row.admittedIds)).toEqual([['a'], ['b']])
+    sizes.length = 0
+    const oversized = await Promise.all(['c', 'd'].map(id => admitContinuumMemory(jev, { ...policy, maxRequestBytes: 64 },
+      { candidates: [memory(id, `I recorded ${id}.`)], writeId: id, preserveRecord: true }, undefined, undefined, firstOwner)))
+    expect(sizes).toEqual([])
+    expect(oversized.map(row => ({ reason: row.reason, admittedTags: row.admittedTags })))
+      .toEqual([{ reason: 'request-budget', admittedTags: [[]] }, { reason: 'request-budget', admittedTags: [[]] }])
+  })
+
   it('keeps one message in compact mode and each category description only in its own question', async () => {
     const provider = fake()
     const native = vi.fn(async ({ questions }: { questions: Record<string, object> }) => ({

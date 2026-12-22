@@ -115,6 +115,8 @@ interface ActiveRun {
   deliveryHeld?: true
   readonly root: string
   readonly replay?: true
+  /** Only the source positions need to survive a crash; the Session owns the payloads. */
+  replayPrefix?: { through: number; history: number[] }
   readonly firstSeq: number
   readonly childStarts: Map<string, number>
   readonly outbox: DurableMonitorOutbox
@@ -124,7 +126,7 @@ interface ActiveRun {
   /** Writes handed over and not yet settled. */
   pending: number
   /** Records accepted for this run and waiting for a write slot. */
-  queue: QueuedRecord[]
+  queue: (QueuedRecord | RootRange)[]
   /** Whether a scheduled drain is already queued on the microtask queue. */
   draining: boolean
   error: Error | undefined
@@ -146,6 +148,22 @@ function detachSession(run: ActiveRun): void {
   } finally {
     withdraw?.()
   }
+}
+
+/** The original root log owns the payloads. A pending interval retains no message bodies. */
+interface RootRange {
+  seq: number
+  through: number
+  history: Set<number>
+  capturedAt?: number
+}
+
+interface RangeTiming {
+  flushMs: number
+  readMs: number
+  projectMs: number
+  persistMs: number
+  capacityMs: number
 }
 
 /** One accepted record waiting for a write slot, with everything its write needs. */
@@ -259,6 +277,8 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       const withdraw = this.registry.assign(session, registered)
       const run: ActiveRun = {
         identity: registered, root, ...(replay ? { replay } : {}), firstSeq, childStarts: new Map(), outbox,
+        ...(replay && this.options.deliveryIndex && this.options.automaticDelivery
+          ? { replayPrefix: { through: firstSeq + preludeCount - 1, history: [] } } : {}),
         ...(registered.traceScope === 'session' ? { deliveryHeld: true } : {}),
         unit, withdraw: () => { withdraw(); this.owners.delete(session) },
         writes: Promise.resolve(), pending: preludeCount, queue: [], draining: false,
@@ -346,6 +366,18 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     }
   }
 
+  /** Refuse only fresh monitored replays when an earlier run needs the sender to free space. */
+  assertReplayCapacity(): void {
+    if (!this.options.automaticDelivery || !this.options.deliveryIndex) return
+    const { maxItems, maxBytes } = this.options.limits
+    for (const run of this.runs.values()) {
+      const { pending, queuedBytes } = run.outbox.status()
+      if ((maxItems !== undefined && pending >= maxItems) || queuedBytes >= maxBytes) {
+        throw new Error('native monitor has no delivery capacity for another replay')
+      }
+    }
+  }
+
   /**
    * Open monitoring before replay writes its sources, without binding a terminal turn.
    * @param session - live root Session retained by the replay writer.
@@ -403,6 +435,8 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       const registration = { ...identity }
       const detach = this.registry.assign(session, registration)
       withdraw = detach
+      const deferred = this.options.deliveryIndex && this.options.automaticDelivery && outbox.hasRootOnlySources(root)
+        ? { through: Number(through), history: [] as number[] } : undefined
       for (let seq = throughSeq + 1; seq <= through; seq += 1) {
         this.assertOpen()
         const event = events[seq]
@@ -416,9 +450,11 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
           || record.attributes['monitor.source_phase'] !== (historical ? 'history_replay' : undefined)) {
           throw new Error('native monitor replay source cannot be recovered after redaction')
         }
-        await outbox.enqueue(await this.ledgerReport(registration, root, root, seq, firstSeq, event.type, record))
+        if (deferred) {
+          if (historical) deferred.history.push(seq)
+        } else await outbox.enqueue(await this.ledgerReport(registration, root, root, seq, firstSeq, event.type, record))
       }
-      outbox.replayContinuation(root, through, firstSource)
+      if (!deferred) outbox.replayContinuation(root, through, firstSource)
       this.assertOpen()
       this.coordinator.skipQueuedPrefix(session, through)
       this.owners.add(session)
@@ -426,6 +462,13 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
         identity: registration, root, replay: true, firstSeq, childStarts: new Map(), outbox, unit: opened,
         withdraw: () => { detach(); this.owners.delete(session) },
         writes: Promise.resolve(), pending: 0, queue: [], draining: false, error: undefined, ended: false,
+      }
+      if (deferred) {
+        run.replayPrefix = deferred
+        if (throughSeq < through) {
+          run.queue.push({ seq: throughSeq + 1, through, history: new Set(deferred.history) })
+          this.scheduleDrain(run)
+        }
       }
       this.runs.set(identity.runId, run)
       return () => {
@@ -490,12 +533,23 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
    */
   async bindReplayTurn(session: Session, identity: NativeRunIdentity, messageId: string): Promise<void> {
     const run = this.unboundRun(session, identity, true)
-    await run.writes
+    const prefix = run.replayPrefix
+    if (prefix) {
+      const through = Number(session.seq) - 1
+      if (prefix.through !== through || !await this.host.sessions.flush(session)) {
+        throw new Error('native monitor requires a contiguous durable replay before binding')
+      }
+    } else await run.writes
     this.unboundRun(session, identity, true)
     await run.outbox.claimReplayPrompt()
-    await this.options.deliveryIndex?.putRecord('runs', this.deliveryKey(identity.runId), {
-      runId: identity.runId, root: run.root, binding: { messageId, firstSeq: run.firstSeq },
-    })
+    const binding = { messageId, firstSeq: run.firstSeq, ...(prefix ? { replay: prefix } : {}) }
+    const key = this.deliveryKey(identity.runId)
+    const entry = { runId: identity.runId, root: run.root, binding }
+    await this.options.deliveryIndex?.putRecord('runs', key, entry)
+    if (prefix && !isDeepStrictEqual(await this.options.deliveryIndex?.getRecord('runs', key), entry)) {
+      throw new Error('native monitor replay binding failed its durable readback')
+    }
+    delete run.replayPrefix
     this.bindTurn(session, identity, messageId, true)
   }
 
@@ -577,8 +631,24 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       }
       const cursor = outbox.sourceRange(root)
       if (cursor !== undefined && cursor.firstSeq !== binding.firstSeq) return undefined
+      const replay = 'replay' in binding ? binding.replay : undefined
+      let through = binding.firstSeq - 1
+      const history = new Set<number>()
+      if (replay !== undefined) {
+        if (typeof replay !== 'object' || !replay || !('through' in replay) || typeof replay.through !== 'number'
+          || !Number.isSafeInteger(replay.through) || replay.through < through
+          || !('history' in replay) || !Array.isArray(replay.history)) throw new Error('invalid monitor replay checkpoint')
+        for (const seq of replay.history) {
+          if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq <= through || seq > replay.through) {
+            throw new Error('invalid monitor replay source position')
+          }
+          history.add(seq)
+          through = seq
+        }
+        through = replay.through
+      }
       return this.recoverBoundTurn(root, identity, binding.messageId, binding.firstSeq,
-        cursor?.throughSeq ?? binding.firstSeq - 1, outbox)
+        cursor?.throughSeq ?? binding.firstSeq - 1, outbox, through, history)
     }
     const terminal = entry.terminal
     if (typeof terminal !== 'object' || terminal === null
@@ -591,6 +661,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
 
   private async recoverBoundTurn(
     root: SessionId, identity: DeliveryIdentity, messageId: string, firstSeq: number, queuedThrough: number, outbox: DurableMonitorOutbox,
+    replayThrough: number, history: ReadonlySet<number>,
   ): Promise<TerminalDelivery | undefined> {
     const persistence = this.host.get('sessionPersistence')
     if (persistence === undefined) return undefined
@@ -599,13 +670,13 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     if (reader.header.id !== root || firstSeq <= reader.inheritedEventCount
       || intent?.type !== 'monitor/run-intent' || intent.seq !== firstSeq - 1
       || intent.data.runId !== identity.runId || intent.data.rootSessionId !== root) return undefined
-    const turn = await this.findBoundTurnEnd(reader, messageId, firstSeq, queuedThrough)
+    const turn = await this.findBoundTurnEnd(reader, messageId, firstSeq, Math.max(replayThrough, queuedThrough))
     if (turn === undefined) return undefined
     const { end, hasChildActivity } = turn
     if (end.seq > queuedThrough) {
       if (hasChildActivity || !outbox.hasRootOnlySources(root)) return undefined
       try {
-        await this.enqueueRecoveredRootSuffix(reader, identity, firstSeq, queuedThrough + 1, end.seq, outbox)
+        await this.enqueueRecoveredRootSuffix(reader, identity, firstSeq, queuedThrough + 1, end.seq, outbox, history)
       } catch (error: unknown) {
         await outbox.markDegraded()
         throw error
@@ -645,27 +716,39 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
 
   private async enqueueRecoveredRootSuffix(
     reader: SessionHandle, identity: DeliveryIdentity, firstSeq: number, nextSeq: number, endSeq: SessionSeq, outbox: DurableMonitorOutbox,
+    history: ReadonlySet<number>, live?: ActiveRun, timing?: RangeTiming,
   ): Promise<void> {
     const root = String(reader.header.id)
+    const count = Math.min(this.options.pendingHandoffs, this.options.limits.batchItems)
     for (let offset = nextSeq; offset <= endSeq;) {
       this.assertOpen()
-      const { events } = await reader.read(SessionSeq(offset), Math.min(256, endSeq - offset + 1))
+      const batch: MonitorSourceEnvelope[] = []
+      const reading = timing ? performance.now() : 0
+      const { events } = await reader.read(SessionSeq(offset), Math.min(count, endSeq - offset + 1))
+      const projecting = timing ? performance.now() : 0
+      if (timing) timing.readMs += projecting - reading
       if (events.length === 0) throw new Error('native monitor recovery source has a gap')
       for (const event of events) {
         this.assertOpen()
         if (event.seq !== offset || event.seq > endSeq || event.type === 'monitor/run-intent') {
           throw new Error('native monitor recovery source changed during enqueue')
         }
-        const record = this.coordinator.projectRecoveredRootEvent(reader, event, identity)
+        const historical = history.has(offset)
+        const record = this.coordinator.projectRecoveredRootEvent(reader, event, identity, historical)
         if (record.channel !== 'ledger' || record.attributes['monitor.run_id'] !== identity.runId
           || record.attributes['session.id'] !== root || record.attributes['monitor.root_session_id'] !== root
           || record.attributes['monitor.trigger_kind'] !== identity.triggerKind || record.attributes['event.seq'] !== event.seq
-          || record.attributes['event.type'] !== event.type || record.attributes['monitor.source_phase'] !== undefined) {
+          || record.attributes['event.type'] !== event.type
+          || record.attributes['monitor.source_phase'] !== (historical ? 'history_replay' : undefined)) {
           throw new Error('native monitor recovery source cannot be verified after redaction')
         }
-        await this.enqueueRecovered(outbox, await this.ledgerReport(identity, root, root, event.seq, firstSeq, event.type, record))
+        const report = await this.ledgerReport(identity, root, root, event.seq, firstSeq, event.type, record)
+        if (live) batch.push(report)
+        else await this.enqueueRecovered(outbox, report)
         offset += 1
       }
+      if (timing) timing.projectMs += performance.now() - projecting
+      if (live) await this.enqueueLive(live, batch, timing)
     }
   }
 
@@ -755,6 +838,31 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     const firstSeq = source === run.root ? run.firstSeq : run.childStarts.get(source) ?? seq
     if (seq < firstSeq) return
     if (source !== run.root) run.childStarts.set(source, firstSeq)
+    const prefix = run.replayPrefix
+    if (prefix && !run.messageBound) {
+      if (source !== run.root || seq !== prefix.through + 1) {
+        run.error = new Error('native monitor replay prefix is not contiguous')
+        return
+      }
+      prefix.through = seq
+      if (record.attributes['monitor.source_phase'] === 'history_replay') prefix.history.push(seq)
+    }
+    if (run.replay && this.options.deliveryIndex && this.options.automaticDelivery
+      && source === run.root && type !== 'compaction/summary') {
+      const last = run.queue.at(-1)
+      let range: RootRange
+      if (last && 'through' in last && last.through + 1 === seq) {
+        range = last
+        range.through = seq
+      } else {
+        range = { seq, through: seq, history: new Set() }
+        if (process.env.DSH_HISTORY_DIAGNOSTICS === '1') range.capturedAt = performance.now()
+        run.queue.push(range)
+      }
+      if (record.attributes['monitor.source_phase'] === 'history_replay') range.history.add(seq)
+      this.scheduleDrain(run)
+      return
+    }
     const queued: QueuedRecord = { source, seq, firstSeq, type, record }
     // Below the budget the write starts here, exactly as before: capture stays
     // synchronous, so a caller observes the same ordering it always did.
@@ -774,12 +882,14 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
    * @param run - registered run receiving this record.
    * @param next - accepted record with everything its write needs.
    */
-  private startWrite(run: ActiveRun, next: QueuedRecord): void {
-    const summary = next.type === 'compaction/summary'
+  private startWrite(run: ActiveRun, next: QueuedRecord | RootRange): void {
+    const summary = 'type' in next && next.type === 'compaction/summary'
       ? this.summaryRequestFor(next.record, run.identity.runId, next.source, next.seq)
       : undefined
     run.pending += 1
     run.writes = run.writes.then(async () => {
+      if (run.error !== undefined) return
+      if ('through' in next) return this.writeRootRange(run, next)
       const event = await this.ledgerReport(
         run.identity, run.root, next.source, next.seq, next.firstSeq, next.type, next.record,
       )
@@ -803,7 +913,39 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       return
     }
     while (run.queue.length > 0 && run.pending < this.options.pendingHandoffs) {
-      this.startWrite(run, run.queue.shift() as QueuedRecord)
+      const first = run.queue[0]
+      if (run.pending && first && 'through' in first) break
+      const next = run.queue.shift()
+      if (next) this.startWrite(run, next)
+    }
+  }
+
+  private async writeRootRange(run: ActiveRun, range: RootRange): Promise<void> {
+    const id = SessionId(run.root)
+    const capture = range.capturedAt
+    const started = capture === undefined ? 0 : performance.now()
+    const timing = capture === undefined ? undefined : { flushMs: 0, readMs: 0, projectMs: 0, persistMs: 0, capacityMs: 0 }
+    let committed = false
+    try {
+      const live = this.host.sessions.get(id)
+      if (live !== undefined && this.registry.of(live) === run.identity && !await this.host.sessions.flush(live)) {
+        throw new Error('native monitor replay flush is unavailable')
+      }
+      const opening = timing ? performance.now() : 0
+      if (timing) timing.flushMs = opening - started
+      const persistence = this.host.get('sessionPersistence')
+      if (!persistence) throw new Error('native monitor replay lost its source log')
+      await using reader = await persistence.open(id, 'read')
+      if (reader.header.id !== run.root) throw new Error('native monitor replay root changed')
+      if (timing) timing.readMs = performance.now() - opening
+      await this.enqueueRecoveredRootSuffix(reader, run.identity, run.firstSeq, range.seq,
+        SessionSeq(range.through), run.outbox, range.history, run, timing)
+      committed = true
+    } finally {
+      if (timing && capture !== undefined) process.stderr.write(`DSH_HISTORY_DIAG_MONITOR ${JSON.stringify({
+        run: this.deliveryKey(run.identity.runId), first: range.seq, through: range.through, count: range.through - range.seq + 1,
+        committed, queueMs: started - capture, ...timing, elapsedMs: performance.now() - capture,
+      })}\n`)
     }
   }
 
@@ -843,16 +985,29 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
   }
 
   /** Only a registered automatic sender can drain earlier shards without re-entering the writer. */
-  private async enqueueLive(run: ActiveRun, event: MonitorSourceEnvelope): Promise<void> {
+  private async enqueueLive(run: ActiveRun, event: MonitorSourceEnvelope | MonitorSourceEnvelope[], timing?: RangeTiming): Promise<void> {
     const runId = run.identity.runId
+    const started = timing ? performance.now() : 0
+    let waited = 0
     const relieve = this.options.automaticDelivery === undefined || run.deliveryHeld ? undefined : async () => {
       this.assertOpen()
       if (this.runs.get(runId) !== run) throw new Error('native monitor lost delivery ownership')
+      const waiting = timing ? performance.now() : 0
       this.requestDrain(runId)
-      await (run.cooldown ?? run.pump)
+      try { await (run.cooldown ?? run.pump) } finally {
+        if (timing) waited += performance.now() - waiting
+      }
       this.assertOpen()
     }
-    await run.outbox.enqueue(event, relieve)
+    try {
+      if (Array.isArray(event)) await run.outbox.enqueueBatch(event, relieve)
+      else await run.outbox.enqueue(event, relieve)
+    } finally {
+      if (timing) {
+        timing.capacityMs += waited
+        timing.persistMs += performance.now() - started - waited
+      }
+    }
     this.requestDrain(runId)
   }
 
@@ -1030,6 +1185,11 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     }, () => { delete run.cooldown })
   }
 
+  private shouldBackOff(outbox: DurableMonitorOutbox): boolean {
+    const status = outbox.status().deliveryFailure?.httpStatus
+    return status !== undefined && (status === 503 || (status >= 400 && status < 500))
+  }
+
   /** Recovery owns the queue exclusively until it can publish the run. Only an approved prefix may drain. */
   private async enqueueRecovered(outbox: DurableMonitorOutbox, event: MonitorSourceEnvelope): Promise<void> {
     const options = this.options.automaticDelivery
@@ -1038,6 +1198,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
         this.assertOpen()
         if (attempt > 0) await delay(options.retryDelayMs, undefined, { signal: this.stopping.signal })
         if (await this.sendAutomaticBatch(outbox, options.attemptTimeoutMs)) return
+        if (this.shouldBackOff(outbox)) break
       }
       throw new RecoveryCapacityError('native monitor recovery is waiting for durable acceptance')
     })
@@ -1056,7 +1217,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
         failures = 0
         continue
       }
-      if (++failures >= options.maxAttempts) {
+      if (++failures >= options.maxAttempts || this.shouldBackOff(run.outbox)) {
         this.retryLater(run, options)
         return
       }

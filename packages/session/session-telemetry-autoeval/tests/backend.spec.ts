@@ -12,6 +12,67 @@ import AutoEvalMonitorBackend from '../src/index.ts'
 import { persistRunIntent } from '../src/intent.ts'
 import type { MonitorEnvelope } from '../src/outbox.ts'
 
+it('bounds root replay copies under pressure and delivers the original ordered burst in groups', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-replay-range-'))
+  const ctx = new Context()
+  const storage = new JsonStorageBackend(join(root, 'queue'))
+  const sent: MonitorEnvelope[] = []
+  try {
+    const index = await storage.kv.open({ name: 'index', version: 1, tables: ['runs'], hasGlobal: false, layout: 'per-record' })
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
+    await ctx.plugin(AutoEvalMonitorBackend, {
+      kv: storage.kv, deliveryIndex: index, limits: { maxBytes: 65536, batchItems: 4 }, pendingHandoffs: 4,
+      automaticDelivery: { maxAttempts: 1, retryDelayMs: 1, attemptTimeoutMs: 500 },
+      send: async (batch) => {
+        sent.push(...batch)
+        return { status: 'accepted', durable: true, count: batch.length }
+      },
+    })
+    const backend = ctx.sessionTelemetry
+    if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('native monitor did not mount')
+    const session = ctx.sessions.create(SessionId('range-root'))
+    await using _log = await ctx.sessionPersistence.create(session.header)
+    await backend.beginReplay(session, { runId: 'range', triggerKind: 'evaluation', traceUserId: 'qa' })
+    const run = backend['runs'].get('range')
+    if (!run) throw new Error('missing monitor registration')
+    const commits = vi.spyOn(run.unit, 'setGlobal')
+    const timing: string[] = []
+    vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '1')
+    const output = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      if (typeof chunk === 'string' && chunk.startsWith('DSH_HISTORY_DIAG_MONITOR ')) timing.push(chunk)
+      return true
+    })
+    for (let turn = 1; turn <= 32; turn++) {
+      backend.withReplaySource(session, () => session.append('turn/start', { turn }))
+      backend.withReplaySource(session, () => session.append('turn/end', { turn, reason: { kind: 'completed' } }))
+    }
+    expect(run.queue.length).toBeLessThanOrEqual(4)
+    await ctx.sessions.flush(session)
+    await backend.finish('range', 'succeeded')
+    await vi.waitFor(() => { expect(sent.at(-1)?.final).toBe(true) })
+    expect(sent.filter(row => row.source_phase === 'history_replay').map(row => row.seq))
+      .toEqual(Array.from({ length: 64 }, (_, i) => run.firstSeq + i))
+    const writes = commits.mock.calls.map(([state]) => state as { sources: { id: string; seq: number }[] })
+    const positions = writes.map(state => state.sources.find(source => source.id === 'range-root')?.seq)
+    expect(new Set(positions.filter(seq => seq !== undefined)).size).toBe(16)
+    output.mockRestore()
+    expect(timing).toHaveLength(1)
+    expect(timing[0]).not.toContain('range-root')
+    const duration: unknown = expect.any(Number)
+    expect(JSON.parse(timing[0]?.slice('DSH_HISTORY_DIAG_MONITOR '.length) ?? 'null')).toMatchObject({
+      count: 64, committed: true, flushMs: duration, queueMs: duration, readMs: duration,
+      projectMs: duration, persistMs: duration, capacityMs: duration, elapsedMs: duration,
+    })
+  } finally {
+    vi.restoreAllMocks()
+    vi.unstubAllEnvs()
+    await ctx.fiber.dispose()
+    await storage.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 it('queues every record when a burst exceeds the handoff slots instead of failing the run', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-native-monitor-handoff-'))
   const ctx = new Context()

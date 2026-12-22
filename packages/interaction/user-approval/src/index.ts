@@ -250,13 +250,15 @@ export class ApprovalService extends Service {
   }
 
   /**
-   * The session's effective policy: its own `approval/policy` fold, else the
-   * configured default (the schema already defaulted an omitted policy to
-   * `'ask'`; the `??` only narrows the optional-input TYPE).
+   * An active evaluation cannot interact with an answerer. Its temporary
+   * restriction takes precedence over the durable policy without changing it.
+   * Outside evaluations the Session override precedes the configured default.
    * @param session - the exact accepted session whose policy applies.
    * @returns the policy every ask for this session resolves under right now.
    */
   private effectivePolicy(session: Session): ApprovalPolicy {
+    const runs = this.ctx.get('sessionRunContext') as { of(source: Session): { triggerKind: string } | undefined } | undefined
+    if (runs?.of(session)?.triggerKind === 'evaluation') return 'never'
     return this.overrideOf(session) ?? this.config.policy ?? 'ask'
   }
 

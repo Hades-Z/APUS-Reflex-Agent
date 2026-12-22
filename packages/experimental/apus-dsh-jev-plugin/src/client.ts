@@ -38,6 +38,9 @@ export type JevFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise
 export const jevTiming = new AsyncLocalStorage<{
   httpRequests: number
   httpResponses: number
+  transport: { inFlight: number }
+  pending: number
+  atSend: number
   firstSend?: number
   lastBody?: number
   headersMs: number
@@ -53,6 +56,10 @@ function recordBody(value: unknown): void {
   if (!timing) return
   timing.lastBody = performance.now()
   timing.bodies++
+  if (timing.pending > 0) {
+    timing.pending--
+    timing.transport.inFlight--
+  }
   const usage = value && typeof value === 'object' && 'usage' in value ? value.usage : undefined
   const counters = usage && typeof usage === 'object' ? usage : {}
   const sum = (prior: number | null, n: unknown) => prior !== null && typeof n === 'number' && Number.isSafeInteger(n)
@@ -204,6 +211,9 @@ export class SystemOneProvider implements JevProvider {
     const sent = performance.now()
     timing.firstSend ??= sent
     timing.httpRequests++
+    timing.pending++
+    timing.transport.inFlight++
+    timing.atSend = Math.max(timing.atSend, timing.transport.inFlight)
     const response = await this.fetcher(input, init)
     timing.httpResponses++
     timing.headersMs += performance.now() - sent

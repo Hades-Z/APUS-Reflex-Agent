@@ -77,7 +77,7 @@ with DeepSeekHarness(
 
 新会话需要先前对话时，请在 `history_messages` 中按顺序传入 `role`/`content` 消息，并只把本轮用户内容放入 `input`。历史内容可以是文本，也可以是带有既有持久附件引用的有序文本、图片和文件块。未传 `monitor_context` 且运行时声明 `native-history/open-v1` 时，SDK 使用 `session/open-native-history`。调试重放要求 `debugHistoryReplay: true`；运行时声明 `native-replay-pressure-v1` 或报告 Continuum 记忆处于启用状态时，SDK 使用 `debug/session/replay-history`。如果只凭已启用记忆的报告允许重放，回执还必须确认 `historyMode: continuum-active`。两条路径都在历史就绪后通过独立的 `session/prompt` 提交当前问题；调试重放要求 `canPrompt: true`。重试同一份历史时应传入稳定的 `replay_id`；省略时由 SDK 生成。HTTP 服务使用 `request_id`，缺省时使用 `run_id`。重放不重新生成历史回答或执行历史工具；原生压力压缩可以调用模型生成摘要。后续复用会话时应省略 `history_messages`。
 
-传入非空历史时，先通过已鉴权的 `GET /v1/capabilities` 核实 `replay-concurrency-v1` 及两项上限 `max_case_concurrency` 和 `max_history_replay_concurrency`。将 `task.case_concurrency` 和 `task.history_replay_concurrency` 一起设为各自上限内的正整数，或一起省略以沿用默认值。流水线调度并行题数。SDK 持久保存两项参数，只把第二项作为 `historyReplayConcurrency` 传给 `debug/session/replay-history`，不传给当前提问。直接调用 Python 的 `run()` 时可指定 `history_replay_concurrency`。仅支持原生历史导入的后端不能使用此参数。重试须沿用原值；重启后仅在恢复待重放的历史时使用该值。
+传入非空历史时，先通过已鉴权的 `GET /v1/capabilities` 核实 `replay-concurrency-v1` 及两项上限 `max_case_concurrency` 和 `max_history_replay_concurrency`。将 `task.case_concurrency` 和 `task.history_replay_concurrency` 一起设为各自上限内的正整数，或一起省略以沿用默认值。流水线调度并行题数。SDK 持久保存两项参数，只把第二项作为 `historyReplayConcurrency` 传给 `debug/session/replay-history`，不传给当前提问。直接调用 Python 的 `run()` 时可指定 `history_replay_concurrency`。仅支持原生历史导入的后端不能使用此参数。只有待重放的历史才会再次发送回放并发参数。如果所有待恢复运行都只需发出当前问题，且都记录了题目并发上限，独立会话可并行恢复，并发数不超过各运行记录值和当前服务上限中的最小值。同一会话内按原顺序恢复，不重放历史。含待回放任务或旧版无并发参数的恢复批次仍串行执行。
 
 HTTP 服务只在 `DSH_ENABLE_HISTORY_TIMELINE=true`、已配置持久化主目录且 SDK 握手匹配时接收新的带表任务。只有默认路由就绪，`GET /v1/capabilities` 才会声明 `history-timeline-v1`。服务重新检查实际任务路由，能力不符时拒绝，不丢表继续。回退时先停发新的带表任务，再关闭该选项；为已受理任务保留兼容的运行时。
 
@@ -96,6 +96,10 @@ HTTP 服务只在 `DSH_ENABLE_HISTORY_TIMELINE=true`、已配置持久化主目�
 服务对 Node 运行时报告的 `runtimeConfiguration` 计算摘要，不使用传给 Loader 的环境设置代替。`run/start` 和 `run/end` 保存同一份配置与摘要。只收到部分配置时保留已知部分，但不确认摘要；不支持的版本或前后矛盾的报告也不能用于确认配置。
 
 Python 客户端接受当前提问的显式 `monitor_context`。`monitor_status(session_id, run_id)` 读取原运行的发送状态，不启动会话轮次。旧调用不传该字段，不会请求原生接管。
+
+根会话调用 `ask_user_question` 等待人工答复时，运行状态仍是 `running`，执行阶段显示 `waiting_human`。提醒只记录运行编号和调用编号。`GET /readyz` 在 `waiting_for_human` 中列出这些运行，不将其列为卡死。无关工具返回不会解除等待。服务不会因此代答、取消或延长原期限。
+
+原生监控接管投递时，请查看 `GET /v1/runs/<id>` 返回的 `delivery_state.monitor`。其中的 `pending_events` 和 `pending_bytes` 表示原生队列的积压量，`delivery_state` 顶层的同名字段只统计 Python 队列。客户端从运行时读取 `pending`、`queuedBytes` 和 `deliveryFailure`。有失败记录时，`delivery_failure` 只包含失败类型 `kind`（`http`、`timeout`、`transport` 或 `receipt`）、可选的 `http_status`、批次事件数 `batch_items`、批次字节数 `batch_bytes` 和尝试次数 `attempts`。运行时未提供的字节数或失败详情会省略，不能据此认定队列为空或投递成功。
 
 通过高层 Python 接口先重放再提问时，客户端向两次请求传入同一份 `monitor_context`。普通重放使用 `debug-replay`；评测使用 `evaluation`，并同时提供评测 ID 与题目 ID。
 

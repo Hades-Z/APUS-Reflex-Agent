@@ -3,7 +3,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { isAbsolute } from 'node:path'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
 import z from '@deepseek-ai/schemastery'
-import AutoEvalMonitorBackend, { AutoEvalHttpSink } from './index.ts'
+import { AutoEvalHttpSink, MonitorBatchEncoder } from './http.ts'
+import AutoEvalMonitorBackend from './index.ts'
 
 /** Name used in Loader diagnostics. */
 export const name = 'session-telemetry-autoeval'
@@ -23,6 +24,8 @@ export interface Config {
   readonly maxStartupRecoverySessionBytes?: number
   readonly maxQueueBytes: number
   readonly maxQueueItems?: number
+  /** Additional disk slots for unconfirmed batches or recovery, within maxQueueBytes. */
+  readonly reserveQueueItems?: number
   readonly batchItems: number
   /** Optional maximum UTF-8 bytes of one JSON request body. */
   readonly batchBytes?: number
@@ -38,6 +41,7 @@ export const Config: z<Config> = z.object({
   pendingHandoffs: z.number().step(1).min(1).required(), maxQueueBytes: z.number().step(1).min(1).required(),
   excludedBenchmarks: z.array(z.string().min(1)),
   maxQueueItems: z.number().step(1).min(1).default(8192),
+  reserveQueueItems: z.number().step(1).min(0),
   summaryRequestBytes: z.number().step(1).min(1),
   maxStartupRecoverySessionBytes: z.number().step(1).min(1),
   batchBytes: z.number().step(1).min(1),
@@ -53,8 +57,10 @@ export const Config: z<Config> = z.object({
  */
 export async function apply(ctx: Context, config: Config): Promise<void> {
   if (!isAbsolute(config.outboxRoot)) throw new TypeError('native monitor outboxRoot must be absolute')
+  const encoder = new MonitorBatchEncoder(config.pendingHandoffs)
+  ctx.effect(() => () => encoder.close())
   const sink = new AutoEvalHttpSink({
-    endpoint: config.endpoint, approvedEndpoints: config.approvedEndpoints,
+    encoder, endpoint: config.endpoint, approvedEndpoints: config.approvedEndpoints,
     token: process.env.AUTOEVAL_CALLBACK_TOKEN ?? '', timeoutMs: config.attemptTimeoutMs, maxResponseBytes: config.maxResponseBytes,
   })
   const storage = new JsonStorageBackend(config.outboxRoot)
@@ -67,6 +73,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ...(config.maxStartupRecoverySessionBytes === undefined
       ? {} : { maxStartupRecoverySessionBytes: config.maxStartupRecoverySessionBytes }),
     limits: { maxBytes: config.maxQueueBytes, maxItems: config.maxQueueItems ?? 8192, batchItems: config.batchItems,
+      ...(config.reserveQueueItems === undefined ? {} : { reserveItems: config.reserveQueueItems }),
       ...(config.batchBytes === undefined ? {} : { batchBytes: config.batchBytes }) },
     automaticDelivery: {
       maxAttempts: config.maxAttempts, retryDelayMs: config.retryDelayMs, attemptTimeoutMs: config.attemptTimeoutMs,

@@ -26,7 +26,7 @@ User-interaction Service Definition. It owns `ctx.userQuestions`, the service a 
 
 ### Public API
 
-- `ctx.userQuestions.ask(request): Promise<AskUserQuestionAnswer>` Dispatch the answerer waterfall and wait for the first accepted answer.
+- `ctx.userQuestions.ask(request): Promise<AskUserQuestionAnswer>` An Agent whose live Session run has `triggerKind: 'evaluation'` receives `UNATTENDED_EVALUATION` before dispatch, including for plan review. No human answer or answer receipt is created. Interactive requests wait for the first accepted answer.
 
 ### Key Types
 

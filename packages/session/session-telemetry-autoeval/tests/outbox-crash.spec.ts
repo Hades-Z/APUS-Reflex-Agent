@@ -26,6 +26,25 @@ async function service(root: string) {
   return { backend, unit, close: async () => backend.close() }
 }
 
+it('commits a contiguous group once and reopens its original shards in delivery order', async () => {
+  const root = await fixture()
+  const { backend, unit } = await service(root)
+  try {
+    const queue = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+    const commits = vi.spyOn(unit, 'setGlobal')
+    const group = [source(0), source(1), source(2, true)]
+    await queue.enqueueBatch(group)
+    expect(commits).toHaveBeenCalledTimes(1)
+    const restored = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+    expect(restored.status()).toMatchObject({ acceptedThrough: 0, pending: 3 })
+    expect(await restored.deliverNext(async (batch) => {
+      expect(batch).toEqual(group.map((event, index) => ({ ...event, delivery_seq: index + 1 })))
+      return ack(batch.length)
+    }, signal)).toBe(true)
+    expect(restored.finalAcceptedPosition()).toBe(3)
+  } finally { await backend.close() }
+})
+
 it('commits the accepted cursor before deleting acknowledged shards', async () => {
   const root = await fixture()
   const { backend, unit } = await service(root)
@@ -158,6 +177,51 @@ it('bounds the queue by item count as well as bytes and reports persisted bytes'
   await expect(outbox.enqueue(source(1))).resolves.toBe(true)
   await backend.close()
   await rm(root, { recursive: true, force: true })
+})
+
+it('recovers an unconfirmed batch and its bounded reserve without advancing the cursor', async () => {
+  const root = await fixture()
+  const { backend, unit } = await service(root)
+  try {
+    const caps = { ...limits, maxItems: 1, reserveItems: 1 }
+    const writer = await DurableMonitorOutbox.open(unit, 'run-c', caps)
+    await writer.enqueue(source(0))
+    await writer.deliverNext(async () => ack(0), signal)
+    const restored = await DurableMonitorOutbox.open(unit, 'run-c', caps)
+    await restored.enqueue(source(1))
+    await expect(restored.enqueue(source(2))).rejects.toThrow(/item limit/)
+    expect(restored.status()).toMatchObject({ acceptedThrough: 0, pending: 2 })
+    const pending = await DurableMonitorOutbox.open(unit, 'run-c', caps)
+    const sent: number[] = []
+    for (let i = 0; i < 2; i++) {
+      expect(await pending.deliverNext(async (batch) => {
+        sent.push(...batch.map(e => e.delivery_seq))
+        return ack(batch.length)
+      }, signal)).toBe(true)
+    }
+    expect(sent).toEqual([1, 2])
+  } finally { await backend.close() }
+})
+
+it('waits for a receipt at the hard reserve ceiling and commits the waiting tail once', async () => {
+  const root = await fixture()
+  const { backend, unit } = await service(root)
+  try {
+    const queue = await DurableMonitorOutbox.open(unit, 'run-c', { ...limits, maxItems: 1, reserveItems: 1 })
+    await queue.enqueue(source(0))
+    await queue.deliverNext(async () => ack(0), signal)
+    await queue.enqueue(source(1))
+    const sent: number[] = []
+    await queue.enqueue(source(2), async () => {
+      await queue.deliverNext(async (batch) => {
+        sent.push(...batch.map(row => row.delivery_seq))
+        return ack(batch.length)
+      }, signal)
+    })
+    expect(sent).toEqual([1, 2])
+    expect(queue.status()).toMatchObject({ acceptedThrough: 2, pending: 1 })
+    expect(await unit.getRecord('events', '3')).toMatchObject({ seq: 2, delivery_seq: 3 })
+  } finally { await backend.close() }
 })
 
 it('cleans shards left behind by an earlier cursor without losing later records', async () => {

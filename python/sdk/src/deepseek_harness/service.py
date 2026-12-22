@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import os
@@ -38,6 +39,7 @@ from .client import (
     _HISTORY_DIAGNOSTIC_PERIOD,
     _MAX_HISTORY_REPLAY_CONCURRENCY,
     _REPLAY_CONCURRENCY_CAPABILITY,
+    _SessionMonitorStatusResponse,
     _write_history_diagnostic,
 )
 from .deployment_artifact import read_artifact_identity
@@ -354,6 +356,7 @@ class _Run:
     # ``none`` → ``cancelling`` → ``cancelled`` | ``cancel-failed``. Only a
     # confirmed stop may be published as ``cancelled``.
     cancel_state: str = "none"
+    waiting_human_calls: set[str] = field(default_factory=set)
     cancellation_done: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
 
@@ -837,6 +840,21 @@ def _native_sdk_monitor_context(run: _Run) -> dict[str, Any]:
     }
     context.update({key: value for key, value in optional.items() if value})
     return context
+
+
+def _accepts_on_notification(harness: Any) -> bool:
+    """Whether the harness run call accepts an on_notification callback."""
+    run = getattr(harness, "run", None)
+    if not callable(run):
+        return False
+    try:
+        parameters = inspect.signature(run).parameters
+    except (TypeError, ValueError):
+        return False
+    return "on_notification" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
 
 
 def _refuse_when_cancelled(run: _Run) -> Callable[[], None]:
@@ -1506,7 +1524,8 @@ class HarnessService:
                 # resumes the same Session and replay instead of ending failed.
                 run.done.clear()
                 resumed.append(run)
-            run.worker_done.set()
+            else:
+                run.worker_done.set()
             run.undelivered_sizes = [self._report_bytes(item) for item in run.undelivered]
             run.undelivered_bytes = sum(run.undelivered_sizes)
             self._outbox_bytes += run.undelivered_bytes
@@ -1543,10 +1562,56 @@ class HarnessService:
                 self._report_run_end(run, run.terminal_status)
                 self._report_result(run, run.terminal_status)
             self._persist_run(run)
+        self._resume_sessions(resumed)
+
+    def _resume_sessions(self, resumed: list[_Run]) -> None:
+        """Resume independent Sessions together without overlapping work on the same Session."""
+        if not resumed:
+            return
+        sessions: dict[tuple[tuple[str, ...], str], list[_Run]] = {}
+        width = self._replay_limits()["case_concurrency"]
         for run in resumed:
-            self._resume_run(run, route=None if not run.route else {
-                "model": run.route[1], "base_url": run.route[2], "api_key": run.route[3],
-            } if len(run.route) >= 4 else {})
+            sessions.setdefault((run.route, run.session_id), []).append(run)
+            requested = run.replay_options.get("case_concurrency")
+            # Keep legacy and unvalidated history replays serial. Query-only recovery never reloads the history body.
+            if run.lifecycle != "query-pending" or type(requested) is not int or requested < 1:
+                width = 1
+            else:
+                width = min(width, requested)
+        pending = deque(sessions.values())
+
+        def resume_next() -> None:
+            while True:
+                with self._session_activity:
+                    if not self._accepting_runs or not pending:
+                        return
+                    group = pending.popleft()
+                for item in group:
+                    with self._session_activity:
+                        if not self._accepting_runs:
+                            return
+                    try:
+                        self._resume_run(item, route=None if not item.route else {
+                            "model": item.route[1], "base_url": item.route[2], "api_key": item.route[3],
+                        } if len(item.route) >= 4 else {})
+                    finally:
+                        item.worker_done.set()
+
+        # The existing recovery thread owns the workers and joins them before reporting recovery complete.
+        workers: list[threading.Thread] = []
+        try:
+            for index in range(1, min(width, len(sessions))):
+                worker = threading.Thread(target=resume_next, name=f"dsh-query-recovery-{index}", daemon=True)
+                try:
+                    worker.start()
+                except RuntimeError:
+                    # Already started workers and the caller still own the remaining groups.
+                    break
+                workers.append(worker)
+            resume_next()
+        finally:
+            for worker in workers:
+                worker.join()
 
     def _ensure_started(self, route: dict[str, str]) -> Any:
         """Start this route's harness once, even when several runs ask together.
@@ -2081,7 +2146,11 @@ class HarnessService:
                             )
                 if self._event_callback is not None and run.event_url:
                     deliver["on_notification"] = (
-                        lambda notification: self._report_event(run, notification)
+                        lambda notification: self._handle_notification(run, notification)
+                    )
+                elif _accepts_on_notification(harness):
+                    deliver["on_notification"] = (
+                        lambda notification: self._observe_human_wait(run, notification)
                     )
                 # The replay is about to run; a restart that finds this stage
                 # must resume the replay rather than start or skip it.
@@ -2233,6 +2302,8 @@ class HarnessService:
                 self._report_run_end(run, "failed")
                 self._report_result(run, "failed")
                 return
+        # Resolve the same in-memory owner key used by runtime startup and cancellation.
+        run.route = _route_key(self._config_for(route))
         session_key = run.route, run.session_id
         with self._session_activity:
             self._active_session_runs[session_key] = (
@@ -2268,7 +2339,11 @@ class HarnessService:
                 deliver["monitor_context"] = _native_sdk_monitor_context(run)
             if self._event_callback is not None and run.event_url:
                 deliver["on_notification"] = (
-                    lambda notification: self._report_event(run, notification)
+                    lambda notification: self._handle_notification(run, notification)
+                )
+            elif _accepts_on_notification(harness):
+                deliver["on_notification"] = (
+                    lambda notification: self._observe_human_wait(run, notification)
                 )
             if history is not None:
                 deliver["history_messages"] = history
@@ -2385,6 +2460,7 @@ class HarnessService:
                 run.cancel_state = "cancelled"
             run.error = run.error or (error if status == "failed" else None)
             run.terminal_status = status
+            run.waiting_human_calls.clear()
             run.done.set()
             self._save_delivery(run)
         self._report_run_end(run, status)
@@ -2433,6 +2509,10 @@ class HarnessService:
                 return None
             finished = run.done.is_set()
             stage = run.stage
+            pending_calls = sorted(run.waiting_human_calls)
+            waiting = bool(pending_calls) and not finished and run.cancel_state == "none"
+            if waiting:
+                stage = "waiting_human"
             report = {
                 "run_id": run.run_id,
                 "stage": stage,
@@ -2441,9 +2521,11 @@ class HarnessService:
                 "last_progress_stage": run.last_progress_stage,
                 "last_event_seq": run.last_event_seq,
                 "finished": finished,
+                "waiting_for_human": waiting,
+                "pending_human_calls": pending_calls if waiting else [],
             }
-        limit = self._stuck_after_seconds(stage)
-        if finished:
+        limit = None if waiting else self._stuck_after_seconds(stage)
+        if finished or waiting:
             report["stuck_after_seconds"] = None
             report["stuck"] = False
         else:
@@ -2506,6 +2588,58 @@ class HarnessService:
             },
         }
         self._deliver(run, body)
+
+    def _observe_human_wait(self, run: _Run, notification: Any) -> None:
+        """Report unanswered root calls without changing delivery, cancellation or deadlines."""
+        payload = getattr(notification, "payload", None)
+        if not isinstance(payload, dict) or payload.get("sessionId") != run.session_id:
+            return
+        method = getattr(notification, "method", "")
+        event = payload.get("event") if method == "session.event" else None
+        idle = method == "session.status" and payload.get("status") == "idle"
+        if idle:
+            kind, data = "idle", {}
+        elif isinstance(event, dict) and isinstance(event.get("data"), dict):
+            kind, data = event.get("type"), event["data"]
+        else:
+            return
+        call_id = data.get("callId")
+        if kind == "tool/result":
+            message = data.get("message")
+            call_id = message.get("toolCallId") if isinstance(message, dict) else None
+        asking = kind == "tool/call" and data.get("name") == "ask_user_question"
+        timed_out = kind == "tool/execute-deadline" and (
+            data.get("selfTimerWon") is True or data.get("finalErrorCode") == "TOOL_TIMEOUT"
+        )
+        if not (asking or timed_out or idle or kind in ("turn/end", "tool/result", "user-question/answered")):
+            return
+        with self._lock:
+            if run.done.is_set() or run.cancel_state != "none":
+                return
+            calls = run.waiting_human_calls
+            if idle or kind == "turn/end":
+                if not calls:
+                    return
+                calls.clear()
+            elif not isinstance(call_id, str) or not call_id:
+                return
+            elif asking:
+                if call_id in calls:
+                    return
+                calls.add(call_id)
+            elif call_id in calls:
+                calls.remove(call_id)
+            else:
+                return
+            run.last_progress_at = time.monotonic()
+            run.last_progress_stage = "waiting_human" if calls else run.stage
+        if asking:
+            print(f"dsh-service: run {run.run_id!r} waiting for human input (call {call_id!r})", flush=True)
+
+    def _handle_notification(self, run: _Run, notification: Any) -> None:
+        """Observe human waits before the unchanged event report is queued."""
+        self._observe_human_wait(run, notification)
+        self._report_event(run, notification)
 
     def _report_event(self, run: _Run, notification: Any) -> None:
         """Queue the unchanged source event; network I/O belongs to its sender."""
@@ -2690,6 +2824,14 @@ class HarnessService:
                     self._event_timeout,
                     run,
                 )
+                if not sent and run.view_source is not None:
+                    # The unsent suffix can outlive the runtime that owns its dispatch views.
+                    with run.delivery_condition:
+                        tail = [report for report in run.undelivered[len(batch):]
+                                if (seq := _dispatch_reference(report)) is not None
+                                and (report["source_session_id"], seq) not in run.request_views]
+                    for report in tail:
+                        self._attach_request_view(run, report)
                 with run.delivery_condition:
                     if sent:
                         del run.undelivered[:len(batch)]
@@ -3056,6 +3198,7 @@ class HarnessService:
                 f"{len(dead)} route(s) have a run assigned but no live runtime process"
             )
         stuck: list[str] = []
+        waiting_for_human: list[str] = []
         with self._lock:
             unfinished = [
                 run.run_id for run in self._runs.values() if not run.done.is_set()
@@ -3064,12 +3207,15 @@ class HarnessService:
             progress = self.run_progress(run_id)
             if progress is not None and progress.get("stuck"):
                 stuck.append(run_id)
+            if progress is not None and progress.get("waiting_for_human"):
+                waiting_for_human.append(run_id)
         report = {
             "status": "ready" if not problems else "not-ready",
             "protocol_version": "2.0",
             "problems": problems,
             "runtimes": runtimes,
             "runs": {"unfinished": len(unfinished), "stuck": stuck},
+            "waiting_for_human": waiting_for_human,
         }
         return not problems, report
 
@@ -3165,6 +3311,9 @@ class HarnessService:
         progress = self.run_progress(run_id)
         if progress is not None:
             state["progress"] = progress
+            if state["status"] == "running" and progress["waiting_for_human"]:
+                state["execution_state"] = "waiting_human"
+                state["waiting_for_human"] = {"pending_calls": progress["pending_human_calls"]}
         return state
 
     def _native_monitor_state(self, run: _Run) -> dict[str, Any]:
@@ -3188,6 +3337,10 @@ class HarnessService:
             }
         try:
             status = monitor_status(run.session_id, run.run_id)
+            # Custom harnesses can return raw dictionaries instead of using HarnessClient.
+            native = _SessionMonitorStatusResponse.model_validate(status) if isinstance(status, dict) else None
+            if native is not None and (native.sessionId != run.session_id or native.runId != run.run_id):
+                raise ValueError("monitor status belongs to another run or Session")
         except Exception as error:  # noqa: BLE001 - the answer is stated as unknown
             return {
                 "state": "unverified",
@@ -3197,7 +3350,7 @@ class HarnessService:
                 "source": "native",
                 "error": type(error).__name__,
             }
-        if not isinstance(status, dict):
+        if native is None:
             return {
                 "state": "unverified",
                 "accepted_through": None,
@@ -3206,13 +3359,19 @@ class HarnessService:
                 "source": "native",
                 "error": "monitor status was not an object",
             }
-        return {
-            "state": status.get("phase") if isinstance(status.get("phase"), str) else "unverified",
-            "accepted_through": status.get("acceptedThrough"),
-            "stored_through": status.get("storedThrough"),
-            "trace_id": status.get("traceId"),
+        result = {
+            "state": native.phase,
+            "accepted_through": native.acceptedThrough,
+            "stored_through": native.storedThrough,
+            "trace_id": native.traceId,
             "source": "native",
+            "pending_events": native.pending,
         }
+        if native.queuedBytes is not None:
+            result["pending_bytes"] = native.queuedBytes
+        if native.deliveryFailure is not None:
+            result["delivery_failure"] = native.deliveryFailure.model_dump(by_alias=True, exclude_none=True)
+        return result
 
     def cancel(self, run_id: str) -> bool:
         """Cancel one run's session and wait until the harness confirms it stopped.
@@ -3236,6 +3395,7 @@ class HarnessService:
             owner = run.cancel_state != "cancelling"
             if owner:
                 run.cancel_state = "cancelling"
+                run.waiting_human_calls.clear()
                 run.cancellation_done.clear()
         request_budget = (
             self._config.history_import_timeout_seconds

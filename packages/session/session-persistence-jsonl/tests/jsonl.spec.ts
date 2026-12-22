@@ -1478,6 +1478,46 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
 
 
 
+  it('reads one current file revision once for concurrent readers and sees the next append', async () => {
+    const header = meta('current-singleflight', '/work')
+    const path = rawLogPath(root, header.cwd, header.id)
+    await using writer = await ctx.sessionPersistence.create(header)
+    await writer.append(oneTurnLog())
+    readTally.enabled = true
+    const reads = await Promise.all(Array.from({ length: 8 }, () => readAll(ctx.sessionPersistence, header.id)))
+    for (const read of reads) expect(read.events).toEqual(oneTurnLog())
+    expect(readTally.bySuffix.get(path)).toBe(1)
+    await writer.append([{ type: 'turn/start', seq: SessionSeq(6), time: 9, data: { turn: 2 } }])
+    expect((await readAll(ctx.sessionPersistence, header.id)).events.at(-1)?.seq).toBe(6)
+    expect(readTally.bySuffix.get(path)).toBe(2)
+  })
+
+  it('cancels one current reader without cancelling another reader of the same revision', async () => {
+    const header = meta('current-abort', '/work')
+    const path = rawLogPath(root, header.cwd, header.id)
+    await writeLog(ctx.sessionPersistence, header, oneTurnLog())
+    const pause = pausePhysicalRead(path)
+    const controller = new AbortController()
+    const reason = new Error('cancelled current read')
+    readTally.enabled = true
+    const first = ctx.sessionPersistence.open(header.id, 'read')
+    const second = ctx.sessionPersistence.open(header.id, 'read', { signal: controller.signal })
+    const results = Promise.allSettled([first, second])
+    try {
+      await pause.entered
+      controller.abort(reason)
+      await expect(second).rejects.toBe(reason)
+      pause.release()
+      expect((await (await first).read()).events).toEqual(oneTurnLog())
+      expect(readTally.bySuffix.get(path)).toBe(1)
+    } finally {
+      pause.release()
+      for (const result of await results) {
+        if (result.status === 'fulfilled') await result.value.close()
+      }
+    }
+  })
+
   it('an unchanged cold log parses once across an observe-then-resume handoff', async () => {
     const m = meta('memo-handoff', '/work')
     await writeLog(ctx.sessionPersistence, m, oneTurnLog())

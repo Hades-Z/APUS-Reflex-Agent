@@ -581,6 +581,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   private readonly hybridStores = new Map<string, Promise<ContinuumMemoryIndexStore>>()
   private hybridPending = 0
   private readonly unindexed = new WeakSet<MemoryRecord>()
+  /** The exact immutable revision can collect labels until its document enters the writer. */
+  private readonly pendingDocuments = new WeakMap<MemoryRecord, WindowIndex>()
   /** Sequence of the `step/start` that opened each Agent's current step, and the turn signal that opened it. */
   private readonly stepLoad = new WeakMap<Agent, { count: number; bytes: number }>()
   private readonly openSteps = new Map<Agent, {
@@ -1260,7 +1262,6 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
 
   private readonly windowContext = new AsyncLocalStorage<{
     agent: Agent
-    documents: Map<MemoryRecord, WindowIndex>
     tail: Promise<void>
     signal: AbortSignal
     error?: unknown
@@ -1305,7 +1306,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const release = Promise.withResolvers<undefined>()
     const ready = Promise.resolve(previous?.settled).then(() => release.promise)
     const window: NonNullable<ReturnType<typeof this.windowContext.getStore>> = {
-      agent, tail: ready, signal: operation, documents: new Map(),
+      agent, tail: ready, signal: operation,
     }
     const indexed = ready.then(async () => {
       await window.tail
@@ -2462,11 +2463,18 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     if (this.scoped && this.config.admission === 'user-message' && !this.replayAdmissionSessions.has(agent.session)) {
       this.unindexed.add(record)
     }
-    const window = this.windowContext.getStore()
-    const pair = window?.agent === agent ? { writeId: attribution.writeId } : undefined
-    if (pair) window?.documents.set(record, pair)
-    return this.queueHybridOperation(agent, record, attribution.writeId,
-      async (signal) => { await this.indexHybridCreate(agent, record, attribution, signal, pair) })
+    const pair = this.windowContext.getStore()?.agent === agent
+      || (this.unindexed.has(record) && attribution.origin === 'user-message')
+      ? { writeId: attribution.writeId } : undefined
+    const queued = this.queueHybridOperation(agent, record, attribution.writeId, async (signal) => {
+      try {
+        await this.indexHybridCreate(agent, record, attribution, signal, pair)
+      } finally {
+        if (pair && this.pendingDocuments.get(record) === pair) this.pendingDocuments.delete(record)
+      }
+    })
+    if (pair) this.pendingDocuments.set(record, pair)
+    return queued
   }
 
   /** Queue one atomic retirement-and-successor replacement, or a deactivation. */
@@ -2505,10 +2513,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     if (this.config.candidatePool !== 'hybrid' || entry.taxonomy === undefined || entry.revision === undefined) return undefined
     const record = this.storeFor(agent).get(entry.id)
     if (record === undefined || record.revision !== entry.revision) return undefined
-    const pair = this.windowContext.getStore()?.documents.get(record)
+    const pair = this.pendingDocuments.get(record)
     if (pair && !pair.labels && pair.writeId === data.writeId && data.entry.scope === record.scope) {
-      pair.labels = data
-      return this.queueHybridOperation(agent, record, data.writeId, (signal) => {
+      const queued = this.queueHybridOperation(agent, record, data.writeId, (signal) => {
         if (pair.count === undefined || !this.indexGuard(agent, record, signal)?.()) throw new Error('Label commit is unconfirmed')
         agent.session.append('continuum/memory-index-rebuilt', {
           scope: 'bounded', indexedRecords: pair.count, pendingRecords: Math.max(0, this.hybridPending - 1), consumed: 1,
@@ -2516,6 +2523,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         })
         return Promise.resolve()
       })
+      pair.labels = data
+      return queued
     }
     return this.queueHybridOperation(agent, record, data.writeId, signal => this.indexHybridTags(agent, record, data, signal))
   }
@@ -2577,7 +2586,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     signal.throwIfAborted()
     const store = await this.hybridStoreFor(contribution)
     const guard = this.indexGuard(agent, record, signal)
-    // Adjacent scheduled writes share the store transaction, not a second SQLite writer.
+    // Seal the pair before submission. A later classification queues its own guarded write.
+    if (pair && this.pendingDocuments.get(record) === pair) this.pendingDocuments.delete(record)
     const document = store.enqueue(write, contribution, guard)
     const entry = pair?.labels?.entry
     const tag = entry?.taxonomy && entry.revision === record.revision ? store.applyTags({

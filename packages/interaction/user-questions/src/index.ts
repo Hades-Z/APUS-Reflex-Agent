@@ -84,8 +84,9 @@ export class UserQuestionService extends Service {
    * @returns The answer chosen or typed by the human.
    * @throws {UserQuestionError} code `ASK_ABORTED` when the supplied signal
    *   is already or becomes aborted, `CALLER_NOT_LIVE` when a supplied agent
-   *   is not the registry's exact live instance, or `DELEGATED_CALLER` when
-   *   that live agent is owned by another agent.
+   *   is not the registry's exact live instance, `DELEGATED_CALLER` when
+   *   that live agent is owned by another agent, or `UNATTENDED_EVALUATION`
+   *   when its current evaluation cannot receive human input.
    */
   async ask(request: AskUserQuestionRequest): Promise<AskUserQuestionAnswer> {
     if (request.signal?.aborted) {
@@ -107,6 +108,15 @@ export class UserQuestionService extends Service {
           'human interaction is unavailable while the calling agent is owned by another live agent; '
           + "include the unresolved question or decision in the child agent's final result",
           'DELEGATED_CALLER')
+      }
+      // A Web answerer may be mounted for other Sessions. Only the live delivery owns this decision.
+      const runs = this.ctx.get('sessionRunContext') as { of(session: Agent['session']): { triggerKind: string } | undefined } | undefined
+      if (runs?.of(agent.session)?.triggerKind === 'evaluation') {
+        throw new UserQuestionError(
+          'No human input is available during evaluation. Do not ask again. Use the available evidence, '
+          + 'state any uncertainty, and do not assume permission.',
+          'UNATTENDED_EVALUATION',
+        )
       }
     }
     // A presentation intent asserts two things the types cannot: that the

@@ -158,6 +158,15 @@ export interface SessionMonitorStatusResult extends SessionMonitorStatusParams {
   readonly phase: 'queued' | 'delivering' | 'accepted' | 'stored' | 'closed' | 'degraded' | 'failed'
   readonly acceptedThrough: number
   readonly pending: number
+  readonly queuedBytes?: number
+  /** Latest unconfirmed batch in this process. No server body, request text or credentials. */
+  readonly deliveryFailure?: {
+    readonly kind: 'http' | 'timeout' | 'transport' | 'receipt'
+    readonly httpStatus?: number
+    readonly batchItems: number
+    readonly batchBytes: number
+    readonly attempts: number
+  }
   readonly storedThrough?: number
   readonly traceId?: string
 }

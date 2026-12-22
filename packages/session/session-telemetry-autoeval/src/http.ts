@@ -1,4 +1,5 @@
 /** Approved AutoEval HTTP delivery and receipt reads. */
+import { Worker } from 'node:worker_threads'
 import type { NativeReceiptQuery } from './index.ts'
 import type { MonitorEnvelope } from './outbox.ts'
 
@@ -9,6 +10,77 @@ export interface AutoEvalHttpOptions {
   readonly token: string
   readonly timeoutMs: number
   readonly maxResponseBytes: number
+  /** The mounted sender owns one bounded encoder. Standalone callers may encode inline. */
+  readonly encoder?: MonitorBatchEncoder
+}
+
+/** One worker per mounted sender. Only an ordered batch, never HTTP credentials, crosses the port. */
+export class MonitorBatchEncoder {
+  private worker?: Worker
+  private pending = 0
+  private tail = Promise.resolve()
+  private closed = false
+
+  constructor(private readonly capacity: number) {
+    if (!Number.isSafeInteger(capacity) || capacity < 1) throw new TypeError('invalid monitor encoder capacity')
+  }
+
+  /**
+   * Admit one existing send attempt without duplicating the sender's retry lifecycle.
+   * @param batch - original delivery sequence, held by the caller until settlement.
+   * @param signal - attempt cancellation, checked before and after encoding.
+   * @returns the exact JSON request body.
+   */
+  async encode(batch: readonly MonitorEnvelope[], signal: AbortSignal): Promise<string> {
+    signal.throwIfAborted()
+    if (this.closed) throw new Error('monitor encoder is closed')
+    if (this.pending >= this.capacity) throw new Error('monitor encoder at capacity')
+    this.pending++
+    const task = this.tail.then(async () => {
+      signal.throwIfAborted()
+      if (this.closed) throw new Error('monitor encoder is closed')
+      const worker = this.worker ??= this.open()
+      const body = await new Promise<string>((resolve, reject) => {
+        const exit = () => { worker.off('message', message); reject(new Error('monitor encoder stopped')) }
+        const message = (value: unknown) => {
+          worker.off('exit', exit)
+          if (typeof value === 'string') resolve(value)
+          else reject(new Error('monitor batch could not be encoded'))
+        }
+        worker.once('exit', exit)
+        worker.once('message', message)
+        try { worker.postMessage(batch) } catch (error) {
+          worker.off('exit', exit)
+          worker.off('message', message)
+          reject(error instanceof Error ? error : new Error('monitor encoder handoff failed'))
+        }
+      })
+      signal.throwIfAborted()
+      return body
+    })
+    this.tail = task.then(() => {}, () => {})
+    try { return await task } finally { this.pending-- }
+  }
+
+  private open(): Worker {
+    const source = `import { parentPort } from 'node:worker_threads'
+      parentPort.on('message', batch => {
+        try { parentPort.postMessage(JSON.stringify(batch)) }
+        catch { parentPort.postMessage(null) }
+      })`
+    const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(source)}`), { env: {}, execArgv: [] })
+    // An uncaught worker error always ends in exit, which rejects the outstanding batch.
+    worker.once('error', () => { if (this.worker === worker) delete this.worker })
+    worker.once('exit', () => { if (this.worker === worker) delete this.worker })
+    return worker
+  }
+
+  /** Stop the worker and settle all admitted calls before the mount is released. */
+  async close(): Promise<void> {
+    this.closed = true
+    await this.worker?.terminate()
+    await this.tail
+  }
 }
 
 function eventEndpoint(value: string): URL {
@@ -26,8 +98,10 @@ export class AutoEvalHttpSink {
   private readonly authorization: string
   private readonly timeoutMs: number
   private readonly maxResponseBytes: number
+  private readonly encoder: MonitorBatchEncoder | undefined
 
   constructor(options: AutoEvalHttpOptions) {
+    this.encoder = options.encoder
     this.endpoint = eventEndpoint(options.endpoint)
     if (!options.approvedEndpoints.some(value => eventEndpoint(value).href === this.endpoint.href)) {
       throw new Error('AutoEval events endpoint is not approved')
@@ -48,8 +122,12 @@ export class AutoEvalHttpSink {
    * @param signal - producer's cancellation for this send.
    * @returns the receiver's JSON response.
    */
-  send = (batch: readonly MonitorEnvelope[], signal: AbortSignal): Promise<unknown> =>
-    this.request(this.endpoint, 'POST', signal, JSON.stringify(batch))
+  send = async (batch: readonly MonitorEnvelope[], signal: AbortSignal): Promise<unknown> => {
+    signal.throwIfAborted()
+    const body = this.encoder ? await this.encoder.encode(batch, signal) : JSON.stringify(batch)
+    signal.throwIfAborted()
+    return this.request(this.endpoint, 'POST', signal, body)
+  }
 
   /**
    * Read a receipt without resending events.
@@ -73,7 +151,7 @@ export class AutoEvalHttpSink {
     })
     if (!response.ok) {
       await response.body?.cancel()
-      throw new Error(`AutoEval events endpoint returned HTTP ${response.status}`)
+      throw Object.assign(new Error(`AutoEval events endpoint returned HTTP ${response.status}`), { httpStatus: response.status })
     }
     const reader = response.body?.getReader()
     if (reader === undefined) throw new Error('AutoEval events response has no JSON body')

@@ -1401,6 +1401,38 @@ describe('hybrid create indexing', () => {
     })
   }
 
+  it('pairs ready live labels with each original document without waiting for another turn', async () => {
+    const gate = Promise.withResolvers<undefined>()
+    const h = await harness(gate.promise, false, 'user-message', true, {
+      sessionId: 'paired-live', sharing: 'session', online: 'hybrid',
+    })
+    const classify = vi.spyOn(TestAdmitter.prototype, 'classifyStoredMessage')
+    const begins = vi.spyOn(DatabaseSync.prototype, 'exec')
+    const { session } = h.agent
+    const ids = Array.from({ length: 3 }, () => `${session.id}:${sourceMessage(h.agent).seq}`)
+    try {
+      await vi.waitFor(() => {
+        expect(session.snapshotEvents().filter(e => e.type === 'continuum/memory-index' && e.data.entry.taxonomy)).toHaveLength(3)
+      })
+      expect(session.snapshotEvents().some(e => e.type === 'continuum/memory-index-rebuilt')).toBe(false)
+    } finally {
+      gate.resolve(undefined)
+      await h.service.whenSettled(h.agent)
+    }
+    const transactions = begins.mock.calls.filter(([sql]) => sql === 'BEGIN IMMEDIATE').length
+    begins.mockRestore()
+    expect(classify).toHaveBeenCalledTimes(3)
+    const db = new DatabaseSync(h.indexPath, { readOnly: true })
+    try {
+      expect(db.prepare(`SELECT d.record_id, t.tags_json FROM bm25_documents d JOIN bm25_tags t
+        USING (user_id, scope, record_id, revision) WHERE d.complete=1 AND t.complete=1 ORDER BY d.rowid`).all())
+        .toEqual(ids.map(record_id => ({ record_id, tags_json: '["preference"]' })))
+    } finally { db.close() }
+    expect(session.snapshotEvents().filter(e => e.type === 'continuum/memory-index-rebuilt')).toHaveLength(6)
+    // One store initialization plus at most one transaction per document and its ready labels.
+    expect(transactions).toBeLessThanOrEqual(4)
+  })
+
   it('replenishes fresh windows while SQLite waits, never publishing progress out of order', async () => {
     const gate = Promise.withResolvers<undefined>()
     const h = await harness(gate.promise, false, 'user-message', true, {

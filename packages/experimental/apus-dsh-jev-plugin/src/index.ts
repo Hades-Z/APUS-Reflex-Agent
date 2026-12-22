@@ -191,6 +191,7 @@ export default class Jev extends TypertRemoteService {
   private readonly waiting = new Map<object, Map<() => void, { bytes: number; tokens: number; background: boolean }>>()
   private readonly lifetime = new AbortController()
   private activeRequests = 0
+  private readonly transport = { inFlight: 0 }
   private readonly enabled: () => boolean
 
   constructor(ctx: Context, config: Config) {
@@ -628,6 +629,7 @@ export default class Jev extends TypertRemoteService {
   ): Promise<T> {
     const limit = this.maxConcurrentRequests
     const timing = process.env.DSH_HISTORY_DIAGNOSTICS === '1' ? {
+      transport: this.transport, pending: 0, atSend: 0,
       httpRequests: 0, httpResponses: 0, headersMs: 0, bodies: 0, inputTokens: 0, outputTokens: 0, encodedSequences: 0,
     } : undefined
     if (!timing) return limit === undefined ? execute(signal) : this.withPermit(lane, bytes, tokens, background, execute, signal, siblings)
@@ -647,7 +649,11 @@ export default class Jev extends TypertRemoteService {
       const end = performance.now()
       const stats: NonNullable<ReturnType<typeof jevTiming.getStore>> = timing
       const complete = stats.httpRequests > 0 && stats.httpRequests === stats.bodies
+      // Failed or locally cancelled requests may never yield a response body.
+      this.transport.inFlight -= stats.pending
+      stats.pending = 0
       process.stderr.write(`DSH_HISTORY_DIAG_JEV ${JSON.stringify({
+        httpInFlight: this.transport.inFlight, httpInFlightAtSend: stats.atSend,
         background, bytes, tokens, questions, outcome: signal?.aborted || this.lifetime.signal.aborted ? 'cancelled' : outcome,
         waitMs: (admitted ?? end) - start, runMs: admitted === undefined ? 0 : end - admitted,
         prepareMs: admitted !== undefined && stats.firstSend !== undefined ? stats.firstSend - admitted : null,

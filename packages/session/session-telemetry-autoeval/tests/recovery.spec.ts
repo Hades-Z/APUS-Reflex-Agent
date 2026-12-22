@@ -316,6 +316,72 @@ it.each([{ maxItems: 1, maxBytes: 8192 }, { maxItems: 12, maxBytes: 1200 }])(
   },
 )
 
+it('records the terminal locally while the receiver is full instead of blocking the business turn', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-native-delivery-stalled-'))
+  const ctx = new Context()
+  const storage = new JsonStorageBackend(join(root, 'queue'))
+  const attempted: (readonly MonitorEnvelope[])[] = []
+  try {
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
+    await ctx.plugin(AutoEvalMonitorBackend, {
+      kv: storage.kv, limits: { maxBytes: 8192, batchItems: 1, maxItems: 1, reserveItems: 3 }, pendingHandoffs: 8,
+      automaticDelivery: { maxAttempts: 1, retryDelayMs: 1, attemptTimeoutMs: 2000 },
+      // A full receiver never confirms intake; the durable local queue still owns the events.
+      send: async (batch) => { attempted.push(batch); throw new Error('receiver queue is full') },
+    })
+    const backend = ctx.sessionTelemetry
+    if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('monitor did not mount')
+    const session = ctx.sessions.create(SessionId('stalled-root'))
+    await using _writer = await ctx.sessionPersistence.create(session.header)
+    await backend.begin(session, { runId: 'stalled-run', triggerKind: 'sdk', traceUserId: 'qa' })
+    session.append('turn/start', { turn: 1 })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    let settled = false
+    const finishing = backend.finish('stalled-run', 'succeeded').then(() => { settled = true })
+    void finishing.catch(() => {})
+    await vi.waitFor(() => { expect(settled).toBe(true) }, { timeout: 1500 })
+    await finishing
+    expect(backend.status('stalled-run')).toMatchObject({ phase: 'degraded', acceptedThrough: 0, pending: 4 })
+    expect(attempted.length).toBeGreaterThan(0)
+  } finally {
+    await ctx.fiber.dispose()
+    await storage.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it.each([400, 409, 503])('backs off on HTTP %i without losing the original pending batch', async (httpStatus) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-monitor-http-retry-'))
+  const ctx = new Context()
+  const storage = new JsonStorageBackend(join(root, 'queue'))
+  const attempts: (readonly MonitorEnvelope[])[] = []
+  try {
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
+    await ctx.plugin(AutoEvalMonitorBackend, {
+      kv: storage.kv, limits: { maxBytes: 8192, batchItems: 1 }, pendingHandoffs: 2,
+      automaticDelivery: { maxAttempts: 3, retryDelayMs: 1, attemptTimeoutMs: 2000 },
+      send: async (batch) => {
+        attempts.push(batch)
+        throw Object.assign(new Error('receiver refused intake'), { httpStatus })
+      },
+    })
+    const backend = ctx.sessionTelemetry
+    if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('monitor did not mount')
+    const session = ctx.sessions.create(SessionId('backoff-root'))
+    await using _log = await ctx.sessionPersistence.create(session.header)
+    await backend.begin(session, { runId: 'backoff', triggerKind: 'sdk', traceUserId: 'qa' })
+    await vi.waitFor(() => { expect(backend['runs'].get('backoff')?.cooldown).toBeDefined() })
+    expect(attempts).toHaveLength(1)
+    expect(backend.status('backoff')).toMatchObject({ pending: 1, acceptedThrough: 0, deliveryFailure: { httpStatus } })
+  } finally {
+    await ctx.fiber.dispose()
+    await storage.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 it('pauses automatic sends after the configured failures without blocking ledger completion', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-native-delivery-budget-'))
   const ctx = new Context()

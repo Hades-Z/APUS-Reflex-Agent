@@ -167,8 +167,11 @@ function freezeStoredEvent(event: SessionEvent): void {
 }
 
 /** Establish immutable sharing for one decoded event graph and report that state. */
-function freezeStoredEvents(events: SessionEvent[]): FrozenStoredEvents {
-  for (const event of events) freezeStoredEvent(event)
+function freezeStoredEvents(events: SessionEvent[], prior?: FrozenStoredEvents): FrozenStoredEvents {
+  // Only identical events from our own deep-frozen snapshot are safe to skip, never arbitrary frozen roots.
+  for (const [index, event] of events.entries()) {
+    if (event !== prior?.events[index]) freezeStoredEvent(event)
+  }
   Object.freeze(events)
   return { eventState: 'shared-frozen', events }
 }
@@ -180,12 +183,12 @@ interface ResolvedJsonlGeneration {
   readonly currentPath: string
 }
 
-/** One backend-owned historical preparation shared by its current callers. */
-interface MigrationPreparation {
+/** One physical revision being decoded for concurrent readers of this Session. */
+interface LogRead<T extends StoredLog> {
   readonly sourcePath: string
   readonly sourceRevision: PersistenceRevision
   readonly controller: AbortController
-  readonly promise: Promise<PreparedStoredLog>
+  readonly promise: Promise<T>
   settled: boolean
   waiters: number
 }
@@ -300,7 +303,8 @@ class JsonlSessionPersistence extends SessionPersistence {
     this.prefixes.set(id, prefix)
   }
   /** One joinable decode/migration operation per selected historical Session file revision. */
-  private readonly migrationPreparations = new Map<SessionId, MigrationPreparation>()
+  private readonly migrationPreparations = new Map<SessionId, LogRead<PreparedStoredLog>>()
+  private readonly currentReads = new Map<SessionId, LogRead<CurrentStoredLog>>()
 
   constructor(ctx: Context, public config: Config) {
     super(ctx)
@@ -551,33 +555,8 @@ class JsonlSessionPersistence extends SessionPersistence {
     if (selected === undefined) throw new SessionPersistenceNotFoundError(id)
     if (selected.sourceVersion < SESSION_FORMAT_VERSION) {
       const sourceRevision = fileRevision(await stat(selected.sourcePath, { bigint: true }))
-      signal?.throwIfAborted()
-      let preparation = this.migrationPreparations.get(id)
-      if (preparation === undefined
-        || preparation.sourcePath !== selected.sourcePath
-        || preparation.sourceRevision !== sourceRevision) {
-        const controller = new AbortController()
-        const promise = this.loadStoredMigration(id, selected, sourceRevision, controller.signal)
-        preparation = {
-          sourcePath: selected.sourcePath,
-          sourceRevision,
-          controller,
-          promise,
-          settled: false,
-          waiters: 0,
-        }
-        this.migrationPreparations.set(id, preparation)
-        const created = preparation
-        const release = (): void => {
-          created.settled = true
-          if (this.migrationPreparations.get(id) === created) {
-            this.migrationPreparations.delete(id)
-          }
-        }
-        void promise.then(release, release)
-      }
-      signal?.throwIfAborted()
-      return this.waitForPreparation(id, preparation, signal)
+      return this.shareLogRead(this.migrationPreparations, id, selected.sourcePath, sourceRevision, signal,
+        active => this.loadStoredMigration(id, selected, sourceRevision, active))
     }
     if (selected.sourceVersion > SESSION_FORMAT_VERSION) {
       const header = await this.readGenerationHeader(selected, id, signal)
@@ -620,23 +599,34 @@ class JsonlSessionPersistence extends SessionPersistence {
     return this.prepareStoredMigration(id, selected, signal)
   }
 
-  /** Await shared preparation for one caller and abort it only after its last waiter leaves. */
-  private async waitForPreparation(
-    id: SessionId,
-    preparation: MigrationPreparation,
-    signal?: AbortSignal,
-  ): Promise<PreparedStoredLog> {
-    preparation.waiters += 1
+  /** Readers of one revision share validation. Only the last departing waiter may cancel the physical read. */
+  private async shareLogRead<T extends StoredLog>(
+    reads: Map<SessionId, LogRead<T>>, id: SessionId, sourcePath: string, sourceRevision: PersistenceRevision,
+    signal: AbortSignal | undefined, load: (active: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    signal?.throwIfAborted()
+    let read = reads.get(id)
+    if (!read || read.sourcePath !== sourcePath || read.sourceRevision !== sourceRevision) {
+      const controller = new AbortController()
+      const created: LogRead<T> = {
+        sourcePath, sourceRevision, controller, promise: load(controller.signal), settled: false, waiters: 0,
+      }
+      reads.set(id, created)
+      const release = () => {
+        created.settled = true
+        if (reads.get(id) === created) reads.delete(id)
+      }
+      void created.promise.then(release, release)
+      read = created
+    }
+    read.waiters += 1
     try {
-      return await waitWithAbort(preparation.promise, signal)
+      return await waitWithAbort(read.promise, signal)
     } finally {
-      preparation.waiters -= 1
-      if (preparation.waiters === 0 && !preparation.settled) {
-        /* v8 ignore else -- a newer selected source may already own this id's preparation slot. */
-        if (this.migrationPreparations.get(id) === preparation) {
-          this.migrationPreparations.delete(id)
-        }
-        preparation.controller.abort()
+      read.waiters -= 1
+      if (read.waiters === 0 && !read.settled) {
+        if (reads.get(id) === read) reads.delete(id)
+        read.controller.abort()
       }
     }
   }
@@ -775,8 +765,10 @@ class JsonlSessionPersistence extends SessionPersistence {
     }
     const live = this.prefixes.get(expectedId)
     if (live?.path === path && live.log.revision === probe) return live.log
-    const { bytes, identity } = await readStableJsonlFile(path, signal)
-    return this.decodeStoredLog(path, expectedId, bytes, fileRevision(identity), signal)
+    return this.shareLogRead(this.currentReads, expectedId, path, probe, signal, async (active) => {
+      const { bytes, identity } = await readStableJsonlFile(path, active)
+      return this.decodeStoredLog(path, expectedId, bytes, fileRevision(identity), active)
+    })
   }
 
   /** Decode and memoize one already-stable current physical snapshot. */
@@ -838,7 +830,7 @@ class JsonlSessionPersistence extends SessionPersistence {
     const stored: CurrentStoredLog = {
       status: 'current',
       ...rest,
-      ...freezeStoredEvents(events),
+      ...freezeStoredEvents(events, resumable?.log),
       revision,
     }
     this.memoizeStoredLog(expectedId, stored)

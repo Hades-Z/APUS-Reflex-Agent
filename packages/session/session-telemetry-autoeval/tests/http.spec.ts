@@ -1,7 +1,21 @@
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { expect, it } from 'vitest'
-import { AutoEvalHttpSink } from '../src/http.ts'
+import { AutoEvalHttpSink, MonitorBatchEncoder } from '../src/http.ts'
+
+it('encodes only the admitted batch away from the sender and refuses work after disposal', async () => {
+  const encoder = new MonitorBatchEncoder(1)
+  const batch = [{ run_id: 'batch', source_session_id: 'root', seq: 0, first_seq: 0, delivery_seq: 1, final: false,
+    event: { text: '原始消息'.repeat(8192) } }]
+  const signal = new AbortController().signal
+  try {
+    const first = encoder.encode(batch, signal)
+    await expect(encoder.encode(batch, signal)).rejects.toThrow(/capacity/)
+    expect(await first).toBe(JSON.stringify(batch))
+    await expect(encoder.encode(batch, AbortSignal.abort(new Error('cancelled')))).rejects.toThrow(/cancelled/)
+  } finally { await encoder.close() }
+  await expect(encoder.encode(batch, signal)).rejects.toThrow(/closed/)
+})
 
 it('uses only the approved events endpoint and separately queries delivery receipts', async () => {
   const received: { method: string | undefined; url: string | undefined; auth: string | undefined; body: string }[] = []
@@ -48,6 +62,9 @@ it('uses only the approved events endpoint and separately queries delivery recei
     await expect(sink.send(batch, signal)).rejects.toThrow(/byte limit/)
     await expect(sink.send(batch, AbortSignal.abort(new Error('cancelled before sending')))).rejects.toThrow(/cancelled/)
     expect(received).toHaveLength(4)
+    server.removeAllListeners('request')
+    server.on('request', (_req, res) => { res.writeHead(503).end('private message') })
+    await expect(sink.send(batch, signal)).rejects.toMatchObject({ httpStatus: 503 })
   } finally {
     const closed = once(server, 'close')
     server.close()

@@ -60,6 +60,8 @@ When the host mounts a native monitor, `session/monitor-status` reads the delive
 
 An SDK prompt can explicitly supply `monitorContext` for an ordinary or evaluation run. The context must name the same root Session. The server registers it before delivery and refuses the prompt instead of falling back when native monitoring is unavailable. Calls without this context keep their existing path.
 
+Before creating a new evaluation Session, the SDK checks the monitor’s available delivery capacity when the monitor exposes that check. A full queue blocks new evaluations, not the continuation of an accepted replay.
+
 To monitor Debug replay, pass the same `monitorContext` to `debug/session/replay-history` and the separate `session/prompt`. Use `debug-replay` for an ordinary replay and `evaluation` with both evaluation coordinates for a benchmark case. The server starts the native run before writing history and binds only the current message to its terminal turn. After a restart, retry replay with the original parameters if the receipt was not saved. If no current prompt was claimed, the server can continue the existing run. It uses the durable queue cursor and the original Session log to enqueue only the missing suffix, applying the configured redaction policy. Already accepted events are not sent again. It requires a persisted receipt that permits prompting before it sends the current query. If any check fails, it refuses the operation instead of opening another run.
 
 ### Debug history replay

@@ -170,6 +170,84 @@ it.each(['debug-replay', 'evaluation'] as const)('uses one %s monitor run for hi
 })
 
 
+it.each([false, true])('hands off a durable replay before the receiver drains and restores its ordered history without another prompt (restart: %s)', async (restart) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-replay-pressure-'))
+  const sent: MonitorEnvelope[] = []
+  const sessionId = 'pressured'
+  const monitorContext = { version: 1, runId: 'paused', rootSessionId: sessionId, triggerKind: 'evaluation', traceUserId: 'qa',
+    evaluationId: 'registered', caseId: 'case', requestId: 'one' }
+  const prompt = { sessionId, monitorContext, contentBlocks: [{ type: 'text', text: 'Current question' }] }
+  const adapter = new MockAdapter([textResponse('current answer')])
+  const boot = async (online: boolean) => {
+    const ctx = new Context()
+    const storage = new JsonStorageBackend(join(root, 'outbox'))
+    const deliveryIndex = await storage.kv.open({ name: 'index', version: 1, tables: ['runs'], hasGlobal: false, layout: 'per-record' })
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(Jsonl, { root: join(root, 'sessions'), compression: 'none' })
+    await ctx.plugin(Monitor, {
+      kv: storage.kv, deliveryIndex, limits: { maxBytes: 65536, maxItems: 1, batchItems: 4 }, pendingHandoffs: 8,
+      automaticDelivery: { maxAttempts: 1, retryDelayMs: 5, attemptTimeoutMs: 100 },
+      send: async (batch) => {
+        if (!online) return { status: 'pending' }
+        sent.push(...batch)
+        return { status: 'accepted', durable: true, count: batch.length }
+      },
+    })
+    const native = ctx.get('sessionTelemetry')
+    if (!(native instanceof Monitor)) throw new Error('native monitor did not mount')
+    ctx.llm.registerAdapter(['recording'], adapter)
+    const sdk = new HarnessSdkJsonRpcServer(ctx, { request: async () => { throw new Error('unexpected host request') }, notify: () => {} },
+      { debugHistoryReplay: true, recordLlmDispatch: true })
+    await sdk.initialize({ cwd: root, provider: 'recording', model: 'recording' })
+    return { native, sdk, deliveryIndex, close: async () => { await sdk.shutdown(); await ctx.fiber.dispose(); await storage.close() } }
+  }
+  try {
+    let writer = await boot(false)
+    try {
+      expect(await writer.sdk.handleRequest('debug/session/replay-history', { sessionId, replayId: 'first', monitorContext,
+        historyMessages: [{ role: 'user', content: 'Past question' }, { role: 'assistant', content: 'Past answer' }],
+      })).toMatchObject({ canPrompt: true })
+      if (restart) {
+        await writer.close()
+        writer = await boot(false)
+      }
+      const waiting = writer.sdk.handleRequest('session/prompt', prompt)
+      await expect(waiting).resolves.toHaveProperty('messageId')
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+      await expect(writer.sdk.handleRequest('session/prompt', prompt)).rejects.toThrow(/monitor.*run/)
+      expect(writer.native.status('paused')).toMatchObject({ pending: 1, acceptedThrough: 0 })
+      const other = { ...monitorContext, runId: 'second', rootSessionId: 'second', requestId: 'two', caseId: 'two' }
+      await expect(writer.sdk.handleRequest('debug/session/replay-history', {
+        sessionId: 'second', replayId: 'second', monitorContext: other,
+        historyMessages: [{ role: 'user', content: 'Other question' }],
+      })).rejects.toThrow(/monitor.*capacity/)
+      expect(writer.native.status('second')).toBeUndefined()
+    } finally { await writer.close() }
+    const reader = await boot(true)
+    try {
+      await reader.native.recoverDelivery(SessionId(sessionId), 'paused', true)
+      await vi.waitFor(() => { expect(sent.at(-1)?.final).toBe(true) })
+      expect(sent.map(row => row.delivery_seq)).toEqual(sent.map((_, i) => i + 1))
+      expect(sent.filter(row => row.source_phase === 'history_replay').map(row => row.event)).toMatchObject([
+        { type: 'turn/start' }, { type: 'step/start' }, { type: 'system/message' }, { type: 'user/message' },
+        { type: 'assistant/message' }, { type: 'step/end' }, { type: 'turn/end' },
+      ])
+      expect(sent.filter(row => row.request_view !== undefined)).toHaveLength(1)
+      expect(sent.at(-1)).toMatchObject({ event: { type: 'run/end', data: { status: 'succeeded' } } })
+      const next = { ...monitorContext, rootSessionId: 'next', caseId: 'next', runId: 'next', requestId: 'next' }
+      await expect(reader.sdk.handleRequest('debug/session/replay-history', {
+        sessionId: 'next', replayId: 'next', monitorContext: next,
+        historyMessages: [{ role: 'user', content: 'Another question' }],
+      })).resolves.toMatchObject({ canPrompt: true })
+      vi.spyOn(reader.deliveryIndex, 'getRecord').mockResolvedValueOnce(undefined)
+      await expect(reader.sdk.handleRequest('session/prompt', { ...prompt, sessionId: 'next', monitorContext: next }))
+        .rejects.toThrow(/binding failed its durable readback/)
+      expect(adapter.requests).toHaveLength(1)
+    } finally { await reader.close() }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 it('sends the exact request view for a monitored Web turn without an SDK server', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-monitored-web-'))
   const ctx = new Context()

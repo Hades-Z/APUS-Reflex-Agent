@@ -1235,14 +1235,44 @@ class NotificationSubscription:
 _ReplayCount = Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
 
 
+class _MonitorDeliveryFailure(BaseModel):
+    """Only these fields may cross from the native sender into a run status."""
+
+    kind: Literal["http", "timeout", "transport", "receipt"]
+    httpStatus: Annotated[int, Field(strict=True, ge=100, le=599)] | None = Field(
+        default=None, serialization_alias="http_status",
+    )
+    batchItems: _ReplayCount = Field(gt=0, serialization_alias="batch_items")
+    batchBytes: _ReplayCount = Field(gt=0, serialization_alias="batch_bytes")
+    attempts: _ReplayCount = Field(gt=0)
+
+    @model_validator(mode="after")
+    def check_http_status(self) -> _MonitorDeliveryFailure:
+        if "httpStatus" in self.model_fields_set and self.httpStatus is None:
+            raise ValueError("httpStatus must be an HTTP status when supplied")
+        return self
+
+
 class _SessionMonitorStatusResponse(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     sessionId: str
     runId: str
     phase: Literal["queued", "delivering", "accepted", "stored", "closed", "degraded", "failed"]
     acceptedThrough: _ReplayCount
     pending: _ReplayCount
+    queuedBytes: _ReplayCount | None = None
+    deliveryFailure: _MonitorDeliveryFailure | None = None
     storedThrough: _ReplayCount | None = None
     traceId: str | None = None
+
+    @model_validator(mode="after")
+    def check_optional_diagnostics(self) -> _SessionMonitorStatusResponse:
+        if "queuedBytes" in self.model_fields_set and self.queuedBytes is None:
+            raise ValueError("queuedBytes must be a count when supplied")
+        if "deliveryFailure" in self.model_fields_set and self.deliveryFailure is None:
+            raise ValueError("deliveryFailure must be an object when supplied")
+        return self
 
 
 class _ReplayAttachmentCounts(BaseModel):

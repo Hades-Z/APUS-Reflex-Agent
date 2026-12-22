@@ -34,8 +34,10 @@ export interface MonitorOutboxLimits {
   readonly batchItems: number
   /** Maximum UTF-8 bytes per JSON batch, including brackets and separators. */
   readonly batchBytes?: number
-  /** Optional maximum number of events retained in the outbox. */
+  /** Normal queue capacity. Without a reserve, a full queue waits for space when a sender is available. */
   readonly maxItems?: number
+  /** Extra local slots for an unconfirmed batch or recovery. The byte limit still applies. */
+  readonly reserveItems?: number
 }
 
 /** Latest acknowledgement of the exact ordered batch. HTTP success alone is insufficient. */
@@ -44,6 +46,14 @@ function accepted(response: unknown, count: number): boolean {
     && 'status' in response && response.status === 'accepted'
     && 'durable' in response && response.durable === true
     && 'count' in response && response.count === count
+}
+
+interface DeliveryFailure {
+  readonly kind: 'http' | 'timeout' | 'transport' | 'receipt'
+  readonly httpStatus?: number
+  readonly batchItems: number
+  readonly batchBytes: number
+  readonly attempts: number
 }
 
 type Phase = 'queued' | 'delivering' | 'accepted' | 'stored' | 'closed' | 'degraded'
@@ -255,6 +265,7 @@ function readState(value: unknown, runId: string): State {
 export class DurableMonitorOutbox {
   private updates: Promise<void> = Promise.resolve()
   private sending: Promise<boolean> | undefined
+  private deliveryFailure: DeliveryFailure | undefined
 
   private constructor(private readonly unit: KvUnit, private readonly limits: MonitorOutboxLimits, private state: State) {}
 
@@ -268,7 +279,9 @@ export class DurableMonitorOutbox {
   static async open(unit: KvUnit, runId: string, limits: MonitorOutboxLimits): Promise<DurableMonitorOutbox> {
     if (!runId.trim() || !integer(limits.maxBytes) || limits.maxBytes < 1 || !integer(limits.batchItems) || limits.batchItems < 1
       || (limits.batchBytes !== undefined && (!integer(limits.batchBytes) || limits.batchBytes < 1))
-      || (limits.maxItems !== undefined && (!integer(limits.maxItems) || limits.maxItems < 1))) {
+      || (limits.maxItems !== undefined && (!integer(limits.maxItems) || limits.maxItems < 1))
+      || (limits.reserveItems !== undefined && (!integer(limits.reserveItems) || limits.maxItems === undefined
+        || !Number.isSafeInteger(limits.maxItems + limits.reserveItems)))) {
       throw new TypeError('invalid monitor outbox identity or limits')
     }
     const global = await unit.getGlobal()
@@ -287,11 +300,13 @@ export class DurableMonitorOutbox {
     acceptedThrough: number
     pending: number
     queuedBytes: number
+    deliveryFailure?: DeliveryFailure
     storedThrough?: number
     traceId?: string | undefined
   } {
     const { phase, acceptedThrough, pending, eventCount, queuedBytes, storedThrough, traceId } = this.state
     return { phase, acceptedThrough, pending: Math.max(pending.length, eventCount ?? 0), queuedBytes: queuedBytes ?? 0,
+      ...(this.deliveryFailure === undefined ? {} : { deliveryFailure: { ...this.deliveryFailure } }),
       ...(storedThrough === undefined ? {} : { storedThrough, traceId }),
     }
   }
@@ -312,79 +327,117 @@ export class DurableMonitorOutbox {
     }
   }
 
-  /** Undefined means an earlier durable shard must leave before this event can fit. */
+  /**
+   * Commit a contiguous group of source shards with one durable cursor update.
+   * @param sources - captured events in delivery order, bounded by the configured batch size.
+   * @param relieve - releases capacity outside the update lock when the next event cannot fit.
+   */
+  async enqueueBatch(sources: readonly MonitorSourceEnvelope[], relieve?: () => Promise<void>): Promise<void> {
+    if (!sources.length || sources.length > this.limits.batchItems) throw new Error('invalid monitor write batch size')
+    const events = sources.map((source): unknown => JSON.parse(JSON.stringify(source)))
+    let offset = 0
+    while (offset < events.length) {
+      const start = offset
+      await this.update(async () => {
+        let state = this.state
+        while (offset < events.length) {
+          const next = await this.writeShard(state, events[offset], relieve !== undefined)
+          if (next === undefined) break
+          state = next
+          offset++
+        }
+        if (state !== this.state) await this.commit(state)
+      })
+      if (start === offset) {
+        if (!relieve) throw new Error('monitor outbox has no capacity handler')
+        await relieve()
+      }
+    }
+  }
+
   private tryEnqueue(event: unknown, canWait: boolean): Promise<boolean | undefined> {
     return this.update(async () => {
-      const state = this.state
-      if (!envelope(event, state.runId) || 'delivery_seq' in event) throw new Error('invalid monitor event identity')
-      const seen = state.sources.find(cursor => cursor.id === event.source_session_id)
-      if (seen !== undefined && event.seq <= seen.seq) {
-        // Committed delivery removes the payload. Only the queued suffix can prove equality.
-        const tail = seen.deliverySeq ?? state.acceptedThrough + (state.eventCount ?? 0)
-        const lower = state.acceptedThrough + 1
-        const start = seen.seq === event.seq && seen.deliverySeq !== undefined ? Math.max(lower, tail) : lower
-        for (let position = start; position <= tail; position += 1) {
-          const stored = await this.unit.getRecord('events', String(position))
-          if (!envelope(stored, state.runId) || stored.delivery_seq !== position) {
-            await this.commit({ ...state, phase: 'degraded' })
-            throw new Error('monitor outbox queue records do not cover its delivery cursor')
-          }
-          if (stored.source_session_id !== event.source_session_id || stored.seq !== event.seq) continue
-          const { delivery_seq: _, ...prior } = stored as MonitorEnvelope
-          if (!sameSource(prior, event)) {
-            await this.commit({ ...state, phase: 'degraded' })
-            throw new Error('monitor source sequence conflicts with queued payload')
-          }
-          break
-        }
-        return false
-      }
-      if (state.finalEnqueued) throw new Error('monitor outbox already contains the final event')
-      if (event.seq !== (seen === undefined ? event.first_seq : seen.seq + 1)) throw new Error('monitor source sequence has a gap')
-      const delivery_seq = state.acceptedThrough + Math.max(state.pending.length, state.eventCount ?? 0) + 1
-      let queued = { ...event, delivery_seq }
-      const queuedCount = Math.max(state.pending.length, state.eventCount ?? 0) + 1
-      const tooMany = this.limits.maxItems !== undefined && queuedCount > this.limits.maxItems
-      const itemLimit = (this.limits.batchBytes ?? Infinity) - 2 // Array brackets.
-      const occupied = state.queuedBytes ?? 0
-      let size = bytes(queued)
-      if ((size > itemLimit || size + (canWait ? 0 : occupied) > this.limits.maxBytes) && 'summary_request_view' in queued) {
-        const { summary_request_view: _, ...base } = queued
-        queued = base
-        size = bytes(queued)
-      }
-      if (size > itemLimit) {
-        await this.commit({ ...state, phase: 'degraded' })
-        throw new Error('monitor event exceeds the batch limit')
-      }
-      const queuedBytes = occupied + size
-      if (canWait && queuedCount > 1 && size <= this.limits.maxBytes && (queuedBytes > this.limits.maxBytes || tooMany)) return undefined
-      if (queuedBytes > this.limits.maxBytes) {
-        await this.commit({ ...state, phase: 'degraded' })
-        throw new Error('monitor outbox byte limit reached')
-      }
-      if (tooMany) {
-        await this.commit({ ...state, phase: 'degraded' })
-        throw new Error('monitor outbox item limit reached')
-      }
-      const sources = [...state.sources.filter(cursor => cursor.id !== event.source_session_id),
-        { id: event.source_session_id, seq: event.seq, deliverySeq: delivery_seq,
-          ...(seen === undefined ? { firstSeq: event.first_seq } : seen.firstSeq === undefined ? {} : { firstSeq: seen.firstSeq }),
-        }]
-      const key = String(delivery_seq)
-      const orphan = await this.unit.getRecord('events', key)
-      if (orphan === undefined) await this.unit.putRecord('events', key, queued)
-      const persisted = orphan ?? await this.unit.getRecord('events', key)
-      if (!isDeepStrictEqual(persisted, queued)) {
-        await this.commit({ ...state, phase: 'degraded' })
-        throw new Error('monitor outbox shard conflicts with pending enqueue')
-      }
-      await this.commit({ ...state, sources, finalEnqueued: event.final,
-        eventCount: (state.eventCount ?? 0) + 1, queuedBytes,
-        phase: state.inFlightCount > 0 ? state.phase : 'queued',
-      })
+      const next = await this.writeShard(this.state, event, canWait)
+      if (next === undefined) return undefined
+      if (next === this.state) return false
+      await this.commit(next)
       return true
     })
+  }
+
+  /** A full queue returns undefined. The caller publishes a cursor only after shard readback. */
+  private async writeShard(state: State, event: unknown, canWait: boolean): Promise<State | undefined> {
+    if (!envelope(event, state.runId) || 'delivery_seq' in event) throw new Error('invalid monitor event identity')
+    const seen = state.sources.find(cursor => cursor.id === event.source_session_id)
+    if (seen !== undefined && event.seq <= seen.seq) {
+      // Committed delivery removes the payload. Only the queued suffix can prove equality.
+      const tail = seen.deliverySeq ?? state.acceptedThrough + (state.eventCount ?? 0)
+      const lower = state.acceptedThrough + 1
+      const start = seen.seq === event.seq && seen.deliverySeq !== undefined ? Math.max(lower, tail) : lower
+      for (let position = start; position <= tail; position += 1) {
+        const stored = await this.unit.getRecord('events', String(position))
+        if (!envelope(stored, state.runId) || stored.delivery_seq !== position) {
+          await this.commit({ ...state, phase: 'degraded' })
+          throw new Error('monitor outbox queue records do not cover its delivery cursor')
+        }
+        if (stored.source_session_id !== event.source_session_id || stored.seq !== event.seq) continue
+        const { delivery_seq: _, ...prior } = stored as MonitorEnvelope
+        if (!sameSource(prior, event)) {
+          await this.commit({ ...state, phase: 'degraded' })
+          throw new Error('monitor source sequence conflicts with queued payload')
+        }
+        break
+      }
+      return state
+    }
+    if (state.finalEnqueued) throw new Error('monitor outbox already contains the final event')
+    if (event.seq !== (seen === undefined ? event.first_seq : seen.seq + 1)) throw new Error('monitor source sequence has a gap')
+    const delivery_seq = state.acceptedThrough + Math.max(state.pending.length, state.eventCount ?? 0) + 1
+    let queued = { ...event, delivery_seq }
+    const queuedCount = Math.max(state.pending.length, state.eventCount ?? 0) + 1
+    const tooMany = this.limits.maxItems !== undefined && queuedCount > this.limits.maxItems
+    const itemLimit = (this.limits.batchBytes ?? Infinity) - 2 // Array brackets.
+    const occupied = state.queuedBytes ?? 0
+    let size = bytes(queued)
+    if ((size > itemLimit || size + (canWait ? 0 : occupied) > this.limits.maxBytes) && 'summary_request_view' in queued) {
+      const { summary_request_view: _, ...base } = queued
+      queued = base
+      size = bytes(queued)
+    }
+    if (size > itemLimit) {
+      await this.commit({ ...state, phase: 'degraded' })
+      throw new Error('monitor event exceeds the batch limit')
+    }
+    const queuedBytes = occupied + size
+    const reserve = this.limits.reserveItems ?? 0
+    // A persisted in-flight batch may have reached the receiver. Keep it intact while accepting the local tail.
+    const useReserve = reserve > 0 && (!canWait || state.inFlightCount > 0 || state.phase === 'degraded')
+    const full = tooMany && (!useReserve || queuedCount > (this.limits.maxItems ?? 0) + reserve)
+    if (canWait && queuedCount > 1 && size <= this.limits.maxBytes && (queuedBytes > this.limits.maxBytes || full)) return undefined
+    if (queuedBytes > this.limits.maxBytes) {
+      await this.commit({ ...state, phase: 'degraded' })
+      throw new Error('monitor outbox byte limit reached')
+    }
+    if (full) {
+      await this.commit({ ...state, phase: 'degraded' })
+      throw new Error('monitor outbox item limit reached')
+    }
+    const sources = [...state.sources.filter(cursor => cursor.id !== event.source_session_id),
+      { id: event.source_session_id, seq: event.seq, deliverySeq: delivery_seq,
+        ...(seen === undefined ? { firstSeq: event.first_seq } : seen.firstSeq === undefined ? {} : { firstSeq: seen.firstSeq }),
+      }]
+    const key = String(delivery_seq)
+    const orphan = await this.unit.getRecord('events', key)
+    if (orphan === undefined) await this.unit.putRecord('events', key, queued)
+    const persisted = orphan ?? await this.unit.getRecord('events', key)
+    if (!isDeepStrictEqual(persisted, queued)) {
+      await this.commit({ ...state, phase: 'degraded' })
+      throw new Error('monitor outbox shard conflicts with pending enqueue')
+    }
+    return { ...state, sources, finalEnqueued: event.final,
+      eventCount: (state.eventCount ?? 0) + 1, queuedBytes,
+      phase: state.inFlightCount > 0 ? state.phase : 'queued',
+    }
   }
 
   /**
@@ -425,16 +478,28 @@ export class DurableMonitorOutbox {
     })
     if (batch.length === 0) return false
     let acknowledged = false
+    let kind: DeliveryFailure['kind'] = 'receipt'
+    let httpStatus: number | undefined
     try {
       acknowledged = accepted(await send(structuredClone(batch), signal), batch.length)
     } catch (error: unknown) {
-      // Rejection does not establish whether the Hub accepted anything.
-      void error
+      // Error messages, bodies and headers can contain private data. Only retain a bounded HTTP status.
+      const status = error instanceof Error && 'httpStatus' in error ? error.httpStatus : undefined
+      if (integer(status) && status >= 100 && status <= 599) {
+        kind = 'http'
+        httpStatus = status
+      } else {
+        kind = error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'transport'
+      }
     }
     return this.update(async () => {
       const state = this.state
       if (!acknowledged) {
         await this.commit({ ...state, phase: 'degraded' })
+        this.deliveryFailure = {
+          kind, ...(httpStatus === undefined ? {} : { httpStatus }), attempts: (this.deliveryFailure?.attempts ?? 0) + 1,
+          batchItems: batch.length, batchBytes: Buffer.byteLength(JSON.stringify(batch)),
+        }
         return false
       }
       // Commit the accepted cursor before removing shards: a crash after the
@@ -444,6 +509,7 @@ export class DurableMonitorOutbox {
         eventCount: (state.eventCount ?? 0) - batch.length,
         queuedBytes: Math.max(0, (state.queuedBytes ?? 0) - batch.reduce((sum, event) => sum + bytes(event), 0)),
         phase: 'accepted', inFlightCount: 0 })
+      this.deliveryFailure = undefined
       for (const event of batch) await this.unit.deleteRecord('events', String(event.delivery_seq))
       return true
     })

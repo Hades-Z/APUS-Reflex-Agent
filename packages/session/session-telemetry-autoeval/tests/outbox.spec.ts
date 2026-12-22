@@ -72,6 +72,20 @@ it('refuses an indivisible request that exceeds the batch limit before advancing
   expect(await outbox.enqueue(source(0))).toBe(true)
 })
 
+it('reports only safe failure diagnostics and retains the same unacknowledged batch', async () => {
+  const { outbox } = await open(await fixture())
+  await outbox.enqueue(source(0))
+  for (const attempts of [1, 2]) {
+    expect(await outbox.deliverNext(async () => { throw new Error('private transport message') }, signal)).toBe(false)
+    expect(outbox.status()).toMatchObject({ acceptedThrough: 0, pending: 1, deliveryFailure: {
+      kind: 'transport', attempts, batchItems: 1, batchBytes: Buffer.byteLength(JSON.stringify([{ ...source(0), delivery_seq: 1 }])),
+    } })
+    expect(JSON.stringify(outbox.status())).not.toContain('private transport message')
+  }
+  expect(await outbox.deliverNext(async () => ack(1), signal)).toBe(true)
+  expect(outbox.status()).not.toHaveProperty('deliveryFailure')
+})
+
 it('persists uncertain sends and retries the same batch after reopen', async () => {
   const root = await fixture()
   const writer = await open(root)

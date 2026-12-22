@@ -10,6 +10,13 @@ import type { DocumentContribution, HybridRankingLimits, SnapshotSelector } from
 import type { ContinuumHybridTextRanker } from '@deepseek-ai/dsh-continuum/src/l1.ts'
 import ContinuumNormalization from '../src/index.ts'
 
+it('accepts 128 shared workers plus 32 dedicated query workers without changing the default', () => {
+  const config = { workerCount: 160, reservedQueryWorkers: 32, maxPendingRequests: 192 }
+  expect(ContinuumNormalization.Config(config)).toMatchObject(config)
+  expect(ContinuumNormalization.Config({}).workerCount).toBe(1)
+  expect(() => ContinuumNormalization.Config({ ...config, workerCount: 161 })).toThrow()
+})
+
 const contexts: Context[] = []
 const roots: string[] = []
 afterEach(async () => {

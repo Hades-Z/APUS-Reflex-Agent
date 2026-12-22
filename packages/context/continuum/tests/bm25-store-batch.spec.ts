@@ -4,7 +4,7 @@
  * commit-before-resolve, read barrier, identity/version order and recovery.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -212,6 +212,34 @@ describe('ContinuumMemoryIndexStore write batching', () => {
       ])
     } finally {
       db.close()
+    }
+  })
+
+  it('inserts many terms in bounded groups while preserving spans and per-document frequencies', async () => {
+    const { store, path } = await newStore()
+    await store.open()
+    const content = 'abcdefghijklmnopqrstuvwxyz0123456789ABCD'
+    const terms = contribution(content)
+    const reader = new DatabaseSync(path, { readOnly: true })
+    const executed = vi.spyOn(Object.getPrototypeOf(reader.prepare('SELECT 1')), 'run')
+    try {
+      await store.enqueue(write('first', content), terms)
+      await store.enqueue(write('second', content, 's-2'), terms)
+      const rows = reader.prepare('SELECT term, window_order, document_count FROM bm25_doc_freq ORDER BY term, window_order').all()
+      expect(rows).toHaveLength(40)
+      expect(rows.every(row => row['document_count'] === 2)).toBe(true)
+      const postings = reader.prepare('SELECT term, window_order, tf, spans_json FROM bm25_postings WHERE record_id = ?').all('second')
+      expect(postings).toHaveLength(40)
+      for (const { term, order, tf, spans } of terms.postings) {
+        expect(postings).toContainEqual({ term, window_order: order, tf, spans_json: JSON.stringify(spans) })
+      }
+      const updates = executed.mock.contexts.filter((statement: StatementSync) =>
+        /^\s*INSERT INTO bm25_(?:postings|doc_freq)\b/.test(statement.sourceSQL))
+      expect(updates.length).toBeGreaterThan(0)
+      expect(updates.length).toBeLessThanOrEqual(12)
+    } finally {
+      executed.mockRestore()
+      reader.close()
     }
   })
 

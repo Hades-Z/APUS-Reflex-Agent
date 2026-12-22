@@ -404,6 +404,26 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
     }
   })
 
+  it('freezes only the newly decoded suffix when a live writer appends to a verified prefix', async () => {
+    const root = await freshRoot()
+    const ctx = await mount(root)
+    const m = meta('freeze-suffix', '/work')
+    const events = oneTurnLog()
+    await using writer = await ctx.sessionPersistence.create(m)
+    await writer.append(events.slice(0, 3))
+    const first = await readAll(ctx.sessionPersistence, m.id)
+    await writer.append(events.slice(3))
+    const freeze = vi.spyOn(Object, 'freeze')
+    try {
+      const next = await readAll(ctx.sessionPersistence, m.id)
+      const repeated = freeze.mock.calls.filter(([value]) => value === first.events[0])
+      expect(next.events).toEqual(events)
+      expect(next.events[0]).toBe(first.events[0])
+      expect(Object.isFrozen(next.events.at(-1)?.data)).toBe(true)
+      expect(repeated).toHaveLength(0)
+    } finally { freeze.mockRestore() }
+  })
+
   it('materializes an explicitly durable empty session as one header frame', async () => {
     const root = await freshRoot()
     const ctx = await mount(root)
