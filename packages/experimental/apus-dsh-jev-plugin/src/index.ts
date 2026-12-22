@@ -571,9 +571,11 @@ export default class Jev extends TypertRemoteService {
       try {
         return await execute(stop)
       } catch (error) {
-        // The caller's deadline aborts this signal. The provider owns a separate timer.
+        // Caller cancellation and the provider's own timeout only stop this operation.
         const withdrawn = stop?.aborted && error === stop.reason
-        if (!withdrawn && !(error instanceof JevConfigurationError) && !(error instanceof JevProtocolError)) this.gatewayStopped = true
+        const providerTimeout = error instanceof JevProviderError && error.failure.code === 'timeout'
+        if (!withdrawn && !providerTimeout && !(error instanceof JevConfigurationError)
+          && !(error instanceof JevProtocolError)) this.gatewayStopped = true
         throw error
       }
     }, signal, siblings)

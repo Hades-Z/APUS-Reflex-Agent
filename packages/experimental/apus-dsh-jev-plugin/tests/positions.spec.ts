@@ -506,11 +506,10 @@ it.each([404, 429, 503])('stops queued and future gateway calls after HTTP %i, i
   }
 })
 
-it.each(['timeout', 'malformed', 'transport'])('blocks new batches after a %s without a recovery probe', async (fault) => {
+it.each(['malformed', 'transport'])('blocks new batches after a %s without a recovery probe', async (fault) => {
   const ctx = new Context()
   const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
     if (fault === 'transport') throw new TypeError('connection failed')
-    if (fault === 'timeout') return new Promise<Response>(() => {})
     return Response.json({ ...nativeReply, answers: { a: yes } })
   })
   try {
@@ -520,6 +519,20 @@ it.each(['timeout', 'malformed', 'transport'])('blocks new batches after a %s wi
     await expect(ctx.jev.scoreNoulBatch(nativeInput)).rejects.toMatchObject({ failure: { code: 'rate-limited' } })
     expect(await ctx.jev.warm()).toBe(false)
     expect(fetcher).toHaveBeenCalledOnce()
+  } finally { fetcher.mockRestore(); await ctx.fiber.dispose() }
+})
+
+it('keeps accepting new batches after a provider timeout', async () => {
+  const ctx = new Context()
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => new Promise<Response>(() => {}))
+    .mockImplementation(async () => Response.json(nativeReply))
+  try {
+    await ctx.plugin(Jev, { endpoint: config.endpoint, model: 'fixture', protocol: 'openjev', timeoutMs: 20, stopOnProviderFailure: true })
+    await expect(ctx.jev.scoreNoulBatch(nativeInput)).rejects.toMatchObject({ failure: { code: 'timeout' } })
+    await expect(ctx.jev.scoreNoulBatch(nativeInput)).resolves.toMatchObject({ model: 'fixture' })
+    expect(await ctx.jev.warm()).toBe(true)
+    expect(ctx.jev.isReady()).toBe(true)
+    expect(fetcher).toHaveBeenCalledTimes(3)
   } finally { fetcher.mockRestore(); await ctx.fiber.dispose() }
 })
 
