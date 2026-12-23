@@ -771,7 +771,7 @@ export default class Jev extends TypertRemoteService {
    * @returns Validated result or a safe failure description.
    * @throws When the selected provider is unconfigured or not registered, or the caller cancels.
    */
-  async decide(request: JevRequest, signal?: AbortSignal, session?: object, background = false): Promise<JevOutcome> {
+  async decide(request: JevRequest, signal?: AbortSignal, session?: object, background: boolean = false): Promise<JevOutcome> {
     signal?.throwIfAborted()
     const spec = this.resolve(request)
     const provider = this.provider(spec.providerId)

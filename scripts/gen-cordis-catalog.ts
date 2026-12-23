@@ -887,6 +887,13 @@ export const TYPE_LINK_EXEMPTIONS: Readonly<Record<string, string>> = {
   ReflexConnectionResult:
     'Reflex configuration API is owned by packages/experimental/apus-dsh-jev-plugin/README.md#reflex-model-configuration',
   JevSpec: 'System One decision contract is owned by packages/experimental/apus-dsh-jev-plugin/README.md',
+  JevNoulBatchRequest: 'System One decision contract is owned by packages/experimental/apus-dsh-jev-plugin/README.md',
+  JevNoulBatchResponse: 'System One decision contract is owned by packages/experimental/apus-dsh-jev-plugin/README.md',
+  JevChoiceBatchRequest: 'System One decision contract is owned by packages/experimental/apus-dsh-jev-plugin/README.md',
+  JevChoiceBatchResponse: 'System One decision contract is owned by packages/experimental/apus-dsh-jev-plugin/README.md',
+  JevPositionRequest: 'System One decision contract is owned by packages/experimental/apus-dsh-jev-plugin/README.md',
+  JevPositionResponse: 'System One decision contract is owned by packages/experimental/apus-dsh-jev-plugin/README.md',
+  LessonVerifier: 'Continuum lesson verification is owned by packages/context/continuum/README.md',
   ContinuumMemoryController: 'Continuum memory controller is owned by packages/context/continuum/README.md',
   TaskBinding: 'Business Session task authority bindings are owned by packages/context/continuum/README.md',
   TaskSnapshot: 'Durable task snapshots are owned by packages/context/continuum/README.md',
