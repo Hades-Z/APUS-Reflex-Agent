@@ -286,6 +286,32 @@ export class PerRecordJsonUnit implements KvUnit {
     await this.tracked(this.writeDocument(join(this.tableDir(table), `${key}.json`), value))
   }
 
+  /**
+   * Prepare the temporary files together. Only the next durable prefix can become visible.
+   * @param table - Declared table name.
+   * @param records - One bounded group in publication order.
+   */
+  async putRecordsOrdered(table: string, records: readonly { key: string; value: unknown }[]): Promise<void> {
+    this.assertOpen()
+    const dir = this.tableDir(table)
+    const documents = records.map(({ key, value }) => {
+      assertSafeKey(this.descriptor.name, key)
+      return { path: join(dir, `${key}.json`), data: serializeRecord(this.descriptor.version, value) }
+    })
+    await this.tracked((async () => {
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+      let prior: Promise<void> | undefined
+      const writes = documents.map(({ path, data }) => {
+        prior = writeAtomic(path, data, prior)
+        return prior
+      })
+      // An early preparation failure must not abandon any in-flight file or its cleanup.
+      for (const result of await Promise.allSettled(writes)) {
+        if (result.status === 'rejected') throw result.reason
+      }
+    })())
+  }
+
   /** Durably delete one record. Idempotent: a missing key is a no-op. */
   async deleteRecord(table: string, key: string): Promise<void> {
     this.assertOpen()

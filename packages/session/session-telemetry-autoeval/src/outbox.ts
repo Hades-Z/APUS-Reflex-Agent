@@ -34,6 +34,8 @@ export interface MonitorOutboxLimits {
   readonly batchItems: number
   /** Maximum UTF-8 bytes per JSON batch, including brackets and separators. */
   readonly batchBytes?: number
+  /** Use the storage backend's ordered group write when available. */
+  readonly orderedBatchWrites?: boolean
   /** Normal queue capacity. Without a reserve, a full queue waits for space when a sender is available. */
   readonly maxItems?: number
   /** Extra local slots for an unconfirmed batch or recovery. The byte limit still applies. */
@@ -398,7 +400,11 @@ export class DurableMonitorOutbox {
   /** Atomic puts stay ordered so a crash leaves a contiguous prefix. Cursor updates preserve concurrent acknowledgements. */
   private async publishTail(initial: State, staged: State, shards: ReadonlyMap<number, MonitorEnvelope>): Promise<void> {
     const missing = await this.checkShards([...shards.values()], true)
-    for (const event of missing) await this.unit.putRecord('events', String(event.delivery_seq), event)
+    if (this.limits.orderedBatchWrites && this.unit.putRecordsOrdered && missing.length > 1) {
+      await this.unit.putRecordsOrdered('events', missing.map(value => ({ key: String(value.delivery_seq), value })))
+    } else {
+      for (const event of missing) await this.unit.putRecord('events', String(event.delivery_seq), event)
+    }
     if (missing.length) await this.checkShards(missing, false)
     return this.update(async () => {
       const current = this.state
@@ -563,7 +569,13 @@ export class DurableMonitorOutbox {
         queuedBytes: Math.max(0, (state.queuedBytes ?? 0) - batch.reduce((sum, event) => sum + bytes(event), 0)),
         phase: 'accepted', inFlightCount: 0 })
       this.deliveryFailure = undefined
-      for (const event of batch) await this.unit.deleteRecord('events', String(event.delivery_seq))
+      if (this.limits.orderedBatchWrites && this.unit.putRecordsOrdered && batch.length > 1) {
+        // The durable cursor covers the whole batch. Drain all independent removals before releasing the sender.
+        const deleted = await Promise.allSettled(batch.map(async event => this.unit.deleteRecord('events', String(event.delivery_seq))))
+        for (const result of deleted) if (result.status === 'rejected') throw result.reason
+      } else {
+        for (const event of batch) await this.unit.deleteRecord('events', String(event.delivery_seq))
+      }
       return true
     })
   }

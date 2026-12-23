@@ -137,6 +137,8 @@ interface ActiveRun {
   draining: boolean
   error: Error | undefined
   messageBound?: true
+  /** Monotonic start of terminal handling for live runs with timing enabled. Never used to date an event. */
+  finishStarted?: number
   /** Covers the final root range even after the turn releases its Session binding. */
   finalFlush?: Promise<boolean>
   unwatch?: () => void
@@ -986,12 +988,16 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     if (run === undefined || run.ended) throw new Error('native monitor run is not open')
     // Stop capture before waiting for capacity. Already accepted records belong to the run, not the Session.
     run.ended = true
+    const started = process.env.DSH_HISTORY_DIAGNOSTICS === '1' ? performance.now() : undefined
+    if (started !== undefined) run.finishStarted = started
+    const backlog = started === undefined ? undefined : run.outbox.status().pending
     if (run.messageBound && this.options.deliveryIndex && this.options.automaticDelivery) {
       const live = this.host.sessions.get(SessionId(run.root))
       if (live && this.registry.of(live) === run.identity) run.finalFlush = this.host.sessions.flush(live)
     }
     detachSession(run)
     if (run.finalFlush && !await run.finalFlush) throw new Error('native monitor could not persist the terminal turn')
+    const flushed = started === undefined ? 0 : performance.now()
     while ((run.queue.length > 0 || run.pending > 0) && run.error === undefined) {
       this.drainQueue(run)
       const settled = run.writes
@@ -1000,9 +1006,14 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     }
     await run.writes
     if (run.error !== undefined) throw run.error
+    const drained = started === undefined ? 0 : performance.now()
     const terminal = { status, time: Date.now() }
     await this.options.deliveryIndex?.putRecord('runs', this.deliveryKey(runId), { runId, root: run.root, terminal })
     await this.enqueueLive(run, this.lifecycle(run.identity, run.root, 1, true, 'run/end', { status }, terminal.time))
+    if (started !== undefined) process.stderr.write(`DSH_HISTORY_DIAG_MONITOR_END ${JSON.stringify({
+      run: this.deliveryKey(runId), phase: 'queued', backlog, flushMs: flushed - started, drainMs: drained - flushed,
+      elapsedMs: performance.now() - started,
+    })}\n`)
   }
 
   /** Only a registered automatic sender can drain earlier shards without re-entering the writer. */
@@ -1090,6 +1101,12 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     const response = await lookup(query, signal)
     const confirmed = await run.outbox.confirmReceipt({ runId, through: acceptedThrough }, response)
     if (confirmed && run.outbox.status().phase === 'closed') {
+      if (run.finishStarted !== undefined) {
+        process.stderr.write(`DSH_HISTORY_DIAG_MONITOR_END ${JSON.stringify({
+          run: this.deliveryKey(runId), phase: 'closed', through: acceptedThrough, elapsedMs: performance.now() - run.finishStarted,
+        })}\n`)
+        delete run.finishStarted
+      }
       await this.options.deliveryIndex?.deleteRecord('runs', this.deliveryKey(runId))
     }
     return confirmed

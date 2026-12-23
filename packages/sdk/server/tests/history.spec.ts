@@ -92,6 +92,38 @@ describe('standard history replay', () => {
     expect(textOf(session)).toBe(messages.map(row => row.content).join('\n'))
   })
 
+  it('shares the two durability barriers only across the contiguous ready prefix', async () => {
+    const session = Session.create(SessionId('rolling-prefix'))
+    const messages = Array.from({ length: 4 }, (_, i) => ({ role: 'user' as const, content: `row ${i}` }))
+    const first = Promise.withResolvers<undefined>()
+    const third = Promise.withResolvers<undefined>()
+    const points: string[] = []
+    let calls = 0
+    const work = new HistoryReplayWriter('prefix', messages).write(session, [], async (index, seq, turn, group) => {
+      expect(session.snapshotEvents()[seq]).toMatchObject({ type: 'turn/end', data: { turn } })
+      if (!group || group.first) points.push('sources')
+      points.push(`turn-${index}`)
+      if (!group || group.last) points.push('progress')
+    }, undefined, undefined, undefined, 4, 8192, async (write) => {
+      const n = ++calls
+      await write()
+      return { indexed: n === 1 ? first.promise : n === 3 ? third.promise : Promise.resolve() }
+    })
+    try {
+      await new Promise(resolve => setImmediate(resolve))
+      expect(calls).toBe(4)
+      expect(points).toEqual([])
+      first.resolve(undefined)
+      await new Promise(resolve => setImmediate(resolve))
+      expect(points).toEqual(['sources', 'turn-1', 'turn-2', 'progress'])
+    } finally {
+      first.resolve(undefined)
+      third.resolve(undefined)
+      await work
+    }
+    expect(points).toEqual(['sources', 'turn-1', 'turn-2', 'progress', 'sources', 'turn-3', 'turn-4', 'progress'])
+  })
+
   it('limits queued bytes and does not report failed or later indexes as durable', async () => {
     const session = Session.create(SessionId('rolling-failure'))
     const held = Promise.withResolvers<undefined>()

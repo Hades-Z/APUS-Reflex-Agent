@@ -1864,7 +1864,7 @@ class HarnessService:
     def _replay_limits(self) -> dict[str, int]:
         # The pipeline owns per-evaluation scheduling; this service only caps the request.
         return {
-            "case_concurrency": min(self._max_runtimes, self._max_sessions_per_runtime, 16),
+            "case_concurrency": min(self._max_runtimes, self._max_sessions_per_runtime, 32),
             "history_replay_concurrency": _MAX_HISTORY_REPLAY_CONCURRENCY,
         }
 
@@ -3661,6 +3661,9 @@ def _handler(service: HarnessService) -> type[BaseHTTPRequestHandler]:
                 if service.replay_concurrency_available({}):
                     features.append(_REPLAY_CONCURRENCY_CAPABILITY)
                     limits.update({f"max_{key}": cap for key, cap in service._replay_limits().items()})
+                harness = service._ensure_started({})
+                if _HISTORY_REUSE_CAPABILITY in getattr(harness, "capabilities", []):
+                    features.append(_HISTORY_REUSE_CAPABILITY)
                 self._reply(200, {"protocol_version": "2.0", "limits": limits, "features": features})
                 return
             if self.path.startswith("/v1/runs/"):

@@ -1497,6 +1497,101 @@ describe('hybrid create indexing', () => {
     expect(transactions).toBeLessThanOrEqual(4)
   })
 
+  it.each([
+    { windowBytes: 1024, expected: 2 },
+    { windowBytes: 9, expected: 1 },
+  ])('tokenizes rolling replay originals within $windowBytes bytes before the first decision settles', async ({ windowBytes, expected }) => {
+    const h = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'replay-prepare', executionAdmission: 'verified', sharing: 'session', windowSlots: 2, windowBytes,
+    })
+    const release = Promise.withResolvers<undefined>()
+    const classify = vi.spyOn(TestAdmitter.prototype, 'classifyStoredMessage').mockImplementationOnce(async (_agent, row) => {
+      await release.promise
+      return { id: row.id, tags: ['preference'], taxonomy: { version: 'taxonomy-1', sha256: 'a'.repeat(64) } }
+    })
+    const tokenize = vi.spyOn(h.ranker, 'indexDocument')
+    const { session } = h.agent
+    session.append('turn/start', { turn: 1 })
+    const signal = new AbortController().signal
+    const ids: string[] = []
+    const replay = () => h.service.admitReplayWindow(h.agent, {
+      replayId: 'prepare', afterSeq: SessionSeq(Number(session.seq) - 1), concurrency: 1,
+    }, async () => { ids.push(`${session.id}:${sourceMessage(h.agent).seq}`) }, signal)
+    const first = replay()
+    try {
+      await vi.waitFor(() => { expect(classify).toHaveBeenCalledOnce() })
+      await replay()
+      await replay()
+      // Each source contains nine UTF-8 bytes and retains its reservation until submission.
+      expect(tokenize).toHaveBeenCalledTimes(expected)
+      expect(session.snapshotEvents().some(e => e.type === 'continuum/memory-index-rebuilt')).toBe(false)
+    } finally {
+      release.resolve(undefined)
+      await (await first).indexed
+      await h.service.whenSettled(h.agent)
+    }
+    expect(tokenize).toHaveBeenCalledTimes(3)
+    expect(classify).toHaveBeenCalledTimes(3)
+    const applied = session.snapshotEvents().flatMap(e => e.type === 'continuum/memory-index-rebuilt'
+      ? e.data.appliedRecords?.map(row => row.recordId) ?? [] : [])
+    expect(applied).toEqual(ids.flatMap(id => [id, id]))
+    const db = new DatabaseSync(h.indexPath, { readOnly: true })
+    try {
+      expect(db.prepare(`SELECT d.record_id, t.tags_json FROM bm25_documents d JOIN bm25_tags t
+        USING (user_id, scope, record_id, revision) WHERE d.complete=1 AND t.complete=1 ORDER BY d.rowid`).all())
+        .toEqual(ids.map(record_id => ({ record_id, tags_json: '["preference"]' })))
+    } finally { db.close() }
+  })
+
+  it('discards a prepared replay document after cancellation without publishing an index confirmation', async () => {
+    const gate = Promise.withResolvers<undefined>()
+    const h = await harness(gate.promise, false, 'user-message', true, {
+      sessionId: 'replay-prepare-cancel', executionAdmission: 'verified', sharing: 'session',
+    })
+    const { session } = h.agent
+    const boundary = session.append('turn/start', { turn: 1 })
+    const cancel = new AbortController()
+    const tokenize = vi.spyOn(h.ranker, 'indexDocument')
+    const enqueue = vi.spyOn(ContinuumMemoryIndexStore.prototype, 'enqueue')
+    const { indexed } = await h.service.admitReplayWindow(h.agent, {
+      replayId: 'prepare-cancel', afterSeq: boundary.seq, concurrency: 1,
+    }, async () => { sourceMessage(h.agent) }, cancel.signal)
+    try {
+      await vi.waitFor(() => { expect(tokenize).toHaveBeenCalledOnce() })
+    } finally {
+      cancel.abort(new Error('Cancelled during tokenization'))
+      gate.resolve(undefined)
+    }
+    await expect(indexed).rejects.toThrow('Cancelled during tokenization')
+    await h.service.whenSettled(h.agent)
+    expect(enqueue).not.toHaveBeenCalled()
+    expect(session.snapshotEvents().some(e => e.type === 'continuum/memory-index-rebuilt')).toBe(false)
+  })
+
+  it('joins an early tokenizer failure to its replay window and reports the queued operation, not its text', async () => {
+    const h = await harness(Promise.resolve(), false, 'user-message', true, {
+      sessionId: 'replay-prepare-error', executionAdmission: 'verified', sharing: 'session',
+    })
+    const { session } = h.agent
+    const boundary = session.append('turn/start', { turn: 1 })
+    vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '1')
+    const log = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+    const tokenize = vi.spyOn(h.ranker, 'indexDocument').mockRejectedValueOnce(new Error('Invalid document'))
+    const { indexed } = await h.service.admitReplayWindow(h.agent, {
+      replayId: 'prepare-error', afterSeq: boundary.seq, concurrency: 1,
+    }, async () => { sourceMessage(h.agent) }, new AbortController().signal)
+    await expect(indexed).rejects.toThrow('Replay index is unconfirmed')
+    const lines = log.mock.calls.map(([line]) => String(line)).filter(line => line.startsWith('DSH_HISTORY_DIAG_INDEX '))
+    log.mockRestore()
+    const events = session.snapshotEvents()
+    expect(tokenize).toHaveBeenCalledOnce()
+    expect(events.some(e => e.type === 'continuum/memory-index-rebuilt')).toBe(false)
+    const queued = events.filter(e => e.type === 'continuum/memory-index-queued')
+    expect(queued).toHaveLength(2)
+    expect(lines.map(line => JSON.parse(line.slice('DSH_HISTORY_DIAG_INDEX '.length))))
+      .toEqual(queued.map(event => ({ queuedSeq: event.seq, queueMs: expect.any(Number), runMs: expect.any(Number), completed: false })))
+  })
+
   it('replenishes fresh windows while SQLite waits, never publishing progress out of order', async () => {
     const gate = Promise.withResolvers<undefined>()
     const h = await harness(gate.promise, false, 'user-message', true, {

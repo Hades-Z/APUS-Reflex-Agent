@@ -1715,20 +1715,12 @@ export class HarnessSdkJsonRpcServer {
         continueReplay()
         events = await this.sessionEvents(SessionId(params.sessionId), true)
       }
-      const lastSource = events.findLast(event => event.type === 'turn/end')
-      const flushed = events.findLast(event => event.type === 'session/flushed')
+      const { lastSource, flushed, queued, records, applied, lastIndex, latestResults, candidateWrites,
+        replayedTurns, users, outputs, progress } = replayEvidence(events, params.replayId)
       const sourcePersistence = flushed !== undefined
         && (lastSource === undefined || Number(flushed.data.throughSeq) >= Number(lastSource.seq))
         ? 'durable' : 'unverified'
-      const queued = new Set(events.flatMap(event => event.type === 'continuum/memory-index-queued'
-        ? [String(event.data.recordId)] : []))
-      const records = new Set(events.flatMap(event => event.type === 'continuum/memory-record'
-        && event.data.operation === 'create' ? [String(event.data.record.id)] : []))
-      const applied = new Set(events.flatMap(event => event.type === 'continuum/memory-index-rebuilt'
-        ? (event.data.appliedRecords ?? []).map(record => String(record.recordId)) : []))
       const unconfirmed = [...records].filter(id => !applied.has(id))
-      const lastIndex = events.findLast(event => event.type === 'continuum/memory-index-queued'
-        || event.type === 'continuum/memory-index-rebuilt' || event.type === 'continuum/memory-index')
       let indexPersistence: DebugHistoryReplayResult['indexPersistence'] = 'not-applicable'
       if (active && records.size > 0) {
         if (unconfirmed.some(id => !queued.has(id))) indexPersistence = 'unverified'
@@ -1737,11 +1729,7 @@ export class HarnessSdkJsonRpcServer {
           && Number(flushed.data.throughSeq) >= Number(lastIndex.seq)) indexPersistence = 'durable'
         else indexPersistence = 'unverified'
       }
-      const latestResults = newestReplayWrites(events.flatMap(event => event.type === 'continuum/memory-write-result'
-        ? [event.data] : []))
       const candidateResults = latestResults.flatMap(result => result.candidateResults)
-      const candidateWrites = newestReplayWrites(events.flatMap(event => event.type === 'continuum/memory-write-candidates'
-        ? [event.data] : []))
       const failedCandidates = candidateResults.filter(result => result.status !== 'record_accepted'
         && result.status !== 'already_exists' && result.status !== 'rejected').length
       const uncoveredSourceIds = new Set(candidateWrites.flatMap(write => (write.unexaminedSourceRefs ?? [])
@@ -1755,26 +1743,27 @@ export class HarnessSdkJsonRpcServer {
           if (write.origin !== 'execution' || window?.kind !== 'execution' || write.triggerRef === undefined
             || String(write.triggerRef.sessionId) !== String(record.handle.agent.session.id)
             || Number(write.triggerRef.eventSeq) !== Number(window.stepEndSeq)) return []
-          const unexamined = write.unexaminedSourceRefs ?? []
-          return [{
-            start: Number(window.stepStartSeq), end: Number(window.stepEndSeq),
-            complete: write.coverage.sourceWindowComplete && write.coverage.candidateListComplete
-              && write.coverage.missingEvidence.length === 0,
-            partial: unexamined.length > 0,
-            unexamined,
-          }]
-        })
-        for (const event of events) {
-          const ref = `${String(record.handle.agent.session.id)}:${String(event.seq)}`
-          if (event.type === 'user/message' && event.data.source.kind === 'user' && !examinedUsers.has(ref)) {
-            uncoveredSourceIds.add(ref)
+          const complete = write.coverage.sourceWindowComplete && write.coverage.candidateListComplete
+            && write.coverage.missingEvidence.length === 0
+          // Explicit omissions are already in uncoveredSourceIds and cannot be erased by overlapping windows.
+          if (!complete && !write.unexaminedSourceRefs?.length) return []
+          return [{ start: Number(window.stepStartSeq), end: Number(window.stepEndSeq) }]
+        }).sort((a, b) => a.start - b.start)
+        for (const seq of users) {
+          const ref = `${String(agent.session.id)}:${String(seq)}`
+          if (!examinedUsers.has(ref)) uncoveredSourceIds.add(ref)
+        }
+        // The durable log orders sources, not their asynchronously published execution receipts.
+        let through = -1
+        let position = 0
+        for (const seq of outputs) {
+          while (position < executionWindows.length) {
+            const window = executionWindows[position]
+            if (window === undefined || window.start > seq) break
+            through = Math.max(through, window.end)
+            position++
           }
-          if (event.type !== 'assistant/message' && event.type !== 'tool/result') continue
-          const seq = Number(event.seq)
-          const examined = executionWindows.some(window => window.start <= seq && seq <= window.end
-            && (window.complete || (window.partial && !window.unexamined.some(source =>
-              String(source.sessionId) === String(record.handle.agent.session.id) && Number(source.eventSeq) === seq))))
-          if (!examined) uncoveredSourceIds.add(ref)
+          if (seq > through) uncoveredSourceIds.add(`${String(agent.session.id)}:${String(seq)}`)
         }
       }
       const uncoveredSources = uncoveredSourceIds.size
@@ -1788,7 +1777,7 @@ export class HarnessSdkJsonRpcServer {
         replayId: params.replayId,
         sessionId: params.sessionId,
         replayedMessages: params.historyMessages.length,
-        replayedTurns: events.filter(event => event.type === 'turn/start').length,
+        replayedTurns,
         admittedRecords: candidateResults.filter(result => result.status === 'record_accepted').length,
         deduplicatedRecords: candidateResults.filter(result => result.status === 'already_exists').length,
         rejectedCandidates: candidateResults.filter(result => result.status === 'rejected').length,
@@ -1803,8 +1792,7 @@ export class HarnessSdkJsonRpcServer {
       }
       // A window without a verified index blocks its entire suffix. Only a complete durable readback can bridge it.
       if (rolling && receipt.canPrompt && indexes?.complete && lastSource) {
-        const progress = events.findLast(event => event.type === 'debug/history-replay-progress' && event.data.replayId === params.replayId)
-        if (progress?.type !== 'debug/history-replay-progress' || progress.data.nextMessageIndex < receipt.replayedMessages) {
+        if (progress === undefined || progress.data.nextMessageIndex < receipt.replayedMessages) {
           record.handle.agent.session.append('debug/history-replay-progress', {
             version: 1, replayId: params.replayId, nextMessageIndex: receipt.replayedMessages,
             throughSeq: lastSource.seq, closedTurn: lastSource.data.turn,
@@ -2663,19 +2651,61 @@ export class HarnessSdkJsonRpcServer {
   }
 }
 
-/** Summarize the latest attempt per source without removing earlier failure evidence from the log. */
-function newestReplayWrites<T extends {
+/** Index only the final durable readback; a repair may have replaced earlier write outcomes. */
+function replayEvidence(events: readonly SessionEvent[], replayId: string) {
+  let lastSource: SessionEvent<'turn/end'> | undefined
+  let flushed: SessionEvent<'session/flushed'> | undefined
+  let lastIndex: SessionEvent | undefined
+  let progress: SessionEvent<'debug/history-replay-progress'> | undefined
+  let replayedTurns = 0
+  const users: number[] = []
+  const outputs: number[] = []
+  const queued = new Set<string>()
+  const applied = new Set<string>()
+  const records = new Set<string>()
+  const results = new Map<string, SessionEvent<'continuum/memory-write-result'>['data']>()
+  const candidates = new Map<string, SessionEvent<'continuum/memory-write-candidates'>['data']>()
+  for (const event of events) {
+    switch (event.type) {
+      case 'turn/start': replayedTurns++; break
+      case 'turn/end': lastSource = event; break
+      case 'session/flushed': flushed = event; break
+      case 'debug/history-replay-progress':
+        if (event.data.replayId === replayId) progress = event
+        break
+      case 'user/message':
+        if (event.data.source.kind === 'user') users.push(Number(event.seq))
+        break
+      case 'assistant/message':
+      case 'tool/result': outputs.push(Number(event.seq)); break
+      case 'continuum/memory-index-queued':
+        queued.add(String(event.data.recordId))
+        lastIndex = event
+        break
+      case 'continuum/memory-index-rebuilt':
+        for (const record of event.data.appliedRecords ?? []) applied.add(String(record.recordId))
+        lastIndex = event
+        break
+      case 'continuum/memory-index': lastIndex = event; break
+      case 'continuum/memory-record':
+        if (event.data.operation === 'create') records.add(String(event.data.record.id))
+        break
+      case 'continuum/memory-write-result': results.set(replayWriteKey(event.data), event.data); break
+      case 'continuum/memory-write-candidates': candidates.set(replayWriteKey(event.data), event.data); break
+    }
+  }
+  return { lastSource, flushed, lastIndex, progress, replayedTurns, users, outputs, queued, applied, records,
+    latestResults: [...results.values()], candidateWrites: [...candidates.values()] }
+}
+
+/** Keep the newest attempt per source without erasing prior failures from the log. */
+function replayWriteKey(write: {
   readonly origin: string
   readonly writeId: string
   readonly triggerRef?: { readonly sessionId: SessionId; readonly eventSeq: SessionSeq }
-}>(writes: readonly T[]): readonly T[] {
-  const latest = new Map<string, T>()
-  for (const write of writes) {
-    const ref = write.triggerRef
-    const key = ref === undefined ? JSON.stringify([write.writeId]) : JSON.stringify([write.origin, ref.sessionId, ref.eventSeq])
-    latest.set(key, write)
-  }
-  return [...latest.values()]
+}): string {
+  const ref = write.triggerRef
+  return ref === undefined ? JSON.stringify([write.writeId]) : JSON.stringify([write.origin, ref.sessionId, ref.eventSeq])
 }
 
 /** Rejection reasons of settled results, in order; fulfilled entries contribute nothing. */

@@ -31,6 +31,31 @@ it('shares the request limit across split and unsplit decisions and preserves an
   } finally { dispose(); await ctx.fiber.dispose() }
 })
 
+it('admits a foreground query before a queued split background decision without starving it', async () => {
+  const ctx = new Context()
+  await ctx.plugin(Jev, { questionsPerRequest: 1, maxConcurrentRequests: 1, maxConcurrentPerSession: 1 })
+  const ready = Promise.withResolvers<undefined>()
+  const release = Promise.withResolvers<undefined>()
+  const seen: string[] = []
+  const dispose = ctx.jev.register({ info: { id: 'probe', model: 'test', endpoint: 'http://localhost' }, decide: async (request) => {
+    const key = Object.keys(request.questions)[0]!
+    seen.push(key)
+    if (key === 'active0') { ready.resolve(undefined); await release.promise }
+    return { model: 'test', answers: { [key]: { type: 'noul' as const, noul: 1 } } }
+  } })
+  try {
+    const owner = {}
+    const active = ctx.jev.decide(decision('active', 1), undefined, owner)
+    await ready.promise
+    const indexing = ctx.jev.decide(decision('index', 2), undefined, owner, true)
+    const online = ctx.jev.decide(decision('query', 1), undefined, owner)
+    release.resolve(undefined)
+    const results = await Promise.all([active, indexing, online])
+    expect(results.map(r => r.kind)).toEqual(['ok', 'ok', 'ok'])
+    expect(seen).toEqual(['active0', 'query0', 'index0', 'index1'])
+  } finally { release.resolve(undefined); dispose(); await ctx.fiber.dispose() }
+})
+
 it('removes a cancelled group from the waiting list and releases permits after errors', async () => {
   const ctx = new Context()
   await ctx.plugin(Jev, { endpoint: 'http://localhost', model: 'default', questionsPerRequest: 1, maxConcurrentRequests: 1 })

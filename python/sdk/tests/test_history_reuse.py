@@ -9,12 +9,13 @@ import pytest
 
 from deepseek_harness.api import DeepSeekHarnessConfig
 from deepseek_harness.service import HarnessService
-from test_service import _FakeHarness, _wait_for
+from test_service import _FakeHarness, _serve, _wait_for
 
 
 @pytest.fixture(autouse=True)
 def _disable_session_release(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DSH_RELEASE_SESSION_AFTER_RUN", raising=False)
+    monkeypatch.delenv("DSH_SERVICE_TOKEN", raising=False)
 
 
 def _reuse() -> dict[str, Any]:
@@ -51,6 +52,39 @@ def test_history_reuse_reaches_the_harness_and_is_stored_by_reference(tmp_path: 
         reference = state["history_reuse_record"]
         saved = json.loads((tmp_path / "evaluation-runs" / run_id / "records" / reference["file"]).read_text())
         assert saved == reuse
+    finally:
+        service.close()
+
+
+def test_capabilities_include_history_reuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DSH_MAX_RUNTIMES", "32")
+    harness = _FakeHarness()
+    harness.capabilities = ["history-timeline-v1", "replay-concurrency-v1", "history-reuse-v1"]
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)), harness_factory=lambda _: harness,
+    )
+    try:
+        from http.server import ThreadingHTTPServer
+        from urllib.request import Request, urlopen
+        from deepseek_harness.service import _handler
+        service._api_token = "test-token"
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(service))
+        import threading
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with urlopen(Request(
+                f"http://127.0.0.1:{server.server_port}/v1/capabilities",
+                headers={"Authorization": "Bearer test-token"},
+            ), timeout=5) as response:
+                body = json.load(response)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        assert response.status == 200
+        assert "history-reuse-v1" in body["features"]
+        assert body["limits"]["max_case_concurrency"] == 32
     finally:
         service.close()
 

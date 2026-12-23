@@ -118,6 +118,14 @@ export interface KvUnit {
   putRecord(table: string, key: string, value: unknown): Promise<void>
 
   /**
+   * Publish a caller-bounded group in order. On failure only a prefix may have been published;
+   * all preparation and cleanup must settle before the promise resolves or rejects.
+   * @param table - Declared table name.
+   * @param records - Ordered keys and their JSON-serializable values.
+   */
+  putRecordsOrdered?(table: string, records: readonly { key: string; value: unknown }[]): Promise<void>
+
+  /**
    * Delete one record durably. Idempotent: a missing key is a no-op.
    * @param table - Declared table name.
    * @param key - Record key.

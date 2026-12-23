@@ -167,11 +167,8 @@ function freezeStoredEvent(event: SessionEvent): void {
 }
 
 /** Establish immutable sharing for one decoded event graph and report that state. */
-function freezeStoredEvents(events: SessionEvent[], prior?: FrozenStoredEvents): FrozenStoredEvents {
-  // Only identical events from our own deep-frozen snapshot are safe to skip, never arbitrary frozen roots.
-  for (const [index, event] of events.entries()) {
-    if (event !== prior?.events[index]) freezeStoredEvent(event)
-  }
+function freezeStoredEvents(events: SessionEvent[], newlyValidated: readonly SessionEvent[] = events): FrozenStoredEvents {
+  for (const event of newlyValidated) freezeStoredEvent(event)
   Object.freeze(events)
   return { eventState: 'shared-frozen', events }
 }
@@ -766,8 +763,9 @@ class JsonlSessionPersistence extends SessionPersistence {
     const live = this.prefixes.get(expectedId)
     if (live?.path === path && live.log.revision === probe) return live.log
     return this.shareLogRead(this.currentReads, expectedId, path, probe, signal, async (active) => {
-      const { bytes, identity } = await readStableJsonlFile(path, active)
-      return this.decodeStoredLog(path, expectedId, bytes, fileRevision(identity), active)
+      const timing = process.env.DSH_HISTORY_DIAGNOSTICS === '1' ? { started: performance.now(), readBytes: 0 } : undefined
+      const { bytes, identity } = await readStableJsonlFile(path, active, timing ? (count) => { timing.readBytes += count } : undefined)
+      return this.decodeStoredLog(path, expectedId, bytes, fileRevision(identity), active, timing)
     })
   }
 
@@ -778,7 +776,9 @@ class JsonlSessionPersistence extends SessionPersistence {
     buffer: Buffer,
     revision: PersistenceRevision,
     signal?: AbortSignal,
+    timing?: { started: number; readBytes: number },
   ): Promise<CurrentStoredLog> {
+    const loaded = timing ? performance.now() : 0
     let parsed: {
       meta: SessionHeader
       inheritedEventCount: SessionLogOffsetType
@@ -786,10 +786,16 @@ class JsonlSessionPersistence extends SessionPersistence {
       tornTruncateTo: number | undefined
       recoveredTail: SessionEvent[]
     }
-    // Move, never share, a mutable continuation. Check every old physical byte before accepting a new suffix.
+    // Move, never share, a mutable continuation. Check every old physical byte once, then extend the same digest.
     const prior = this.takePrefix(expectedId)
-    const resumable = prior?.path === path && buffer.length > prior.bytes
-      && createHash('sha256').update(buffer.subarray(0, prior.bytes)).digest('hex') === prior.digest ? prior : undefined
+    let hashedBytes = 0
+    const digest = prior?.path === path && buffer.length > prior.bytes ? createHash('sha256') : undefined
+    let resumable: VerifiedPrefix | undefined
+    if (digest && prior) {
+      hashedBytes = prior.bytes
+      digest.update(buffer.subarray(0, hashedBytes))
+      if (digest.copy().digest('hex') === prior.digest) resumable = prior
+    }
     let continuation: SessionLogScanner | undefined
     try {
       if (this.compression === 'zstd') {
@@ -825,20 +831,40 @@ class JsonlSessionPersistence extends SessionPersistence {
     signal?.throwIfAborted()
     assertStoredId(expectedId, parsed.meta)
     const location = this.locate(parsed.meta)
-    validateStoredEvents(parsed.meta, parsed.events, location)
     const { events, ...rest } = parsed
+    // The scanner has checked relationships across the full log. Event-local validation and freezing
+    // only carry over for identical objects from a previously accepted, deeply frozen prefix.
+    let reused = 0
+    if (resumable) {
+      const bound = Math.min(events.length, resumable.log.events.length)
+      while (reused < bound && events[reused] === resumable.log.events[reused]) reused++
+    }
+    const suffix = reused ? events.slice(reused) : events
+    validateStoredEvents(parsed.meta, suffix, location)
     const stored: CurrentStoredLog = {
       status: 'current',
       ...rest,
-      ...freezeStoredEvents(events, resumable?.log),
+      ...freezeStoredEvents(events, suffix),
       revision,
     }
     this.memoizeStoredLog(expectedId, stored)
     if (continuation !== undefined) {
+      const hash = digest ?? createHash('sha256')
+      hash.update(buffer.subarray(hashedBytes))
+      hashedBytes = buffer.byteLength
       this.retainPrefix(expectedId, {
-        path, bytes: buffer.byteLength, digest: createHash('sha256').update(buffer).digest('hex'),
+        path, bytes: buffer.byteLength, digest: hash.digest('hex'),
         scanner: continuation, log: stored,
       })
+    }
+    if (timing) {
+      const verifiedPrefixBytes = resumable?.bytes ?? 0
+      process.stderr.write(`DSH_HISTORY_DIAG_JSONL ${JSON.stringify({
+        readBytes: timing.readBytes, hashedBytes, verifiedPrefixBytes,
+        decodedBytes: buffer.length - (continuation ? verifiedPrefixBytes : 0),
+        validatedEvents: suffix.length, reusedEvents: reused,
+        readMs: loaded - timing.started, verifyMs: performance.now() - loaded,
+      })}\n`)
     }
     return stored
   }

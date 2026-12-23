@@ -196,6 +196,11 @@ interface WindowIndex {
   readonly writeId: string
   labels?: MemoryIndexEventData
   count?: number
+  preparation?: {
+    readonly result: Promise<DocumentContribution>
+    readonly current: () => boolean
+    readonly release: () => void
+  }
 }
 
 /** Identifies the historical source range owned by one SDK replay. */
@@ -2643,6 +2648,50 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     }
   }
 
+  // Hold the reservation through ordered submission: completed postings also consume memory.
+  private readonly replayDocuments = new WeakMap<Agent, { count: number; bytes: number }>()
+  private readonly documentWorkers = new WeakMap<Agent, Promise<void>>()
+
+  // Keep the same worker concurrency as ordered indexing, even when preparation has reached its limit.
+  private tokenizeReplayDocument(agent: Agent, record: MemoryRecord, signal: AbortSignal,
+    ranker: ContinuumHybridTextRanker, current: () => boolean): Promise<DocumentContribution> {
+    const previous = this.documentWorkers.get(agent) ?? Promise.resolve()
+    const result = previous.then(() => {
+      signal.throwIfAborted()
+      if (!current()) throw new Error('Replay document is no longer authorized for indexing')
+      return ranker.indexDocument({ ...record, content: indexedBody(record) }, signal)
+    })
+    // Observe failures immediately, but only the owning window can settle them.
+    const release = () => {
+      if (this.documentWorkers.get(agent) === tail) this.documentWorkers.delete(agent)
+    }
+    const tail = result.then(release, release)
+    this.documentWorkers.set(agent, tail)
+    return result
+  }
+
+  private prepareReplayDocument(agent: Agent, record: MemoryRecord, signal: AbortSignal): WindowIndex['preparation'] {
+    const limit = Math.min(this.config.historyReplayConcurrency ?? 4, this.config.maxPendingWrites ?? 256)
+    const load = this.replayDocuments.get(agent) ?? { count: 0, bytes: 0 }
+    if (load.count >= limit) return undefined
+    const bytes = Buffer.byteLength(record.content)
+    if (load.bytes + bytes > this.replayIndexOverlapBytes()) return undefined
+    const ranker = this.ctx.get('continuumTextRanker')
+    if (!isHybridRanker(ranker)) return undefined
+    const fresh = this.controller(agent).captureAdmissionGeneration()
+    const authorized = this.indexGuard(agent, record, signal)
+    const current = () => fresh() && authorized() && sameService(this.ctx.get('continuumTextRanker'), ranker)
+    const result = this.tokenizeReplayDocument(agent, record, signal, ranker, current)
+    load.count++
+    load.bytes += bytes
+    this.replayDocuments.set(agent, load)
+    return { result, current, release: () => {
+      load.count--
+      load.bytes -= bytes
+      if (!load.count) this.replayDocuments.delete(agent)
+    } }
+  }
+
   /** Queue one committed record for hybrid indexing without changing the synchronous create API. */
   private queueHybridCreate(
     agent: Agent,
@@ -2652,17 +2701,28 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     if (this.scoped && this.config.admission === 'user-message' && !this.replayAdmissionSessions.has(agent.session)) {
       this.unindexed.add(record)
     }
-    const pair = this.windowContext.getStore()?.agent === agent
+    const window = this.windowContext.getStore()
+    const pair: WindowIndex | undefined = window?.agent === agent
       || (this.unindexed.has(record) && attribution.origin === 'user-message')
       ? { writeId: attribution.writeId } : undefined
     const queued = this.queueHybridOperation(agent, record, attribution.writeId, async (signal) => {
       try {
         await this.indexHybridCreate(agent, record, attribution, signal, pair)
       } finally {
+        if (pair?.preparation) {
+          pair.preparation.release()
+          delete pair.preparation
+        }
         if (pair && this.pendingDocuments.get(record) === pair) this.pendingDocuments.delete(record)
       }
     })
-    if (pair) this.pendingDocuments.set(record, pair)
+    if (pair) {
+      this.pendingDocuments.set(record, pair)
+      if (window?.agent === agent && window.evidence) {
+        const preparation = this.prepareReplayDocument(agent, record, window.signal)
+        if (preparation) pair.preparation = preparation
+      }
+    }
     return queued
   }
 
@@ -2705,7 +2765,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const pair = this.pendingDocuments.get(record)
     if (pair && !pair.labels && pair.writeId === data.writeId && data.entry.scope === record.scope) {
       const queued = this.queueHybridOperation(agent, record, data.writeId, (signal) => {
-        if (pair.count === undefined || !this.indexGuard(agent, record, signal)?.()) throw new Error('Label commit is unconfirmed')
+        if (pair.count === undefined || !this.indexGuard(agent, record, signal)()) throw new Error('Label commit is unconfirmed')
         agent.session.append('continuum/memory-index-rebuilt', {
           scope: 'bounded', indexedRecords: pair.count, pendingRecords: Math.max(0, this.hybridPending - 1), consumed: 1,
           appliedRecords: [{ recordId: record.id, revision: record.revision }], startedAt: Date.now(), endedAt: Date.now(),
@@ -2741,8 +2801,21 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const first = rolling?.agent === agent ? rolling : this.replayIndexTails.get(agent)
     const signal = first?.signal ?? abort.signal
     const started = performance.now()
+    const diagnostics = process.env.DSH_HISTORY_DIAGNOSTICS === '1'
     const settled = Promise.resolve(first?.tail ?? previous?.settled)
-      .then(() => operation(signal))
+      .then(async () => {
+        if (!diagnostics) return operation(signal)
+        const acquired = performance.now()
+        let completed = false
+        try {
+          await operation(signal)
+          completed = true
+        } finally {
+          process.stderr.write(`DSH_HISTORY_DIAG_INDEX ${JSON.stringify({
+            queuedSeq: queued.seq, queueMs: acquired - started, runMs: performance.now() - acquired, completed,
+          })}\n`)
+        }
+      })
       .catch((error: unknown) => {
         if (rolling?.agent === agent) {
           rolling.error ??= error
@@ -2766,7 +2839,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     return queued
   }
 
-  private indexGuard(agent: Agent, record: MemoryRecord, signal: AbortSignal): (() => boolean) | undefined {
+  private indexGuard(agent: Agent, record: MemoryRecord, signal: AbortSignal): () => boolean {
     return () => !signal.aborted && !this.disposedAgents.has(agent) && this.permitted('index') && this.storeFor(agent).get(record.id) === record
       && this.readable(agent.session).includes(record.scope)
   }
@@ -2779,14 +2852,20 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     signal: AbortSignal, pair?: WindowIndex,
   ): Promise<SessionEvent<'continuum/memory-index-rebuilt'>> {
     const startedAt = Date.now()
+    const early = pair?.preparation
+    const prepared = early && await early.result
+    signal.throwIfAborted()
+    if (early && !early.current()) throw new Error('Replay document changed before index submission')
     const write = this.indexWriteFor(agent, record, attribution)
     const ranker = this.ctx.get('continuumTextRanker')
     if (!isHybridRanker(ranker)) throw new Error('Continuum hybrid indexing requires a complete hybrid text ranker')
-    signal.throwIfAborted()
-    const contribution = await ranker.indexDocument({ ...record, content: indexedBody(record) }, signal)
+    const guard = early?.current ?? this.indexGuard(agent, record, signal)
+    const active = this.windowContext.getStore()
+    const contribution = prepared ?? await (active?.agent === agent && active.evidence
+      ? this.tokenizeReplayDocument(agent, record, signal, ranker, guard)
+      : ranker.indexDocument({ ...record, content: indexedBody(record) }, signal))
     signal.throwIfAborted()
     const store = await this.hybridStoreFor(contribution)
-    const guard = this.indexGuard(agent, record, signal)
     // Seal the pair before submission. A later classification queues its own guarded write.
     if (pair && this.pendingDocuments.get(record) === pair) this.pendingDocuments.delete(record)
     const document = store.enqueue(write, contribution, guard)

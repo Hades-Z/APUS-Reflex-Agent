@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
@@ -43,6 +43,37 @@ it('commits a contiguous group once and reopens its original shards in delivery 
     }, signal)).toBe(true)
     expect(restored.finalAcceptedPosition()).toBe(3)
   } finally { await backend.close() }
+})
+
+it('prepares a JSON batch together but publishes only a recoverable prefix on rename failure', async () => {
+  const root = await fixture()
+  const { unit, close } = await service(root)
+  const dir = join(root, descriptor.name, 'events')
+  try {
+    const queue = await DurableMonitorOutbox.open(unit, 'run-c', { ...limits, orderedBatchWrites: true })
+    const single = vi.spyOn(unit, 'putRecord')
+    const blocked = join(dir, '2.json')
+    await mkdir(blocked, { recursive: true })
+    await expect(queue.enqueueBatch([source(0), source(1), source(2, true)])).rejects.toThrow()
+    expect(queue.status().pending).toBe(0)
+    expect((await readdir(dir)).toSorted()).toEqual(['1.json', '2.json'])
+    await rm(blocked, { recursive: true })
+    const reopened = await DurableMonitorOutbox.open(unit, 'run-c', { ...limits, orderedBatchWrites: true })
+    expect(reopened.status().pending).toBe(1)
+    await reopened.enqueueBatch([source(0), source(1), source(2, true)])
+    expect(single).not.toHaveBeenCalled()
+    const delivered: number[] = []
+    expect(await reopened.deliverNext(async (batch) => {
+      delivered.push(...batch.map(row => row.seq))
+      return ack(batch.length)
+    }, signal)).toBe(true)
+    expect(delivered).toEqual([0, 1, 2])
+    expect(await readdir(dir)).toEqual([])
+    expect(reopened.finalAcceptedPosition()).toBe(3)
+  } finally {
+    await close()
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 it('overlaps independent checks inside a batch without publishing unverified shards', async () => {

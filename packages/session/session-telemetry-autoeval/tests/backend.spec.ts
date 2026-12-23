@@ -42,9 +42,11 @@ it.each(['replay', 'manual', 'sdk'] as const)('bounds root copies and delivers a
     if (!run) throw new Error('missing monitor registration')
     const commits = vi.spyOn(run.unit, 'setGlobal')
     const timing: string[] = []
+    const terminal: string[] = []
     vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '1')
     const output = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
       if (typeof chunk === 'string' && chunk.startsWith('DSH_HISTORY_DIAG_MONITOR ')) timing.push(chunk)
+      if (typeof chunk === 'string' && chunk.startsWith('DSH_HISTORY_DIAG_MONITOR_END ')) terminal.push(chunk)
       return true
     })
     const replay = source === 'replay'
@@ -79,7 +81,18 @@ it.each(['replay', 'manual', 'sdk'] as const)('bounds root copies and delivers a
     const writes = commits.mock.calls.map(([state]) => state as { sources: { id: string; seq: number }[] })
     const positions = writes.map(state => state.sources.find(source => source.id === 'range-root')?.seq)
     expect(new Set(positions.filter(seq => seq !== undefined)).size).toBe(16)
+    await vi.waitFor(() => { expect(run.outbox.finalAcceptedPosition()).toBe(sent.length) })
+    expect(await backend.confirmReceipt('range', async query => ({
+      state: 'closed', through: query.through, trace_id: 'range-trace',
+    }), new AbortController().signal)).toBe(true)
     output.mockRestore()
+    expect(terminal).toHaveLength(2)
+    expect(terminal.join('')).not.toContain('range-root')
+    expect(terminal.join('')).not.toContain('An online question')
+    expect(terminal.map(line => JSON.parse(line.slice('DSH_HISTORY_DIAG_MONITOR_END '.length)))).toMatchObject([
+      { phase: 'queued', flushMs: expect.any(Number), drainMs: expect.any(Number), elapsedMs: expect.any(Number) },
+      { phase: 'closed', through: sent.length, elapsedMs: expect.any(Number) },
+    ])
     expect(timing).toHaveLength(1)
     expect(timing[0]).not.toContain('range-root')
     const duration: unknown = expect.any(Number)

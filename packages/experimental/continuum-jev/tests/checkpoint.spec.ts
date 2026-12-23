@@ -85,6 +85,106 @@ describe('prepared-receipt durability checkpoint', () => {
     } finally { clock.mockRestore() }
   })
 
+  it('runs independent relevance pages under one allowance and merges reversed responses in candidate order', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('parallel-selection'))
+    const jev = provider()
+    const first = Promise.withResolvers<undefined>()
+    const pages: string[][] = []
+    const reads: number[] = []
+    ctx.provide('sessionPersistence', { open: async () => ({
+      read: async (offset: number, length: number) => {
+        reads.push(length)
+        return { events: session.snapshotEvents().slice(offset, offset + length) }
+      },
+      [Symbol.asyncDispose]: async () => {},
+    }) } as never)
+    jev.decide = async (request) => {
+      const keys = Object.keys(request.questions)
+      pages.push(keys)
+      if (request.questions.m0) await first.promise
+      const answers = Object.fromEntries(keys.map(key => [key, { type: 'choice' as const, choice: 'keep', confidence: 0.9,
+        probabilities: { keep: 0.9, drop: 0.1 } }]))
+      return { kind: 'ok', spec: jev.resolve(request), response: { model: 'fake-model', answers } }
+    }
+    ctx.provide('jev', { ...jev, sessionScheduling: true } as never)
+    await ctx.plugin(ContinuumJevPlugin, { ...config, selection: 'rank', evidenceSelection: true,
+      relevanceConcurrency: 2, maxRecallQuestions: 32, maxCandidates: 32, maxRerankCandidates: 32 })
+    const rows = Array.from({ length: 34 }, (_, i) => ({ ...candidates[0], id: MemoryId(`row-${i}`) }))
+    const result = ctx.get('continuumMemorySelector')!.select({ session } as Agent, {
+      ...input, candidates: rows, targets: [{ text: 'test', purposes: ['fact'] }],
+    }, new AbortController().signal)
+    try {
+      await vi.waitFor(() => expect(pages).toHaveLength(2))
+    } finally { first.resolve(undefined) }
+    const selection = await result
+    expect(pages.map(page => page.length)).toEqual([16, 16])
+    expect(reads).toEqual([2])
+    expect(selection.selectedIds).toEqual(rows.slice(0, 32).map(row => row.id))
+  })
+
+  it('never ranks a later page past a failed one or starts a third page on failure', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('failed-page'))
+    const jev = provider()
+    const seen: string[] = []
+    const later = Promise.withResolvers<undefined>()
+    jev.decide = async (request) => {
+      seen.push(Object.keys(request.questions)[0]!)
+      if (request.questions.m0) {
+        await later.promise
+        return { kind: 'unknown', spec: jev.resolve(request), failure: { code: 'transport', message: 'offline' } }
+      }
+      later.resolve(undefined)
+      const answers = Object.fromEntries(Object.keys(request.questions).map(key => [key, {
+        type: 'choice' as const, choice: 'keep', confidence: 0.9, probabilities: { keep: 0.9, drop: 0.1 },
+      }]))
+      return { kind: 'ok', spec: jev.resolve(request), response: { model: 'fake-model', answers } }
+    }
+    ctx.provide('jev', { ...jev, sessionScheduling: true } as never)
+    ctx.provide('sessionPersistence', { open: async () => ({
+      read: async (offset: number, length: number) => ({ events: session.snapshotEvents().slice(offset, offset + length) }),
+      [Symbol.asyncDispose]: async () => {},
+    }) } as never)
+    await ctx.plugin(ContinuumJevPlugin, { ...config, selection: 'rank', evidenceSelection: true, relevanceConcurrency: 2 })
+    const result = await ctx.get('continuumMemorySelector')!.select({ session } as Agent, {
+      ...input, candidates: Array.from({ length: 33 }, (_, i) => ({ ...candidates[0], id: MemoryId(`row-${i}`) })),
+      targets: [{ text: 'test', purposes: ['fact'] }],
+    }, new AbortController().signal)
+    expect(result).toMatchObject({ failure: 'transport', selectedIds: [] })
+    expect(seen).toEqual(['m0', 'm16'])
+  })
+
+  it('sends neither relevance page when the durable readback changed one prepared request', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('corrupt-page'))
+    const jev = provider()
+    ctx.provide('jev', { ...jev, sessionScheduling: true } as never)
+    ctx.provide('sessionPersistence', { open: async () => ({
+      read: async (offset: number, length: number) => ({
+        events: session.snapshotEvents().slice(offset, offset + length).map((event, i) =>
+          i || event.type !== 'continuum/memory-decision' ? event : {
+            ...event, data: { ...event.data, evaluation: { ...event.data.evaluation, request: null } },
+          }),
+      }),
+      [Symbol.asyncDispose]: async () => {},
+    }) } as never)
+    await ctx.plugin(ContinuumJevPlugin, { ...config, selection: 'rank', evidenceSelection: true, relevanceConcurrency: 2 })
+    const result = await ctx.get('continuumMemorySelector')!.select({ session } as Agent, {
+      ...input, candidates: Array.from({ length: 20 }, (_, i) => ({ ...candidates[0], id: MemoryId(`row-${i}`) })),
+      targets: [{ text: 'test', purposes: ['fact'] }],
+    }, new AbortController().signal)
+    expect(jev.calls).toEqual([])
+    expect(result.selectedIds).toEqual([])
+    expect(result.failure).toBe('persistence-unavailable')
+  })
+
   it('keeps the remaining turn allowance for a smaller search after a local refusal', async () => {
     const ctx = new Context()
     contexts.push(ctx)

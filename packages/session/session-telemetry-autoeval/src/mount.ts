@@ -77,6 +77,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ...(config.maxStartupRecoverySessionBytes === undefined
       ? {} : { maxStartupRecoverySessionBytes: config.maxStartupRecoverySessionBytes }),
     limits: { maxBytes: config.maxQueueBytes, maxItems: config.maxQueueItems ?? 8192, batchItems: config.batchItems,
+      orderedBatchWrites: true,
       ...(config.reserveQueueItems === undefined ? {} : { reserveItems: config.reserveQueueItems }),
       ...(config.batchBytes === undefined ? {} : { batchBytes: config.batchBytes }) },
     automaticDelivery: {

@@ -529,7 +529,7 @@ export default class Jev extends TypertRemoteService {
   }
 
   private dispatchGroup(
-    provider: JevProvider, spec: JevSpec, signal?: AbortSignal, siblings?: AbortController, session?: object,
+    provider: JevProvider, spec: JevSpec, signal?: AbortSignal, siblings?: AbortController, session?: object, background = false,
   ): Promise<JevResponse> {
     const bytes = this.maxConcurrentRequests === undefined ? 0
       : provider instanceof SystemOneProvider ? provider.inputBytes(spec) : Buffer.byteLength(JSON.stringify(spec))
@@ -540,7 +540,7 @@ export default class Jev extends TypertRemoteService {
         ? selected?.info.endpoint !== provider.info.endpoint || selected.info.model !== provider.info.model
         : selected !== provider) throw new JevConfigurationError('The decision provider changed while queued')
       return provider.decide(spec, stop)
-    }, signal, siblings, session, Object.keys(spec.questions).length)
+    }, signal, siblings, session, Object.keys(spec.questions).length, background)
   }
 
   // Bytes bound the text contribution for byte-level BPE. Reserve extra room for each D3 prompt and its options.
@@ -730,19 +730,22 @@ export default class Jev extends TypertRemoteService {
    * @param provider - Provider pinned by the spec.
    * @param spec - Resolved decision.
    * @param signal - Caller cancellation.
+   * @param background - Keep every split group in the original scheduling class.
    * @returns One response holding every question's answer, with usage counters summed across groups.
    */
-  private async send(provider: JevProvider, spec: JevSpec, signal: AbortSignal | undefined, session?: object): Promise<JevResponse> {
+  private async send(
+    provider: JevProvider, spec: JevSpec, signal: AbortSignal | undefined, session?: object, background = false,
+  ): Promise<JevResponse> {
     const keys = Object.keys(spec.questions)
     const size = this.questionsPerRequest
-    if (size === undefined || keys.length <= size) return this.dispatchGroup(provider, spec, signal, undefined, session)
+    if (size === undefined || keys.length <= size) return this.dispatchGroup(provider, spec, signal, undefined, session, background)
     const groups = Array.from({ length: Math.ceil(keys.length / size) }, (_, index) => keys.slice(index * size, (index + 1) * size))
     const sibling = new AbortController()
     const groupSignal = signal === undefined ? sibling.signal : AbortSignal.any([signal, sibling.signal])
     const responses = await Promise.all(groups.map(async (group) => {
       try {
         const questions = Object.fromEntries(Object.entries(spec.questions).filter(([key]) => group.includes(key)))
-        return await this.dispatchGroup(provider, { ...spec, questions }, groupSignal, sibling, session)
+        return await this.dispatchGroup(provider, { ...spec, questions }, groupSignal, sibling, session, background)
       } catch (error) {
         sibling.abort(error)
         throw error
@@ -764,15 +767,16 @@ export default class Jev extends TypertRemoteService {
    * @param request - Host state and typed questions.
    * @param signal - Cancellation propagated to the caller.
    * @param session - Local queue owner; not sent to the provider.
+   * @param background - Indexing must yield to interactive queries under the shared burst limit.
    * @returns Validated result or a safe failure description.
    * @throws When the selected provider is unconfigured or not registered, or the caller cancels.
    */
-  async decide(request: JevRequest, signal?: AbortSignal, session?: object): Promise<JevOutcome> {
+  async decide(request: JevRequest, signal?: AbortSignal, session?: object, background = false): Promise<JevOutcome> {
     signal?.throwIfAborted()
     const spec = this.resolve(request)
     const provider = this.provider(spec.providerId)
     try {
-      const response = await this.send(provider, spec, signal, session)
+      const response = await this.send(provider, spec, signal, session, background)
       return { kind: 'ok', spec, response }
     } catch (error) {
       if (signal?.aborted) throw error

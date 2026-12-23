@@ -205,6 +205,8 @@ export interface ContinuumJevConfig {
   readonly compactBatchRows?: number
   /** Process-wide tag batch ceiling. Omission allows four native batches or one legacy position batch. */
   readonly batchTagConcurrency?: number
+  /** Independent relevance pages in flight per selector, under the shared session and transport budgets. */
+  readonly relevanceConcurrency?: number
   /**
    * Candidate count at most sent to Reflex relevance (K1), from 1 to 128.
    * Omitted means the protocol limit when the caller supplies no limits.
@@ -451,6 +453,7 @@ export const ContinuumJevProfileConfig = z.object({
   noMatchProtectAtLeast: z.number().min(0).max(1),
   compactBatchRows: z.union([z.const(1), z.const(2)]).default(1),
   batchTagConcurrency: z.union([z.const(1), z.const(2), z.const(4)]),
+  relevanceConcurrency: z.union([z.const(1), z.const(2)]).default(1),
   maxQuotedChars: z.number().step(1).min(1).default(600),
   maxQueryChars: z.number().step(1).min(1).default(500),
   minConfidence: z.number(),
@@ -605,6 +608,10 @@ async function confirmRange(
         if (!stored) break
         if (stored.seq === event.seq && stored.type === event.type && receiptIdentity(stored) === receiptIdentity(event)
           && (event.type !== 'continuum/history-projection' || isDeepStrictEqual(stored.data, event.data))
+          && (event.type !== 'continuum/memory-decision' || (stored.type === event.type
+            && isDeepStrictEqual(stored.data.evaluation?.request, event.data.evaluation?.request)
+            && isDeepStrictEqual(stored.data.evaluation?.routing?.request, event.data.evaluation?.routing?.request)
+            && isDeepStrictEqual(stored.data.baselineIds, event.data.baselineIds)))
           && (event.type !== 'continuum/memory-admission' || (stored.type === event.type
             && isDeepStrictEqual(stored.data.request, event.data.request)
             && isDeepStrictEqual(stored.data.candidateIds, event.data.candidateIds)))) continue
@@ -668,10 +675,14 @@ class ContinuumJevPlugin extends Service {
     let active = true
     ctx.effect(() => () => { active = false })
     // A replay can prepare multiple same-session writes synchronously. A gap or a different owner starts a new read.
-    const checks = new WeakMap<AbortSignal, { session: Session; events: PreparedEvent[]; done: Promise<SessionSeq | undefined> }>()
+    const checks = new WeakMap<Session, {
+      events: PreparedEvent[]
+      signals: Set<AbortSignal>
+      done: Promise<SessionSeq | undefined>
+    }>()
     const checkpoint = (agent: Agent, signal: AbortSignal, failed?: (stage: CheckpointFailure) => void) => async (event: PreparedEvent) => {
-      const verify = (events: PreparedEvent[]) => confirmRange(
-        agent, events, ctx.get('sessionPersistence'), ctx.get('sessions'), signal, {
+      const verify = (events: PreparedEvent[], stop = signal) => confirmRange(
+        agent, events, ctx.get('sessionPersistence'), ctx.get('sessions'), stop, {
           warn(message: string) {
             ctx.logger.warn(message)
             const home = process.env.DSH_HOME
@@ -681,20 +692,43 @@ class ContinuumJevPlugin extends Service {
           },
         }, undefined, failed,
       )
-      if (!config.batchTagScoring || event.type !== 'continuum/memory-admission') return verify([event])
-      const previous = checks.get(signal)
+      const relevance = config.relevanceConcurrency === 2 && event.type === 'continuum/memory-decision'
+      if (!relevance && (!config.batchTagScoring || event.type !== 'continuum/memory-admission')) return verify([event])
+      signal.throwIfAborted()
+      const session = agent.session
+      const previous = checks.get(session)
       const last = previous?.events.at(-1)
-      if (previous?.session === agent.session && last && Number(last.seq) + 1 === Number(event.seq)) {
+      if (previous && last?.type === event.type && Number(last.seq) + 1 === Number(event.seq)
+        && previous.events.length < MAX_JEV_QUESTIONS && (!relevance || previous.signals.has(signal))) {
         previous.events.push(event)
-        return await previous.done === undefined ? undefined : event.seq
+        previous.signals.add(signal)
+        const verified = await previous.done
+        signal.throwIfAborted()
+        return verified === undefined ? undefined : event.seq
       }
       const events = [event]
-      const done = new Promise<void>(resolve => setImmediate(resolve)).then(() => {
-        if (checks.get(signal)?.events === events) checks.delete(signal)
-        return verify(events)
+      const signals = new Set([signal])
+      const done = new Promise<void>(resolve => setImmediate(resolve)).then(async () => {
+        if (checks.get(session)?.events === events) checks.delete(session)
+        if (signals.size === 1) return verify(events)
+        // One cancelled window cannot cancel a sibling's readback. Each caller rechecks its own signal.
+        const controller = new AbortController()
+        const cancel = () => {
+          if ([...signals].every(item => item.aborted)) controller.abort()
+        }
+        for (const item of signals) item.addEventListener('abort', cancel, { once: true })
+        try {
+          cancel()
+          controller.signal.throwIfAborted()
+          return await verify(events, controller.signal)
+        } finally {
+          for (const item of signals) item.removeEventListener('abort', cancel)
+        }
       })
-      checks.set(signal, { session: agent.session, events, done })
-      return done
+      checks.set(session, { events, signals, done })
+      const verified = await done
+      signal.throwIfAborted()
+      return verified
     }
     const admissionReceipts = new WeakMap<readonly SessionEvent[], Map<string, SessionEvent<'continuum/memory-admission'>[]>>()
     const savedReceipts = (events: readonly SessionEvent[], writeId: string) => {
@@ -1194,6 +1228,7 @@ const REFLEX_DISABLED = 'reflex-disabled'
  * @param isCurrent - lifecycle check before and after dispatch.
  * @param signal - cancellation propagated to Jev.
  * @param prepare - durable checkpoint; an undefined return prevents dispatch.
+ * @param background - Let interactive questions overtake indexing work within the existing burst limit.
  * @param strictSelection - report resolution failures and require valid relevance probabilities for active recall.
  * @returns every question's probability, or the fallback reason.
  */
@@ -1207,7 +1242,7 @@ interface PrivateReceiptPreparation {
 async function askBatch(
   jev: ContinuumJev, config: ContinuumJevConfig, unresolved: JevRequest, keys: readonly string[], isCurrent: (() => boolean) | undefined,
   signal: AbortSignal | undefined, prepare: ((request: JevRequest) => Promise<Prepared>) | undefined,
-  strictSelection = false, privateReceipt?: PrivateReceiptPreparation, session?: object, deadline?: number,
+  strictSelection = false, privateReceipt?: PrivateReceiptPreparation, session?: object, deadline?: number, background = false,
 ): Promise<BatchOutcome> {
   let request: JevSpec
   try {
@@ -1257,7 +1292,7 @@ async function askBatch(
   if (remaining <= 0) return { kind: 'fallback', reason: 'request-budget', failure: 'deadline', request, ...prepared }
   let outcome: JevOutcome
   try {
-    outcome = await decideWithTimeout(jev, request, signal, Math.min(config.timeoutMs, remaining), session)
+    outcome = await decideWithTimeout(jev, request, signal, Math.min(config.timeoutMs, remaining), session, background)
   } catch (error) {
     signal?.throwIfAborted()
     if (error instanceof JevDisabledError) return { kind: 'fallback', reason: 'provider-unavailable', failure: REFLEX_DISABLED, request, ...prepared }
@@ -1424,6 +1459,94 @@ function positiveKeys(keys: readonly string[], scores: readonly number[], thresh
 
 type TaxonomyBatchOutcome = BatchOutcome & { readonly batches?: readonly TaxonomyBatchReceipt[] }
 
+interface FacetMember {
+  readonly questions: ReturnType<typeof writeQuestions>['questions']
+  readonly current: () => boolean
+  readonly signal: AbortSignal | undefined
+  readonly prepare: ((request: JevRequest) => Promise<Prepared>) | undefined
+  readonly single: () => Promise<TaxonomyBatchOutcome>
+  readonly reply: PromiseWithResolvers<TaxonomyBatchOutcome>
+}
+
+// A topic batch already pins owner, role, model, policy and both write identities. Never join unrelated writes.
+const pendingFacets = new WeakMap<object, Map<string, FacetMember>>()
+
+async function scoreWriteFacets(
+  jev: ContinuumJev, config: ContinuumJevConfig, owner: object, batchId: string, row: number, member: FacetMember,
+): Promise<TaxonomyBatchOutcome> {
+  const pending = pendingFacets.get(owner) ?? new Map<string, FacetMember>()
+  pendingFacets.set(owner, pending)
+  const key = `${batchId}:${row}`
+  const peerKey = `${batchId}:${1 - row}`
+  const peer = pending.get(peerKey)
+  if (!peer) {
+    if (pending.has(key)) return member.single()
+    pending.set(key, member)
+    setImmediate(() => {
+      if (pending.get(key) !== member) return
+      pending.delete(key)
+      member.reply.resolve(member.single())
+    })
+    return member.reply.promise
+  }
+  pending.delete(peerKey)
+  const members = row === 0 ? [member, peer] as const : [peer, member] as const
+  const entries = members.map((m, i) => Object.entries(m.questions).map(([name, question]) =>
+    [name.replace(/^s0_/u, `s${i}_`), question] as const))
+  const questions = Object.fromEntries(entries.flat())
+  const keys = Object.keys(questions)
+  const request = { state: {}, questions }
+  const fits = () => {
+    if (keys.length > MAX_JEV_QUESTIONS || !!peer.prepare !== !!member.prepare) return false
+    try {
+      const resolved = jev.resolve(request)
+      return Buffer.byteLength(JSON.stringify(resolved)) <= config.maxRequestBytes
+        && (jev.fitsNoulBatch?.({ model: resolved.model, state: {}, questions }) ?? true)
+    } catch { return false }
+  }
+  if (!fits()) {
+    peer.reply.resolve(peer.single())
+    return member.single()
+  }
+  const current = () => members.every(m => !m.signal?.aborted && m.current())
+  const signals = members.flatMap(m => m.signal ? [m.signal] : [])
+  const stop = signals.length ? AbortSignal.any(signals) : undefined
+  const prepared: Prepared[] = []
+  const dispatch = async () => {
+    stop?.throwIfAborted()
+    if (!current()) return { kind: 'fallback', reason: 'invalidated', failure: 'invalidated', request: null } as const
+    return askBatch(jev, config, request, keys, current, stop, member.prepare && (async (resolved) => {
+      // Each source has its own persistent prepare record, even when there is just one wire request.
+      const checks = await Promise.allSettled(members.map(m => m.prepare?.(resolved)))
+      for (const check of checks) {
+        if (check.status === 'rejected') throw check.reason
+        prepared.push(check.value)
+      }
+      return prepared.every(seq => typeof seq === 'number') ? prepared[0] : undefined
+    }), true, undefined, owner, undefined, true)
+  }
+  const shared = dispatch()
+  for (const [index, item] of members.entries()) {
+    item.reply.resolve(shared.then((result) => {
+      const { preparedSeq: _shared, ...body } = result
+      const seq = prepared[index]
+      const own = typeof seq === 'number' ? { preparedSeq: seq } : {}
+      if (body.kind === 'fallback') return { ...body, ...own }
+      const { usage, answers, model } = body.response
+      const part = entries[index]
+      if (part === undefined) throw new JevProtocolError('Missing facet partition')
+      const start = index === 0 ? 0 : entries[0]?.length ?? 0
+      return { ...body, ...own, probabilities: body.probabilities.slice(start, start + part.length),
+        response: { model, answers: Object.fromEntries(part.map(([name]) => {
+          const answer = answers[name]
+          if (answer === undefined) throw new JevProtocolError('Missing facet decision')
+          return [name, answer]
+        })), ...(index === 0 && usage ? { usage } : {}) } }
+    }))
+  }
+  return member.reply.promise
+}
+
 async function askBatches(
   jev: ContinuumJev, config: ContinuumJevConfig, unresolved: JevRequest, keys: readonly string[],
   isCurrent: (() => boolean) | undefined, signal: AbortSignal | undefined,
@@ -1431,7 +1554,7 @@ async function askBatches(
   strict: boolean,
   session?: object,
   stateFor?: (keys: readonly string[]) => JevRequest['state'],
-  pageSize?: number, deadline?: number,
+  pageSize?: number, deadline?: number, background = false,
 ): Promise<TaxonomyBatchOutcome> {
   const previous: TaxonomyBatchReceipt[] = []
   const probabilities: number[] = []
@@ -1449,7 +1572,7 @@ async function askBatches(
     const batch = await askBatch(jev, { ...config, timeoutMs: Math.min(config.timeoutMs, remainingMs) },
       request, nextKeys, isCurrent, signal,
       prepare === undefined ? undefined : resolved => prepare(resolved, [...previous]),
-      strict, undefined, session, deadline)
+      strict, undefined, session, deadline, background)
     // Only the local size check runs before preparation. Never split and resend a failed dispatch.
     if (stateFor && batch.kind === 'fallback' && batch.failure === 'request-budget' && batch.request === null && nextKeys.length > 1) {
       width = Math.ceil(nextKeys.length / 2)
@@ -1756,13 +1879,11 @@ export async function selectContinuumMemory(
     let width = MAX_JEV_QUESTIONS
     let charged = 0
     const oversized: MemoryId[] = []
-    while (offset < rows.length && (charged < budget || memory)) {
-      signal?.throwIfAborted()
-      if (input.isCurrent?.() === false) return fallback('invalidated', 'invalidated')
+    const makePage = (from: number, allowance: number) => {
       const hits: { index: number; id: MemoryId; decision: ReusedChoice }[] = []
       const page: { row: MemorySelectionCandidate; index: number; hash?: string }[] = []
-      let end = offset
-      for (; end < rows.length && end < offset + width; end++) {
+      let end = from
+      for (; end < rows.length && end < from + width; end++) {
         const row = rows[end]
         if (!row) break
         const hash = rowKey(row)
@@ -1770,25 +1891,9 @@ export async function selectContinuumMemory(
         if (hit && hit.answer.type === 'choice') {
           hits.push({ index: end, id: row.id, decision: hit })
         } else {
-          if (charged + page.length >= budget) break
+          if (page.length >= allowance) break
           page.push({ row, index: end, ...(hash ? { hash } : {}) })
         }
-      }
-      const mergeHits = () => {
-        for (const { index, id, decision: { key, answer } } of hits) {
-          bindings.push({ key, candidateId: id, stage: 'relevance' })
-          reusedAnswers.set(key, answer)
-          if (answer.type === 'choice' && answer.choice === 'keep') {
-            kept.offer(index, answer.confidence)
-            keptCount++
-          }
-        }
-      }
-      if (!page.length) {
-        mergeHits()
-        if (end === offset) break
-        offset = end
-        continue
       }
       const questions = Object.fromEntries(page.map(({ row, index }) => {
         const context = row.linked?.flatMap((link) => {
@@ -1804,53 +1909,103 @@ export async function selectContinuumMemory(
         }]
       }))
       const keys = Object.keys(questions)
+      return { page, hits, end, keys, questions }
+    }
+    type Page = ReturnType<typeof makePage>
+    const sendPage = async ({ page, keys, questions }: Page): Promise<BatchOutcome> => {
       const remainingMs = Math.ceil(deadline - performance.now())
-      if (remainingMs <= 0) break
-      const result = await askBatch(jev, { ...config, timeoutMs: Math.min(config.timeoutMs, remainingMs) },
+      if (remainingMs <= 0) return { kind: 'fallback', reason: 'request-budget', failure: 'deadline', request: null }
+      return askBatch(jev, { ...config, timeoutMs: Math.min(config.timeoutMs, remainingMs) },
         { state: { query }, questions }, keys, input.isCurrent, signal,
         beforeDispatch && (request => beforeDispatch({ ...fallback('prepared', 'pending', request), baselineIds: page.map(({ row }) => row.id),
           evaluation: { ...recorded, version: 1, strategy: 'batch-relevance', phase: 'prepared', reason: 'prepared',
             request, rankedIds: [], unscoredIds: page.map(({ row }) => row.id) } })),
         true, undefined, agent && sessionOwner(agent), deadline)
-      if (result.kind === 'fallback') {
-        if (result.failure === 'request-budget' && !result.request) {
-          // Only a local byte refusal can be split. A single oversize excerpt is not a drop.
-          if (page.length > 1) width = Math.ceil(page.length / 2)
-          else {
-            mergeHits()
-            for (const { row } of page) oversized.push(row.id)
-            width = MAX_JEV_QUESTIONS
-            offset = end
+    }
+    // Never speculate past a local rejection: an oversized page must still be split before dispatch.
+    const fits = ({ questions }: Page) => {
+      try {
+        return Buffer.byteLength(JSON.stringify(jev.resolve({ state: { query }, questions }))) <= config.maxRequestBytes
+      } catch { return false }
+    }
+    const parallel = config.relevanceConcurrency === 2 && jev.sessionScheduling && agent !== undefined
+    while (offset < rows.length && (charged < budget || memory)) {
+      signal?.throwIfAborted()
+      if (input.isCurrent?.() === false) return fallback('invalidated', 'invalidated')
+      const first = makePage(offset, budget - charged)
+      if (first.end === offset) break
+      const pages = [first]
+      const left = budget - charged - first.page.length
+      if (parallel && width === MAX_JEV_QUESTIONS && first.page.length && first.end < rows.length && left > 0 && fits(first)) {
+        const second = makePage(first.end, left)
+        if (second.page.length && fits(second)) pages.push(second)
+      }
+      if (performance.now() >= deadline && first.page.length) break
+      // Drain both calls even on cancellation. Only the contiguous successful prefix may affect ranking.
+      const settled = await Promise.allSettled(pages.map(p => p.page.length ? sendPage(p) : undefined))
+      signal?.throwIfAborted()
+      if (input.isCurrent?.() === false) return fallback('invalidated', 'invalidated')
+      for (const [position, { page, hits, end }] of pages.entries()) {
+        const outcome = settled[position]
+        if (outcome === undefined) throw new Error('Relevance page did not settle')
+        if (outcome.status === 'rejected') throw outcome.reason
+        const result = outcome.value
+        const mergeHits = () => {
+          for (const { index, id, decision: { key, answer } } of hits) {
+            bindings.push({ key, candidateId: id, stage: 'relevance' })
+            reusedAnswers.set(key, answer)
+            if (answer.type === 'choice' && answer.choice === 'keep') {
+              kept.offer(index, answer.confidence)
+              keptCount++
+            }
           }
+        }
+        if (!result) {
+          mergeHits()
+          if (end === offset) break
+          offset = end
           continue
         }
-        const failed = fallback(result.reason, result.failure, result.request, result.preparedSeq, 'relevance', result.httpStatus)
-        if (result.reason === 'invalidated' || result.reason === 'privacy-denied' || result.reason === 'provider-unavailable') return failed
-        // Only earlier, settled answers can contribute. The failed request has no usable verdict.
-        const selectedIds = top()
-        return { ...failed, ...(bindings.length ? { outcome: 'jev' as const, selectedIds } : {}),
-          ...(reusedAnswers.size ? { reusedAnswers } : {}),
-          evaluation: { ...failed.evaluation, batches: receipts, rankedIds: selectedIds, questionBindings: bindings,
-            unscoredIds: [...oversized, ...rows.slice(offset).map(row => row.id)],
-            annotations: targets.map((_, target) => ({ target, ids: [], kind: 'range-incomplete' })) } }
-      }
-      mergeHits()
-      receipts.push({ request: result.request, response: result.response,
-        ...(result.preparedSeq === undefined ? {} : { preparedSeq: result.preparedSeq }) })
-      for (const { row, index, hash } of page) {
-        const key = `m${index}`
-        const answer = result.response.answers[key]
-        if (answer?.type !== 'choice') throw new JevProtocolError('Missing keep/drop decision')
-        bindings.push({ key, candidateId: row.id, stage: 'relevance' })
-        if (answer.choice === 'keep') {
-          kept.offer(index, answer.confidence)
-          keptCount++
+        if (result.kind === 'fallback') {
+          if (result.failure === 'request-budget' && !result.request) {
+            // Only a local byte refusal can be split. A single oversize excerpt is not a drop.
+            if (page.length > 1) width = Math.ceil(page.length / 2)
+            else {
+              mergeHits()
+              for (const { row } of page) oversized.push(row.id)
+              width = MAX_JEV_QUESTIONS
+              offset = end
+            }
+            break
+          }
+          const failed = fallback(result.reason, result.failure, result.request, result.preparedSeq, 'relevance', result.httpStatus)
+          if (result.reason === 'invalidated' || result.reason === 'privacy-denied' || result.reason === 'provider-unavailable') return failed
+          // Only earlier, settled answers can contribute. The failed request has no usable verdict.
+          const selectedIds = top()
+          return { ...failed, ...(bindings.length ? { outcome: 'jev' as const, selectedIds } : {}),
+            ...(reusedAnswers.size ? { reusedAnswers } : {}),
+            evaluation: { ...failed.evaluation, batches: receipts, rankedIds: selectedIds, questionBindings: bindings,
+              unscoredIds: [...oversized, ...rows.slice(offset).map(row => row.id)],
+              annotations: targets.map((_, target) => ({ target, ids: [], kind: 'range-incomplete' })) } }
         }
-        if (hash && memory && memory.pending.size < config.maxRequestBytes) memory.pending.set(hash, { key, answer })
-        charged++
+        mergeHits()
+        receipts.push({ request: result.request, response: result.response,
+          ...(result.preparedSeq === undefined ? {} : { preparedSeq: result.preparedSeq }) })
+        for (const { row, index, hash } of page) {
+          const key = `m${index}`
+          const answer = result.response.answers[key]
+          if (answer?.type !== 'choice') throw new JevProtocolError('Missing keep/drop decision')
+          bindings.push({ key, candidateId: row.id, stage: 'relevance' })
+          if (answer.choice === 'keep') {
+            kept.offer(index, answer.confidence)
+            keptCount++
+          }
+          if (hash && memory && memory.pending.size < config.maxRequestBytes) memory.pending.set(hash, { key, answer })
+          charged++
+        }
+        offset = end
+        width = Math.min(MAX_JEV_QUESTIONS, width * 2)
       }
-      offset = end
-      width = Math.min(MAX_JEV_QUESTIONS, width * 2)
     }
     const selected = top()
     const unscoredIds = [...oversized, ...rows.slice(offset).map(row => row.id)]
@@ -2292,7 +2447,7 @@ export async function admitContinuumMemory(
     const keys = input.candidates.flatMap((_candidate, index) => tags.map((_tag, position) => key(index, position)))
     batch = await askBatches(
       jev, config, unresolved, keys, input.isCurrent, signal, prepare,
-      identity !== undefined && tags.length > MAX_JEV_QUESTIONS,
+      identity !== undefined && tags.length > MAX_JEV_QUESTIONS, agent && sessionOwner(agent), undefined, undefined, undefined, true,
     )
   }
   if (batch.kind === 'fallback') return {
@@ -2323,8 +2478,20 @@ export async function admitContinuumMemory(
     const previous = [...batch.batches ?? [], { request: batch.request, response: batch.response,
       ...(batch.preparedSeq === undefined ? {} : { preparedSeq: batch.preparedSeq }) }]
     if (names.length) {
-      facetDecision = await askBatches(jev, config, { state: {}, questions: fields.questions }, names, input.isCurrent, signal,
-        prepare && ((request, earlier) => prepare(request, [...previous, ...earlier])), true, agent && sessionOwner(agent), () => ({}))
+      const owner = agent && sessionOwner(agent)
+      const single = () => askBatches(jev, config, { state: {}, questions: fields.questions }, names, input.isCurrent, signal,
+        prepare && ((request, earlier) => prepare(request, [...previous, ...earlier])), true, owner, () => ({}), undefined, undefined, true)
+      const state = batch.request.state
+      const paired = config.compactNativeTags && config.compactBatchRows === 2 && input.candidates.length === 1
+        && names.length < MAX_JEV_QUESTIONS && typeof state === 'object' && state !== null
+        && 'batchId' in state && typeof state.batchId === 'string' && 'rowOffset' in state
+        && (state.rowOffset === 0 || state.rowOffset === 1) && 'candidateIds' in state
+        && Array.isArray(state.candidateIds) && state.candidateIds.length === 2
+        ? { id: state.batchId, offset: state.rowOffset } : undefined
+      facetDecision = owner && paired ? await scoreWriteFacets(jev, config, owner, paired.id, paired.offset, {
+        questions: fields.questions, signal, single, current: input.isCurrent ?? (() => true),
+        prepare: prepare && (request => prepare(request, previous)), reply: Promise.withResolvers<TaxonomyBatchOutcome>(),
+      }) : await single()
       if (facetDecision.kind === 'answered') facets = fields.decode(positiveKeys(names, facetDecision.probabilities, minTagProbability))
     }
   }
@@ -2479,7 +2646,7 @@ export class ContinuumJevTimeoutError extends Error {
 }
 
 async function decideWithTimeout(
-  jev: ContinuumJev, request: JevRequest, signal: AbortSignal | undefined, timeoutMs: number, session?: object,
+  jev: ContinuumJev, request: JevRequest, signal: AbortSignal | undefined, timeoutMs: number, session?: object, background = false,
 ): Promise<JevOutcome> {
   const controller = new AbortController()
   const cancelled = Promise.withResolvers<never>()
@@ -2495,7 +2662,7 @@ async function decideWithTimeout(
     timeout.reject(new ContinuumJevTimeoutError())
   }, timeoutMs)
   try {
-    return await Promise.race([jev.decide(request, controller.signal, session), timeout.promise, cancelled.promise])
+    return await Promise.race([jev.decide(request, controller.signal, session, background), timeout.promise, cancelled.promise])
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', forwardAbort)
@@ -2518,6 +2685,9 @@ function assertConfig(config: ContinuumJevConfig): void {
     if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) throw new TypeError(`${name} must be a positive safe integer`)
   }
   const tags = questionTags(config)
+  if (config.relevanceConcurrency !== undefined && ![1, 2].includes(config.relevanceConcurrency)) {
+    throw new TypeError('relevanceConcurrency must be 1 or 2')
+  }
   if (config.batchTagConcurrency !== undefined && ![1, 2, 4].includes(config.batchTagConcurrency)) {
     throw new TypeError('batchTagConcurrency must be 1, 2 or 4')
   }

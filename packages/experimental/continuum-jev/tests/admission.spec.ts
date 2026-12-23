@@ -74,6 +74,17 @@ describe('Continuum compaction admission judgement', () => {
     expect(provider.calls.slice(1)).toHaveLength(1)
   })
 
+  it('schedules both ordinary topic and facet requests as background work on the same session', async () => {
+    const provider = fake([1, 0])
+    const decide = vi.spyOn(provider, 'decide')
+    const owner = {} as Agent
+    const result = await admitContinuumMemory(provider, { ...tagged, evidenceSelection: true }, {
+      candidates: [memory('fact', 'I use it two hours.')], preserveRecord: true,
+    }, undefined, undefined, owner)
+    expect(result.reason).toBe('judged')
+    expect(decide.mock.calls.map(args => args.slice(2))).toEqual([[owner, true], [owner, true]])
+  })
+
   it('reports incomplete facets separately from a successful topic judgement', async () => {
     const provider = fake([1, 0])
     const result = await admitContinuumMemory({ ...provider, decide: async (request) => {
@@ -432,6 +443,26 @@ describe('Continuum Reflex admitter service', () => {
     await fiber
     return { ctx, fiber }
   }
+
+  it('shares one durable read across adjacent preparations from independent replay windows', async () => {
+    const scorePositions = vi.fn(async (request: { count: number }) => ({ model: 'fake-model', usage: { inputTokens: 500, outputTokens: 1 }, jev_scores: {
+      version: 1 as const, yes_id: 7179 as const, no_id: 2233 as const,
+      positions: Array.from({ length: request.count }, (_, i) => 10 + 6 * i),
+      yes: Array.from({ length: request.count }, () => -0.1), no: Array.from({ length: request.count }, () => -3),
+    } }))
+    const { ctx } = await mount('active', { persistence: true, batchTagScoring: true, jev: {
+      ...fake(), providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }), scorePositions,
+    } })
+    const agent = await ctx.agentLoop.create(SessionId('two-windows'), { provider: 'recording', model: 'recording' })
+    const open = vi.spyOn(ctx.sessionPersistence, 'open')
+    try {
+      const admit = ctx.get('continuumMemoryAdmitter')!
+      const results = await Promise.all(['x', 'y'].map(id => admit.classifyStoredMessage!(agent,
+        { id, content: `I bought ${id}.` }, id, () => true, new AbortController().signal)))
+      expect(results.map(value => value?.id)).toEqual(['x', 'y'])
+      expect(open.mock.calls.filter(([, mode]) => mode === 'read')).toHaveLength(1)
+    } finally { open.mockRestore() }
+  })
 
   it('scores same-role statements together and keeps each original write independently attributable', async () => {
     const provider = fake()
@@ -802,6 +833,41 @@ describe('Continuum Reflex admitter service', () => {
     expect(sizes).toEqual([[50], [50], [51, 51]])
     expect(pair.map(row => row.failure)).toEqual(['invalid-response', 'invalid-response'])
     expect(scoreChoiceBatch).toHaveBeenCalledTimes(3)
+  })
+
+  it('packs small write facets without mixing source offsets, receipts or usage', async () => {
+    const owner = {} as Agent
+    const policy = { ...config, batchTagScoring: true, singleQuestionTags: true, compactNativeTags: true,
+      compactBatchRows: 2, evidenceSelection: true }
+    const provider = fake()
+    const jev: ContinuumJev = {
+      ...provider, nativeNoulBatch: true, fitsChoiceBatch: () => true,
+      providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }),
+      scoreChoiceBatch: async request => ({ model: 'fake-model', usage: { inputTokens: 10, outputTokens: 0 }, answers: Object.fromEntries(
+        Object.entries(request.questions).map(([key, q]) => {
+          const ids = Object.keys(q.criteria)
+          return [key, { type: 'choice', choice: ids[0]!, confidence: 0.9,
+            probabilities: Object.fromEntries(ids.map((id, i) => [id, i === 0 ? 0.9 : 0.1 / (ids.length - 1)])) }]
+        }),
+      ) }),
+      decide: async (request) => {
+        provider.calls.push(request)
+        return { kind: 'ok', spec: provider.resolve(request), response: { model: 'fake-model', usage: { inputTokens: 19, outputTokens: 0 },
+          answers: Object.fromEntries(Object.entries(request.questions).map(([key, q]) => [key,
+            { type: 'noul', noul: q.instructions?.includes('tea') && key.endsWith('state') ? 1 : 0 }])) } }
+      },
+    }
+    const receipts: JevRequest[][] = [[], []]
+    const results = await Promise.all(['I use tea.', 'I use coffee.'].map((text, i) => admitContinuumMemory(jev, policy,
+      { candidates: [memory(`id${i}`, text)], preserveRecord: true, writeId: `w${i}` }, undefined,
+      async (row) => { receipts[i]!.push(row.request!); return SessionSeq(i * 10 + receipts[i]!.length) }, owner)))
+    expect(results.map(result => result.reason)).toEqual(['judged', 'judged'])
+    expect(provider.calls).toHaveLength(1)
+    expect(Object.keys(provider.calls[0]!.questions)).toHaveLength(16)
+    expect(results.map(r => r.facets?.[0]?.flatMap(span => span.labels))).toEqual([['state'], []])
+    expect(results.map(r => r.facetDecision?.preparedSeq)).toEqual([2, 12])
+    for (const prepared of receipts) expect(prepared[1]).toEqual(provider.calls[0])
+    expect(results.map(r => r.facetDecision?.kind === 'answered' && r.facetDecision.response.usage?.inputTokens)).toEqual([19, undefined])
   })
 
   it('coalesces two same-role user messages only at compactBatchRows 2 while keeping each write independently attributed', async () => {

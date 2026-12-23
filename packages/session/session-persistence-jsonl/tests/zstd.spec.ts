@@ -404,6 +404,48 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
     }
   })
 
+  it('checks every old byte once but only admits the new events again after a live append', async () => {
+    const root = await freshRoot()
+    const ctx = await mount(root)
+    const m = meta('verified-live-read', '/work')
+    const path = logPath(root, m.cwd, m.id, 'zstd')
+    const log = oneTurnLog()
+    await using writer = await ctx.sessionPersistence.create(m)
+    await writer.append(log.slice(0, 3))
+    await readAll(ctx.sessionPersistence, m.id)
+    const before = (await stat(path)).size
+    await writer.append(log.slice(3))
+    const after = (await stat(path)).size
+    const output = vi.spyOn(process.stderr, 'write').mockReturnValue(true)
+    vi.stubEnv('DSH_HISTORY_DIAGNOSTICS', '1')
+    try {
+      expect((await readAll(ctx.sessionPersistence, m.id)).events).toEqual(log)
+      const reads = output.mock.calls.map(([line]) => String(line)).filter(line => line.startsWith('DSH_HISTORY_DIAG_JSONL '))
+      expect(reads).toHaveLength(1)
+      expect(JSON.parse(reads.join('').slice('DSH_HISTORY_DIAG_JSONL '.length))).toMatchObject({
+        readBytes: after, hashedBytes: after, verifiedPrefixBytes: before, decodedBytes: after - before,
+        validatedEvents: log.length - 3, reusedEvents: 3,
+      })
+      expect(reads.join('')).not.toContain(m.id)
+    } finally {
+      output.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('rejects an invalid newly appended event even when the preceding events were verified', async () => {
+    const root = await freshRoot()
+    const ctx = await mount(root)
+    const m = meta('refuse-new-required-event', '/work')
+    await using writer = await ctx.sessionPersistence.create(m)
+    const log = oneTurnLog()
+    await writer.append(log)
+    await readAll(ctx.sessionPersistence, m.id)
+    const event = { type: 'future/required', seq: log.length, time: 20, data: {} }
+    await appendFile(logPath(root, m.cwd, m.id, 'zstd'), await compressZstdFrame(JSON.stringify(event) + '\n'))
+    await expect(readAll(ctx.sessionPersistence, m.id)).rejects.toThrow(/future\/required/)
+  })
+
   it('freezes only the newly decoded suffix when a live writer appends to a verified prefix', async () => {
     const root = await freshRoot()
     const ctx = await mount(root)

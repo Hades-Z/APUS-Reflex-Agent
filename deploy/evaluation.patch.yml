@@ -200,6 +200,7 @@
         singleQuestionTags: !!js 'process.env.CONTINUUM_JEV_NO_MATCH_TAGS === "true" || process.env.CONTINUUM_JEV_SINGLE_QUESTION_TAGS === "true"'
         noMatchTags: !!js 'process.env.CONTINUUM_JEV_NO_MATCH_TAGS === "true"'
         compactNativeTags: !!js 'process.env.JEV_PROTOCOL?.trim() === "openjev"'
+        relevanceConcurrency: !!js 'Number(process.env.CONTINUUM_JEV_RELEVANCE_CONCURRENCY ?? 1)'
         compactBatchRows: !!js 'Number(process.env.CONTINUUM_JEV_COMPACT_BATCH_ROWS ?? 1)'
         batchTagConcurrency: !!js 'Number(process.env.CONTINUUM_JEV_BATCH_TAG_CONCURRENCY ?? (process.env.JEV_PROTOCOL?.trim() === "openjev" ? 4 : 1))'
         evidenceSelection: true

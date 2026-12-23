@@ -353,6 +353,34 @@ describe('SDK history admission', () => {
     expect(replay).toMatchObject({ replayedMessages: 2, uncoveredSources: 1, canPrompt: false })
   })
 
+  it('does not cover a skipped turn between two execution windows received out of order', async () => {
+    const { memory, server } = setup(true)
+    let published = false
+    memory.whenSettled.mockImplementation(async (agent: Agent) => {
+      const session = agent.session
+      const events = session.snapshotEvents()
+      const starts = events.filter(event => event.type === 'step/start')
+      const ends = events.filter(event => event.type === 'step/end')
+      if (published || ends.length !== 3) return
+      published = true
+      for (const index of [2, 0]) {
+        const end = ends[index]!
+        session.append('continuum/memory-write-candidates', {
+          version: 1, writeId: `execution-${index}`, origin: 'execution', status: 'skipped',
+          triggerRef: { sessionId: session.id, eventSeq: end.seq, eventType: 'step/end' },
+          window: { kind: 'execution', stepStartSeq: starts[index]!.seq, stepEndSeq: end.seq },
+          candidates: [], exclusions: [],
+          coverage: { sourceWindowComplete: true, candidateListComplete: true, missingEvidence: [] },
+        })
+      }
+    })
+    const replay = await server.replayHistory({
+      replayId: 'gap', sessionId: 'gap', historyMessages: [...history, ...history, ...history],
+    })
+    // All three users lack write receipts. Only the middle assistant lacks a covering execution window.
+    expect(replay).toMatchObject({ replayedTurns: 3, uncoveredSources: 4, canPrompt: false })
+  })
+
   it('does not permit a current prompt when a historical write has candidates but no settlement', async () => {
     const { memory, server } = setup(true)
     memory.whenSettled.mockImplementationOnce(async (agent: Agent) => {
