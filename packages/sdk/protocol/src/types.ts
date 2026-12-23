@@ -266,8 +266,22 @@ export interface SessionHistoryTimeline {
   sha256: string
 }
 
+/** Verified pre-prompt replay prefix whose settled memory evidence may be rebound. */
+export interface DebugHistorySettledReuse {
+  /** Independent source Session that completed the original replay. */
+  readonly sourceSessionId: string
+  /** Original replay identity; never reused as the target replay identity. */
+  readonly sourceReplayId: string
+  /** Successful source receipt's sequence for a persistence-backed reference. */
+  readonly sourceThroughSeq?: number
+  /** Contiguous native events from the original intent through its successful receipt, when supplied explicitly. */
+  readonly sourceEvents?: readonly SessionEvent[]
+}
+
 /** Parameters for an explicitly enabled debug history replay or its idempotent continuation. */
 export interface DebugHistoryReplayParams {
+  /** Optional verified old replay prefix; target sources and memory identities remain independent. */
+  readonly settledReuse?: DebugHistorySettledReuse
   /** Per-replay cap shared by user and assistant memory judgements. Requires replay-concurrency-v1. */
   historyReplayConcurrency?: number
   /** Opt into a native monitor run that also owns the separate current question. */

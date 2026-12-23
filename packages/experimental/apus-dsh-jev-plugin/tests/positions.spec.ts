@@ -525,6 +525,19 @@ it.each(['malformed', 'transport'])('blocks new batches after a %s without a rec
   } finally { fetcher.mockRestore(); await ctx.fiber.dispose() }
 })
 
+it('stops new work on a dispatched timeout only when strict stopping is enabled', async () => {
+  const ctx = new Context()
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Promise<Response>(() => {}))
+  try {
+    await ctx.plugin(Jev, { endpoint: config.endpoint, model: 'fixture', protocol: 'openjev', timeoutMs: 20,
+      stopOnProviderFailure: true, stopOnUncertainDispatch: true })
+    await expect(ctx.jev.scoreNoulBatch(nativeInput)).rejects.toMatchObject({ failure: { code: 'timeout' } })
+    expect(ctx.jev.isReady()).toBe(false)
+    await expect(ctx.jev.scoreNoulBatch(nativeInput)).rejects.toMatchObject({ failure: { code: 'rate-limited' } })
+    expect(fetcher).toHaveBeenCalledOnce()
+  } finally { fetcher.mockRestore(); await ctx.fiber.dispose() }
+})
+
 it('keeps accepting new batches after a provider timeout', async () => {
   const ctx = new Context()
   const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => new Promise<Response>(() => {}))

@@ -34,9 +34,11 @@ import {
 } from './context.ts'
 import { MemoryAccess, type MemoryGrants, classifyStatement, memoryDomain, memoryPublication, sessionOnly, type MemoryPublication } from './sharing.ts'
 import { ContinuumRequestHistory } from './request-history.ts'
+import { workProjection } from './work-context.ts'
 import { indexedBody } from './memory-index.ts'
 import { installLookupBudget } from './lookup-budget.ts'
 import { isIndexableSourceEvent, memorySources, observeMemorySource } from './memory-sources.ts'
+import { appendReusedReplayEvidence as rebindReplayEvidence, type ReusedReplayEvidenceCounts } from './replay-reuse.ts'
 import { assistantQuestionSeq, canReadAssistantExcerpt, executionRecordContent, MAX_EXECUTION_RECORD_CHARS } from './source-excerpt.ts'
 import { rankedMemoryCandidate, retrieveMemoryWorkingSet, type MemoryCandidate, type MemoryCandidatePool } from './retrieval.ts'
 import { compareAndSettle, comparisonStatement, makePairs, writeAlternatives, type ComparisonStatement } from './conflict.ts'
@@ -200,6 +202,8 @@ interface WindowIndex {
 export interface ReplayAdmissionScope {
   /** Optional request ceiling shared by both kinds of judgement, including during recovery. */
   readonly concurrency?: number
+  /** Require every judgement to come from rebound evidence; never call a historical admitter for a miss. */
+  readonly settledReuse?: true
   readonly replayId: string
   /** The replay intent's sequence; history starts strictly after it. */
   readonly afterSeq: SessionSeq
@@ -294,7 +298,14 @@ export const ContinuumConfigFields = {
   maxPostingRows: z.number().step(1).min(1).default(1_000),
   maxSourceSpansPerTerm: z.number().step(1).min(1).default(8),
   protectLexicalRecall: z.boolean().default(false),
-  /** Independent token budget for recent history in the active request view. */
+  /** Bounded work references; disabled unless explicitly configured. */
+  workContext: z.union([z.const(undefined), z.object({
+    mode: z.union([z.const('off'), z.const('shadow'), z.const('active')]).default('off'),
+    maxRefs: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).required(),
+    maxBytes: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).required(),
+    maxAgeMs: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).required(),
+    advice: z.boolean().default(false),
+  })]),
   historyRetainTokens: z.number().step(1).min(1).default(8192),
   /** Bounded parallelism for online and replay judgements; index commits stay in source order. */
   historyReplayConcurrency: z.number().step(1).min(1).default(4),
@@ -335,7 +346,27 @@ export interface ContinuumTaxonomyPreparation {
 }
 
 /** Public service seam used by profile consumers and tests. */
+export type LessonVerifier = (input: {
+  readonly agent: Agent
+  readonly record: MemoryRecord
+  readonly query: string
+  readonly signal: AbortSignal
+}) => {
+  readonly id: MemoryId
+  readonly revision: number
+  readonly approval: string
+  readonly validation: string
+  readonly check: string
+  readonly current: () => boolean
+} | undefined
+
+/** Access the active Session's source-backed memory. */
 export interface ContinuumMemoryService {
+  /** Register the host's read-only verifier for reviewed lessons, never a model-generated approval.
+   * @param verifier - Checks identity, applicability, approval and successful remediation for the current scope.
+   * @returns A disposer that revokes the registration and any pending advice.
+   */
+  registerLessonVerifier?(verifier: LessonVerifier): () => void
   /**
    * Return the current switch decision for this profile.
    * @returns The effective feature switch decision.
@@ -358,7 +389,19 @@ export interface ContinuumMemoryService {
    */
   admitReplayedHistory(agent: Agent, scope?: ReplayAdmissionScope, write?: () => Promise<void>, signal?: AbortSignal,
     nextWindow?: () => Promise<void>): Promise<void>
-  /** @returns The maximum combined encoded source bytes in two fresh windows, or zero to admit one at a time. */
+  /** Rebind verified settled evidence without copying old lexical confirmations or invoking an admitter.
+   * @param agent - Agent whose independent Session receives the rebound facts.
+   * @param input - Verified old source prefix and its old-to-new native sequence mapping.
+   * @returns Counts of current write, record, classification and candidate-result events.
+   */
+  appendReusedReplayEvidence(agent: Agent, input: {
+    readonly sourceSessionId: SessionId
+    readonly sourceEvents: readonly SessionEvent[]
+    readonly sourceSeqs: readonly (readonly [SessionSeq, SessionSeq])[]
+  }): ReusedReplayEvidenceCounts
+  /** Measure the source-byte budget for paired fresh replay windows.
+   * @returns The maximum combined encoded source bytes in two fresh windows, or zero to admit one at a time.
+   */
   replayIndexOverlapBytes?(): number
   /** Publish one synchronous fresh turn and release its decision slots before its ordered index commit.
    * @param agent - Owner of the isolated replay.
@@ -377,7 +420,9 @@ export interface ContinuumMemoryService {
    * @returns The admission limit, or undefined when either judgement path is unavailable.
    */
   replayAdmissionLimit?(): number | undefined
-  /** @returns Same-role records per admission slot, independent of the request's concurrency ceiling. */
+  /** Report provider batching separately from the caller's slot count.
+   * @returns Same-role records per admission slot, independent of the request's concurrency ceiling.
+   */
   replayBatchSize?(): number
   /**
    * Admit and persist one source-backed record in the Agent's Session.
@@ -592,6 +637,29 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     readonly signal: AbortSignal
   }>()
   /** Agents whose projection was disposed; their Session may already be detached, so no event may be appended. */
+  private lessonVerifier: LessonVerifier | undefined
+
+  /** Install the sole authority for lesson approvals.
+   * @param verifier - Trusted host's synchronous, scoped read of verified evidence.
+   * @returns Disposer invalidating this authority's outstanding decisions.
+   */
+  registerLessonVerifier(verifier: LessonVerifier): () => void {
+    if (this.lessonVerifier) throw new Error('A lesson verifier is already registered')
+    let registered = true
+    const registration: LessonVerifier = (input) => {
+      const proof = verifier(input)
+      if (!proof || !proof.approval.trim() || !proof.validation.trim() || !proof.check.trim()
+        || proof.id !== input.record.id || proof.revision !== input.record.revision) return undefined
+      return { ...proof, current: () => registered && proof.current() }
+    }
+    this.lessonVerifier = registration
+    return () => {
+      if (!registered) return
+      registered = false
+      this.lessonVerifier = undefined
+    }
+  }
+
   private readonly disposedAgents = new WeakSet<Agent>()
   /** Cancellation signal of each Agent's current turn, captured at its pre-step. */
   private readonly turnSignals = new WeakMap<Agent, AbortSignal>()
@@ -1039,6 +1107,12 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       })
     }
     const scoped = this.scoped
+    const work = config.workContext
+    if (work && work.mode !== 'off') {
+      ctx.inject(['sessionProjections'], (scope) => {
+        scope.sessionProjections.register(workProjection(work))
+      })
+    }
     const evidenceRecall = scoped || config.evidenceRecall === true || config.evidenceCoverageMode === 'active'
     if (ctx.get('requestHistory') === undefined) new ContinuumRequestHistory(ctx, this, {
       evidenceRecall, evidenceCoverageMode: config.evidenceCoverageMode, conflict: config.conflict,
@@ -1105,6 +1179,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         ...(config.userPartition === undefined ? {} : { userPartition: config.userPartition }),
       }
       const retrievalConfig = {
+        workContext: work,
+        verifyLesson: (input: Parameters<LessonVerifier>[0]) => this.lessonVerifier?.(input),
+        workAllowed: (agent: Agent) => this.state().enabled && this.state().mode === 'active'
+          && !this.disposedAgents.has(agent) && this.permitted('readback') && this.permitted('recall'),
         pendingOriginal: (record: MemoryRecord) => this.unindexed.has(record) && this.permitted('readback'),
         ...(config.conflict?.writeMode === 'active' && config.conflict.singleWriter && config.conflict.calibrationVersion
           ? { linksFor: this.recallLinks.bind(this) } : {}),
@@ -1522,6 +1600,22 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     }
   }
 
+  appendReusedReplayEvidence(agent: Agent, input: {
+    readonly sourceSessionId: SessionId
+    readonly sourceEvents: readonly SessionEvent[]
+    readonly sourceSeqs: readonly (readonly [SessionSeq, SessionSeq])[]
+  }): ReusedReplayEvidenceCounts {
+    if (!this.state().enabled || !this.permitted('index')) throw new Error('reused history has no authorized memory index')
+    const baseScope = this.config.scopes[0]
+    if (baseScope === undefined || this.config.scopes.length !== 1) {
+      throw new Error('reused history requires exactly one configured base namespace')
+    }
+    return rebindReplayEvidence({
+      session: agent.session, ...input, baseScope, hybrid: this.config.candidatePool === 'hybrid',
+      place: (record, origin, publication) => this.place(agent.session, record, origin, publication), warn: warn(this.ctx),
+    })
+  }
+
   private async replayHistory(agent: Agent, signal: AbortSignal, scope?: ReplayAdmissionScope,
     captured?: readonly SessionEvent[]): Promise<void> {
     const session = agent.session
@@ -1531,6 +1625,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     // oxlint-disable-next-line typescript/no-deprecated -- Replay reads the newly created Agent's durable seed.
     const sources = captured ?? session.snapshotEvents(scope === undefined ? undefined : SessionLogOffset(Number(scope.afterSeq) + 1))
     const writes = replayWriteEvidence(session.id, sources)
+    if (scope?.settledReuse) writes.settledReuse = true
     // An interrupted pair may have committed both windows without publishing progress. Check the
     // current database, not just past completion events, before skipping its derived writes.
     if (writes.records.size && this.config.candidatePool === 'hybrid' && this.replayAdmissionSessions.has(session)
@@ -1631,6 +1726,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       || !this.readable(agent.session).includes(record.scope)) return undefined
     const existing = writes.l1.get(id)
     if (existing?.data.writeId === writeId && existing.data.entry.taxonomy !== undefined) return undefined
+    if (writes.settledReuse) throw new Error('reused replay is missing its settled user classification')
     const isCurrent = (): boolean => !signal.aborted && !this.disposedAgents.has(agent) && this.state().enabled
       && this.permitted('sendToJev') && sameService(this.ctx.get('continuumMemoryAdmitter'), admitter) && this.storeFor(agent).get(id) === record
     try {
@@ -1730,6 +1826,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
             step.judge = () => Promise.resolve(resumed)
             return
           }
+          if (writes.settledReuse) throw new Error('reused replay is missing its settled execution judgement')
           judgementsStarted += 1
           try {
             const judged = await judgeExecution(agent, {
@@ -3871,7 +3968,7 @@ function replayWriteEvidence(sessionId: SessionId, events: readonly SessionEvent
     if (event.data.origin === 'user-message') userMessages.set(event.data.triggerRef.eventSeq, event.data)
     if (event.data.origin === 'execution') execution.set(event.data.triggerRef.eventSeq, event.data)
   }
-  return { userMessages, userSources, execution, results, records, queued, applied, l1, verifiedHybrid: false }
+  return { userMessages, userSources, execution, results, records, queued, applied, l1, verifiedHybrid: false, settledReuse: false }
 }
 
 function replayWriteComplete(candidate: MemoryWriteCandidatesEventData, results: ReadonlyMap<string, MemoryWriteResultEventData>): boolean {

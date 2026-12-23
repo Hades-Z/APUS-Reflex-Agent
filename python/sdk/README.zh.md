@@ -75,7 +75,7 @@ with DeepSeekHarness(
 
 `HarnessClient` 会在运行时进程的整个生命周期内保留已发现的 subagent 谱系。在 `Session.run()` 期间，`RunResult.notifications` 与 `on_notification` 按协议顺序接收根会话和已知后代的通知，每个来源事件只出现一次。`RunResult.events` 只包含根会话事件，因此后代输出不会替换根响应。底层 `session_prompt()` 会立即返回已排队消息的 id；绕过 `Session.run()` 的调用方自行负责后续活动边界。
 
-新会话需要先前对话时，请在 `history_messages` 中按顺序传入 `role`/`content` 消息，并只把本轮用户内容放入 `input`。历史内容可以是文本，也可以是带有既有持久附件引用的有序文本、图片和文件块。未传 `monitor_context` 且运行时声明 `native-history/open-v1` 时，SDK 使用 `session/open-native-history`。调试重放要求 `debugHistoryReplay: true`；运行时声明 `native-replay-pressure-v1` 或报告 Continuum 记忆处于启用状态时，SDK 使用 `debug/session/replay-history`。如果只凭已启用记忆的报告允许重放，回执还必须确认 `historyMode: continuum-active`。两条路径都在历史就绪后通过独立的 `session/prompt` 提交当前问题；调试重放要求 `canPrompt: true`。重试同一份历史时应传入稳定的 `replay_id`；省略时由 SDK 生成。HTTP 服务使用 `request_id`，缺省时使用 `run_id`。重放不重新生成历史回答或执行历史工具；原生压力压缩可以调用模型生成摘要。后续复用会话时应省略 `history_messages`。
+新会话需要先前对话时，请在 `history_messages` 中按顺序传入 `role`/`content` 消息，并只把本轮用户内容放入 `input`。历史内容可以是文本，也可以是带有既有持久附件引用的有序文本、图片和文件块。未传 `monitor_context` 且运行时声明 `native-history/open-v1` 时，SDK 使用 `session/open-native-history`。调试重放要求 `debugHistoryReplay: true`；运行时声明 `native-replay-pressure-v1` 或报告 Continuum 记忆处于启用状态时，SDK 使用 `debug/session/replay-history`。如果只凭已启用记忆的报告允许重放，回执还必须确认 `historyMode: continuum-active`。两条路径都在历史就绪后通过独立的 `session/prompt` 提交当前问题；调试重放要求 `canPrompt: true`。重试同一份历史时应传入稳定的 `replay_id`；省略时由 SDK 生成。HTTP 服务使用 `request_id`，缺省时使用 `run_id`。重放不重新生成历史回答或执行历史工具；原生压力压缩可以调用模型生成摘要。后续复用会话时应省略 `history_messages`。运行时声明 `history-reuse-v1` 时，`history_reuse` 提供独立的来源 Session／重放编号，并选择持久化回执序号 `source_through_seq` 或截至旧成功回执的完整原生前缀。客户端将其映射为 `settledReuse`，HTTP 服务为重启恢复保存持久记录引用。能力不足或前缀无效时直接拒绝，不重复历史 Jev 判定。
 
 传入非空历史时，先通过已鉴权的 `GET /v1/capabilities` 核实 `replay-concurrency-v1` 及两项上限 `max_case_concurrency` 和 `max_history_replay_concurrency`。将 `task.case_concurrency` 和 `task.history_replay_concurrency` 一起设为各自上限内的正整数，或一起省略以沿用默认值。流水线调度并行题数。SDK 持久保存两项参数，只把第二项作为 `historyReplayConcurrency` 传给 `debug/session/replay-history`，不传给当前提问。直接调用 Python 的 `run()` 时可指定 `history_replay_concurrency`。仅支持原生历史导入的后端不能使用此参数。只有待重放的历史才会再次发送回放并发参数。如果所有待恢复运行都只需发出当前问题，且都记录了题目并发上限，独立会话可并行恢复，并发数不超过各运行记录值和当前服务上限中的最小值。同一会话内按原顺序恢复，不重放历史。含待回放任务或旧版无并发参数的恢复批次仍串行执行。
 
@@ -98,6 +98,8 @@ HTTP 服务只在 `DSH_ENABLE_HISTORY_TIMELINE=true`、已配置持久化主目�
 对同时有评测编号和题号的 `longmemeval`、`longmemevalv2` 和 `membench` 任务，HTTP 服务要求 `final_response` 包含非空白文本。如果模型只输出推理而没有回答，即使轮次以 `completed` 结束，或配置允许接受 `max-tokens`，该任务仍记为失败。服务保留原结束原因和事件。重启后，服务核验尚未交付的结果，不重新执行题目，也不改写已交付的答案。普通 SDK 调用和不要求文本回答的任务仍可返回空文本。
 
 Python 客户端接受当前提问的显式 `monitor_context`。`monitor_status(session_id, run_id)` 读取原运行的发送状态，不启动会话轮次。旧调用不传该字段，不会请求原生接管。
+
+无论由原生监控还是 Python 上报事件，或未启用上报，`GET /v1/runs/<id>` 和 `GET /readyz` 都根据运行阶段变化及根会话、已确认子会话的新事件判断进展。`progress.last_event_seq` 是最近有进展的会话内的事件序号，不是投递队列的位置。查询状态、重复事件和投递回执不会重置计时。受理与启动阶段使用 `DSH_RUN_STUCK_SEC`，执行阶段（含恢复执行）使用 `DSH_RUN_EXECUTING_STUCK_SEC`。超过阈值只报告停滞，不取消运行。
 
 根会话调用 `ask_user_question` 等待人工答复时，运行状态仍是 `running`，执行阶段显示 `waiting_human`。提醒只记录运行编号和调用编号。`GET /readyz` 在 `waiting_for_human` 中列出这些运行，不将其列为卡死。无关工具返回不会解除等待。服务不会因此代答、取消或延长原期限。
 

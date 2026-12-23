@@ -663,8 +663,20 @@ export interface MemoryExecutionCandidate {
 /** Whether one active request's capacity could be checked at all. */
 export type HistoryCapacityStatus = 'unknown'
 
+/** A bounded, source-bound judgement. Reference ids are local to this Session. */
+export interface WorkEvidence {
+  readonly phase: 'prepared' | 'settled'
+  readonly ruleVersion: string
+  readonly requestDigest: string
+  readonly groups: readonly (readonly string[])[]
+  readonly labels?: readonly (readonly string[])[]
+  readonly preparedSeq?: SessionSeq
+}
+
 /** One bounded request-history projection, including whether its capacity was proven before dispatch. */
 export interface HistoryProjectionEventData {
+  /** Work classification is not a long-term ranking. Prepared means durable intent, never delivery. */
+  readonly work?: WorkEvidence
   readonly version: 1
   readonly turn: number
   readonly step: number

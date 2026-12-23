@@ -22,6 +22,7 @@ import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent'
 import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import type {
   DebugHistoryReplayParams,
+  DebugHistorySettledReuse,
   DebugHistoryReplayResult,
   DebugReplayAttachmentCounts,
   DeploymentFacts,
@@ -90,10 +91,24 @@ interface HistoryContinuumMemory {
   replayAdmissionLimit?(): number | undefined
   replayBatchSize?(): number
   replayIndexOverlapBytes?(): number
-  admitReplayWindow?(agent: Agent, scope: { readonly replayId: string; readonly afterSeq: SessionSeq; readonly concurrency: number },
-    write: () => Promise<void>, signal: AbortSignal): Promise<{ indexed: Promise<void>; recheck?: () => Promise<boolean> }>
-  admitReplayedHistory(agent: Agent, scope?: { readonly replayId: string; readonly afterSeq: SessionSeq; readonly concurrency?: number },
-    write?: () => Promise<void>, signal?: AbortSignal, nextWindow?: () => Promise<void>): Promise<void>
+  admitReplayWindow?(
+    agent: Agent,
+    scope: { readonly replayId: string; readonly afterSeq: SessionSeq; readonly concurrency: number },
+    write: () => Promise<void>,
+    signal: AbortSignal,
+  ): Promise<{ indexed: Promise<void>; recheck?: () => Promise<boolean> }>
+  admitReplayedHistory(
+    agent: Agent,
+    scope?: { readonly replayId: string; readonly afterSeq: SessionSeq; readonly concurrency?: number; readonly settledReuse?: true },
+    write?: () => Promise<void>,
+    signal?: AbortSignal,
+    nextWindow?: () => Promise<void>,
+  ): Promise<void>
+  appendReusedReplayEvidence?(agent: Agent, input: {
+    readonly sourceSessionId: SessionId
+    readonly sourceEvents: readonly SessionEvent[]
+    readonly sourceSeqs: readonly (readonly [SessionSeq, SessionSeq])[]
+  }): { writes: number; records: number; classifications: number; candidateResults: number }
   reconcileReplayIndexes?(
     agent: Agent, events: readonly SessionEvent[], signal: AbortSignal,
   ): Promise<{ complete: boolean; changed: boolean; indexFailures?: readonly ReplayIndexFailure[] }>
@@ -460,7 +475,7 @@ function debugHistoryLimits(options: HarnessSdkJsonRpcServerOptions): DebugHisto
 }
 
 const NATIVE_HISTORY_FIELDS = new Set(['sessionId', 'historyMessages', 'historyTimeline', 'cwd', 'agentPreset'])
-const DEBUG_HISTORY_FIELDS = new Set(['replayId', 'monitorContext', 'historyReplayConcurrency', ...NATIVE_HISTORY_FIELDS])
+const DEBUG_HISTORY_FIELDS = new Set(['replayId', 'monitorContext', 'historyReplayConcurrency', 'settledReuse', ...NATIVE_HISTORY_FIELDS])
 
 function replayConcurrency(value: unknown): number | undefined {
   if (value === undefined) return undefined
@@ -511,6 +526,70 @@ function debugHistoryContent(content: unknown): SessionHistoryMessage['content']
   })
 }
 
+/** Validate and verify the complete pre-prompt source prefix at the wire boundary. */
+function settledReplayReuse(value: unknown, params: Pick<DebugHistoryReplayParams, 'sessionId' | 'replayId' | 'historyMessages' | 'historyTimeline'>): DebugHistorySettledReuse | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new TypeError('settledReuse must be an object')
+  const input = value as Record<string, unknown>
+  const sourceSessionId = input.sourceSessionId
+  const sourceReplayId = input.sourceReplayId
+  const sourceEvents = input.sourceEvents
+  const sourceThroughSeq = input.sourceThroughSeq
+  if (sourceThroughSeq !== undefined && (typeof sourceThroughSeq !== 'number' || !Number.isSafeInteger(sourceThroughSeq)
+    || sourceThroughSeq < 0)) throw new TypeError('settledReuse sourceThroughSeq must be a nonnegative safe integer')
+  if (sourceEvents === undefined && sourceThroughSeq === undefined) throw new TypeError('settledReuse requires a source reference')
+  if (sourceEvents !== undefined && !Array.isArray(sourceEvents)) throw new TypeError('settledReuse sourceEvents must be an array')
+  if (typeof sourceSessionId !== 'string' || !sourceSessionId || sourceSessionId === params.sessionId) {
+    throw new TypeError('settledReuse requires an independent source Session')
+  }
+  if (typeof sourceReplayId !== 'string' || !sourceReplayId || sourceReplayId === params.replayId) {
+    throw new TypeError('settledReuse requires an independent source replay identity')
+  }
+  if (sourceEvents === undefined) {
+    return { sourceSessionId, sourceReplayId, sourceThroughSeq: sourceThroughSeq as number }
+  }
+  if (sourceEvents.length < 2) throw new TypeError('settledReuse requires a native source prefix')
+  const events = sourceEvents as SessionEvent[]
+  const first = events[0]
+  const last = events.at(-1)
+  if (sourceThroughSeq !== undefined && last?.seq !== sourceThroughSeq) {
+    throw new TypeError('settledReuse sourceThroughSeq does not match the supplied receipt')
+  }
+  if (first?.type !== 'debug/history-replay-intent' || last?.type !== 'debug/history-replay') {
+    throw new TypeError('settledReuse must start at its intent and end at its successful receipt')
+  }
+  for (const [index, event] of events.entries()) {
+    if (index > 0 && Number(event.seq) !== Number(events[index - 1]?.seq) + 1) {
+      throw new TypeError('settledReuse source prefix has a sequence gap')
+    }
+  }
+  if (first.data.replayId !== sourceReplayId || last.data.replayId !== sourceReplayId
+    || first.data.fingerprint !== last.data.fingerprint || first.data.messageCount !== params.historyMessages.length) {
+    throw new TypeError('settledReuse replay identity or history count does not match')
+  }
+  const receipt = parseDebugHistoryReplayResult(last.data.receipt, {
+    sessionId: sourceSessionId, replayId: sourceReplayId,
+  })
+  if (!receipt.canPrompt || receipt.sessionId !== sourceSessionId || receipt.replayId !== sourceReplayId
+    || receipt.replayedMessages !== params.historyMessages.length || receipt.sourcePersistence !== 'durable'
+    || receipt.indexPersistence !== 'durable' || receipt.failedCandidates !== 0 || receipt.uncoveredSources !== 0) {
+    throw new TypeError('settledReuse requires a complete durable replay receipt')
+  }
+  const storedTimeline = first.data.historyTimeline === undefined ? undefined
+    : parseHistoryTimeline(first.data.historyTimeline, params.historyMessages)
+  if (storedTimeline === undefined ? params.historyTimeline !== undefined
+    : params.historyTimeline === undefined || canonicalHistoryJson(storedTimeline) !== canonicalHistoryJson(params.historyTimeline)) {
+    throw new TypeError('settledReuse timeline does not match the accepted messages')
+  }
+  new HistoryReplayWriter(sourceReplayId, params.historyMessages).verifyPrefix(events.slice(Number(first.seq) + 1))
+  if (events.some(event => event.type === 'llm/dispatch' || event.type === 'tool/call' || event.type === 'tool/result'
+    || event.type === 'agent/inbox/spliced')) {
+    throw new TypeError('settledReuse cannot contain an old answer, tool result, or current-query dispatch')
+  }
+  return { sourceSessionId, sourceReplayId, sourceEvents: events,
+    ...(sourceThroughSeq === undefined ? {} : { sourceThroughSeq }) }
+}
+
 /** Validate the wire params of one `debug/session/replay-history` request. */
 function debugHistoryReplayParams(params: Record<string, unknown> | undefined): DebugHistoryReplayParams {
   const unsupported = Object.keys(params ?? {}).filter(key => !DEBUG_HISTORY_FIELDS.has(key))
@@ -524,10 +603,12 @@ function debugHistoryReplayParams(params: Record<string, unknown> | undefined): 
   const history = historyImportParams(params)
   const monitorContext = parseSdkMonitorContext(params?.monitorContext, history.sessionId)
   const historyReplayConcurrency = replayConcurrency(params?.historyReplayConcurrency)
-  return {
+  const replay = {
     ...history, replayId, ...(monitorContext === undefined ? {} : { monitorContext }),
     ...(historyReplayConcurrency === undefined ? {} : { historyReplayConcurrency }),
   }
+  const settledReuse = settledReplayReuse(params?.settledReuse, replay)
+  return { ...replay, ...(settledReuse === undefined ? {} : { settledReuse }) }
 }
 
 function historyImportParams(params: Record<string, unknown> | undefined): NativeHistoryParams {
@@ -767,6 +848,7 @@ export class HarnessSdkJsonRpcServer {
       ...(this.nativeMonitorMounted() ? [SDK_SESSION_MONITOR_CAPABILITY] : []),
       ...(supportsTimeline ? ['history-timeline-v1'] : []),
       ...(this.options.debugHistoryReplay && memory?.replayAdmissionLimit?.() !== undefined ? ['replay-concurrency-v1'] : []),
+      ...(this.options.debugHistoryReplay && memory?.appendReusedReplayEvidence !== undefined ? ['history-reuse-v1'] : []),
     ]
     const runtimeConfiguration = this.runtimeConfiguration(runtimeFeatures.decisions)
     const bootFacts = this.ctx.get('runtimeFacts') as BootRuntimeFacts | undefined
@@ -1031,6 +1113,19 @@ export class HarnessSdkJsonRpcServer {
     if (!params.replayId) throw new TypeError('debug history replay requires replayId')
     params = this.normalizeHistoryTimeline(params)
     this.assertHistoryInput(params, DEBUG_HISTORY_FIELDS)
+    const reference = params.settledReuse
+    if (reference !== undefined && reference.sourceEvents === undefined) {
+      const stored = await this.sessionEvents(SessionId(reference.sourceSessionId), true)
+      const start = stored.findIndex(event => event.type === 'debug/history-replay-intent'
+        && event.data.replayId === reference.sourceReplayId)
+      const end = stored.findIndex(event => event.type === 'debug/history-replay'
+        && event.seq === reference.sourceThroughSeq)
+      if (start < 0 || end <= start) throw new TypeError('settledReuse source reference cannot be read from persistence')
+      const sourceEvents = stored.slice(start, end + 1)
+      const verified = settledReplayReuse({ ...reference, sourceEvents }, params)
+      if (verified === undefined) throw new TypeError('settledReuse source reference failed verification')
+      params = { ...params, settledReuse: verified }
+    }
     const concurrency = replayConcurrency(params.historyReplayConcurrency)
     if (concurrency !== undefined) {
       const memory = this.ctx.get('continuumMemory') as HistoryContinuumMemory | undefined
@@ -1051,6 +1146,11 @@ export class HarnessSdkJsonRpcServer {
       historyMessages: params.historyMessages.map(({ role, content }) => ({ role, content })),
       ...(concurrency === undefined ? {} : { historyReplayConcurrency: concurrency }),
       ...(params.historyTimeline === undefined ? {} : { historyTimeline: params.historyTimeline }),
+      ...(params.settledReuse === undefined ? {} : { settledReuse: {
+        sourceSessionId: params.settledReuse.sourceSessionId,
+        sourceReplayId: params.settledReuse.sourceReplayId,
+        ...(params.settledReuse.sourceThroughSeq === undefined ? {} : { sourceThroughSeq: params.settledReuse.sourceThroughSeq }),
+      } }),
       ...(monitorContext === undefined ? {} : { monitorContext }),
     }
     const identity: ReplayFingerprint = {
@@ -1461,6 +1561,10 @@ export class HarnessSdkJsonRpcServer {
         await this.replayMonitor().beginReplay(agent.session, params.monitorContext)
         continueReplay()
       }
+      const reuse = params.settledReuse
+      if (reuse !== undefined && (!active || memory?.appendReusedReplayEvidence === undefined)) {
+        throw new Error('settled replay reuse requires the active Continuum rebinding capability')
+      }
       const pressureEnabled = compaction?.assessPressure !== undefined
       if (this.nativePressureActive() && prefix !== undefined && openReplayTurn(sourceEvents)) {
         emitReplayRouteHeader(agent)
@@ -1485,7 +1589,9 @@ export class HarnessSdkJsonRpcServer {
       const requested = window === undefined ? {} : { concurrency: window }
       // A slot can cover several records only when the active provider batches them. The caller's slot count never changes.
       const collectionWindow = window === undefined ? undefined : window * (memory?.replayBatchSize?.() ?? 1)
-      const admitTurn = active && memory && (window !== undefined || (prefix === undefined && memory.supportsReplayTurnAdmission?.()))
+      const canAdmitTurn = window !== undefined
+        || (prefix === undefined && memory?.supportsReplayTurnAdmission?.())
+      const admitTurn = active && memory && reuse === undefined && canAdmitTurn
         ? async (write: () => Promise<void>, storedAfter?: SessionSeq, next?: () => Promise<void>) => {
           continueReplay()
           const afterSeq = storedAfter ?? SessionSeq(Number(agent.session.seq) - 1)
@@ -1495,15 +1601,22 @@ export class HarnessSdkJsonRpcServer {
       const overlapBytes = prefix === undefined && active && !pressureEnabled && window !== undefined && window > 1
         ? memory?.replayIndexOverlapBytes?.() ?? 0 : 0
       const windowAdmission = overlapBytes ? memory?.admitReplayWindow?.bind(memory) : undefined
-      const rolling = windowAdmission && ((write: () => Promise<void>, concurrency: number) => {
+      const rolling = reuse === undefined ? windowAdmission && ((write: () => Promise<void>, concurrency: number) => {
         continueReplay()
         return windowAdmission(agent, { replayId: params.replayId, afterSeq: SessionSeq(Number(agent.session.seq) - 1), concurrency },
           write, signal).then(({ indexed, recheck }) => ({ indexed: indexed.catch(() => {
           continueReplay()
           return recheck ?? false as const
         }) }))
-      })
+      }) : undefined
       const checkpoint = async () => {
+        if (reuse !== undefined) {
+          const store = this.ctx.get('sessions')
+          if (!store || !await this.withSettlementDeadline(Promise.resolve(store.flush(agent.session)), params.sessionId)) {
+            throw new Error('Reused replay progress requires a durable source flush')
+          }
+          return
+        }
         if (!rolling) return this.drainSettled(agent, params.sessionId)
         // This turn's index is confirmed; never drain unrelated later admissions here.
         const store = this.ctx.get('sessions')
@@ -1511,30 +1624,65 @@ export class HarnessSdkJsonRpcServer {
           throw new Error('Replay progress requires a durable source flush')
         }
       }
-      await writer.write(agent.session, sourceEvents, async (nextMessageIndex, throughSeq, closedTurn, group) => {
-        continueReplay()
-        // The complete admission window has settled. Persist its sources before publishing any of its turn checkpoints.
-        if (!group || group.first) await checkpoint()
-        continueReplay()
-        agent.session.append('debug/history-replay-progress', {
-          version: 1, replayId: params.replayId, nextMessageIndex, throughSeq, closedTurn, ...pressure,
-        }, { ignorable: true })
-        pressure = undefined
-        if (!group || group.last) await checkpoint()
-        continueReplay()
-      }, pressureEnabled ? async (turn, nextMessageIndex, stepEndSeq, closedThroughSeq) => {
-        continueReplay()
-        pressure = this.recoveredReplayPressure(sourceEvents, turn, stepEndSeq, closedThroughSeq)
+      const writeReplaySources = async (): Promise<void> => {
+        await writer.write(agent.session, sourceEvents, async (nextMessageIndex, throughSeq, closedTurn, group) => {
+          continueReplay()
+          // The complete admission window has settled. Persist its sources before publishing any of its turn checkpoints.
+          if (!group || group.first) await checkpoint()
+          continueReplay()
+          agent.session.append('debug/history-replay-progress', {
+            version: 1, replayId: params.replayId, nextMessageIndex, throughSeq, closedTurn, ...pressure,
+          }, { ignorable: true })
+          pressure = undefined
+          if (!group || group.last) await checkpoint()
+          continueReplay()
+        }, pressureEnabled ? async (turn, nextMessageIndex, stepEndSeq, closedThroughSeq) => {
+          continueReplay()
+          pressure = this.recoveredReplayPressure(sourceEvents, turn, stepEndSeq, closedThroughSeq)
           ?? await this.compactReplayedTurn(compaction, agent, signal)
-        continueReplay()
-        if (pressure.pressureOutcome !== 'failed') return true
-        const progress = agent.session.append('debug/history-replay-progress', {
-          version: 1, replayId: params.replayId, nextMessageIndex, throughSeq: stepEndSeq,
-          closedTurn: turn - 1, ...pressure,
-        }, { ignorable: true })
-        failedAt = { turn, nextMessageIndex, progressSeq: progress.seq }
-        return false
-      } : undefined, captureSource, admitTurn, collectionWindow, overlapBytes, rolling, window)
+          continueReplay()
+          if (pressure.pressureOutcome !== 'failed') return true
+          const progress = agent.session.append('debug/history-replay-progress', {
+            version: 1, replayId: params.replayId, nextMessageIndex, throughSeq: stepEndSeq,
+            closedTurn: turn - 1, ...pressure,
+          }, { ignorable: true })
+          failedAt = { turn, nextMessageIndex, progressSeq: progress.seq }
+          return false
+        } : undefined, captureSource, admitTurn, collectionWindow, overlapBytes, rolling, window)
+      }
+      const intent = prefix?.find(event => event.type === 'debug/history-replay-intent')
+        ?? (reuse === undefined ? sourceEvents.find(event => event.type === 'debug/history-replay-intent')
+          : (await this.sessionEvents(SessionId(params.sessionId), true)).find(event => event.type === 'debug/history-replay-intent'))
+      if (reuse === undefined) {
+        await writeReplaySources()
+      } else {
+        if (intent === undefined || memory === undefined) throw new Error('settled replay reuse lost its native replay boundary')
+        const appendReused = memory.appendReusedReplayEvidence
+        if (appendReused === undefined) throw new Error('settled replay reuse has no rebinding implementation')
+        const sourceEvents = reuse.sourceEvents
+        if (sourceEvents === undefined) throw new Error('settled replay reuse lost its verified source prefix')
+        await memory.admitReplayedHistory(agent, {
+          replayId: params.replayId, afterSeq: intent.seq, settledReuse: true, ...requested,
+        }, async () => {
+          await writeReplaySources()
+          const current = await this.sessionEvents(SessionId(params.sessionId), true)
+          const previousSources = sourceEvents.filter(isReplaySource)
+          const currentSources = current.filter(isReplaySource)
+          if (previousSources.length !== currentSources.length) {
+            throw new Error('reused source message count differs after the native write')
+          }
+          const sourceSeqs = previousSources.map((event: SessionEvent, index: number) => {
+            const target = currentSources[index]
+            if (target === undefined) throw new Error('reused source mapping is incomplete')
+            return [event.seq, target.seq] as const
+          })
+          appendReused.call(memory, agent, {
+            sourceSessionId: SessionId(reuse.sourceSessionId),
+            sourceEvents,
+            sourceSeqs,
+          })
+        }, signal)
+      }
       if (failedAt !== undefined) {
         await this.drainSettled(agent, params.sessionId)
         continueReplay()
@@ -1548,10 +1696,12 @@ export class HarnessSdkJsonRpcServer {
           indexPersistence: 'not-applicable', historyMode: 'native', attachments, canPrompt: false,
         }
       }
-      const intent = prefix?.find(event => event.type === 'debug/history-replay-intent')
       const repair = prefix?.some(event => event.type === 'debug/history-replay' && !event.data.receipt.canPrompt)
-      if (intent !== undefined && (window === undefined || repair)) {
-        await memory?.admitReplayedHistory(agent, { replayId: params.replayId, afterSeq: intent.seq, ...requested }, undefined, signal)
+      if (reuse === undefined && intent !== undefined && (window === undefined || repair)) {
+        await memory?.admitReplayedHistory(agent, {
+          replayId: params.replayId, afterSeq: intent.seq, ...requested,
+          ...(reuse === undefined ? {} : { settledReuse: true }),
+        }, undefined, signal)
       }
       await this.drainSettled(record.handle.agent, params.sessionId)
       continueReplay()

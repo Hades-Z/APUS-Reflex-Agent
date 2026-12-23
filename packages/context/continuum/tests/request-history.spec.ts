@@ -136,6 +136,101 @@ describe('Continuum request history', () => {
     expect(view.some(m => m.role === 'user' && m.source.kind === 'user')).toBe(true)
   })
 
+  it('keeps an independent receipt across a large observation but never revives the superseded result', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    const session = ctx.sessions.create(SessionId('work-receipts'))
+    const pair = (key: string, text: string) => {
+      const id = ToolCallId(key)
+      return [createAssistantMessage({ source: { provider: 'test', model: 'test' },
+        content: [{ type: 'tool-call', name: 'bash', arguments: '{}', id }] }),
+      createToolResultMessage({ callId: id, content: [{ type: 'text', text }], isError: false })] as const
+    }
+    const branch = pair('branch', 'Created work branch')
+    const passed = pair('old', 'Test passed')
+    const failed = pair('new', 'Test failed'.repeat(4000))
+    const native = [...branch, ...passed, ...failed]
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, { historyRetainTokens: 1024 })
+    const position = { turn: 1, step: 4 }
+    expect(history.project(session, native, position)).toEqual([])
+    let current = true
+    history.bindWork?.(session, { ...position, current: () => current, groups: [
+      { ids: failed.map(m => m.id), priority: 0 }, { ids: branch.map(m => m.id), priority: 1 },
+    ] })
+    expect(history.project(session, native, position)).toEqual(branch)
+    expect(history.project(session, native.slice(1), position)).toEqual([])
+    expect(history.project(session, native, { ...position, step: 5 })).toEqual([])
+    current = false
+    expect(history.project(session, native, position)).toEqual([])
+  })
+
+  it.each(['new', 'error', 'repeat'])('resolves competing complete groups when the latest feedback is %s', async (change) => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(TokenMeter)
+    const session = ctx.sessions.create(SessionId('work-conflict'))
+    const pair = (name: string, text: string, isError = false) => {
+      const id = ToolCallId(name)
+      return [createAssistantMessage({ source: { provider: 'test', model: 'test' },
+        content: [{ type: 'tool-call', name: 'read', arguments: '{}', id }] }),
+      createToolResultMessage({ callId: id, content: [{ type: 'text', text }], isError })] as const
+    }
+    const prior = pair('first', 'existing line')
+    const receipt = pair('operation', 'created the artifact')
+    const latest = pair('latest', change === 'new' ? 'existing line\nnew line' : 'existing line', change === 'error')
+    const cost = (rows: typeof prior) => rows.reduce((sum, message) => sum + ctx.tokenMeter.estimateMessage(message), 0)
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) },
+      { historyRetainTokens: Math.max(cost(latest), cost(receipt)) })
+    const point = { turn: 1, step: 4 }
+    history.bindWork(session, { ...point, current: () => true,
+      groups: [latest, receipt, prior].map((group, i) => ({ ids: group.map(m => m.id), priority: [0, -1, 2][i]! })) })
+    expect(history.project(session, [...prior, ...receipt, ...latest], point)).toEqual(change === 'repeat' ? receipt : latest)
+  })
+
+  it('keeps the current runtime policies even when the work selection has no matching reference', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    const session = ctx.sessions.create(SessionId('work-policies'))
+    const policy = (text: string) => createUserMessage({ source: { kind: 'runtime-context', form: 'snapshot',
+      sections: [{ name: 'approval:policy', text }] }, content: [{ type: 'text', text }] })
+    const first = policy('Require confirmation')
+    const current = policy('No writes')
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, { historyRetainTokens: 1024 })
+    const position = { turn: 1, step: 2 }
+    history.bindWork(session, { ...position, current: () => true, groups: [] })
+    expect(history.project(session, [first, current], position)).toEqual([current])
+    history.restrictHistory(session, 1, 2, new Set())
+    expect(history.project(session, [first, current], position)).toEqual([])
+  })
+
+  it('keeps only the current task frame even without a semantic verdict', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    const session = ctx.sessions.create(SessionId('work-frame'))
+    const frame = createUserMessage({ source: { kind: 'runtime-context', form: 'snapshot',
+      sections: [{ name: 'system3:task-frame', text: 'Only inspect this task' }] },
+    content: [{ type: 'text', text: 'Only inspect this task' }] })
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, { historyRetainTokens: 1 })
+    const position = { turn: 1, step: 2 }
+    history.bindWork(session, { ...position, current: () => true, groups: [] })
+    expect(history.project(session, [frame], position)).toEqual([frame])
+    const changed = createUserMessage({ source: { kind: 'runtime-context', form: 'snapshot',
+      sections: [{ name: 'system3:task-frame', text: 'Pause' }] }, content: [{ type: 'text', text: 'Pause' }] })
+    expect(history.project(session, [frame, changed], position)).toEqual([changed])
+  })
+
   it('retains a complete parallel tool group or none of it at the history budget boundary', async () => {
     const ctx = new Context()
     contexts.push(ctx)
@@ -375,6 +470,45 @@ describe('Continuum request history', () => {
       expect(text.match(/Atlas leaves Friday\./g)).toHaveLength(1)
       expect(text.match(/Boreal leaves Tuesday\./g)).toHaveLength(1)
     }
+  })
+
+  it.each([
+    ['read', 'notes', true], ['read', 'branch', false],
+    ['bash', "sed -n '1280,1510p' evaluator/evaluator.go", true],
+    ['bash', "sed -n '1,20p' branch", false],
+    ['bash', "cd /workspace && sed -n '1,20p' notes && grep -n status docs", true],
+    ['bash', "sed -n '1,20p' notes && git switch next", false],
+    ['bash', 'git switch testing', false],
+  ] as const)('uses only independent work across an oversized %s of %s', async (tool, path, independent) => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    for (const plugin of [LlmRuntime, SessionStore, SessionProjectionRegistry, TokenMeter, SystemPrompt, ToolRuntime, AgentRegistry]) {
+      await ctx.plugin(plugin)
+    }
+    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(Jev, { endpoint: 'http://127.0.0.1:1', model: 'jev-test' })
+    await ctx.plugin(ContinuumMemory, {
+      enabled: true, mode: 'active', scopes: ['workspace'], historyRetainTokens: 512,
+      workContext: { mode: 'active', maxRefs: 16, maxBytes: 4096, maxAgeMs: 60000, advice: false },
+    })
+    let reads = 0
+    const switchAgain = path === 'git switch testing'
+    const receipt = switchAgain ? "Switched to branch 'testing'" : 'branch is test-work'
+    ctx.tools.register(defineContentToolFixture({ name: tool, description: 'Inspect the workspace.',
+      parameters: tool === 'read' ? { path: { type: 'string', required: true } } : { command: { type: 'string', required: true } },
+      async execute() { return [{ type: 'text', text: ++reads === 1 ? receipt : 'updated contents '.repeat(2000) }] },
+    }))
+    const initial = tool === 'read' ? { path: 'branch' } : { command: switchAgain ? path : 'cat branch' }
+    const adapter = new MockAdapter([toolCallResponse('check', tool, initial),
+      toolCallResponse('next', tool, tool === 'read' ? { path } : { command: path }), textResponse('done')])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await ctx.agentLoop.create(SessionId(`work-${tool}`), { provider: 'mock', model: 'mock' })
+    agent.followup(user('Which branch is active?'))
+    await agent.whenIdle()
+    expect(adapter.requests).toHaveLength(3)
+    const view = adapter.requests[2]!.messages
+    expect(JSON.stringify(view)).toContain('Which branch is active?')
+    expect(view.filter(m => m.role === 'tool').map(m => m.toolCallId)).toEqual(independent ? ['check'] : [])
   })
 
   it('rejects an oversized active request before dispatch while native delivery stays unchanged', async () => {

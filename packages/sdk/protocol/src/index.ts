@@ -14,6 +14,7 @@ export type { JsonRpcTransportPeer } from './transport.ts'
 export { SDK_NATIVE_REPLAY_PRESSURE_CAPABILITY, SDK_REQUEST_VIEW_CAPABILITY, SDK_SESSION_MONITOR_CAPABILITY, SDK_SESSION_RELEASE_CAPABILITY } from './types.ts'
 export type {
   DebugHistoryReplayParams,
+  DebugHistorySettledReuse,
   DebugHistoryReplayResult,
   DebugReplayAttachmentCounts,
   DeploymentFacts,

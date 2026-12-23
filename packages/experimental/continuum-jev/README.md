@@ -91,6 +91,12 @@ For the same user write and taxonomy, recovery reuses a completed classification
 </details>
 
 <a id="model-experience"></a>
+**Work decisions.** `workDecision` is off by default. Configure `mode`, `maxQuestions` per turn, `maxWaitMs` per decision, a calibrated `logOdds` cutoff and `ruleVersion`. One choice question compares positive and negative options for each label on each supplied group. Read all pairs, not just the winning option. A missing or zero probability prevents applying that batch. The caller must also enable work selection and authorize transmission. `shadow` records judgements without applying them. A logical question count does not establish the number of model encodings.
+
+In the same choice question, `needsUpdate` links an earlier statement to group 0 only if that group explicitly qualifies or corrects the same fact. The link uses the original group identifiers. An uncertain relation does not force unrelated evidence into the request.
+
+`recallClock` defaults to `elapsed`. `active-time` requires a finite `maxRecallQuestions` and charges the union of retrieval intervals in a turn, including queueing and durable preparation. A gap spent only running an ordinary tool does not consume this allowance. A restored turn with no trusted balance cannot obtain a new allowance. Cancellation, provider limits and the caller’s own deadline still apply.
+
 ## Model Experience
 
 ### Bounded memory relevance

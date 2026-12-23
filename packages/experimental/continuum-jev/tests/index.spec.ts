@@ -686,6 +686,37 @@ describe('Continuum coverage-preserving relevance', () => {
     expect(provider.calls).toHaveLength(1)
   })
 
+  it.each([30000, 180000])('charges only the union of read intervals against %i ms', async (recallTimeoutMs) => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(ContinuumJevPlugin, { ...activeConfig, recallTimeoutMs, recallClock: 'active-time', maxRecallQuestions: 30 })
+    const session = ctx.sessions.create(SessionId('union'))
+    const agent = { session } as Agent
+    const selector = ctx.get('continuumMemorySelector')!
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    try {
+      session.append('turn/start', { turn: 1 })
+      const first = selector.beginRecall?.(agent, 1)
+      now += 6000
+      expect(first?.()).toBe(recallTimeoutMs - 6000)
+      now += 90000
+      const a = selector.beginRecall?.(agent, 1)
+      const b = selector.beginRecall?.(agent, 1)
+      now += 3000
+      expect(a?.()).toBe(recallTimeoutMs - 9000)
+      a?.()
+      now += 2000
+      expect(b?.()).toBe(recallTimeoutMs - 11000)
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      session.append('turn/start', { turn: 2 })
+      const fresh = selector.beginRecall?.(agent, 2)
+      b?.()
+      expect(fresh?.()).toBe(recallTimeoutMs)
+    } finally { clock.mockRestore() }
+  })
+
   it('mounts an off profile without outbound approval and removes its selector on disposal', async () => {
     const ctx = new Context()
     contexts.push(ctx)

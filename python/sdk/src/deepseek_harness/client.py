@@ -32,6 +32,7 @@ NotificationFilter: TypeAlias = Callable[[Notification], bool]
 _NotificationItem: TypeAlias = Notification | BaseException
 _HISTORY_DIAGNOSTIC_PERIOD = 1.0
 _REPLAY_CONCURRENCY_CAPABILITY = "replay-concurrency-v1"
+_HISTORY_REUSE_CAPABILITY = "history-reuse-v1"
 _MAX_HISTORY_REPLAY_CONCURRENCY = 16
 
 
@@ -378,6 +379,7 @@ class HarnessClient:
         replay_id: str,
         history_timeline: JsonObject | None = None,
         history_replay_concurrency: int | None = None,
+        history_reuse: JsonObject | None = None,
         monitor_context: JsonObject | None = None,
         cwd: str | None = None,
         agent_preset: str | None = None,
@@ -412,6 +414,35 @@ class HarnessClient:
             if _REPLAY_CONCURRENCY_CAPABILITY not in self.capabilities:
                 raise SdkProtocolError("runtime lacks replay-concurrency-v1")
             payload["historyReplayConcurrency"] = history_replay_concurrency
+        if history_reuse is not None:
+            if _HISTORY_REUSE_CAPABILITY not in self.capabilities:
+                raise SdkProtocolError("runtime lacks history-reuse-v1")
+            if set(history_reuse) not in (
+                {"source_session_id", "source_replay_id", "source_events"},
+                {"source_session_id", "source_replay_id", "source_through_seq"},
+            ):
+                raise ValueError("history_reuse requires source_events or source_through_seq")
+            if (not isinstance(history_reuse["source_session_id"], str)
+                    or not history_reuse["source_session_id"]
+                    or history_reuse["source_session_id"] == session_id
+                    or not isinstance(history_reuse["source_replay_id"], str)
+                    or not history_reuse["source_replay_id"]
+                    or history_reuse["source_replay_id"] == replay_id
+                    or ("source_events" in history_reuse and (
+                        not isinstance(history_reuse["source_events"], list)
+                        or len(history_reuse["source_events"]) < 2))
+                    or ("source_through_seq" in history_reuse and (
+                        type(history_reuse["source_through_seq"]) is not int
+                        or history_reuse["source_through_seq"] < 0))):
+                raise ValueError("history_reuse requires independent identities and a native source reference")
+            payload["settledReuse"] = {
+                "sourceSessionId": history_reuse["source_session_id"],
+                "sourceReplayId": history_reuse["source_replay_id"],
+                **({"sourceEvents": history_reuse["source_events"]}
+                   if "source_events" in history_reuse else {}),
+                **({"sourceThroughSeq": history_reuse["source_through_seq"]}
+                   if "source_through_seq" in history_reuse else {}),
+            }
         if monitor_context is not None:
             payload["monitorContext"] = monitor_context
         response = self._history_request(

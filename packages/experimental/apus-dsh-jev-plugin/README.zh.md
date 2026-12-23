@@ -163,6 +163,8 @@ const outcome = await ctx.jev.decide({
 目标相关性监督单独报告 `semanticSupervision.enabled` 状态。只有监督模块已安装、处于 active 模式、显式配置语义证据且当前工作区数据策略允许时才启用。该子能力未启用时，操作指纹监督仍可启用；两种状态均不代表已验证执行效果。
 
 <a id="model-experience"></a>
+**派发结果不确定时。** `stopOnUncertainDispatch` 默认关闭。开启后同时启用 `stopOnProviderFailure`，已派发的请求超时或响应无效时，停止向本实例的内置网关新增投递。不会取消无关工作，也不控制其他提供方实例。本地拒绝过大请求或调用方主动撤销本身不触发停发。确认恢复并取得授权后才能重新加载，不通过其他入口重试。
+
 ## 模型体验
 
 ### 类型化 decision sidecar

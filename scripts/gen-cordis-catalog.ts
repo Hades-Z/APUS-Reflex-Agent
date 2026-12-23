@@ -355,6 +355,8 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
   ResolvedRetryPolicy: 'llm-streaming.md',
   Message: 'llm-streaming.md',
   ReplayAdmissionScope: 'extensions.md',
+  ReusedReplayEvidenceCounts: 'extensions.md',
+  DebugHistorySettledReuse: 'extensions.md',
   MemoryPublication: 'extensions.md',
   ContinuumRecordResolution: 'extensions.md',
   RecordKey: 'extensions.md',

@@ -52,7 +52,7 @@ Both wire ends share one method set: seven client-to-server requests and four se
 
 `HarnessSdkRequestMap` and `HarnessSdkNotificationMap` index these shapes by method name; the package root exports them together with the transport.
 
-`DebugHistoryReplayParams` carries the process-local `replayId`, target `sessionId`, ordered source messages, and optional creation settings. `DebugHistoryReplayResult` reports source and admission counts, source/index persistence, history mode, and whether the separate current query may proceed. Runtime authorization and fail-closed behavior belong to the [SDK server](../server/README.md#debug-history-replay).
+`DebugHistoryReplayParams` carries the process-local `replayId`, target `sessionId`, ordered source messages, and optional creation settings. `DebugHistoryReplayResult` reports source and admission counts, source/index persistence, history mode, and whether the separate current query may proceed. Runtime authorization and fail-closed behavior belong to the [SDK server](../server/README.md#debug-history-replay). With the `history-reuse-v1` capability, optional `settledReuse` names an independent `sourceSessionId` and `sourceReplayId` plus either `sourceThroughSeq` for a persistence-backed reference or the contiguous native `sourceEvents` through the old successful receipt. The server verifies the messages, timeline, identities and pre-prompt boundary before rebinding settled memory evidence. Old answers, tool results, scores and index confirmations are not reused as new execution facts.
 
 ### Payload semantics
 

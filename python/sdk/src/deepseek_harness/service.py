@@ -38,6 +38,7 @@ from .attached_terminalbench_trace import AttachedTerminalBenchTrace
 from .client import (
     _HISTORY_DIAGNOSTIC_PERIOD,
     _MAX_HISTORY_REPLAY_CONCURRENCY,
+    _HISTORY_REUSE_CAPABILITY,
     _REPLAY_CONCURRENCY_CAPABILITY,
     _SessionMonitorStatusResponse,
     _write_history_diagnostic,
@@ -288,6 +289,8 @@ class _Run:
     # The replayed history itself, so a restart can resume the same Session and
     # the same replay identity. It is written as a record, not inline.
     replay_record: dict[str, Any] | None = None
+    history_reuse: dict[str, Any] | None = None
+    history_reuse_record: dict[str, Any] | None = None
     history_timeline_sha256: str = ""
     replay_options: dict[str, int] = field(default_factory=dict)
     # The replay identity the history was first sent under (C1: one case, one
@@ -300,6 +303,8 @@ class _Run:
     # The last source event seq this run saw, so progress can be reported
     # without carrying the events themselves.
     last_event_seq: int | None = None
+    # Each source Session has its own sequence space, starting at zero.
+    progress_seqs: dict[str, int] = field(default_factory=dict)
     worker_done: threading.Event = field(default_factory=threading.Event)
     worker: threading.Thread | None = None
     terminal_status: str | None = None
@@ -1250,6 +1255,7 @@ class HarnessService:
                 "lifecycle": run.lifecycle,
                 "replay_id": run.replay_id,
                 "replay_record": run.replay_record,
+                "history_reuse_record": run.history_reuse_record,
                 "history_timeline_sha256": run.history_timeline_sha256,
                 **run.replay_options,
                 "records": run.records,
@@ -1444,6 +1450,7 @@ class HarnessService:
                 lifecycle=data.get("lifecycle", "finished" if data["done"] else "accepted"),
                 replay_id=data.get("replay_id", ""),
                 replay_record=data.get("replay_record"),
+                history_reuse_record=data.get("history_reuse_record"),
                 history_timeline_sha256=data.get("history_timeline_sha256", ""),
                 replay_options={key: data[key] for key in self._replay_limits() if key in data},
             )
@@ -1924,6 +1931,31 @@ class HarnessService:
         elif not isinstance(instruction, str) or not instruction:
             raise ValueError("task.instruction must be a nonempty string")
         replay_options = self._replay_options(task)
+        history_reuse = task.get("history_reuse")
+        if history_reuse is not None:
+            if history is None:
+                raise ValueError("task.history_reuse requires history_messages")
+            if (not isinstance(history_reuse, dict)
+                    or set(history_reuse) not in (
+                        {"source_session_id", "source_replay_id", "source_events"},
+                        {"source_session_id", "source_replay_id", "source_through_seq"},
+                    )):
+                raise ValueError("task.history_reuse requires independent identities and a source reference")
+            if (not isinstance(history_reuse["source_session_id"], str)
+                    or not history_reuse["source_session_id"]
+                    or history_reuse["source_session_id"] == task.get("session_id")
+                    or not isinstance(history_reuse["source_replay_id"], str)
+                    or not history_reuse["source_replay_id"]):
+                raise ValueError("task.history_reuse requires independent identities")
+            source_events = history_reuse.get("source_events")
+            if source_events is not None and (
+                    not isinstance(source_events, list) or len(source_events) < 2
+                    or not all(isinstance(event, dict) for event in source_events)):
+                raise ValueError("task.history_reuse source_events must be a native prefix")
+            source_through_seq = history_reuse.get("source_through_seq")
+            if source_through_seq is not None and (
+                    type(source_through_seq) is not int or source_through_seq < 0):
+                raise ValueError("task.history_reuse source_through_seq must be a nonnegative integer")
         if replay_options and not history:
             raise ValueError("task.history_replay_concurrency requires nonempty history_messages")
         timeline = task.get("history_timeline")
@@ -2005,6 +2037,7 @@ class HarnessService:
             session_id=requested_session or f"session-{run_id}",
             history_import=bool(history),
             history_timeline_sha256=timeline_digest,
+            history_reuse=history_reuse,
             replay_options=replay_options,
             route=_route_key(self._config_for(route)),
             callback_url=callback_url,
@@ -2030,13 +2063,19 @@ class HarnessService:
             release_state="pending" if self._release_sessions_after_run else "not_required",
         )
         session_key = run.route, run.session_id
-        if timeline is not None or replay_options:
+        if timeline is not None or replay_options or history_reuse is not None:
             with self._lock:
                 known = request_id and request_id in self._request_digests
             if not known and timeline is not None and not self.timeline_available(route):
                 raise ValueError("task.history_timeline requires history-timeline-v1 on this route")
             if not known and replay_options and not self.replay_concurrency_available(route):
                 raise ValueError("task.history_replay_concurrency requires replay-concurrency-v1 on this route")
+            if not known and history_reuse is not None:
+                harness = self._ensure_started(route)
+                if _HISTORY_REUSE_CAPABILITY not in getattr(harness, "capabilities", []):
+                    raise ValueError("task.history_reuse requires history-reuse-v1 on this route")
+                if history_reuse["source_session_id"] == run.session_id or history_reuse["source_replay_id"] == run.request_id:
+                    raise ValueError("task.history_reuse must not reuse the target Session or replay identity")
         with self._session_activity:
             deadline = (
                 time.monotonic() + (self._config.request_timeout_seconds or 30)
@@ -2122,6 +2161,8 @@ class HarnessService:
                     deliver["agent_preset"] = run.agent_preset
                 if run.exec_endpoint:
                     deliver["exec_endpoint"] = run.exec_endpoint
+                if history_reuse is not None:
+                    deliver["history_reuse"] = history_reuse
                 if run.monitor_owner == "native":
                     deliver["monitor_context"] = _native_sdk_monitor_context(run)
                 if history is not None:
@@ -2131,6 +2172,8 @@ class HarnessService:
                     if timeline is not None:
                         deliver["history_timeline"] = timeline
                     run.replay_id = run.request_id or run.run_id
+                    if history_reuse is not None and history_reuse["source_replay_id"] == run.replay_id:
+                        raise ValueError("task.history_reuse must not reuse the target replay identity")
                     deliver["replay_id"] = run.replay_id
                     store = self._record_store(run.run_id)
                     if store is not None:
@@ -2139,17 +2182,17 @@ class HarnessService:
                             run.replay_record = store.put(
                                 key, history if timeline is None else {"history": history, "timeline": timeline},
                             )
+                            if history_reuse is not None:
+                                run.history_reuse_record = store.put(
+                                    _RecordStore.key("history-reuse", run.run_id), history_reuse,
+                                )
                         except OSError as error:
                             run.delivery_error = (
                                 f"replay record storage failed: {type(error).__name__}"
                             )
-                if self._event_callback is not None and run.event_url:
+                if (self._event_callback is not None and run.event_url) or _accepts_on_notification(harness):
                     deliver["on_notification"] = (
                         lambda notification: self._handle_notification(run, notification)
-                    )
-                elif _accepts_on_notification(harness):
-                    deliver["on_notification"] = (
-                        lambda notification: self._observe_human_wait(run, notification)
                     )
                 # The replay is about to run; a restart that finds this stage
                 # must resume the replay rather than start or skip it.
@@ -2277,6 +2320,7 @@ class HarnessService:
         query_only = run.lifecycle == "query-pending"
         history: list[dict[str, Any]] | None = None
         timeline: dict[str, Any] | None = None
+        history_reuse = run.history_reuse
         if not query_only:
             store = self._record_store(run.run_id)
             saved, usable = store.get(run.replay_record) if store is not None else (None, False)
@@ -2288,6 +2332,12 @@ class HarnessService:
                     pass  # A damaged input must not be replayed.
             elif usable and not run.history_timeline_sha256 and isinstance(saved, list):
                 history = saved
+            if history_reuse is None and run.history_reuse_record is not None:
+                saved_reuse, usable_reuse = store.get(run.history_reuse_record) if store is not None else (None, False)
+                if usable_reuse and isinstance(saved_reuse, dict):
+                    history_reuse = saved_reuse
+            if history_reuse is None and run.history_reuse_record is not None:
+                history = None
             if history is None:
                 with self._lock:
                     run.error = "replay record missing or digest mismatch; replay not resumed"
@@ -2315,6 +2365,7 @@ class HarnessService:
         result = None
         try:
             run.view_source = None
+            self._record_progress(run, "starting")
             harness = self._ensure_started(route)
             if run.history_timeline_sha256 and not self._supports_timeline(harness):
                 raise RuntimeError("cannot resume a timed run without history-timeline-v1")
@@ -2329,16 +2380,14 @@ class HarnessService:
                 deliver["agent_preset"] = run.agent_preset
             if run.exec_endpoint:
                 deliver["exec_endpoint"] = run.exec_endpoint
+            if history_reuse is not None:
+                deliver["history_reuse"] = history_reuse
             if run.monitor_owner == "native":
                 self._check_native_event_target(run)
                 deliver["monitor_context"] = _native_sdk_monitor_context(run)
-            if self._event_callback is not None and run.event_url:
+            if (self._event_callback is not None and run.event_url) or _accepts_on_notification(harness):
                 deliver["on_notification"] = (
                     lambda notification: self._handle_notification(run, notification)
-                )
-            elif _accepts_on_notification(harness):
-                deliver["on_notification"] = (
-                    lambda notification: self._observe_human_wait(run, notification)
                 )
             if history is not None:
                 deliver["history_messages"] = history
@@ -2351,6 +2400,7 @@ class HarnessService:
                     deliver["history_timeline"] = timeline
                 deliver["replay_id"] = run.replay_id or run.request_id or run.run_id
                 deliver["after_history_replay"] = lambda: self._record_query_delivery(run)
+            self._record_progress(run, "executing")
             result = harness.run(run.instruction, **deliver)
             completed = {
                 "final_response": result.final_response,
@@ -2466,24 +2516,22 @@ class HarnessService:
             run.delivery_error = f"report storage failed: {type(error).__name__}"
 
     def _record_progress(
-        self, run: _Run, stage: str, *, seq: int | None = None
+        self, run: _Run, stage: str, *, source: str | None = None, seq: int | None = None
     ) -> None:
-        """Note that a run moved, and where it now is.
-
-        This is the only evidence that distinguishes a run making slow progress
-        from one that stopped: callers see `running` in both cases, and an idle
-        runtime is not evidence either way.
-        """
+        """Record stage transitions and new Session events, not retries or delivery receipts."""
         with self._lock:
-            if run.done.is_set():
+            if run.done.is_set() or run.cancel_state != "none":
                 return
-            run.stage = stage
-            run.last_progress_stage = stage
-            run.last_progress_at = time.monotonic()
             if seq is not None:
+                if not source or (source != run.session_id and source not in run.progress_seqs):
+                    return
+                if seq <= run.progress_seqs.get(source, -1):
+                    return
+                run.progress_seqs[source] = seq
                 run.last_event_seq = seq
-            elif run.last_event_seq is None:
-                run.last_event_seq = None
+            run.stage = stage
+            run.last_progress_stage = "waiting_human" if run.waiting_human_calls else stage
+            run.last_progress_at = time.monotonic()
 
     def run_progress(
         self, run_id: str, *, now: float | None = None
@@ -2630,14 +2678,9 @@ class HarnessService:
             print(f"dsh-service: run {run.run_id!r} waiting for human input (call {call_id!r})", flush=True)
 
     def _handle_notification(self, run: _Run, notification: Any) -> None:
-        """Observe human waits before the unchanged event report is queued."""
+        """Observe execution independently of which sender owns event delivery."""
         self._observe_human_wait(run, notification)
-        self._report_event(run, notification)
-
-    def _report_event(self, run: _Run, notification: Any) -> None:
-        """Queue the unchanged source event; network I/O belongs to its sender."""
-        if self._event_callback is None or not run.event_url or run.monitor_owner != "python":
-            return
+        forward = self._event_callback is not None and run.event_url and run.monitor_owner == "python"
         payload = (
             notification.payload
             if isinstance(getattr(notification, "payload", None), dict)
@@ -2654,18 +2697,28 @@ class HarnessService:
                 and parent != child
             ):
                 run.session_parents[child] = parent
+                with self._lock:
+                    if parent == run.session_id or parent in run.progress_seqs:
+                        run.progress_seqs.setdefault(child, -1)
         event = payload.get("event")
         if not isinstance(event, dict):
             return
         seq = event.get("seq")
         if type(seq) is not int:
-            run.delivery_error = "source event has no integer sequence"
+            if forward:
+                run.delivery_error = "source event has no integer sequence"
             return
         source_phase = payload.get("sourcePhase")
         if source_phase not in (None, "history_replay"):
-            run.delivery_error = "source event has an unsupported source phase"
+            if forward:
+                run.delivery_error = "source event has an unsupported source phase"
             return
-        self._record_progress(run, "executing", seq=seq)
+        source = payload.get("sessionId")
+        if (getattr(notification, "method", "") == "session.event" and isinstance(source, str)
+                and isinstance(event.get("type"), str) and event["type"] and seq >= 0):
+            self._record_progress(run, "executing", source=source, seq=seq)
+        if not forward:
+            return
         body = {
             "protocol_version": "2.0",
             **_trace_identity(run),

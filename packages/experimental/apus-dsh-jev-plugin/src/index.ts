@@ -113,6 +113,8 @@ export interface Config {
   readonly maxOnlineBurst?: number
   /** Stop built-in calls after a gateway failure until plugin reload. Defaults to four permits when enabled. */
   readonly stopOnProviderFailure?: boolean
+  /** Stop the built-in gateway after a dispatched timeout or invalid reply, not a caller withdrawal. */
+  readonly stopOnUncertainDispatch?: boolean
   /** Use the three-field native request and reserve shared state once per question. */
   readonly strictStructuredDecision?: boolean
   /**
@@ -160,6 +162,7 @@ export default class Jev extends TypertRemoteService {
     maxOnlineBurst: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(4),
     maxQueuedBytes: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
     stopOnProviderFailure: z.boolean().default(false),
+    stopOnUncertainDispatch: z.boolean().default(false),
     strictStructuredDecision: z.boolean().default(false),
     chatTemplateKwargs: z.dict(z.union([z.string(), z.number(), z.boolean()])).volatile(),
   })
@@ -173,6 +176,7 @@ export default class Jev extends TypertRemoteService {
   private readonly questionsPerRequest: number | undefined
   private readonly maxConcurrentRequests: number | undefined
   private readonly stopOnProviderFailure: boolean
+  private readonly stopOnUncertainDispatch: boolean
   private readonly strictStructuredDecision: boolean
   private gatewayStopped = false
   private readonly maxRequestBytes: number | undefined
@@ -201,7 +205,8 @@ export default class Jev extends TypertRemoteService {
     this.defaultProviderId = () => config.defaultProviderId?.get() ?? providerId
     this.defaultEffort = () => config.effort.get()
     this.questionsPerRequest = config.questionsPerRequest
-    this.stopOnProviderFailure = config.stopOnProviderFailure === true
+    this.stopOnUncertainDispatch = config.stopOnUncertainDispatch === true
+    this.stopOnProviderFailure = this.stopOnUncertainDispatch || config.stopOnProviderFailure === true
     this.strictStructuredDecision = config.strictStructuredDecision === true
     const bounded = this.strictStructuredDecision || this.stopOnProviderFailure
       || config.maxInFlightBytes !== undefined || config.maxRequestBytes !== undefined || config.maxQueuedBytes !== undefined
@@ -572,10 +577,13 @@ export default class Jev extends TypertRemoteService {
       try {
         return await execute(stop)
       } catch (error) {
-        // Caller cancellation and the provider's own timeout only stop this operation.
+        // Only an already dispatched request can trip the strict timeout policy.
         const withdrawn = stop?.aborted && error === stop.reason
         const providerTimeout = error instanceof JevProviderError && error.failure.code === 'timeout'
-        if (!withdrawn && !providerTimeout && !(error instanceof JevConfigurationError)
+        const timedOut = stop?.reason instanceof Error && stop.reason.name === 'ContinuumJevTimeoutError'
+        if (this.stopOnUncertainDispatch && (timedOut || (!withdrawn && (providerTimeout || error instanceof JevProtocolError)))) {
+          this.gatewayStopped = true
+        } else if (!withdrawn && !providerTimeout && !(error instanceof JevConfigurationError)
           && !(error instanceof JevProtocolError)) this.gatewayStopped = true
         throw error
       }

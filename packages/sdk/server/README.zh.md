@@ -64,6 +64,8 @@ SDK 当前提问可以通过 `monitorContext` 显式指定普通运行或评测�
 
 要监控 Debug 重放，请向 `debug/session/replay-history` 和后续 `session/prompt` 传入同一份 `monitorContext`。普通重放使用 `debug-replay`；评测使用 `evaluation`，并同时提供评测 ID 与题目 ID。服务端先登记监控运行，再写入历史；只有认领当前消息的轮次能结束监控运行。重启后，如果回执还未写入，请用原参数重试重放。当前提问尚未被认领时，服务端可以续接原运行。它根据持久队列的游标从原会话日志补入缺失后缀，并在入队前执行配置的脱敏规则。已受理事件不再发送。当前提问必须等原持久回执许可后才能下发。核对失败时拒绝请求，不另开监控运行。
 
+声明 `history-reuse-v1` 时，重放可额外携带 `settledReuse`：独立的来源 Session、来源重放编号，以及持久化回执序号 `sourceThroughSeq` 或截至旧成功回执的完整原生前缀。SDK 先写入新意图并启动监测，再写入新来源；随后核对旧写入前缀和回执，把每条原始来源映射到新原生序号，并要求 Continuum 按目标 Session 当前授权重新绑定已结算写入证据。历史准入采用失败关闭：缺少已结算判定时直接报错，不会转而请求 Jev。旧 queued/applied 回执不会复制，必须经过本次重放准入和索引核对产生新确认后，`canPrompt` 才能为 true。旧答案、工具结果和评分不会进入此路径。
+
 <a id="debug-history-replay"></a>
 ### Debug 历史重放
 

@@ -45,6 +45,7 @@ class _FakeHarness:
         self.history_timelines: list[dict[str, Any] | None] = []
         self.replay_ids: list[str | None] = []
         self.replay_limits: list[int | None] = []
+        self.history_reuses: list[dict[str, Any] | None] = []
         self.cancelled: list[str] = []
         self.cancel_failure: Exception | None = None
         self.gate = threading.Event()
@@ -81,6 +82,7 @@ class _FakeHarness:
         history_messages=None,
         history_timeline=None,
         history_replay_concurrency=None,
+        history_reuse=None,
         replay_id=None,
         after_history_replay=None,
     ) -> RunResult:
@@ -90,6 +92,7 @@ class _FakeHarness:
         self.histories.append(history_messages)
         self.history_timelines.append(history_timeline)
         self.replay_limits.append(history_replay_concurrency)
+        self.history_reuses.append(history_reuse)
         self.replay_ids.append(replay_id)
         if before_deliver is not None:
             before_deliver()
@@ -4083,6 +4086,102 @@ def test_two_sessions_with_the_same_dispatch_seq_keep_their_own_views() -> None:
         service.close()
 
 
+class _ProgressHarness(_FakeHarness):
+    """Keep a prompt open while the test supplies SDK notifications."""
+
+    def run(self, instruction: str, **kwargs: Any) -> RunResult:
+        self.notify = kwargs["on_notification"]
+        kwargs.pop("monitor_context", None)
+        return super().run(instruction, **kwargs)
+
+
+@pytest.mark.parametrize("mode", ["native", "native-no-sink", "no-receiver", "python"])
+def test_session_progress_is_independent_of_event_delivery(tmp_path, monkeypatch, mode) -> None:
+    from unittest.mock import Mock
+
+    from deepseek_harness import service as module
+
+    harness = _ProgressHarness()
+    if mode.startswith("native"):
+        harness.capabilities = ["session-monitor-v1"]
+    sink = Mock()
+    sink.post.return_value = None
+    monkeypatch.setenv("DSH_RUN_EXECUTING_STUCK_SEC", "3600")
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)), harness_factory=lambda _: harness,
+        event_callback=sink if mode in ("native", "python") else None,
+        api_token="test-token",
+    )
+    task = {"instruction": "work", "session_id": "root"}
+    if mode != "no-receiver":
+        task["event_url"] = "http://monitor.invalid/v1/events"
+    try:
+        run_id = service.start_run(task)
+        _wait_for(harness.started_gate.is_set, "the live prompt")
+        clock = Mock(wraps=time)
+        clock.monotonic.return_value = time.monotonic() + 4389
+        monkeypatch.setattr(module, "time", clock)
+        assert service.run_progress(run_id)["stuck"] is True
+        harness.notify(_human_event("root", {"type": "step/end", "seq": 384, "data": {}}))
+        progress = service.run_state(run_id)["progress"]
+        assert progress["stuck"] is False
+        assert progress["last_event_seq"] == 384
+        assert progress["last_progress_seconds"] == 0
+        assert progress["accepted_seconds"] >= 4389
+        assert service.readiness()[1]["runs"]["stuck"] == []
+        clock.monotonic.return_value += 3600
+        assert service.run_state(run_id)["progress"]["stuck"] is True
+        assert service.readiness()[1]["runs"]["stuck"] == [run_id]
+        if mode != "python":
+            sink.post.assert_not_called()
+    finally:
+        harness.gate.set()
+        service.close()
+
+
+def test_only_advancing_events_of_this_session_tree_refresh_progress(tmp_path, monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    from deepseek_harness import service as module
+
+    harness = _ProgressHarness()
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(tmp_path)), harness_factory=lambda _: harness,
+    )
+    try:
+        run_id = service.start_run({"instruction": "work", "session_id": "root"})
+        _wait_for(harness.started_gate.is_set, "the live prompt")
+        clock = Mock(wraps=time)
+        clock.monotonic.return_value = time.monotonic()
+        monkeypatch.setattr(module, "time", clock)
+
+        def emit(source, seq):
+            harness.notify(_human_event(source, {"type": "step/start", "seq": seq, "data": {}}))
+
+        emit("root", 9)
+        clock.monotonic.return_value += 3601
+        for source, seq in (("root", 9), ("root", 8), ("other", 10), ("root", True)):
+            emit(source, seq)
+            assert service.run_progress(run_id)["stuck"] is True
+        harness.notify(Notification(method="session.status", payload={"sessionId": "root", "status": "running"}))
+        assert service.run_progress(run_id)["stuck"] is True
+        harness.notify(Notification(method="subagent.started", payload={
+            "parentSessionId": "root", "childSessionId": "child",
+        }))
+        emit("child", 0)
+        progress = service.run_progress(run_id)
+        assert progress["last_event_seq"] == 0 and not progress["stuck"]
+        clock.monotonic.return_value += 3601
+        emit("root", 9)
+        emit("child", 0)
+        assert service.run_progress(run_id)["stuck"] is True
+        emit("root", 10)
+        assert not service.run_progress(run_id)["stuck"]
+    finally:
+        harness.gate.set()
+        service.close()
+
+
 def test_a_running_run_reports_its_stage_and_last_progress() -> None:
     """`running` alone cannot separate a slow call from one that stopped."""
     harness = _FakeHarness()
@@ -6345,6 +6444,33 @@ def test_replay_concurrency_is_restored_or_fails_closed(tmp_path, monkeypatch, s
             saved = json.loads(path.read_bytes())
             assert (saved["case_concurrency"], saved["history_replay_concurrency"]) == (16, 4)
     finally:
+        service.close()
+
+
+@pytest.mark.parametrize("saved_stage", ["starting", "executing"])
+def test_recovered_execution_uses_its_stage_budget_before_the_first_event(
+    tmp_path, monkeypatch, saved_stage,
+) -> None:
+    monkeypatch.setenv("DSH_RUN_STUCK_SEC", "60")
+    monkeypatch.setenv("DSH_RUN_EXECUTING_STUCK_SEC", "3600")
+    home = _replay_pending_state(tmp_path)
+    # The initial replay-pending snapshot can precede the switch to executing.
+    path = home / "evaluation-runs" / "resume-run" / "state.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "stage": saved_stage}))
+    harness = _ProgressHarness()
+    service = HarnessService(
+        DeepSeekHarnessConfig(dsh_home=str(home)), harness_factory=lambda _: harness,
+    )
+    try:
+        _wait_for(harness.started_gate.is_set, "the recovered prompt")
+        progress = service.run_progress("resume-run", now=time.monotonic() + 61)
+        assert progress["stage"] == "executing"
+        assert progress["stuck_after_seconds"] == 3600 and not progress["stuck"]
+        harness.notify(_human_event("original-session", {"type": "step/start", "seq": 0, "data": {}}))
+        assert service.run_progress("resume-run")["last_event_seq"] == 0
+        assert harness.prompts == [("current question", "original-session")]
+    finally:
+        harness.gate.set()
         service.close()
 
 

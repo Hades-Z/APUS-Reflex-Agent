@@ -162,6 +162,8 @@ The `reflex` Remote namespace exposes `readStatus` and `testConnection`. An Open
 Goal-relevance supervision has an independent `semanticSupervision.enabled` status. It is enabled only when the supervision module is installed, active, explicitly configured for semantic evidence and admitted by the current workspace-data policy. Fingerprint supervision may remain enabled when this sub-capability is disabled; neither state claims a verified outcome.
 
 <a id="model-experience"></a>
+**Uncertain dispatch.** `stopOnUncertainDispatch` defaults to `false`. Enabling it includes `stopOnProviderFailure` and stops new calls to this instance’s built-in gateway after a dispatched timeout or invalid response. It does not cancel unrelated work or stop other provider instances. A local size refusal or caller withdrawal alone does not trip the gateway. Verify recovery and obtain authorization before reloading. Do not retry through another route.
+
 ## Model Experience
 
 ### Typed decision sidecar

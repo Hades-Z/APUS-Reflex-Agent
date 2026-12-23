@@ -91,6 +91,12 @@ bundle 将 Reflex 服务设为 `mode: active`，并使用受控出站策略，�
 </details>
 
 <a id="model-experience"></a>
+**工作判定。** `workDecision` 默认关闭。配置 `mode`、每轮题数上限 `maxQuestions`、每次等待上限 `maxWaitMs`、经标定的对数概率差阈值 `logOdds` 和 `ruleVersion`。一道选择题包含各组各标签的正反选项，读取全部分数对，不只看最高分。概率缺失或为零时不采纳整批判定。调用方还须启用工作选择并取得外发许可。`shadow` 只记录判断，不影响交付。逻辑题数不能证明真实的模型编码次数。
+
+同一道选择题中的 `needsUpdate` 判断第 0 组是否明确更正或限定了前面记录中的同一事实。只有肯定判定才按原始组标识绑定依赖。关系不明时，不要求无关材料一起进入请求。
+
+`recallClock` 默认采用连续计时 `elapsed`。`active-time` 要求有限的 `maxRecallQuestions`，按同一轮检索时间区间的并集计时，包含排队和持久化确认。普通工具独占的时间不消耗这份额度。恢复时无法核实余额的旧轮次不能获得新额度。取消、提供方限制和调用方自身期限仍然生效。
+
 ## Model Experience
 
 ### 有界记忆相关性

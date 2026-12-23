@@ -52,7 +52,7 @@ kind: "package-library"
 
 `HarnessSdkRequestMap` 与 `HarnessSdkNotificationMap` 按方法名索引这些结构；包根与传输一起导出它们。
 
-`DebugHistoryReplayParams` 携带进程内 `replayId`、目标 `sessionId`、有序来源消息和可选创建设置。`DebugHistoryReplayResult` 报告来源与准入计数、原文／索引持久化、历史模式，以及独立当前 query 是否可继续。运行时授权与失败关闭行为由 [SDK server](../server/README.zh.md#debug-history-replay) 定义。
+`DebugHistoryReplayParams` 携带进程内 `replayId`、目标 `sessionId`、有序来源消息和可选创建设置。`DebugHistoryReplayResult` 报告来源与准入计数、原文／索引持久化、历史模式，以及独立当前 query 是否可继续。运行时授权与失败关闭行为由 [SDK server](../server/README.zh.md#debug-history-replay) 定义。运行时声明 `history-reuse-v1` 时，可选 `settledReuse` 提供独立的 `sourceSessionId`、`sourceReplayId`，并选择持久化回执序号 `sourceThroughSeq` 或截至旧成功回执的连续原生 `sourceEvents`。服务端先核对消息、时间线、身份和提问前边界，再重新绑定已结算记忆证据。旧答案、工具结果、评分和索引确认不能冒充新执行事实。
 
 ### 载荷语义
 
