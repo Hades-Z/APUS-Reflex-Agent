@@ -61,6 +61,7 @@ class _FakeHarness:
         # The terminal reason of a normal harness return: a completed turn,
         # an output-token ceiling, or an error are different business states.
         self.finish_reason: str | None = "completed"
+        self.final_response = "done"
         # The root-session events the run returns; a failed turn keeps them.
         self.events: list[dict[str, Any]] = []
 
@@ -120,7 +121,7 @@ class _FakeHarness:
             for notification in notifications:
                 on_notification(notification)
         return _FakeResult(
-            final_response="done",
+            final_response=self.final_response,
             finish_reason=self.finish_reason,
             session_id=session_id or "",
             events=list(self.events),
@@ -2861,6 +2862,56 @@ def test_an_error_turn_is_published_as_failed_with_its_evidence_kept() -> None:
         service.close()
 
 
+@pytest.mark.parametrize(
+    "benchmark,answer,reason,expected",
+    [
+        ("longmemeval", "", "completed", "failed"),
+        ("longmemevalv2", "  \n", "max-tokens", "failed"),
+        ("membench", "", "completed", "failed"),
+        ("longmemeval", "0", "completed", "completed"),
+        ("longmemeval", "answer", "max-tokens", "completed"),
+        ("terminalbench", "", "completed", "completed"),
+        ("", "", "completed", "completed"),
+    ],
+)
+def test_only_response_cases_require_final_text(
+    benchmark, answer, reason, expected, monkeypatch,
+) -> None:
+    monkeypatch.setenv("DSH_MAX_TOKENS_AS_SUCCESS", "true")
+    harness = _FakeHarness()
+    harness.gate.set()
+    harness.finish_reason = reason
+    harness.events = [{"type": "assistant/message", "data": {"message": {
+        "content": [{"type": "reasoning", "text": "not an answer"}],
+    }}}] if not answer.strip() else []
+    harness.final_response = answer
+    reports = []
+
+    class Sink:
+        def post(self, url, payload, timeout):
+            reports.append(payload)
+
+    service = HarnessService(
+        DeepSeekHarnessConfig(), harness_factory=lambda _: harness, result_callback=Sink(),
+    )
+    try:
+        rid = service.start_run({
+            "instruction": "provide an answer", "session_id": "answer-session",
+            "callback_url": "http://benchmark.invalid/jobs/case/backend-result",
+            **({"benchmark": benchmark, "evaluation_id": "eval", "case_id": "case"} if benchmark else {}),
+        })
+        _wait_for(lambda: bool(reports), "the result callback")
+        state = service.run_state(rid, include_events=True)
+        assert state["status"] == expected
+        assert state["finish_reason"] == reason and state["events"] == harness.events
+        assert reports[0]["status"] == ("failed" if expected == "failed" else "succeeded")
+        assert reports[0]["result"]["final_response"] == state["final_response"] == answer
+        if expected == "failed":
+            assert "final_response" in state["error"] == reports[0]["error"]
+    finally:
+        service.close()
+
+
 def test_a_max_tokens_turn_follows_the_deployment_switch(monkeypatch) -> None:
     """The deployment's own mapping decides whether a capped turn counts.
 
@@ -3039,13 +3090,17 @@ def test_a_legacy_succeeded_state_with_an_error_finish_is_corrected_on_recovery(
         recovered.close()
 
 
+@pytest.mark.parametrize(
+    "benchmark,reason,expected_error",
+    [("b", "error", "AUTH"), ("longmemeval", "completed", "final_response")],
+)
 def test_a_pending_legacy_result_report_is_corrected_with_the_recovered_status(
-    tmp_path,
+    tmp_path, benchmark, reason, expected_error,
 ) -> None:
     """A queued result the evaluator never received is still a draft.
 
     The recorded state claimed ``succeeded`` and held a result report with the
-    same status, but its result carried ``finish_reason=error`` and the report
+    same status, but the turn failed or yielded no required answer. The report
     was never delivered. Recovery must publish the truthful status on that
     report instead of sending a success the turn never produced.
     """
@@ -3063,9 +3118,11 @@ def test_a_pending_legacy_result_report_is_corrected_with_the_recovered_status(
             "reason": {"kind": "error", "error": {"code": "AUTH", "status": 401}},
         },
     }
+    if reason == "completed":
+        failure["data"]["reason"] = {"kind": "completed"}
     stored_result = {
         "final_response": "",
-        "finish_reason": "error",
+        "finish_reason": reason,
         "session_id": "legacy-session",
         "events": [failure],
         "notifications": [],
@@ -3088,7 +3145,7 @@ def test_a_pending_legacy_result_report_is_corrected_with_the_recovered_status(
                 "cwd": "",
                 "agent_preset": "",
                 "model": "m",
-                "benchmark": "b",
+                "benchmark": benchmark,
                 "question_type": "unknown",
                 "dataset_version": "",
                 "dataset_sha256": "",
@@ -3139,8 +3196,10 @@ def test_a_pending_legacy_result_report_is_corrected_with_the_recovered_status(
         _wait_for(lambda: bool(delivered), "the queued result report")
         outcome = next(p for p in delivered if "status" in p)
         assert outcome["status"] == "failed"
-        assert "AUTH" in outcome["error"] and "401" in outcome["error"]
-        assert outcome["result"]["finish_reason"] == "error"
+        assert expected_error in outcome["error"]
+        if reason == "error":
+            assert "AUTH" in outcome["error"] and "401" in outcome["error"]
+        assert outcome["result"]["finish_reason"] == reason
         record = json.loads((directory / "state.json").read_text())
         assert record["terminal_status"] == "failed"
         assert record["result_report"] is None
@@ -6329,6 +6388,26 @@ def test_a_replay_pending_run_resumes_its_original_session_and_replay_once(
             (home / "evaluation-runs" / "resume-run" / "state.json").read_text()
         )
         assert saved["history_timeline_sha256"] == harness.history_timelines[0]["sha256"]
+    finally:
+        service.close()
+
+
+def test_resumed_response_case_does_not_publish_an_empty_answer(tmp_path: Path) -> None:
+    home = _replay_pending_state(tmp_path)
+    path = home / "evaluation-runs" / "resume-run" / "state.json"
+    state = json.loads(path.read_bytes())
+    state.update(benchmark="longmemeval", evaluation_id="eval", case_id="case", history_import=True)
+    path.write_text(json.dumps(state))
+    harness = _FakeHarness()
+    harness.final_response = ""
+    harness.gate.set()
+    service = HarnessService(DeepSeekHarnessConfig(dsh_home=str(home)), harness_factory=lambda _: harness)
+    try:
+        service._await_recovery(timeout=30.0)
+        _wait_for(lambda: service.run_state("resume-run")["status"] != "running", "resumed answer")
+        result = service.run_state("resume-run")
+        assert result["status"] == "failed" and "final_response" in result["error"]
+        assert harness.prompts == [("current question", "original-session")]
     finally:
         service.close()
 

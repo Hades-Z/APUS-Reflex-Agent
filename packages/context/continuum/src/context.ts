@@ -211,6 +211,7 @@ export interface ContinuumMemorySelection {
   /** Settled relevance evidence; older receipts may lack it. */
   readonly evaluation?: {
     readonly annotations?: readonly MemoryAnnotation[]
+    readonly classification?: { readonly kind: string; readonly reason?: string }
     readonly strategy: string
     readonly phase: string
     readonly policy?: { readonly selection: string; readonly minRelevance: number; readonly evidenceSelection?: boolean }
@@ -1093,8 +1094,10 @@ export function installContinuumMemoryControllerContext(
         },
         recallId,
       }, signal)
-      if (selection.failure) lookups.delete(agent.session)
-      if (selection.evaluation?.annotations?.some(row => row.kind === 'classification-incomplete')) {
+      // A locally oversized request cannot revoke the remaining allowance for a narrower query.
+      if (selection.failure && !['request-budget', 'question-budget'].includes(selection.failure)) lookups.delete(agent.session)
+      if (selection.evaluation?.classification?.reason !== 'request-budget'
+        && selection.evaluation?.annotations?.some(row => row.kind === 'classification-incomplete')) {
         const window = lookups.get(agent.session)
         if (window) window.remaining = 0
       }
@@ -1156,7 +1159,8 @@ export function installContinuumMemoryControllerContext(
       const annotations = selection.evaluation?.annotations ?? []
       const gaps = new Set(annotations.filter(item => !item.ids.length).map(item => `Goal ${item.target + 1}: ${item.kind}`))
       if (targets && selection.failure) gaps.add('Judgement incomplete; do not infer absence.')
-      if (annotations.length || survey || gaps.size) {
+      const preference = targets?.some(goal => goal.purposes.includes('preference'))
+      if (annotations.length || survey || gaps.size || (preference && !candidates.length)) {
         const required = new Map<string, string[]>()
         for (const entry of annotations) {
           const [dependent, premise] = entry.ids
@@ -1202,7 +1206,14 @@ export function installContinuumMemoryControllerContext(
         }
         const annotated = coverage?.render(shown, labels, available)
           ?? budgetMemoryWorkingSetWithDrops(query.text, shown, available, labels)
-        const text = notice + annotated.workingSet.text
+        let text = notice + annotated.workingSet.text
+        if (gaps.size || !shown.length) {
+          const advice = [
+            ...(preference ? ['Verify the user’s own preference with history_search before personalizing. Do not assume it.'] : []),
+            ...(survey ? ['Check missing sources, dates and duplicates with history_search before giving a total. State any remaining gap.'] : []),
+          ].join(' ')
+          if (advice && Buffer.byteLength(text) + Buffer.byteLength(advice) + 1 <= size) text = `${advice}\n${text}`
+        }
         bounded = { workingSet: { ...annotated.workingSet, text, bytes: Buffer.byteLength(text) },
           dropped: [...bounded.dropped, ...[...excluded].map(id => ({ id, reason: 'byte-budget' as const }))] }
       }

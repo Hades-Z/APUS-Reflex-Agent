@@ -45,6 +45,103 @@ it('commits a contiguous group once and reopens its original shards in delivery 
   } finally { await backend.close() }
 })
 
+it('overlaps independent checks inside a batch without publishing unverified shards', async () => {
+  const root = await fixture()
+  const { unit, close } = await service(root)
+  const release = Promise.withResolvers<boolean>()
+  const entered = Promise.withResolvers<boolean>()
+  try {
+    const queue = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+    const get = unit.getRecord.bind(unit)
+    const checked: string[] = []
+    vi.spyOn(unit, 'getRecord').mockImplementation(async (table, key) => {
+      const value = await get(table, key)
+      if (value !== undefined) {
+        checked.push(key)
+        if (key === '1') {
+          entered.resolve(true)
+          await release.promise
+        }
+      }
+      return value
+    })
+    const append = queue.enqueueBatch([source(0), source(1), source(2, true)])
+    try {
+      await entered.promise
+      await vi.waitFor(() => { expect(checked.toSorted()).toEqual(['1', '2', '3']) })
+      expect(queue.status().pending).toBe(0)
+      expect(await unit.getGlobal()).toMatchObject({ eventCount: 0, finalEnqueued: false })
+    } finally {
+      release.resolve(true)
+      await append
+    }
+    expect(queue.status().pending).toBe(3)
+    expect(queue.hasFinalEvent()).toBe(true)
+  } finally {
+    await close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('leaves a recoverable prefix after a middle write fails and checks duplicates within the batch', async () => {
+  const root = await fixture()
+  const { unit, close } = await service(root)
+  try {
+    const queue = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+    const put = unit.putRecord.bind(unit)
+    const fault = vi.spyOn(unit, 'putRecord').mockImplementation(async (table, key, value) => {
+      if (key === '2') throw new Error('disk full')
+      await put(table, key, value)
+    })
+    const group = [source(0), source(1), source(1), source(2, true)]
+    await expect(queue.enqueueBatch(group)).rejects.toThrow('disk full')
+    fault.mockRestore()
+    expect(queue.status().pending).toBe(0)
+    expect(await unit.listRecordKeys('events')).toEqual(['1'])
+    const recovered = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+    expect(recovered.status().pending).toBe(1)
+    await expect(recovered.enqueueBatch([source(1), { ...source(1), event: { body: 'conflict' } }])).rejects.toThrow(/conflicts/)
+    expect(await unit.listRecordKeys('events')).toEqual(['1'])
+    await recovered.enqueueBatch(group)
+    const delivered: [number, number][] = []
+    expect(await recovered.deliverNext(async (batch) => {
+      for (const item of batch) delivered.push([item.seq, item.delivery_seq])
+      return ack(batch.length)
+    }, signal)).toBe(true)
+    expect(delivered).toEqual([[0, 1], [1, 2], [2, 3]])
+    expect(recovered.finalAcceptedPosition()).toBe(3)
+  } finally {
+    await close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('rejects a readback mismatch and only adopts matching shards on the next append', async () => {
+  const root = await fixture()
+  const { unit, close } = await service(root)
+  try {
+    const queue = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+    const get = unit.getRecord.bind(unit)
+    const fault = vi.spyOn(unit, 'getRecord').mockImplementation(async (table, key) => {
+      const value = await get(table, key)
+      return key === '2' && value !== undefined ? { ...source(1), run_id: 'other', delivery_seq: 2 } : value
+    })
+    const group = [source(0), source(1), source(2, true)]
+    await expect(queue.enqueueBatch(group)).rejects.toThrow(/conflicts/)
+    fault.mockRestore()
+    expect(await unit.getGlobal()).toMatchObject({ phase: 'degraded', eventCount: 0, finalEnqueued: false })
+    const writes = vi.spyOn(unit, 'putRecord')
+    await expect(queue.enqueueBatch([source(0), source(1, true)])).rejects.toThrow(/conflicts/)
+    await queue.enqueueBatch(group)
+    expect(writes).not.toHaveBeenCalled()
+    expect(queue.status().pending).toBe(3)
+    expect(queue.hasFinalEvent()).toBe(true)
+  } finally {
+    await close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 it('commits the accepted cursor before deleting acknowledged shards', async () => {
   const root = await fixture()
   const { backend, unit } = await service(root)
@@ -240,4 +337,43 @@ it('cleans shards left behind by an earlier cursor without losing later records'
   expect(await unit.getRecord('events', '1')).toBeUndefined()
   await expect(recovered.enqueue(source(0))).resolves.toBe(false)
   await backend.close()
+})
+
+it('delivers a committed prefix while a later shard is still being written', async () => {
+  const { unit, close } = await service(await fixture())
+  const blocked = Promise.withResolvers<boolean>()
+  const writing = Promise.withResolvers<boolean>()
+  try {
+    const queue = await DurableMonitorOutbox.open(unit, 'run-c', limits)
+    await queue.enqueueBatch([source(0), source(1)])
+    const put = unit.putRecord.bind(unit)
+    vi.spyOn(unit, 'putRecord').mockImplementationOnce(async (...args) => {
+      writing.resolve(true)
+      await blocked.promise
+      await put(...args)
+    })
+    const tail = queue.enqueueBatch([source(2), source(3, true)])
+    await writing.promise
+    const delivered: number[] = []
+    const send = async (batch: readonly MonitorEnvelope[]) => {
+      delivered.push(...batch.map(e => e.delivery_seq))
+      return ack(batch.length)
+    }
+    const first = queue.deliverNext(send, signal)
+    try {
+      await vi.waitFor(() => { expect(delivered).toEqual([1, 2]) })
+      await first
+      expect(queue.status()).toMatchObject({ acceptedThrough: 2, pending: 0, queuedBytes: 0 })
+    } finally {
+      blocked.resolve(true)
+      await Promise.all([tail, first])
+    }
+    expect(delivered).toEqual([1, 2])
+    expect(queue.status()).toMatchObject({ acceptedThrough: 2, pending: 2 })
+    expect(await queue.deliverNext(send, signal)).toBe(true)
+    expect(delivered).toEqual([1, 2, 3, 4])
+  } finally {
+    blocked.resolve(true)
+    await close()
+  }
 })

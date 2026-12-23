@@ -31,6 +31,8 @@ export interface Config {
   readonly batchBytes?: number
   readonly maxAttempts: number
   readonly retryDelayMs: number
+  /** Local outbox reads and cursor preparation have a separate deadline from HTTP. */
+  readonly localTimeoutMs?: number
   readonly attemptTimeoutMs: number
   readonly maxResponseBytes: number
 }
@@ -47,6 +49,7 @@ export const Config: z<Config> = z.object({
   batchBytes: z.number().step(1).min(1),
   batchItems: z.number().step(1).min(1).required(), maxAttempts: z.number().step(1).min(1).required(),
   retryDelayMs: z.number().step(1).min(0).required(), attemptTimeoutMs: z.number().step(1).min(1).required(),
+  localTimeoutMs: z.number().step(1).min(1).max(0x7fffffff),
   maxResponseBytes: z.number().step(1).min(1).required(),
 })
 
@@ -58,7 +61,8 @@ export const Config: z<Config> = z.object({
 export async function apply(ctx: Context, config: Config): Promise<void> {
   if (!isAbsolute(config.outboxRoot)) throw new TypeError('native monitor outboxRoot must be absolute')
   const encoder = new MonitorBatchEncoder(config.pendingHandoffs)
-  ctx.effect(() => () => encoder.close())
+  const finishing = new MonitorBatchEncoder(Math.min(config.pendingHandoffs, config.batchItems))
+  ctx.effect(() => async () => { await Promise.all([encoder.close(), finishing.close()]) })
   const sink = new AutoEvalHttpSink({
     encoder, endpoint: config.endpoint, approvedEndpoints: config.approvedEndpoints,
     token: process.env.AUTOEVAL_CALLBACK_TOKEN ?? '', timeoutMs: config.attemptTimeoutMs, maxResponseBytes: config.maxResponseBytes,
@@ -77,6 +81,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       ...(config.batchBytes === undefined ? {} : { batchBytes: config.batchBytes }) },
     automaticDelivery: {
       maxAttempts: config.maxAttempts, retryDelayMs: config.retryDelayMs, attemptTimeoutMs: config.attemptTimeoutMs,
+      ...(config.localTimeoutMs === undefined ? {} : { localTimeoutMs: config.localTimeoutMs }),
+      prepare: (batch, signal, ended) => sink.prepare(batch, signal, ended ? finishing : encoder),
       lookup: sink.lookup,
     },
   })

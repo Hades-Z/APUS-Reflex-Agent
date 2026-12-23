@@ -95,6 +95,8 @@ HTTP 服务只在 `DSH_ENABLE_HISTORY_TIMELINE=true`、已配置持久化主目�
 
 服务对 Node 运行时报告的 `runtimeConfiguration` 计算摘要，不使用传给 Loader 的环境设置代替。`run/start` 和 `run/end` 保存同一份配置与摘要。只收到部分配置时保留已知部分，但不确认摘要；不支持的版本或前后矛盾的报告也不能用于确认配置。
 
+对同时有评测编号和题号的 `longmemeval`、`longmemevalv2` 和 `membench` 任务，HTTP 服务要求 `final_response` 包含非空白文本。如果模型只输出推理而没有回答，即使轮次以 `completed` 结束，或配置允许接受 `max-tokens`，该任务仍记为失败。服务保留原结束原因和事件。重启后，服务核验尚未交付的结果，不重新执行题目，也不改写已交付的答案。普通 SDK 调用和不要求文本回答的任务仍可返回空文本。
+
 Python 客户端接受当前提问的显式 `monitor_context`。`monitor_status(session_id, run_id)` 读取原运行的发送状态，不启动会话轮次。旧调用不传该字段，不会请求原生接管。
 
 根会话调用 `ask_user_question` 等待人工答复时，运行状态仍是 `running`，执行阶段显示 `waiting_human`。提醒只记录运行编号和调用编号。`GET /readyz` 在 `waiting_for_human` 中列出这些运行，不将其列为卡死。无关工具返回不会解除等待。服务不会因此代答、取消或延长原期限。

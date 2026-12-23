@@ -35,7 +35,11 @@ Automatic delivery is opt-in. On HTTP 4xx or 503 the sender enters cooldown imme
 
 With a delivery index and automatic delivery, replay and bound Web and SDK turns queue contiguous root events by log range instead of retaining a second copy of every payload. At turn end the backend starts the final flush before releasing the Session and waits for it before reading the tail. The backend reads and redacts at most the smaller of `pendingHandoffs` and `batchItems` at a time. It verifies each stored shard before committing the group cursor. Child events and compaction summaries still use direct capture.
 
-The mounted HTTP sender uses one worker to encode outgoing batches. `pendingHandoffs` caps admitted encoding requests. The worker receives neither HTTP credentials nor the host environment. Cancellation before transmission leaves the batch pending.
+Each run has one writer. Within a batch it checks existing files in parallel, writes missing files in order so an interruption leaves no gap, then reads the new files back in parallel. The cursor advances only after every payload matches. The sender can read a committed batch while the writer stages the next one. Only cursor updates share a queue, so the writer preserves acknowledgements received during staging. Recovery uses the same bounded batches and retains the verified prefix if redaction rejects the next event.
+
+The mounted sender reserves a separate encoding worker for finishing and recovering runs. The live worker accepts at most `pendingHandoffs` requests, and the reserved worker at most the smaller of `pendingHandoffs` and `batchItems`. Neither worker receives credentials or the host environment. Each run still sends only one batch at a time.
+
+`localTimeoutMs` limits local batch preparation. By default it allows one `attemptTimeoutMs` per batch slot plus one for the cursor, capped at the timer limit. Storage operations already in progress settle before the sender releases the batch. Encoding and HTTP each get a fresh `attemptTimeoutMs`. Cancellation or expiry before transmission leaves the original batch pending.
 
 With `DSH_HISTORY_DIAGNOSTICS=1`, `DSH_HISTORY_DIAG_MONITOR` measures each live or replayed root range from first capture to outbox settlement. It separates queue, Session flush, read, projection, persistence and capacity waits in milliseconds. `committed` refers to local storage, not Hub acceptance. The record contains a hashed run ID and sequence bounds, not event content.
 

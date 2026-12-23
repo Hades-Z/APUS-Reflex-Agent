@@ -365,10 +365,10 @@ export interface ContinuumMemoryService {
    * @param scope - Source boundary and this turn's share of the session quota.
    * @param write - Appends the complete turn before returning its promise.
    * @param signal - Replay lifetime shared with the SDK.
-   * @returns A distinct index barrier for the SDK progress checkpoint.
+   * @returns An index barrier and a one-shot readback for a transient gap after other turns settle.
    */
   admitReplayWindow(agent: Agent, scope: ReplayAdmissionScope, write: () => Promise<void>, signal: AbortSignal):
-  Promise<{ indexed: Promise<void> }>
+  Promise<{ indexed: Promise<void>; recheck?: () => Promise<boolean> }>
   /** Check whether the current mode and admitter support concurrent replay admission.
    * @returns Whether the service can publish and admit a fresh replay turn.
    */
@@ -1155,6 +1155,11 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     })
     ctx.on('session/event', (session, event) => {
       this.freshSources.get(session)?.push(event)
+      const replay = this.windowContext.getStore()
+      if (replay?.agent.session === session && replay.evidence && (event.type === 'continuum/memory-record'
+        || event.type === 'continuum/memory-index' || event.type === 'continuum/memory-index-queued'
+        || event.type === 'continuum/memory-index-rebuilt')) replay.evidence.push(event)
+      if (event.type === 'continuum/memory-index-rebuilt') this.repairReceipts.get(session)?.push(event)
       observeMemorySource(session, event)
       const type: string = event.type
       if (type === 'debug/history-replay-intent' && this.config.sharing === 'scoped') {
@@ -1265,6 +1270,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     tail: Promise<void>
     signal: AbortSignal
     error?: unknown
+    gaps?: Map<MemoryId, number>
+    evidence?: SessionEvent[]
+    recheck?: () => Promise<boolean>
   }>()
   private readonly windowSlots = new WeakMap<Agent, number>()
   private readonly freshSources = new WeakMap<Session, SessionEvent[]>()
@@ -1306,12 +1314,37 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const release = Promise.withResolvers<undefined>()
     const ready = Promise.resolve(previous?.settled).then(() => release.promise)
     const window: NonNullable<ReturnType<typeof this.windowContext.getStore>> = {
-      agent, tail: ready, signal: operation,
+      agent, tail: ready, signal: operation, ...(signal ? { evidence: [] } : {}),
     }
     const indexed = ready.then(async () => {
       await window.tail
       operation.throwIfAborted()
-      if (window.error !== undefined) throw new Error('Replay index is unconfirmed', { cause: window.error })
+      if (window.error === undefined) return
+      if (window.evidence && window.gaps && retryableIndexFailure(window.error)) {
+        // The turn still owns its ordered slot. Later decisions may run, but their writes cannot pass it.
+        const gaps = window.gaps
+        const events = window.evidence.filter((event) => {
+          if (event.type === 'continuum/memory-record') return gaps.get(event.data.record.id) === event.data.record.revision
+          if (event.type === 'continuum/memory-index') return gaps.has(event.data.entry.id)
+          if (event.type === 'continuum/memory-index-queued') return gaps.has(event.data.recordId)
+          return event.type === 'continuum/memory-index-rebuilt'
+            && event.data.appliedRecords?.some(row => gaps.has(row.recordId))
+        })
+        const evidence = replayWriteEvidence(agent.session.id, events)
+        if (evidence.records.size === gaps.size) {
+          const result = await this.scheduleRepair(agent, events, operation, false)
+          if (result.complete) return
+          if (result.transient) {
+            window.recheck = async () => {
+              operation.throwIfAborted()
+              if (this.earlyRetry.has(agent)) return false
+              this.earlyRetry.add(agent)
+              return (await this.scheduleRepair(agent, events, operation, false)).complete
+            }
+          }
+        }
+      }
+      throw new Error('Replay index is unconfirmed', { cause: window.error })
     })
     // Observe rejection immediately, even if the SDK is still waiting for an earlier window.
     const settled = ('releaseLoad' in owner ? indexed.finally(owner.releaseLoad) : indexed).catch(() => {})
@@ -1394,7 +1427,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   }
 
   async admitReplayWindow(agent: Agent, scope: ReplayAdmissionScope, write: () => Promise<void>, signal: AbortSignal):
-  Promise<{ indexed: Promise<void> }> {
+  Promise<{ indexed: Promise<void>; recheck?: () => Promise<boolean> }> {
     const slots = scope.concurrency ?? 0
     const used = this.windowSlots.get(agent) ?? 0
     if (this.onlineLoad.has(agent) || !this.replayIndexOverlapBytes() || !Number.isSafeInteger(slots)
@@ -1419,7 +1452,11 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       if (!sources.length || sources[0]?.seq !== Number(scope.afterSeq) + 1) throw new Error('Fresh replay source boundary changed')
       operation.throwIfAborted()
       await this.windowContext.run(window, () => this.replayHistory(agent, operation, scope, sources))
-      return { indexed }
+      return { indexed, recheck: async () => {
+        const check = window.recheck
+        delete window.recheck
+        return check ? check() : false
+      } }
     } finally {
       finish()
       if (!this.windowSlots.has(agent)) this.replayAdmissionSessions.delete(session)
@@ -1818,12 +1855,22 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     return this.admissions.get(agent)?.settled ?? Promise.resolve()
   }
 
+  private readonly indexFailures = new WeakMap<Agent, Map<MemoryId, ReturnType<typeof indexFailureFact>>>()
+  /** A deferred readback spends the extra final retry, never a second budget. */
+  private readonly earlyRetry = new WeakSet<Agent>()
+  private readonly repairReceipts = new WeakMap<Session, SessionEvent[]>()
   private readonly repairs = new WeakMap<Agent, {
     events: readonly SessionEvent[]
-    done: Promise<{ complete: boolean; changed: boolean }>
+    done: Promise<{ complete: boolean; changed: boolean; transient?: boolean }>
   }>()
 
   async reconcileReplayIndexes(agent: Agent, events: readonly SessionEvent[], signal: AbortSignal) {
+    const result = await this.scheduleRepair(agent, events, signal, true)
+    const failures = this.indexFailures.get(agent)
+    return failures?.size ? { ...result, indexFailures: Array.from(failures.values(), failure => ({ ...failure })) } : result
+  }
+
+  private async scheduleRepair(agent: Agent, events: readonly SessionEvent[], signal: AbortSignal, final: boolean) {
     signal.throwIfAborted()
     const prior = this.repairs.get(agent)
     if (prior?.events === events) {
@@ -1831,7 +1878,18 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       signal.throwIfAborted()
       return result
     }
-    const done = Promise.resolve(prior?.done).then(() => this.repairIndexes(agent, events, signal))
+    const done = Promise.resolve(prior?.done).then(async () => {
+      signal.throwIfAborted()
+      if (final) this.repairReceipts.set(agent.session, [])
+      try {
+        return await this.repairIndexes(agent, events, signal, final && !this.earlyRetry.has(agent))
+      } finally {
+        if (final) {
+          this.repairReceipts.delete(agent.session)
+          this.earlyRetry.delete(agent)
+        }
+      }
+    })
     this.repairs.set(agent, { events, done })
     try {
       return await done
@@ -1840,13 +1898,21 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     }
   }
 
-  private async repairIndexes(agent: Agent, events: readonly SessionEvent[], signal: AbortSignal) {
+  private async repairIndexes(
+    agent: Agent, events: readonly SessionEvent[], signal: AbortSignal, retry: boolean,
+  ): Promise<{ complete: boolean; changed: boolean; transient?: boolean }> {
     if (this.config.candidatePool !== 'hybrid') return { complete: true, changed: false }
     const evidence = replayWriteEvidence(agent.session.id, events)
     const projection = this.storeFor(agent)
     const scopes = this.readable(agent.session)
     const active = () => !signal.aborted && !this.disposedAgents.has(agent) && this.state().enabled && this.permitted('index')
     let changed = false
+    const retryAllowed = (record: MemoryRecord) => {
+      const failure = this.indexFailures.get(agent)?.get(record.id)
+      return !failure || failure.revision !== record.revision
+        || !['invalid', 'budget', 'cancelled', 'disposed', 'identity-mismatch', 'version-mismatch', 'revision-conflict',
+          'dedup-conflict', 'schema-mismatch', 'source-missing', 'incomplete-contribution', 'corrupt'].includes(failure.kind)
+    }
     const records = [...evidence.records.values()]
     const width = this.config.maxPool ?? this.config.maxCandidates
     try {
@@ -1864,7 +1930,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           if (!(error instanceof Bm25StoreError) || error.code !== 'not-found' || this.config.recoveryManifestPath
             || !seed?.writeId || !seed.attemptId || !seed.origin || evidence.applied.size || !active()) throw error
           const record = projection.get(seed.record.id)
-          if (!record || record.status !== 'active' || record.revision !== seed.record.revision || record.content !== seed.record.content
+          if (!record || !retryAllowed(record) || record.status !== 'active' || record.revision !== seed.record.revision || record.content !== seed.record.content
             || !scopes.includes(record.scope) || record.scope !== seed.record.scope
             || !evidence.queued.has(recordIndexKey(record.id, record.revision))
             || record.sourceRefs.some(ref => ref.sessionId !== agent.session.id)) throw error
@@ -1902,6 +1968,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
                 || saved.record.key.revision !== revision || saved.writeId !== writeId || saved.attemptId !== attemptId
                 || saved.record.status !== 'active') return { complete: false, changed }
             } else if (!refs.length) {
+              if (!retryAllowed(record)) return { complete: false, changed }
               await this.indexHybridCreate(agent, record, { writeId, attemptId, origin }, signal)
               changed = confirmed = true
             } else return { complete: false, changed }
@@ -1918,6 +1985,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
                 return { complete: false, changed }
               }
             } else {
+              if (!retryAllowed(record)) return { complete: false, changed }
               await this.indexHybridTags(agent, record, l1, signal)
               changed = confirmed = true
             }
@@ -1931,13 +1999,23 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
             })
             changed = true
           }
+          const failure = this.indexFailures.get(agent)?.get(id)
+          if (failure && failure.revision === revision) failure.recovered = true
         }
       }
       return { complete: active(), changed }
     } catch (error: unknown) {
       signal.throwIfAborted()
-      this.ctx.logger.warn(`Replay index reconciliation did not settle: ${errorMessage(error)}`)
-      return { complete: false, changed }
+      if (retry && active() && retryableIndexFailure(error)) {
+        // A failed acknowledgement is not proof of a missing document. Re-read before any retry.
+        await new Promise<undefined>(resolve => setImmediate(resolve, undefined))
+        signal.throwIfAborted()
+        const applied = this.repairReceipts.get(agent.session) ?? []
+        const result = await this.repairIndexes(agent, [...events, ...applied], signal, false)
+        return { complete: result.complete, changed: changed || applied.length > 0 || result.changed }
+      }
+      this.ctx.logger.warn('Replay index reconciliation did not settle.')
+      return { complete: false, changed, ...(retryableIndexFailure(error) ? { transient: true } : {}) }
     }
   }
 
@@ -2565,11 +2643,23 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const rolling = this.windowContext.getStore()
     const first = rolling?.agent === agent ? rolling : this.replayIndexTails.get(agent)
     const signal = first?.signal ?? abort.signal
+    const started = performance.now()
     const settled = Promise.resolve(first?.tail ?? previous?.settled)
       .then(() => operation(signal))
       .catch((error: unknown) => {
-        if (rolling?.agent === agent) rolling.error ??= error
-        if (!signal.aborted) this.ctx.logger.warn(`continuum hybrid index remained unsettled: ${errorMessage(error)}`)
+        if (rolling?.agent === agent) {
+          rolling.error ??= error
+          rolling.gaps ??= new Map()
+          rolling.gaps.set(record.id, record.revision)
+          if (rolling.evidence && !signal.aborted) {
+            const failures = this.indexFailures.get(agent) ?? new Map<MemoryId, ReturnType<typeof indexFailureFact>>()
+            if (failures.size < (this.config.maxPendingWrites ?? 256) && !failures.has(record.id)) {
+              failures.set(record.id, indexFailureFact(record, error, performance.now() - started))
+              this.indexFailures.set(agent, failures)
+            }
+          }
+        }
+        if (!signal.aborted) this.ctx.logger.warn('Continuum hybrid index remained unsettled.')
       })
       .finally(() => { this.hybridPending = Math.max(0, this.hybridPending - 1) })
     if (first) first.tail = settled
@@ -3808,6 +3898,39 @@ interface MemoryCreateAttempt {
   readonly indexEvents: MemoryIndexObservation
   /** Internal admissions await this exact record commit before applying its tags, without queueing behind themselves. */
   readonly completeHybrid?: (signal: AbortSignal) => Promise<MemoryCreateAttempt>
+}
+
+/** Preserve the first local failure, not a later dependent tag failure or arbitrary provider text. */
+function indexFailureFact(record: MemoryRecord, error: unknown, duration: number) {
+  const detail = error instanceof Error && 'indexFailure' in error && error.indexFailure && typeof error.indexFailure === 'object'
+    ? error.indexFailure : {}
+  const safe = (value: unknown, allowed: readonly string[], fallback: string) =>
+    typeof value === 'string' && allowed.includes(value) ? value : fallback
+  const bytes = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+  const phases = ['admission', 'queue', 'startup', 'execution', 'response', 'decode', 'request-rejected']
+  const kinds = ['timeout', 'busy', 'cancelled', 'disposed', 'budget', 'transport', 'invalid', 'failed']
+  const code = error instanceof Bm25StoreError ? error.code : error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'failed'
+  return {
+    recordId: record.id, revision: record.revision, recovered: false,
+    phase: safe('phase' in detail ? detail.phase : undefined, phases, error instanceof Bm25StoreError ? 'sqlite' : 'index'),
+    kind: safe('kind' in detail ? detail.kind : undefined, kinds, code),
+    inputBytes: 'inputBytes' in detail && bytes(detail.inputBytes) ? detail.inputBytes : Buffer.byteLength(indexedBody(record)),
+    ...('outputBytes' in detail && bytes(detail.outputBytes) ? { outputBytes: detail.outputBytes } : {}),
+    elapsedMs: 'elapsedMs' in detail && typeof detail.elapsedMs === 'number' && Number.isFinite(detail.elapsedMs) && detail.elapsedMs >= 0
+      ? detail.elapsedMs : Math.round(duration),
+  }
+}
+
+/** Only local index work can be retried. A transport error needs explicit evidence from the document worker. */
+function retryableIndexFailure(error: unknown): boolean {
+  if (error instanceof Bm25StoreError) return error.code === 'queue-saturated' || error.code === 'busy-timeout'
+  if (!(error instanceof Error)) return false
+  if ('indexFailure' in error && error.indexFailure && typeof error.indexFailure === 'object' && 'kind' in error.indexFailure) {
+    const detail = error.indexFailure
+    return detail.kind === 'timeout' || detail.kind === 'busy'
+      || (detail.kind === 'transport' && 'phase' in detail && detail.phase === 'execution')
+  }
+  return error.name === 'TimeoutError' || /^Continuum (?:ranker is busy|document indexing request .*?(?:timed out|overall deadline))/.test(error.message)
 }
 
 /** Message text of an error without assuming its concrete class. */

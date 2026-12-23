@@ -87,12 +87,27 @@ it.each([8, 1, 2])('recovers a bound replay question from its durable turn with 
   const id = SessionId('replay-root')
   const identity = { runId: 'replay-run', triggerKind: 'sdk', traceUserId: 'fixture' } as const
   const sent: MonitorEnvelope[] = []
+  const published: number[] = []
   const delayedStartup = maxItems === 2
   let unavailable = delayedStartup ? 2 : 0
   async function boot(automatic: boolean) {
     const ctx = new Context()
     const storage = new JsonStorageBackend(join(root, 'queue'))
     const index = await storage.kv.open({ name: 'delivery_index', version: 1, tables: ['runs'], hasGlobal: false, layout: 'per-record' })
+    if (automatic && maxItems === 8) {
+      const open = storage.kv.open.bind(storage.kv)
+      vi.spyOn(storage.kv, 'open').mockImplementation(async (descriptor) => {
+        const unit = await open(descriptor)
+        const setGlobal = unit.setGlobal.bind(unit)
+        vi.spyOn(unit, 'setGlobal').mockImplementation(async (value) => {
+          await setGlobal(value)
+          if (typeof value === 'object' && value !== null && 'eventCount' in value && typeof value.eventCount === 'number') {
+            published.push(value.eventCount)
+          }
+        })
+        return unit
+      })
+    }
     await ctx.plugin(SessionStore)
     await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
     await ctx.plugin(AutoEvalMonitorBackend, {
@@ -131,6 +146,8 @@ it.each([8, 1, 2])('recovers a bound replay question from its durable turn with 
       else await recovery.backend.recoverDelivery(id, identity.runId, true)
       await vi.waitFor(() => { expect(recovery.backend.status(identity.runId)).toMatchObject({ acceptedThrough: 5, pending: 0 }) })
       expect(sent.map(e => e.delivery_seq)).toEqual([1, 2, 3, 4, 5])
+      // Two recovered sources fit in a single handoff. Do not publish a cursor between them.
+      if (maxItems === 8) expect(published.slice(0, published.indexOf(5))).not.toContain(2)
       expect(sent).toMatchObject(['run/start', 'turn/start', 'user/message', 'turn/end', 'run/end'].map(type => ({ event: { type } })))
       expect(sent.at(-1)).toMatchObject({ final: true, event: { data: { status: 'succeeded' } } })
       expect(recovery.ctx.sessions.list()).toEqual([])
@@ -411,6 +428,68 @@ it('pauses automatic sends after the configured failures without blocking ledger
     expect(backend.status('budget-run')).toMatchObject({ phase: 'degraded', acceptedThrough: 0, pending: 4 })
     expect(attempted).toHaveLength(2)
   } finally {
+    await ctx.fiber.dispose()
+    await storage.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it.each([false, true])('separates transport time from local shard reads (local deadline exceeded: %s)', async (expired) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-local-read-budget-'))
+  const storage = new JsonStorageBackend(join(root, 'queue'))
+  const ctx = new Context()
+  const clocks: AbortController[] = []
+  const received: number[] = []
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+    if (ms !== (expired ? 5678 : 1234)) return realTimeout(ms)
+    const clock = new AbortController()
+    clocks.push(clock)
+    return clock.signal
+  })
+  try {
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'none' })
+    const open = storage.kv.open.bind(storage.kv)
+    vi.spyOn(storage.kv, 'open').mockImplementation(async (descriptor) => {
+      const unit = await open(descriptor)
+      const get = unit.getRecord.bind(unit)
+      let reads = 0
+      vi.spyOn(unit, 'getRecord').mockImplementation(async (table, key) => {
+        const event = await get(table, key)
+        if (table === 'events' && key === '1' && event !== undefined && ++reads === 2) {
+          for (const clock of clocks) clock.abort(new DOMException('slow local read', 'TimeoutError'))
+        }
+        return event
+      })
+      return unit
+    })
+    await ctx.plugin(AutoEvalMonitorBackend, {
+      kv: storage.kv, limits: { maxBytes: 8192, batchItems: 1 }, pendingHandoffs: 2,
+      automaticDelivery: { maxAttempts: 1, retryDelayMs: 1, attemptTimeoutMs: 1234, localTimeoutMs: 5678 },
+      send: async (events, signal) => {
+        signal.throwIfAborted()
+        received.push(...events.map(e => e.delivery_seq))
+        return { status: 'accepted', durable: true, count: events.length }
+      },
+    })
+    const backend = ctx.sessionTelemetry
+    if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('monitor did not mount')
+    const session = ctx.sessions.create(SessionId('slow-source'))
+    await using _log = await ctx.sessionPersistence.create(session.header)
+    await backend.begin(session, { runId: 'slow', triggerKind: 'sdk', traceUserId: 'fixture' })
+    if (expired) {
+      await vi.waitFor(() => { expect(backend['runs'].get('slow')?.cooldown).toBeDefined() })
+      expect(received).toEqual([])
+      expect(backend.status('slow')).toMatchObject({ acceptedThrough: 0, pending: 1 })
+      return
+    }
+    await vi.waitFor(() => { expect(backend.status('slow')?.phase).toMatch(/accepted|degraded/) })
+    expect(received).toEqual([1])
+    expect(backend.status('slow')).toMatchObject({ acceptedThrough: 1, pending: 0 })
+    expect(clocks.length).toBeGreaterThan(0)
+  } finally {
+    timeout.mockRestore()
     await ctx.fiber.dispose()
     await storage.close()
     await rm(root, { recursive: true, force: true })

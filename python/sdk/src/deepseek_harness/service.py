@@ -751,22 +751,24 @@ def _max_tokens_as_success() -> bool:
 
 
 def _status_for_finish(
-    reason: str | None,
-    events: Any,
+    result: dict[str, Any],
     max_tokens_as_success: bool,
+    run: _Run | None = None,
 ) -> tuple[str, str | None]:
-    """Map a finished turn's own reason to the run's published outcome.
+    """Check the turn reason and, before publishing a response case, its answer.
 
-    ``completed`` is success; ``max-tokens`` follows the deployment switch.
-    Every other kind — ``error``, ``aborted``, ``blocked``, ``interrupted``,
-    ``forked``, or no turn end at all — is a failed case, never a score of
-    zero. Cancellation still owns ``cancelled`` in ``_finish_run``.
+    An already delivered result is historical. Cancellation still takes
+    precedence in ``_finish_run``.
     """
-    if reason == "completed":
-        return "succeeded", None
-    if reason == "max-tokens" and max_tokens_as_success:
-        return "succeeded", None
-    return "failed", _finish_error(reason, events)
+    reason = result.get("finish_reason")
+    if reason != "completed" and not (reason == "max-tokens" and max_tokens_as_success):
+        return "failed", _finish_error(reason, result.get("events"))
+    if (run is not None and run.evaluation_id and run.case_id
+            and run.benchmark in ("longmemeval", "longmemevalv2", "membench")):
+        answer = result.get("final_response")
+        if not isinstance(answer, str) or not answer.strip():
+            return "failed", "response evaluation requires nonempty final_response"
+    return "succeeded", None
 
 
 def _rewrite_pending_outcome(run: _Run, status: str) -> None:
@@ -1321,9 +1323,7 @@ class HarnessService:
         # Only skip when recovery would not change the recorded outcome. Any
         # disagreement — including a reason recovery would fail outright — means
         # this run still needs the full path.
-        settled, _error = _status_for_finish(
-            finish_reason, result.get("events"), self._max_tokens_as_success,
-        )
+        settled, _error = _status_for_finish(result, self._max_tokens_as_success)
         return settled == data.get("terminal_status")
 
     def _recover_reports(self) -> None:
@@ -1510,9 +1510,8 @@ class HarnessService:
                 # have corrected the run without its queued drafts. Re-read the
                 # persisted result; the evidence stays exactly as recorded.
                 settled, reason_error = _status_for_finish(
-                    run.result.get("finish_reason"),
-                    run.result.get("events"),
-                    self._max_tokens_as_success,
+                    run.result, self._max_tokens_as_success,
+                    run if run.result_delivery != "delivered" else None,
                 )
                 if settled != "succeeded":
                     run.terminal_status = settled
@@ -2187,11 +2186,7 @@ class HarnessService:
                 error_message = f"{type(error).__name__}: {error}"
             finally:
                 if completed is not None and status == "succeeded":
-                    status, error_message = _status_for_finish(
-                        result.finish_reason,
-                        result.events,
-                        self._max_tokens_as_success,
-                    )
+                    status, error_message = _status_for_finish(completed, self._max_tokens_as_success, run)
                 run.worker_done.set()
                 release_last = False
                 with self._session_activity:
@@ -2367,9 +2362,7 @@ class HarnessService:
                     for n in result.notifications
                 ],
             }
-            status, error_message = _status_for_finish(
-                result.finish_reason, result.events, self._max_tokens_as_success,
-            )
+            status, error_message = _status_for_finish(completed, self._max_tokens_as_success, run)
         except _RunCancelled:
             status = "cancelled"
         except Exception as error:  # noqa: BLE001 - a resumed run reports its own failure

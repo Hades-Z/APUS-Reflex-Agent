@@ -66,7 +66,9 @@ To monitor Debug replay, pass the same `monitorContext` to `debug/session/replay
 
 ### Debug history replay
 
-For a fresh replay, active Continuum can overlap user-message and execution judgments within each closed historical turn. The SDK waits for that turn’s admission and durable flush before recording progress. With one admission slot, without both judgment capabilities, or when resuming a stored prefix, the SDK keeps the existing replay path.
+For a fresh replay, active Continuum can overlap user-message and execution judgments within each closed historical turn. The SDK waits for that turn’s admission and durable flush before recording progress. If a failed index blocks the next checkpoint, later messages can still be processed. For a single transient gap, the SDK waits for the next bounded group of messages to settle and requests one targeted readback. A verified repair lets it flush and confirm the contiguous prefix through that group. A second gap, a failed recheck, or a short suffix leaves progress at the last verified turn until final verification and all prompt checks succeed. With one admission slot, without both judgment capabilities, or when resuming a stored prefix, the SDK keeps the existing replay path.
+
+The stored `debug/history-replay` event can include `indexFailures` for up to `maxPendingWrites` affected records. Each entry identifies the record and revision, the first failure stage and category, elapsed milliseconds, input bytes, output bytes when known, and whether the index was recovered. The diagnostic excludes message text and raw exceptions and is not part of the RPC receipt.
 
 `initialize.capabilities` advertises `history-timeline-v1` when native import is available or the debug replay path supports the configured history mode. Active memory requires the source-time binding; native debug replay requires pressure support. Absence of this capability does not authorize a client to discard a supplied table.
 

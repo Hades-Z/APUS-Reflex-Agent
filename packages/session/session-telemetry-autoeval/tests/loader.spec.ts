@@ -11,6 +11,7 @@ import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { expect, it, vi } from 'vitest'
 import AutoEvalMonitorBackend from '../src/index.ts'
 import * as MonitorMount from '../src/mount.ts'
+import { MonitorBatchEncoder } from '../src/http.ts'
 import { DurableMonitorOutbox, type MonitorSourceEnvelope } from '../src/outbox.ts'
 
 it.each(['deploy/evaluation.patch.yml', 'deploy/evaluation-cjoff.patch.yml', 'deploy/system3/runtime.patch.yml'])(
@@ -101,6 +102,44 @@ it.each(['queued', 'before-enqueue', 'before-checkpoint', 'before-source-enqueue
       ctx = await load(true)
       const backend = ctx.get('sessionNativeMonitor') as AutoEvalMonitorBackend | undefined
       if (backend === undefined) throw new Error('approved native monitor did not mount')
+      if (stage === 'queued') {
+        // Hold the live encoder while an already finished run must deliver its terminal event.
+        const active = ctx.sessions.create(SessionId('active'))
+        await using _active = await ctx.sessionPersistence.create(active.header)
+        const finishing = ctx.sessions.create(SessionId('finishing'))
+        await using _finishing = await ctx.sessionPersistence.create(finishing.header)
+        await backend.begin(finishing, { runId: 'finished', triggerKind: 'sdk', traceUserId: 'qa' })
+        await vi.waitFor(() => { expect(backend.status('finished')?.acceptedThrough).toBe(1) })
+        const gate = Promise.withResolvers<boolean>()
+        const entered = Promise.withResolvers<boolean>()
+        const encode = Object.getOwnPropertyDescriptor(MonitorBatchEncoder.prototype, 'encode')?.value as MonitorBatchEncoder['encode']
+        const live = new WeakSet<MonitorBatchEncoder>()
+        const blocked = vi.spyOn(MonitorBatchEncoder.prototype, 'encode').mockImplementation(async function (
+          this: MonitorBatchEncoder, entries, signal,
+        ) {
+          if (entries[0]?.run_id === 'active') {
+            live.add(this)
+            entered.resolve(true)
+          }
+          if (live.has(this)) await gate.promise
+          return encode.call(this, entries, signal)
+        })
+        try {
+          await backend.begin(active, { runId: 'active', triggerKind: 'sdk', traceUserId: 'qa' })
+          await entered.promise
+          await backend.finish('finished', 'succeeded')
+          await vi.waitFor(() => { expect(backend.status('finished')?.phase).toBe('closed') })
+          expect(backend.status('active')?.acceptedThrough).toBe(0)
+          expect(reports).toMatchObject([{ run_id: 'finished', delivery_seq: 1 }, { run_id: 'finished', delivery_seq: 2, final: true }])
+        } finally {
+          gate.resolve(true)
+          blocked.mockRestore()
+        }
+        await backend.finish('active', 'succeeded')
+        await vi.waitFor(() => { expect(backend.status('active')?.phase).toBe('closed') })
+        reports.length = 0
+        queries = 0
+      }
       const session = ctx.sessions.create(SessionId('root'))
       await using _writer = await ctx.sessionPersistence.create(session.header)
       const injectEarlyEvent = ctx.on('session/event', (source, event) => {

@@ -24,7 +24,8 @@ interface Judgement {
   readonly writeId?: string | undefined
   readonly signal: AbortSignal | undefined
   readonly current: (() => boolean) | undefined
-  readonly prepare: ((request: JevRequest) => Promise<SessionSeq | undefined>) | undefined
+  readonly deadline?: number
+  readonly prepare: ((request: JevRequest) => Promise<SessionSeq | 'deadline' | 'question-budget' | undefined>) | undefined
 }
 type Failure = 'provider-error' | 'provider-unavailable' | 'invalidated' | 'privacy-denied' | 'request-budget' | 'persistence-unavailable'
 type Result = { request: JevRequest | null; preparedSeq?: SessionSeq; batches?: never } & (
@@ -296,17 +297,24 @@ function releaseSlots(queue: DispatchQueue): void {
   }
 }
 
-async function withScoringSlot<T>(limit: number, send: () => Promise<T>): Promise<T> {
+async function withScoringSlot<T>(limit: number, send: () => Promise<T>, cutoff?: AbortSignal): Promise<T | undefined> {
   const queue = processQueue[queueKey] ?? { running: new Set<Slot>(), waiting: new Set<Slot>() }
   processQueue[queueKey] = queue
   const gate = Promise.withResolvers<undefined>()
   const slot = { limit, enter: () => { gate.resolve(undefined) } }
+  if (cutoff?.aborted) return undefined
+  const expire = () => {
+    if (queue.waiting.delete(slot)) slot.enter()
+  }
+  cutoff?.addEventListener('abort', expire, { once: true })
   queue.waiting.add(slot)
   releaseSlots(queue)
-  await gate.promise
   try {
+    await gate.promise
+    if (cutoff?.aborted) return undefined
     return await send()
   } finally {
+    cutoff?.removeEventListener('abort', expire)
     queue.running.delete(slot)
     releaseSlots(queue)
   }
@@ -392,21 +400,37 @@ async function dispatch(members: Member[]): Promise<void> {
     if (!m.prepare) return true
     const seq = await m.prepare(m.request)
     if (seq === undefined) return false
+    if (typeof seq === 'string') return seq
     m.preparedSeq = seq
     return true
   })
-  if (!(await Promise.all(checks)).every(Boolean)) {
+  const ready = await Promise.all(checks)
+  const denied = ready.find(value => typeof value === 'string')
+  if (typeof denied === 'string') {
+    reject('request-budget', denied)
+    return
+  }
+  if (!ready.every(Boolean)) {
     reject('persistence-unavailable')
     return
   }
+  const remaining = first.deadline === undefined ? config.timeoutMs : Math.ceil(first.deadline - performance.now())
+  if (remaining <= 0) {
+    reject('request-budget', 'deadline')
+    return
+  }
+  const cutoff = first.deadline === undefined ? undefined : AbortSignal.timeout(remaining)
+  const expired = () => cutoff?.aborted || (first.deadline !== undefined && performance.now() >= first.deadline)
   let output: Output | undefined
   try {
     const send = async () => {
+      if (expired()) return undefined
       const now = jev.providerInfo()
       if (!current() || now?.id !== provider.id || now.model !== provider.model || now.endpoint !== provider.endpoint
         || now.executionDomain !== provider.executionDomain || (jev.nativeNoulBatch === true) !== native
         || jev.isEnabled?.() === false) return undefined
-      const stop = AbortSignal.any([AbortSignal.timeout(config.timeoutMs), ...members.flatMap(m => m.signal ? [m.signal] : [])])
+      const stop = AbortSignal.any([AbortSignal.timeout(config.timeoutMs), ...(cutoff ? [cutoff] : []),
+        ...members.flatMap(m => m.signal ? [m.signal] : [])])
       const result = 'single' in input ? await jev.scoreChoiceBatch?.(input, stop, first.lane, current, role !== 'query')
         : 'questions' in input ? await jev.scoreNoulBatch?.(input, stop, first.lane, current, role !== 'query')
           : await jev.scorePositions?.(input, stop)
@@ -414,7 +438,11 @@ async function dispatch(members: Member[]): Promise<void> {
       return result
     }
     output = native && jev.sessionScheduling && first.lane ? await send()
-      : await withScoringSlot(config.batchTagConcurrency ?? (native ? 4 : 1), send)
+      : await withScoringSlot(config.batchTagConcurrency ?? (native ? 4 : 1), send, cutoff)
+    if (!output && expired() && current()) {
+      reject('request-budget', 'deadline')
+      return
+    }
   } catch (error) {
     if (error instanceof JevDisabledError) {
       reject('provider-unavailable', 'reflex-disabled')

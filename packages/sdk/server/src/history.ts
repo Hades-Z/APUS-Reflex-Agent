@@ -329,7 +329,8 @@ export function historySourceTimes(replayId: string, messages: readonly Standard
   }
 }
 
-type RollingAdmission = (write: () => Promise<void>, slots: number) => Promise<{ indexed: Promise<void | false> }>
+type IndexRecheck = () => Promise<boolean>
+type RollingAdmission = (write: () => Promise<void>, slots: number) => Promise<{ indexed: Promise<void | false | IndexRecheck> }>
 
 /** Append a replay's missing historical source events without delivering messages to an Agent or model. */
 export class HistoryReplayWriter {
@@ -387,7 +388,7 @@ export class HistoryReplayWriter {
     if (rolling && !events.length && !settleTurn && slots !== undefined && slots > 1 && overlapBytes > 0) {
       const active = new Set<Promise<void>>()
       const pending: Promise<void>[] = []
-      let missingIndex = false
+      let gap: { after: number; recheck: IndexRecheck } | true | undefined
       let occupied = 0
       let bytes = 0
       let count = 0
@@ -434,9 +435,22 @@ export class HistoryReplayWriter {
           active.add(judged)
           const indexed = admission.then(async result => result.indexed).catch(fail)
           ordered = ordered.then(async () => {
-            if (await indexed === false) missingIndex = true
+            const result = await indexed
             stopOnError()
-            if (missingIndex) return
+            // Retain only the first gap. A second failure requires full reconciliation.
+            if (result === false || typeof result === 'function') {
+              gap = !gap && result ? { after: entry.index + ceiling, recheck: result } : true
+              return
+            }
+            if (gap === true) return
+            if (gap) {
+              if (entry.index < gap.after) return
+              const pendingGap = gap
+              gap = true
+              if (!await pendingGap.recheck()) return
+              stopOnError()
+              gap = undefined
+            }
             if (throughSeq === undefined) throw new Error('replay turn was not appended')
             await checkpoint(entry.index, throughSeq, entry.turn)
             if (process.env.DSH_HISTORY_DIAGNOSTICS === '1') process.stderr.write(`DSH_HISTORY_DIAG_ROLLING ${JSON.stringify({

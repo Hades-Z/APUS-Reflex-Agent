@@ -107,10 +107,13 @@ export interface MemorySelectionCandidate {
 }
 
 /** Input to one Reflex memory-relevance batch. */
+const turnDeadline = Symbol('continuum:turn-deadline')
 const priorDecisions = Symbol('continuum:turn-decisions')
 
 /** Authorized selection input with optional private, per-turn memoization. */
 export interface MemorySelectionRequest {
+  /** Absolute monotonic cutoff inherited from direction selection, never serialized. */
+  readonly [turnDeadline]?: number
   /** A single call may read confirmed answers and stage its new answers until the Session accepts the settlement. */
   readonly [priorDecisions]?: {
     readonly snapshotIdentity?: string | undefined
@@ -158,7 +161,7 @@ export interface ContinuumJevConfig {
   readonly initialCandidates?: number
   /** Total question budget per turn for direction, ranking, classification and search. */
   readonly maxRecallQuestions?: number | undefined
-  /** Total memory decision time per turn, including queue time and checkpoint waits. */
+  /** Shared turn limit including preparation and queue time. Explicit values always override the inherited limit. */
   readonly recallTimeoutMs?: number
   /** Candidate count above which category matching controls eligibility. Omitted means 16. */
   readonly routeAbove?: number
@@ -236,6 +239,11 @@ function taxonomyIdentity(config: ResolvedTaxonomyConfig): TaxonomyIdentity | un
   return snapshot === undefined ? undefined : { version: snapshot.version, sha256: snapshot.sha256 }
 }
 
+function recallDeadline(config: ContinuumJevConfig): number {
+  const evidence = config.mode === 'active' && config.evidenceSelection && config.selection !== 'threshold'
+  return performance.now() + (config.recallTimeoutMs ?? (evidence ? Math.max(30_000, config.timeoutMs) : 30_000))
+}
+
 function freezeTaxonomy(config: ResolvedTaxonomyConfig, useBundled = false): ResolvedTaxonomyConfig {
   const snapshot = resolveTaxonomy(config, useBundled)
   return snapshot === undefined ? config : { ...config, taxonomy: snapshot }
@@ -283,6 +291,8 @@ export interface ContinuumMemoryEvaluation {
   readonly emptyReason?: 'below-min-relevance' | 'no-candidates' | 'empty-categories' | 'no-eligible-candidates'
   /** The failed judgement, absent when selection completed or no batch was attempted. */
   readonly failureStage?: 'routing' | 'relevance'
+  /** Local failure before dispatch; contains neither the request nor the storage error text. */
+  readonly checkpointFailure?: CheckpointFailure
   /** Numeric response status reported by the failed provider call, if any. */
   readonly httpStatus?: number
   /** Category judgement used for independent L1 recall or the legacy large-pool filter. */
@@ -400,7 +410,7 @@ export const ContinuumJevProfileConfig = z.object({
   sessionDataClasses: z.union([z.const(null), z.array(z.union([z.const('public'), z.const('workspace'), z.const('sensitive'), z.const('secret')]))]).default(null),
   selection: z.union([z.const('rank'), z.const('threshold')]).default('rank'),
   maxRecallQuestions: z.union([z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER), z.const(undefined)]),
-  recallTimeoutMs: z.number().step(1).min(1).max(2 ** 31 - 1).default(30_000),
+  recallTimeoutMs: z.union([z.number().step(1).min(1).max(2 ** 31 - 1), z.const(undefined)]),
   initialCandidates: z.number().step(1).min(1).max(MAX_RERANK_CANDIDATES).default(64),
   minRelevance: z.number().min(0).max(1).default(0.7),
   evidenceSelection: z.boolean().default(false),
@@ -545,17 +555,21 @@ export async function confirmContinuumReceipt(
   return confirmRange(agent, [event], persistence, sessions, signal, logger, maxWaitMs)
 }
 
+type CheckpointFailure = 'unavailable' | 'flush' | 'open' | 'read' | 'read-timeout' | 'mismatch'
 type PreparedEvent = SessionEvent<'continuum/memory-decision' | 'continuum/memory-admission'>
 
 // Contiguous prepared events share a single durable read. Never infer that the events preceding the last one match.
 async function confirmRange(
   agent: Agent, expected: readonly PreparedEvent[], persistence: SessionPersistence | undefined,
   sessions: { flush(session: Session): Promise<unknown> } | undefined, signal: AbortSignal,
-  logger?: { warn(message: string): void }, maxWaitMs = 2_000,
+  logger?: { warn(message: string): void }, maxWaitMs = 2_000, failed?: (stage: CheckpointFailure) => void,
 ): Promise<SessionSeq | undefined> {
   const first = expected[0]
-  if (!first || persistence === undefined || sessions === undefined) return undefined
-  let stage = 'flush'
+  if (!first || persistence === undefined || sessions === undefined) {
+    failed?.('unavailable')
+    return undefined
+  }
+  let stage: CheckpointFailure = 'flush'
   try {
     await sessions.flush(agent.session)
     stage = 'open'
@@ -573,12 +587,14 @@ async function confirmRange(
             && isDeepStrictEqual(stored.data.request, event.data.request)
             && isDeepStrictEqual(stored.data.candidateIds, event.data.candidateIds)))) continue
         stage = 'mismatch'
+        failed?.(stage)
         logger?.warn(`continuum receipt checkpoint ${stage}: stored event ${String(stored.seq)} ${stored.type} does not match ${String(event.seq)} ${event.type}`)
         return undefined
       }
       if (events.length === expected.length) return first.seq
       if (Date.now() >= deadline) {
         stage = 'read-timeout'
+        failed?.(stage)
         logger?.warn(`continuum receipt checkpoint ${stage}: event ${String(first.seq)} ${first.type} was not visible within ${maxWaitMs} ms`)
         return undefined
       }
@@ -586,6 +602,7 @@ async function confirmRange(
     }
   } catch (error) {
     signal.throwIfAborted()
+    failed?.(stage)
     // The optional sidecar cannot dispatch when its persistence I/O failed.
     logger?.warn(`continuum receipt checkpoint ${stage} failed: ${String(error)}`)
     return undefined
@@ -615,7 +632,7 @@ class ContinuumJevPlugin extends Service {
     ctx.effect(() => () => { active = false })
     // A replay can prepare multiple same-session writes synchronously. A gap or a different owner starts a new read.
     const checks = new WeakMap<AbortSignal, { session: Session; events: PreparedEvent[]; done: Promise<SessionSeq | undefined> }>()
-    const checkpoint = (agent: Agent, signal: AbortSignal) => async (event: PreparedEvent): Promise<SessionSeq | undefined> => {
+    const checkpoint = (agent: Agent, signal: AbortSignal, failed?: (stage: CheckpointFailure) => void) => async (event: PreparedEvent) => {
       const verify = (events: PreparedEvent[]) => confirmRange(
         agent, events, ctx.get('sessionPersistence'), ctx.get('sessions'), signal, {
           warn(message: string) {
@@ -625,7 +642,7 @@ class ContinuumJevPlugin extends Service {
               void appendFile(join(home, 'continuum-checkpoint.log'), `${new Date().toISOString()} ${message}\n`).catch(() => {})
             }
           },
-        },
+        }, undefined, failed,
       )
       if (!config.batchTagScoring || event.type !== 'continuum/memory-admission') return verify([event])
       const previous = checks.get(signal)
@@ -689,14 +706,15 @@ class ContinuumJevPlugin extends Service {
     }
     const turnQuestions = new WeakMap<Session, number>()
     const deadlines = new WeakMap<Session, number>()
-    const timeLeft = (session: Session) => {
+    const deadlineFor = (session: Session) => {
       let deadline = deadlines.get(session)
       if (deadline === undefined) {
-        deadline = performance.now() + (config.recallTimeoutMs ?? 30_000)
+        deadline = recallDeadline(config)
         deadlines.set(session, deadline)
       }
-      return Math.max(0, Math.ceil(deadline - performance.now()))
+      return deadline
     }
+    const timeLeft = (session: Session) => Math.max(0, Math.ceil(deadlineFor(session) - performance.now()))
     ctx.on('session/event', (session, event) => {
       if (event.type === 'turn/start' || event.type === 'turn/end') {
         turnQuestions.delete(session)
@@ -708,10 +726,11 @@ class ContinuumJevPlugin extends Service {
       : turnQuestions.get(session) ?? config.maxRecallQuestions ?? Number.MAX_SAFE_INTEGER
     const reserve = (session: Session, request: JevRequest | null) => {
       const count = request ? Object.keys(request.questions).length : 0
-      const left = available(session)
-      if (count > left) return false
+      if (timeLeft(session) === 0) return 'deadline'
+      const left = turnQuestions.get(session) ?? config.maxRecallQuestions ?? Number.MAX_SAFE_INTEGER
+      if (count > left) return 'question-budget'
       turnQuestions.set(session, left - count)
-      return true
+      return undefined
     }
     const selector: ContinuumMemorySelector = {
       assessCoverage,
@@ -732,22 +751,24 @@ class ContinuumJevPlugin extends Service {
           const { request } = direction
           const keys = Object.keys(request.questions)
           if (keys.length > available(agent.session)) return undefined
-          const durable = checkpoint(agent, signal)
+          let checkpointFailure: CheckpointFailure | undefined
+          const durable = checkpoint(agent, signal, (stage) => { checkpointFailure = stage })
           const receipt = (request: JevRequest | null, result?: TaxonomyBatchOutcome): MemorySelectionResult => ({
             mode: config.mode, selectedIds: [], baselineIds: [], outcome: result?.kind === 'answered' ? 'jev' : 'unknown',
             evaluation: { version: 1, strategy: 'batch-relevance', stage: 'direction', phase: result ? 'settled' : 'prepared',
               recallId, request, rankedIds: [], unscoredIds: [], ...(result?.batches ? { batches: result.batches } : {}),
+              ...(checkpointFailure ? { checkpointFailure } : {}),
               ...(result?.preparedSeq !== undefined ? { preparedSeq: result.preparedSeq } : {}),
               ...(result?.kind === 'answered' ? { response: result.response } : {}),
               reason: !result ? 'prepared' : result.kind === 'answered' ? 'ranked' : result.reason },
           })
-          const result = await askBatches(jev, { ...config, timeoutMs: Math.min(config.timeoutMs, timeLeft(agent.session)) },
-            request, keys, () => active && current() && timeLeft(agent.session) > 0, signal,
+          const result = await askBatches(jev, config,
+            request, keys, () => active && current(), signal,
             async resolved => reserve(agent.session, resolved)
-              ? durable(recordContinuumMemoryDecision(agent.session, receipt(resolved))) : undefined, true,
-            sessionOwner(agent), () => ({ query }))
+              ?? durable(recordContinuumMemoryDecision(agent.session, receipt(resolved))), true,
+            sessionOwner(agent), () => ({ query }), undefined, deadlineFor(agent.session))
           if (!current()) return undefined
-          if (result.kind === 'fallback') turnQuestions.set(agent.session, 0)
+          if (result.kind === 'fallback' && result.reason !== 'request-budget') turnQuestions.set(agent.session, 0)
           recordContinuumMemoryDecision(agent.session, receipt(result.request, result))
           trace('direction', started, false)
           if (result.kind !== 'answered') return undefined
@@ -779,9 +800,11 @@ class ContinuumJevPlugin extends Service {
         }),
       }),
       select: async (agent, input, signal): Promise<ContinuumMemorySelection> => {
-        const durable = checkpoint(agent, signal)
+        let checkpointFailure: CheckpointFailure | undefined
+        const durable = checkpoint(agent, signal, (stage) => { checkpointFailure = stage })
         const left = available(agent.session)
-        if (left === 0) return { mode: config.mode, outcome: 'unknown', failure: 'question-budget', selectedIds: [], baselineIds: [] }
+        if (left === 0) return { mode: config.mode, outcome: 'unknown',
+          failure: timeLeft(agent.session) === 0 ? 'deadline' : 'question-budget', selectedIds: [], baselineIds: [] }
         signal.throwIfAborted()
         const started = performance.now()
         const cached = reuse.get(agent.session)
@@ -797,8 +820,8 @@ class ContinuumJevPlugin extends Service {
           trace('selection', started, true)
           return cached.result.selection
         }
-        const result = await selectContinuumMemory(ctx.get('jev'), { ...config, maxRecallQuestions: left,
-          recallTimeoutMs: Math.max(1, timeLeft(agent.session)) }, {
+        const decision = await selectContinuumMemory(ctx.get('jev'), { ...config, maxRecallQuestions: left }, {
+          [turnDeadline]: deadlineFor(agent.session),
           query: input.query,
           ...(reusable ? { [priorDecisions]: {
             snapshotIdentity: input.snapshotIdentity, answers: reusable.answers, pending, labels: reusable.labels, newLabels,
@@ -814,15 +837,19 @@ class ContinuumJevPlugin extends Service {
           ...(input.recallId === undefined ? {} : { recallId: input.recallId }),
         }, signal, async (prepared) => {
           const request = prepared.evaluation.request ?? prepared.evaluation.routing?.request
-          if (!reserve(agent.session, request ?? null)) return undefined
-          return durable(recordContinuumMemoryDecision(agent.session, prepared))
+          return reserve(agent.session, request ?? null) ?? durable(recordContinuumMemoryDecision(agent.session, prepared))
         }, agent)
         signal.throwIfAborted()
-        if (result.failure || result.evaluation.classification?.kind === 'fallback') turnQuestions.set(agent.session, 0)
+        const result = checkpointFailure
+          ? { ...decision, evaluation: { ...decision.evaluation, checkpointFailure } } : decision
+        const classification = result.evaluation.classification
+        const stop = (result.failure && result.evaluation.reason !== 'request-budget')
+          || (classification?.kind === 'fallback' && classification.reason !== 'request-budget')
+        if (stop) turnQuestions.set(agent.session, 0)
         const settlement = recordContinuumMemoryDecision(agent.session, result)
         trace('selection', started, false)
         if (reusable && reusable === reuse.get(agent.session) && input.isCurrent() && reusable.key === providerKey(input.query)
-          && result.outcome === 'jev' && !result.failure && result.evaluation.classification?.kind !== 'fallback') {
+          && result.outcome === 'jev' && !stop) {
           for (const [key, choice] of pending) {
             // Fixed-size digests and two-option decisions only. Never retain source text in this per-item cache.
             if (reusable.answers.size >= config.maxRequestBytes) break
@@ -1020,6 +1047,8 @@ type BatchOutcome =
     readonly preparedSeq?: SessionSeq
   }
 
+type Prepared = SessionSeq | 'deadline' | 'question-budget' | undefined
+
 type FallbackReason = 'provider-unavailable' | 'privacy-denied' | 'request-budget' | 'provider-error' | 'persistence-unavailable' | 'invalidated'
 
 /** Failure recorded when Reflex is turned off in settings; Continuum then behaves as without Reflex. */
@@ -1046,8 +1075,8 @@ interface PrivateReceiptPreparation {
 
 async function askBatch(
   jev: ContinuumJev, config: ContinuumJevConfig, unresolved: JevRequest, keys: readonly string[], isCurrent: (() => boolean) | undefined,
-  signal: AbortSignal | undefined, prepare: ((request: JevRequest) => Promise<SessionSeq | undefined>) | undefined,
-  strictSelection = false, privateReceipt?: PrivateReceiptPreparation, session?: object,
+  signal: AbortSignal | undefined, prepare: ((request: JevRequest) => Promise<Prepared>) | undefined,
+  strictSelection = false, privateReceipt?: PrivateReceiptPreparation, session?: object, deadline?: number,
 ): Promise<BatchOutcome> {
   let request: JevSpec
   try {
@@ -1073,6 +1102,9 @@ async function askBatch(
   if (new TextEncoder().encode(JSON.stringify(request)).byteLength > config.maxRequestBytes) {
     return { kind: 'fallback', reason: 'request-budget', failure: 'request-budget', request: null }
   }
+  if (deadline !== undefined && performance.now() >= deadline) {
+    return { kind: 'fallback', reason: 'request-budget', failure: 'deadline', request: null }
+  }
   let preparedSeq: SessionSeq | undefined
   if (privateReceipt !== undefined) {
     if (!await privateReceipt.prepare(request, [...keys])) {
@@ -1082,15 +1114,19 @@ async function askBatch(
     }
     signal?.throwIfAborted()
   } else if (prepare !== undefined) {
-    preparedSeq = await prepare(request)
+    const receipt = await prepare(request)
     signal?.throwIfAborted()
+    if (typeof receipt === 'string') return { kind: 'fallback', reason: 'request-budget', failure: receipt, request: null }
+    preparedSeq = receipt
     if (preparedSeq === undefined) return { kind: 'fallback', reason: 'persistence-unavailable', failure: 'persistence-unavailable', request }
   }
   const prepared = preparedSeq === undefined ? {} : { preparedSeq }
   if (isCurrent?.() === false) return { kind: 'fallback', reason: 'invalidated', failure: 'invalidated', request, ...prepared }
+  const remaining = deadline === undefined ? config.timeoutMs : Math.ceil(deadline - performance.now())
+  if (remaining <= 0) return { kind: 'fallback', reason: 'request-budget', failure: 'deadline', request, ...prepared }
   let outcome: JevOutcome
   try {
-    outcome = await decideWithTimeout(jev, request, signal, config.timeoutMs, session)
+    outcome = await decideWithTimeout(jev, request, signal, Math.min(config.timeoutMs, remaining), session)
   } catch (error) {
     signal?.throwIfAborted()
     if (error instanceof JevDisabledError) return { kind: 'fallback', reason: 'provider-unavailable', failure: REFLEX_DISABLED, request, ...prepared }
@@ -1260,7 +1296,7 @@ type TaxonomyBatchOutcome = BatchOutcome & { readonly batches?: readonly Taxonom
 async function askBatches(
   jev: ContinuumJev, config: ContinuumJevConfig, unresolved: JevRequest, keys: readonly string[],
   isCurrent: (() => boolean) | undefined, signal: AbortSignal | undefined,
-  prepare: ((request: JevRequest, previous: readonly TaxonomyBatchReceipt[]) => Promise<SessionSeq | undefined>) | undefined,
+  prepare: ((request: JevRequest, previous: readonly TaxonomyBatchReceipt[]) => Promise<Prepared>) | undefined,
   strict: boolean,
   session?: object,
   stateFor?: (keys: readonly string[]) => JevRequest['state'],
@@ -1281,10 +1317,10 @@ async function askBatches(
     if (remainingMs <= 0) return { kind: 'fallback', reason: 'request-budget', failure: 'deadline', request: null, batches: previous }
     const batch = await askBatch(jev, { ...config, timeoutMs: Math.min(config.timeoutMs, remainingMs) },
       request, nextKeys, isCurrent, signal,
-      prepare === undefined ? undefined : resolved => prepare(resolved, deadline === undefined ? [...previous] : []),
-      strict, undefined, session)
+      prepare === undefined ? undefined : resolved => prepare(resolved, [...previous]),
+      strict, undefined, session, deadline)
     // Only the local size check runs before preparation. Never split and resend a failed dispatch.
-    if (stateFor && batch.kind === 'fallback' && batch.reason === 'request-budget' && nextKeys.length > 1) {
+    if (stateFor && batch.kind === 'fallback' && batch.failure === 'request-budget' && batch.request === null && nextKeys.length > 1) {
       width = Math.ceil(nextKeys.length / 2)
       continue
     }
@@ -1360,9 +1396,10 @@ export async function selectContinuumMemory(
   config: ContinuumJevConfig,
   input: MemorySelectionRequest,
   signal?: AbortSignal,
-  beforeDispatch?: (prepared: MemorySelectionResult) => Promise<SessionSeq | undefined>,
+  beforeDispatch?: (prepared: MemorySelectionResult) => Promise<Prepared>,
   agent?: Agent,
 ): Promise<MemorySelectionResult> {
+  const deadline = input[turnDeadline] ?? recallDeadline(config)
   config = freezeTaxonomy(config)
   assertConfig(config)
   signal?.throwIfAborted()
@@ -1456,16 +1493,17 @@ export async function selectContinuumMemory(
     }
     const prepareRoute = beforeDispatch === undefined ? undefined : async (
       request: JevRequest, previous: readonly TaxonomyBatchReceipt[],
-    ): Promise<SessionSeq | undefined> => {
+    ): Promise<Prepared> => {
       routing = { request, tags: [], ...recordedTaxonomy, ...(previous.length === 0 ? {} : { batches: previous }) }
       return beforeDispatch(fallback('prepared', 'pending'))
     }
     const routed = config.batchTagScoring ? await scoreTags({
-      jev, config, tags, current: input.isCurrent, signal, role: 'query',
+      jev, config, tags, current: input.isCurrent, signal, role: 'query', deadline,
       rows: [{ id: input.recallId ?? 'query', quote: query }],
       prepare: prepareRoute && (request => prepareRoute(request, [])),
     }, agent) : await askBatches(
       jev, config, routeRequest, keys, input.isCurrent, signal, prepareRoute, active || identity !== undefined,
+      agent && sessionOwner(agent), undefined, undefined, deadline,
     )
     const batches = routed.batches === undefined ? {} : { batches: routed.batches }
     if (routed.kind === 'fallback') {
@@ -1560,7 +1598,6 @@ export async function selectContinuumMemory(
   }
   if (pool.length === 0 && (canExpand || config.evidenceSelection)) return fallback('empty')
   if (decideAll) {
-    const deadline = performance.now() + (config.recallTimeoutMs ?? 30_000)
     const rows = [...new Map(pool.map(row => [row.id, row])).values()]
     const positions = new Map(rows.map((row, i) => [String(row.id), i]))
     const reusedAnswers = new Map<string, JevResponse['answers'][string]>()
@@ -1587,6 +1624,7 @@ export async function selectContinuumMemory(
     let offset = 0
     let width = MAX_JEV_QUESTIONS
     let charged = 0
+    const oversized: MemoryId[] = []
     while (offset < rows.length && (charged < budget || memory)) {
       signal?.throwIfAborted()
       if (input.isCurrent?.() === false) return fallback('invalidated', 'invalidated')
@@ -1641,16 +1679,29 @@ export async function selectContinuumMemory(
         { state: { query }, questions }, keys, input.isCurrent, signal,
         beforeDispatch && (request => beforeDispatch({ ...fallback('prepared', 'pending', request), baselineIds: page.map(({ row }) => row.id),
           evaluation: { ...recorded, version: 1, strategy: 'batch-relevance', phase: 'prepared', reason: 'prepared',
-            request, rankedIds: [], unscoredIds: page.map(({ row }) => row.id) } })), true, undefined, agent && sessionOwner(agent))
+            request, rankedIds: [], unscoredIds: page.map(({ row }) => row.id) } })),
+        true, undefined, agent && sessionOwner(agent), deadline)
       if (result.kind === 'fallback') {
-        if (result.reason === 'request-budget' && !result.request && page.length > 1) {
-          width = Math.ceil(page.length / 2)
+        if (result.failure === 'request-budget' && !result.request) {
+          // Only a local byte refusal can be split. A single oversize excerpt is not a drop.
+          if (page.length > 1) width = Math.ceil(page.length / 2)
+          else {
+            mergeHits()
+            for (const { row } of page) oversized.push(row.id)
+            width = MAX_JEV_QUESTIONS
+            offset = end
+          }
           continue
         }
         const failed = fallback(result.reason, result.failure, result.request, result.preparedSeq, 'relevance', result.httpStatus)
-        return { ...failed, evaluation: { ...failed.evaluation, batches: receipts, rankedIds: top(), questionBindings: bindings,
-          unscoredIds: rows.slice(offset).map(row => row.id),
-          annotations: targets.map((_, target) => ({ target, ids: [], kind: 'range-incomplete' })) } }
+        if (result.reason === 'invalidated' || result.reason === 'privacy-denied' || result.reason === 'provider-unavailable') return failed
+        // Only earlier, settled answers can contribute. The failed request has no usable verdict.
+        const selectedIds = top()
+        return { ...failed, ...(bindings.length ? { outcome: 'jev' as const, selectedIds } : {}),
+          ...(reusedAnswers.size ? { reusedAnswers } : {}),
+          evaluation: { ...failed.evaluation, batches: receipts, rankedIds: selectedIds, questionBindings: bindings,
+            unscoredIds: [...oversized, ...rows.slice(offset).map(row => row.id)],
+            annotations: targets.map((_, target) => ({ target, ids: [], kind: 'range-incomplete' })) } }
       }
       mergeHits()
       receipts.push({ request: result.request, response: result.response,
@@ -1668,9 +1719,12 @@ export async function selectContinuumMemory(
         charged++
       }
       offset = end
+      width = Math.min(MAX_JEV_QUESTIONS, width * 2)
     }
     const selected = top()
-    const unscoredIds = rows.slice(offset).map(row => row.id)
+    const unscoredIds = [...oversized, ...rows.slice(offset).map(row => row.id)]
+    const incomplete = offset < rows.length ? (performance.now() >= deadline ? 'deadline' : 'question-budget')
+      : oversized.length ? 'request-budget' : undefined
     const complete = !unscoredIds.length && !input.incompleteRange
     const annotations: MemoryAnnotation[] = []
     const collections = survey ? targets.flatMap((goal, target) => goal.purposes.includes('collection') ? [{
@@ -1713,7 +1767,7 @@ export async function selectContinuumMemory(
       }
       const names = allNames.filter(name => !scores.has(name))
       classification = names.length === 0 ? undefined : names.length + charged > budget || performance.now() >= deadline
-        ? { kind: 'fallback', reason: 'request-budget', failure: 'question-budget', request: null }
+        ? { kind: 'fallback', reason: 'request-budget', failure: performance.now() >= deadline ? 'deadline' : 'question-budget', request: null }
         : await askBatches(jev, config, { state: { query }, questions: labels.questions }, names, input.isCurrent, signal,
           beforeDispatch && ((request) => {
             const prepared = fallback('prepared', 'pending', request)
@@ -1742,14 +1796,19 @@ export async function selectContinuumMemory(
       else for (const [target] of targets.entries()) annotations.push({ target, ids: [], kind: 'classification-incomplete' })
     }
     const last = receipts.pop()
-    if (!last && !reusedAnswers.size) return fallback('request-budget', 'question-budget')
+    if (!last && !reusedAnswers.size) {
+      const failed = fallback('request-budget', incomplete ?? 'question-budget', null, undefined, 'relevance')
+      return { ...failed, evaluation: { ...failed.evaluation, rankedIds: [], unscoredIds, annotations } }
+    }
     if (process.env.DSH_HISTORY_DIAGNOSTICS === '1') process.stderr.write(`DSH_MEMORY_SELECTION ${JSON.stringify({
       candidates: rows.length, judged: charged, reused: reusedAnswers.size, kept: keptCount, selected: selected.length,
       batches: receipts.length + Number(!!last),
       elapsedMs: Math.round(performance.now() - started), complete,
     })}\n`)
     return { mode: 'active', outcome: 'jev', baselineIds: baseline, selectedIds: selected, ...(reusedAnswers.size ? { reusedAnswers } : {}),
-      evaluation: { version: 1, strategy: 'batch-relevance', phase: 'settled', reason: 'ranked', ...last, request: last?.request ?? null,
+      ...(incomplete ? { failure: incomplete } : {}),
+      evaluation: { version: 1, strategy: 'batch-relevance', phase: 'settled', reason: incomplete ? 'request-budget' : 'ranked',
+        ...(incomplete ? { failureStage: 'relevance' as const } : {}), ...last, request: last?.request ?? null,
         ...recorded,
         ...(routing ? { routing } : {}), ...l1Evidence(), ...(receipts.length ? { batches: receipts } : {}),
         ...(classification ? { classification } : {}), ...(collections ? { collections } : {}), annotations,
@@ -1849,7 +1908,7 @@ export async function selectContinuumMemory(
       return beforeDispatch(fallback('prepared', 'pending', request))
     }, active, agent && sessionOwner(agent),
     active ? names => ({ query, candidates: names.map(question => ({ question })) }) : undefined,
-    survey ? rerankLimit : undefined)
+    survey ? rerankLimit : undefined, deadline)
   batches = batch.batches
   if (batch.kind === 'fallback') {
     return fallback(batch.reason, batch.failure, batch.request, batch.preparedSeq, 'relevance', batch.httpStatus)
@@ -1971,7 +2030,7 @@ export async function selectContinuumMemory(
           const pending = fallback('prepared', 'pending', request)
           return beforeDispatch({ ...pending, evaluation: { ...pending.evaluation, stage: 'classification' } })
         }), true,
-        agent && sessionOwner(agent), () => ({ query }))
+        agent && sessionOwner(agent), () => ({ query }), undefined, deadline)
     if (classification.kind === 'answered') {
       annotations = labels.decode(positiveKeys(names, classification.probabilities, policy.minRelevance))
     } else {

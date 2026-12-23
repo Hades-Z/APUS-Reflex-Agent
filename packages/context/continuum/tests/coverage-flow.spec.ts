@@ -366,6 +366,18 @@ it('recalls an authorized chain beyond the first lexical hit and stops at cycles
   expect(offered).toEqual(['a', 'b', 'c'])
 })
 
+it.each(['preference', 'collection'] as const)('requests source checks when %s evidence is incomplete', async (purpose) => {
+  const h = fixture('active', 1024)
+  h.add('a', 'A fair serving black tea.')
+  h.selector.direct = async () => [{ text: 'Tea fair', purposes: [purpose] }]
+  h.selector.select = async () => ({ mode: 'active', outcome: 'unknown', failure: 'deadline', selectedIds: [], baselineIds: ['a'],
+    evaluation: { ...thresholdEvidence([]), annotations: [{ target: 0, kind: 'range-incomplete', ids: [] }] } })
+  const { text } = await h.run('Tea fair')
+  expect(text).toContain('history_search')
+  expect(text).toContain(purpose === 'preference' ? 'preference' : 'total')
+  expect(text).not.toContain('black tea')
+})
+
 it('nominates a classified preference with zero shared words without expanding the grant', async () => {
   const h = fixture('off')
   h.add('a', 'Earl Grey with bergamot.')

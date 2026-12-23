@@ -176,12 +176,41 @@ def _fuse_payload(params: Mapping) -> dict:
                          for key in sorted({key for route in scores.values() for key in route} - kept)]}
 
 
+def _frame(frame: dict) -> bytes:
+    return json.dumps(frame, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode() + b'\n'
+
+
+def _index_pages(result: dict, stream: int | str, limit: int) -> list[dict]:
+    """Pack complete postings once. A page never separates a frequency from its positions."""
+    target = max(1024, limit // 8)
+    header = {key: value for key, value in result.items() if key != 'postings'}
+    pages = []
+    rows = []
+    size = 0
+    for posting in result['postings']:
+        offsets = [pos for span in posting['spans'] for pos in (span['start'], span['end'])]
+        row = [posting['order'], posting['term'], posting['tf'], offsets]
+        # This estimate only chooses a page break. The complete wire envelopes are measured below.
+        width = len(posting['term'].encode()) + 8 * len(offsets) + 24
+        if rows and size + width > target:
+            pages.append({'stream': stream, 'page': len(pages), 'rows': rows})
+            rows = []
+            size = 0
+        rows.append(row)
+        size += width
+    pages.append({'stream': stream, 'page': len(pages), 'rows': rows})
+    pages[0].update(header, pages=len(pages))
+    return pages
+
+
 def serve(source: BinaryIO, output: BinaryIO, *, max_frame_bytes: int, max_grams: int) -> None:
     """Process one complete request at a time; reject over-budget input or output."""
     def send(frame: dict) -> None:
-        output.write(json.dumps(frame, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode() + b'\n')
+        output.write(_frame(frame))
         output.flush()
 
+    pending: list[dict] = []
+    remaining = 0
     while line := source.readline(max_frame_bytes + 1):
         if len(line) > max_frame_bytes or not line.endswith(b'\n'):
             raise ValueError('JSON-RPC input exceeds the frame budget or ended without a newline')
@@ -194,6 +223,20 @@ def serve(source: BinaryIO, output: BinaryIO, *, max_frame_bytes: int, max_grams
             params = _object(message.get('params'))
             if params.get('version') != PROTOCOL_VERSION:
                 raise ValueError('Unsupported Continuum ranking protocol version')
+            if message.get('method') == 'continuum.indexPage':
+                if (not pending or type(params.get('page')) is not int or params['page'] != pending[-1]['page']
+                        or params.get('stream') != pending[-1]['stream']):
+                    pending.clear()
+                    raise ValueError('Unexpected index page')
+                reply = _frame({**envelope, 'result': pending.pop()})
+                if len(reply) > remaining:
+                    pending.clear()
+                    raise ValueError('Index page budget exhausted')
+                remaining -= len(reply)
+                output.write(reply)
+                output.flush()
+                continue
+            pending.clear()
             measure = params.get('measureTiming') is True
             started = monotonic_ns() if measure else 0
             if message.get('method') == 'continuum.normalizerInfo':
@@ -201,6 +244,8 @@ def serve(source: BinaryIO, output: BinaryIO, *, max_frame_bytes: int, max_grams
                                 'regexVersion': regex.__version__, 'algorithmVersion': ALGORITHM_VERSION}
                 if params.get('timing') is True:
                     result['timing'] = True
+                if params.get('indexPages') is True:
+                    result['indexPages'] = True
             elif message.get('method') == 'continuum.rank':
                 result = _rank_payload(params, max_grams)
             elif message.get('method') == 'continuum.indexDocument':
@@ -221,6 +266,22 @@ def serve(source: BinaryIO, output: BinaryIO, *, max_frame_bytes: int, max_grams
                 # Telemetry must not push a previously valid response over the frame limit.
                 result.pop('_timing')
                 encoded = json.dumps({**envelope, 'result': result}, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
+            if (message.get('method') == 'continuum.indexDocument' and params.get('indexPages') is True
+                    and len(encoded) + 1 > max(1024, max_frame_bytes // 8)):
+                pages = _index_pages(result, envelope['id'], max_frame_bytes)
+                first = _frame({**envelope, 'result': pages[0]})
+                # Include all envelopes and reserve a full safe integer ID for each continuation.
+                size = len(first) + sum(len(_frame({'jsonrpc': '2.0', 'id': 9007199254740991, 'result': page}))
+                                        for page in pages[1:])
+                if size <= max_frame_bytes:
+                    pending = pages[:0:-1]
+                    del pages, result, encoded
+                    remaining = max_frame_bytes - len(first)
+                    output.write(first)
+                    output.flush()
+                    del first
+                    continue
+                del pages, first
             if len(encoded) + 1 > max_frame_bytes:
                 send({**envelope, 'error': {'code': -32602, 'message': 'Continuum response exceeds the frame budget',
                                             'data': {'reason': 'response-frame-budget'}}})
@@ -233,6 +294,7 @@ def serve(source: BinaryIO, output: BinaryIO, *, max_frame_bytes: int, max_grams
             send({**envelope, 'error': {'code': -32602, 'message': 'Continuum input exceeds the window budget',
                                         'data': {'reason': 'window-budget'}}})
         except (ValueError, UnicodeError):
+            pending.clear()
             # Neither input text nor the underlying parser exception belongs in the reply.
             send({**envelope, 'error': {'code': -32602, 'message': 'Invalid Continuum input',
                                         'data': {'reason': 'invalid-input'}}})

@@ -316,6 +316,9 @@ it.each([['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['
       const receipts = agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-decision')
       expect(receipts.map(event => event.data.evaluation?.phase)).toEqual(['prepared', 'settled'])
       expect(receipts[1]?.data).toMatchObject({ failure: pendingInvalidation || scenario === 'unload-inflight' ? 'invalidated' : 'persistence-unavailable', selectedIds: [] })
+      if (scenario === 'flush-error' || scenario === 'read-error') {
+        expect(receipts[1]?.data.evaluation?.checkpointFailure).toBe(scenario === 'flush-error' ? 'flush' : 'open')
+      }
       return
     }
     const diagnostics = agent.session.snapshotEvents().slice(-5)

@@ -58,7 +58,13 @@ export interface AutoEvalMonitorOptions {
     readonly maxAttempts: number
     /** Delay between attempts; a failed automatic batch or recovery retry waits for the longer of this and `attemptTimeoutMs`. */
     readonly retryDelayMs: number
-    /** Timeout of one send or receipt lookup attempt. */
+    /** Local batch preparation deadline. Defaults to one attempt per shard plus one for the cursor. */
+    readonly localTimeoutMs?: number
+    /** Encode an immutable batch before starting the transport clock. Completed runs use their own encoder. */
+    readonly prepare?: (
+      entries: readonly MonitorEnvelope[], signal: AbortSignal, finishing: boolean,
+    ) => Promise<(signal: AbortSignal) => Promise<unknown>>
+    /** Independent deadline for encoding, sending, and each receipt lookup. */
     readonly attemptTimeoutMs: number
     /** Reads one receipt query for the accepted position; unset skips closure confirmation. */
     readonly lookup?: (query: NativeReceiptQuery, signal: AbortSignal) => Promise<unknown>
@@ -209,6 +215,8 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     if (automatic !== undefined && (
       !Number.isSafeInteger(automatic.maxAttempts) || automatic.maxAttempts < 1
       || !Number.isSafeInteger(automatic.retryDelayMs) || automatic.retryDelayMs < 0 || automatic.retryDelayMs > 0x7fffffff
+      || (automatic.localTimeoutMs !== undefined && (!Number.isSafeInteger(automatic.localTimeoutMs)
+        || automatic.localTimeoutMs < 1 || automatic.localTimeoutMs > 0x7fffffff))
       || !Number.isSafeInteger(automatic.attemptTimeoutMs) || automatic.attemptTimeoutMs < 1 || automatic.attemptTimeoutMs > 0x7fffffff
     )) throw new TypeError('invalid automatic monitor delivery limits')
     if (!Number.isSafeInteger(options.pendingHandoffs) || options.pendingHandoffs < 1) {
@@ -598,7 +606,8 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       if (!outbox.hasFinalEvent()) {
         const terminal = await this.recoverTerminalDelivery(root, identity, outbox)
         if (terminal !== undefined) {
-          await this.enqueueRecovered(outbox, this.lifecycle(identity, root, 1, true, 'run/end', { status: terminal.status }, terminal.time))
+          const end = this.lifecycle(identity, root, 1, true, 'run/end', { status: terminal.status }, terminal.time)
+          await this.enqueueRecovered(outbox, [end])
         } else if (completedOnly) {
           await unit.close()
           this.reservedIds.delete(runId)
@@ -732,27 +741,33 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       const projecting = timing ? performance.now() : 0
       if (timing) timing.readMs += projecting - reading
       if (events.length === 0) throw new Error('native monitor recovery source has a gap')
-      for (const event of events) {
-        this.assertOpen()
-        if (event.seq !== offset || event.seq > endSeq || event.type === 'monitor/run-intent') {
-          throw new Error('native monitor recovery source changed during enqueue')
+      try {
+        for (const event of events) {
+          this.assertOpen()
+          if (event.seq !== offset || event.seq > endSeq || event.type === 'monitor/run-intent') {
+            throw new Error('native monitor recovery source changed during enqueue')
+          }
+          const historical = history.has(offset)
+          const record = this.coordinator.projectRecoveredRootEvent(reader, event, identity, historical)
+          if (record.channel !== 'ledger' || record.attributes['monitor.run_id'] !== identity.runId
+            || record.attributes['session.id'] !== root || record.attributes['monitor.root_session_id'] !== root
+            || record.attributes['monitor.trigger_kind'] !== identity.triggerKind || record.attributes['event.seq'] !== event.seq
+            || record.attributes['event.type'] !== event.type
+            || record.attributes['monitor.source_phase'] !== (historical ? 'history_replay' : undefined)) {
+            throw new Error('native monitor recovery source cannot be verified after redaction')
+          }
+          const report = await this.ledgerReport(identity, root, root, event.seq, firstSeq, event.type, record)
+          batch.push(report)
+          offset += 1
         }
-        const historical = history.has(offset)
-        const record = this.coordinator.projectRecoveredRootEvent(reader, event, identity, historical)
-        if (record.channel !== 'ledger' || record.attributes['monitor.run_id'] !== identity.runId
-          || record.attributes['session.id'] !== root || record.attributes['monitor.root_session_id'] !== root
-          || record.attributes['monitor.trigger_kind'] !== identity.triggerKind || record.attributes['event.seq'] !== event.seq
-          || record.attributes['event.type'] !== event.type
-          || record.attributes['monitor.source_phase'] !== (historical ? 'history_replay' : undefined)) {
-          throw new Error('native monitor recovery source cannot be verified after redaction')
-        }
-        const report = await this.ledgerReport(identity, root, root, event.seq, firstSeq, event.type, record)
-        if (live) batch.push(report)
-        else await this.enqueueRecovered(outbox, report)
-        offset += 1
+      } catch (error) {
+        // The verified prefix belongs to recovery even if the next projection was rejected.
+        if (!live && batch.length && !this.closed) await this.enqueueRecovered(outbox, batch)
+        throw error
       }
       if (timing) timing.projectMs += performance.now() - projecting
       if (live) await this.enqueueLive(live, batch, timing)
+      else await this.enqueueRecovered(outbox, batch)
     }
   }
 
@@ -1197,29 +1212,42 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
   }
 
   /** Recovery owns the queue exclusively until it can publish the run. Only an approved prefix may drain. */
-  private async enqueueRecovered(outbox: DurableMonitorOutbox, event: MonitorSourceEnvelope): Promise<void> {
+  private async enqueueRecovered(outbox: DurableMonitorOutbox, batch: readonly MonitorSourceEnvelope[]): Promise<void> {
     const options = this.options.automaticDelivery
-    await outbox.enqueue(event, options === undefined ? undefined : async () => {
+    await outbox.enqueueBatch(batch, options === undefined ? undefined : async () => {
       for (let attempt = 0; attempt < options.maxAttempts; attempt++) {
         this.assertOpen()
         if (attempt > 0) await delay(options.retryDelayMs, undefined, { signal: this.stopping.signal })
-        if (await this.sendAutomaticBatch(outbox, options.attemptTimeoutMs)) return
+        if (await this.sendAutomaticBatch(outbox, options, true)) return
         if (this.shouldBackOff(outbox)) break
       }
       throw new RecoveryCapacityError('native monitor recovery is waiting for durable acceptance')
     })
   }
 
-  private sendAutomaticBatch(outbox: DurableMonitorOutbox, timeoutMs: number): Promise<boolean> {
-    const signal = AbortSignal.any([this.stopping.signal, AbortSignal.timeout(timeoutMs)])
-    return outbox.deliverNext((batch, active) => this.untilAborted(() => this.options.send(batch, active), active), signal)
+  private sendAutomaticBatch(
+    outbox: DurableMonitorOutbox, options: NonNullable<AutoEvalMonitorOptions['automaticDelivery']>, finishing: boolean,
+  ): Promise<boolean> {
+    const { prepare, attemptTimeoutMs } = options
+    const localMs = options.localTimeoutMs ?? Math.min(0x7fffffff, attemptTimeoutMs * (this.options.limits.batchItems + 1))
+    const deadline = (ms: number) => AbortSignal.any([this.stopping.signal, AbortSignal.timeout(ms)])
+    return outbox.deliverNext(async (batch, local) => {
+      local.throwIfAborted()
+      let send = (signal: AbortSignal) => this.options.send(batch, signal)
+      if (prepare) {
+        const encoding = deadline(attemptTimeoutMs)
+        send = await this.untilAborted(() => prepare(batch, encoding, finishing), encoding)
+      }
+      const transport = deadline(attemptTimeoutMs)
+      return this.untilAborted(() => send(transport), transport)
+    }, deadline(localMs))
   }
 
   private async drainAutomatically(run: ActiveRun, options: NonNullable<AutoEvalMonitorOptions['automaticDelivery']>): Promise<void> {
     const stop = this.stopping.signal
     let failures = 0
     while (!stop.aborted && run.outbox.status().pending > 0) {
-      if (await this.sendAutomaticBatch(run.outbox, options.attemptTimeoutMs)) {
+      if (await this.sendAutomaticBatch(run.outbox, options, run.ended)) {
         failures = 0
         continue
       }
@@ -1249,7 +1277,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     }
   }
 
-  private async untilAborted(work: () => Promise<unknown>, signal: AbortSignal): Promise<unknown> {
+  private async untilAborted<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
     signal.throwIfAborted()
     let cancel: () => void = () => {}
     try {

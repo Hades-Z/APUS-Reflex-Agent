@@ -63,6 +63,9 @@ interface ReplayScenario {
   interruptAppend?: boolean
   requestLimits?: boolean
   rollingHybrid?: boolean
+  gap?: number | 'invalid'
+  midGap?: boolean
+  lostWorker?: boolean
   requested?: number
   nativeBatch?: boolean
   singleQuestion?: boolean
@@ -80,6 +83,22 @@ describe('two-phase history through a real Loader composition', () => {
     { name: 'overlapping first replay', memoryEnabled: true, indexConfirmed: true, indexPending: false, parallel: true },
     { name: 'rolling SQLite replay', memoryEnabled: true, indexConfirmed: true, indexPending: false,
       rollingHybrid: true, parallel: true, requestLimits: true },
+    { name: 'rolling retry before checkpoint', memoryEnabled: true, indexConfirmed: true, indexPending: false,
+      rollingHybrid: true, parallel: true, requestLimits: true, gap: 1 },
+    { name: 'rolling catch-up after final repair', memoryEnabled: true, indexConfirmed: true, indexPending: false,
+      rollingHybrid: true, parallel: true, requestLimits: true, gap: 2 },
+    { name: 'rolling bounded final retry', memoryEnabled: true, indexConfirmed: true, indexPending: false,
+      rollingHybrid: true, parallel: true, requestLimits: true, gap: 3 },
+    { name: 'rolling persistent index timeout', memoryEnabled: true, indexConfirmed: false, indexPending: true,
+      rollingHybrid: true, parallel: true, requestLimits: true, gap: 4 },
+    { name: 'rolling permanent rejection', memoryEnabled: true, indexConfirmed: false, indexPending: true,
+      rollingHybrid: true, parallel: true, requestLimits: true, gap: 'invalid' },
+    { name: 'rolling mid-replay recovery before the final check', memoryEnabled: true, indexConfirmed: true, indexPending: false,
+      rollingHybrid: true, parallel: true, requestLimits: true, gap: 2, midGap: true, slots: 8 },
+    { name: 'rolling mid-replay gap cannot exhaust a second retry budget', memoryEnabled: true, indexConfirmed: false,
+      indexPending: true, rollingHybrid: true, parallel: true, requestLimits: true, gap: 4, midGap: true, slots: 8 },
+    { name: 'rolling recovery after a local indexing worker exits in a multi-reply turn', memoryEnabled: true,
+      indexConfirmed: true, indexPending: false, rollingHybrid: true, parallel: true, requestLimits: true, slots: 8, lostWorker: true },
     { name: 'per-request concurrency', memoryEnabled: true, indexConfirmed: true, indexPending: false, parallel: true, requestLimits: true },
     ...['no match', 'paging', 'errors', 'ignores final', 'new sources', 'restored blocks'].map(lookup => ({
       name: `bounded lookup: ${lookup}`, memoryEnabled: true, indexConfirmed: true, indexPending: false, lookup,
@@ -109,8 +128,9 @@ describe('two-phase history through a real Loader composition', () => {
     { name: 'pending Continuum index', memoryEnabled: true, indexConfirmed: false, indexPending: true },
   ])('uses the APUS memory configuration for $name', async ({
     memoryEnabled, indexConfirmed, indexPending, parallel = false, cancelReplay = false,
-    slots = 4, interruptAppend = false, requestLimits = false, rollingHybrid = false, requested, batchScoring = false,
-    nativeBatch = false, longBatch = false, paired = false, singleQuestion = false, noMatchTags = false, lookup,
+    slots = 4, interruptAppend = false, requestLimits = false, rollingHybrid = false, gap = 0, midGap = false, lostWorker = false,
+    requested, batchScoring = false, nativeBatch = false, longBatch = false, paired = false, singleQuestion = false,
+    noMatchTags = false, lookup,
   }) => {
     const bounded = lookup !== undefined
     const root = await mkdtemp(join(tmpdir(), 'dsh-sdk-history-continuum-'))
@@ -225,11 +245,14 @@ describe('two-phase history through a real Loader composition', () => {
           return input.candidates.map(candidate => ({ id: candidate.id, tags: ['history'] }))
         },
       )
+      let userDecisions = 0
       const classify: NonNullable<ContinuumMemoryAdmitter['classifyStoredMessage']> = async (_agent, candidate, _writeId, _isCurrent, signal) => {
+        userDecisions++
         await overlap(candidate.content, signal)
         return { id: candidate.id, tags: ['history'], taxonomy: { version: 'test', sha256: '1'.repeat(64) } }
       }
       const positions: number[] = []
+      const attempts = new Map<string, number>()
       context = await boot('sdk-history-test', configPath, [], (rootContext) => {
         Object.assign(rootContext.loader.builtins, {
           native: Jev,
@@ -264,11 +287,29 @@ describe('two-phase history through a real Loader composition', () => {
           rank: async () => [],
           rankStored: async () => { throw new Error('Unexpected query during replay') },
           fuse: async () => { throw new Error('Unexpected fusion during replay') },
-          indexDocument: async () => ({
-            algorithmVersion: 'bm25-rrf-v1', unicodeVersion: '15.1.0', regexVersion: '2026.12.2',
-            lengths: { 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1 },
-            postings: [{ order: 2, term: 'sample', tf: 1, spans: [{ start: 0, end: 1 }] }], complete: true, unexamined: [],
-          }),
+          indexDocument: async (record: { id: string; content: string }) => {
+            const count = (attempts.get(record.id) ?? 0) + 1
+            attempts.set(record.id, count)
+            if (attempts.keys().next().value === record.id && gap === 'invalid') {
+              throw Object.assign(new Error('untrusted response body'), { indexFailure: { phase: 'decode', kind: 'invalid' } })
+            }
+            if (lostWorker && record.content.startsWith('worker input ') && count <= 2) {
+              throw Object.assign(new Error('local stream closed'), {
+                indexFailure: { phase: 'execution', kind: 'transport', inputBytes: 11_372, elapsedMs: 13 },
+              })
+            }
+            const target = midGap ? record.content.startsWith('long input ') : attempts.keys().next().value === record.id
+            if (target && typeof gap === 'number' && count <= gap) {
+              throw Object.assign(new DOMException('private source must not leak', 'TimeoutError'), {
+                indexFailure: { phase: 'response', kind: 'timeout', inputBytes: 7, outputBytes: 2048, elapsedMs: 4123, secret: 'private' },
+              })
+            }
+            return {
+              algorithmVersion: 'bm25-rrf-v1', unicodeVersion: '15.1.0', regexVersion: '2026.12.2',
+              lengths: { 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1 },
+              postings: [{ order: 2, term: 'sample', tf: 1, spans: [{ start: 0, end: 1 }] }], complete: true, unexamined: [],
+            }
+          },
         })
         if (!batchScoring) rootContext.provide('continuumMemoryAdmitter', {
           admit: async () => ({ admitted: [] }),
@@ -467,7 +508,7 @@ describe('two-phase history through a real Loader composition', () => {
           { role: 'user', content: `Input ${i}` }, { role: 'assistant', content: `Answer ${i}` },
         ]).flat()
         expect(initialized.capabilities).toContain('replay-concurrency-v1')
-        for (const value of [0, -1, 1.5, true, '2', null, 5, 17]) {
+        for (const value of [0, -1, 1.5, true, '2', null, slots + 1, 17]) {
           await expect(server.handleRequest('debug/session/replay-history', {
             replayId: 'invalid', sessionId: 'invalid', historyMessages: messages, historyReplayConcurrency: value,
           })).rejects.toThrow(/historyReplayConcurrency/)
@@ -476,7 +517,113 @@ describe('two-phase history through a real Loader composition', () => {
         if (rollingHybrid) {
           const params = { sessionId: 'sdk-rolling', replayId: 'sdk-rolling', historyMessages: messages, historyReplayConcurrency: 4 }
           const windows = vi.spyOn(context.continuumMemory, 'admitReplayWindow')
+          if (lostWorker) {
+            // The 79th turn starts at message 158 and contains two distinct assistant replies.
+            const doubleReplies = new Set([12, 79, 96, 205, 215])
+            const historyMessages = Array.from({ length: 236 }, (_, i) => [
+              { role: 'user', content: i === 78 ? 'worker input ' + 'x'.repeat(11_359) : `input ${i}` },
+              { role: 'assistant', content: `first ${i}` },
+              ...(doubleReplies.has(i + 1) ? [{ role: 'assistant', content: `second ${i}` }] : []),
+            ]).flat()
+            expect(historyMessages).toHaveLength(477)
+            const result = await server.handleRequest('debug/session/replay-history', {
+              ...params, historyMessages, historyReplayConcurrency: slots,
+            })
+            await using reader = await context.sessionPersistence.open(SessionId(params.sessionId), 'read')
+            const { events } = await reader.read()
+            const points = events.flatMap(e => e.type === 'debug/history-replay-progress' ? [e.data.nextMessageIndex] : [])
+            expect(points).toContain(157)
+            expect(points.some(n => n > 157 && n < 477)).toBe(true)
+            expect(points.at(-1)).toBe(477)
+            expect(result).toMatchObject({ canPrompt: true, replayedMessages: 477, replayedTurns: 236, indexPersistence: 'durable' })
+            expect(userDecisions).toBe(236)
+            expect(judge).toHaveBeenCalledTimes(236)
+            expect(windows).toHaveBeenCalledTimes(236)
+            const source = events.filter(e => e.type === 'user/message')[78]!
+            const recordId = `${params.sessionId}:${source.seq}`
+            expect([...attempts.entries()].filter(([, n]) => n > 1)).toEqual([[recordId, 3]])
+            expect(events.findLast(e => e.type === 'debug/history-replay')?.data).toMatchObject({
+              indexFailures: [{ recordId, phase: 'execution', kind: 'transport', inputBytes: 11_372, recovered: true }],
+            })
+            const db = new DatabaseSync(join(root, 'index.sqlite'), { readOnly: true })
+            try {
+              expect(db.prepare(`SELECT s.event_seq, d.complete, t.complete AS tagged, c.status
+                FROM bm25_documents d JOIN bm25_sources s USING (user_id, record_id, revision)
+                JOIN bm25_tags t USING (user_id, record_id, revision)
+                JOIN bm25_checkpoints c USING (user_id, record_id, revision) WHERE d.record_id=?`).all(recordId))
+                .toEqual([{ event_seq: source.seq, complete: 1, tagged: 1, status: 'committed' }])
+              expect(db.prepare('SELECT count(*) AS n FROM bm25_sources WHERE turn = 79').get()).toEqual({ n: 3 })
+            } finally { db.close() }
+            return
+          }
+          if (midGap) {
+            // 81 turns end at 163. A long user message starts the next turn.
+            const historyMessages = Array.from({ length: 249 }, (_, i) => [
+              { role: 'user', content: i === 81 ? 'long input ' + 'x'.repeat(42_373) : `input ${i}` },
+              { role: 'assistant', content: `answer ${i}` },
+              ...(i === 0 || i === 200 ? [{ role: 'assistant', content: `second answer ${i}` }] : []),
+            ]).flat()
+            expect(historyMessages).toHaveLength(500)
+            const result = await server.handleRequest('debug/session/replay-history', {
+              ...params, historyMessages, historyReplayConcurrency: slots,
+            })
+            await using reader = await context.sessionPersistence.open(SessionId(params.sessionId), 'read')
+            const { events } = await reader.read()
+            const points = events.flatMap(e => e.type === 'debug/history-replay-progress' ? [e.data.nextMessageIndex] : [])
+            expect(points).toContain(163)
+            expect(windows).toHaveBeenCalledTimes(249)
+            expect(judge).toHaveBeenCalledTimes(249)
+            expect(maximum).toBe(8)
+            if (gap === 4) {
+              expect(result).toMatchObject({ canPrompt: false, replayedMessages: 500, indexPersistence: 'pending' })
+              expect(points.at(-1)).toBe(163)
+              expect([...attempts.values()].filter(n => n > 1)).toEqual([4])
+              return
+            }
+            expect(points.some(n => n > 163 && n < historyMessages.length)).toBe(true)
+            expect(points.at(-1)).toBe(historyMessages.length)
+            expect(points.every((n, i) => i === 0 || n > points[i - 1]!)).toBe(true)
+            expect(result).toMatchObject({ canPrompt: true, replayedMessages: historyMessages.length, indexPersistence: 'durable' })
+            expect([...attempts.values()].filter(n => n > 1)).toEqual([3])
+            const accepted = events.filter(e => e.type === 'continuum/memory-record' && e.data.operation === 'create')
+            const db = new DatabaseSync(join(root, 'index.sqlite'), { readOnly: true })
+            try {
+              for (const table of ['bm25_documents', 'bm25_sources', 'bm25_checkpoints']) {
+                expect(db.prepare(`SELECT COUNT(*) AS n, COUNT(DISTINCT record_id) AS ids FROM ${table}`).get())
+                  .toEqual({ n: accepted.length, ids: accepted.length })
+              }
+            } finally { db.close() }
+            return
+          }
           const result = await server.handleRequest('debug/session/replay-history', params)
+          if (gap) {
+            await using reader = await context.sessionPersistence.open(SessionId(params.sessionId), 'read')
+            const { events } = await reader.read()
+            const confirmed = events.flatMap(e => e.type === 'debug/history-replay-progress' ? [e.data.nextMessageIndex] : [])
+            const final = events.findLast(e => e.type === 'debug/history-replay')
+            if (gap === 'invalid') {
+              expect(result).toMatchObject({ canPrompt: false, indexPersistence: 'pending' })
+              expect(confirmed).toEqual([])
+              expect([...attempts.values()]).toEqual(Array(8).fill(1))
+              expect(judge).toHaveBeenCalledTimes(4)
+              expect(final?.data).toMatchObject({ indexFailures: [{ kind: 'invalid', phase: 'decode', recovered: false }] })
+              expect(JSON.stringify(final?.data)).not.toContain('untrusted response')
+              return
+            }
+            if (gap === 4) {
+              expect(result).toMatchObject({ canPrompt: false, replayedMessages: 8, indexPersistence: 'pending' })
+              expect(confirmed).toEqual([])
+              expect([...attempts.values()]).toEqual([4, 1, 1, 1, 1, 1, 1, 1])
+              expect(judge).toHaveBeenCalledTimes(4)
+            }
+            expect(final?.data).toMatchObject({ indexFailures: [{ recordId: [...attempts.keys()][0], revision: 1,
+              phase: 'response', kind: 'timeout', inputBytes: 7, outputBytes: 2048, elapsedMs: 4123, recovered: gap < 4 }] })
+            expect(JSON.stringify(final?.data)).not.toContain('private')
+            expect(result).not.toHaveProperty('indexFailures')
+            if (gap === 4) return
+            expect(confirmed).toEqual(gap === 1 ? [2, 4, 6, 8] : [8])
+            expect([...attempts.values()]).toEqual([gap + 1, 1, 1, 1, 1, 1, 1, 1])
+          }
           expect(result).toMatchObject({ canPrompt: true, replayedTurns: 4, admittedRecords: 8, indexPersistence: 'durable' })
           expect(windows).toHaveBeenCalledTimes(4)
           expect(maximum).toBe(4)

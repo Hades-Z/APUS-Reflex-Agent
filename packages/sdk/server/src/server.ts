@@ -73,18 +73,30 @@ interface SettledObservations {
   whenSettled(agent: Agent): Promise<void>
 }
 
+/** Diagnostic fields stored only on the replay event, never in a prompt or the RPC receipt. */
+interface ReplayIndexFailure {
+  readonly recordId: string
+  readonly revision: number
+  readonly phase: string
+  readonly kind: string
+  readonly inputBytes: number
+  readonly outputBytes?: number
+  readonly elapsedMs: number
+  readonly recovered: boolean
+}
+
 /** The Continuum capability used by history admission; no production import is loaded when absent. */
 interface HistoryContinuumMemory {
   replayAdmissionLimit?(): number | undefined
   replayBatchSize?(): number
   replayIndexOverlapBytes?(): number
   admitReplayWindow?(agent: Agent, scope: { readonly replayId: string; readonly afterSeq: SessionSeq; readonly concurrency: number },
-    write: () => Promise<void>, signal: AbortSignal): Promise<{ indexed: Promise<void> }>
+    write: () => Promise<void>, signal: AbortSignal): Promise<{ indexed: Promise<void>; recheck?: () => Promise<boolean> }>
   admitReplayedHistory(agent: Agent, scope?: { readonly replayId: string; readonly afterSeq: SessionSeq; readonly concurrency?: number },
     write?: () => Promise<void>, signal?: AbortSignal, nextWindow?: () => Promise<void>): Promise<void>
   reconcileReplayIndexes?(
     agent: Agent, events: readonly SessionEvent[], signal: AbortSignal,
-  ): Promise<{ complete: boolean; changed: boolean }>
+  ): Promise<{ complete: boolean; changed: boolean; indexFailures?: readonly ReplayIndexFailure[] }>
   supportsReplayTurnAdmission?(): boolean
   bindReplaySourceTimes?(session: Session, lookup: ReturnType<typeof historySourceTimes>['lookup']): () => void
   state?(): { readonly enabled: boolean; readonly mode: string }
@@ -327,6 +339,7 @@ declare module '@deepseek-ai/dsh-session/types' {
       /** Canonical JSON fingerprint of the accepted replay parameters. */
       fingerprint: string
       receipt: DebugHistoryReplayResult
+      indexFailures?: readonly ReplayIndexFailure[]
     }
   }
 }
@@ -1485,10 +1498,9 @@ export class HarnessSdkJsonRpcServer {
       const rolling = windowAdmission && ((write: () => Promise<void>, concurrency: number) => {
         continueReplay()
         return windowAdmission(agent, { replayId: params.replayId, afterSeq: SessionSeq(Number(agent.session.seq) - 1), concurrency },
-          write, signal).then(({ indexed }) => ({ indexed: indexed.catch(() => {
+          write, signal).then(({ indexed, recheck }) => ({ indexed: indexed.catch(() => {
           continueReplay()
-          // A failed derived write must reach the final readback, never an early progress checkpoint.
-          return false as const
+          return recheck ?? false as const
         }) }))
       })
       const checkpoint = async () => {
@@ -1639,10 +1651,23 @@ export class HarnessSdkJsonRpcServer {
         canPrompt: sourcePersistence === 'durable' && indexPersistence !== 'pending' && indexPersistence !== 'unverified'
           && failedCandidates === 0 && uncoveredSources === 0 && !incompleteWrites,
       }
+      // A window without a verified index blocks its entire suffix. Only a complete durable readback can bridge it.
+      if (rolling && receipt.canPrompt && indexes?.complete && lastSource) {
+        const progress = events.findLast(event => event.type === 'debug/history-replay-progress' && event.data.replayId === params.replayId)
+        if (progress?.type !== 'debug/history-replay-progress' || progress.data.nextMessageIndex < receipt.replayedMessages) {
+          record.handle.agent.session.append('debug/history-replay-progress', {
+            version: 1, replayId: params.replayId, nextMessageIndex: receipt.replayedMessages,
+            throughSeq: lastSource.seq, closedTurn: lastSource.data.turn,
+          }, { ignorable: true })
+          await checkpoint()
+          continueReplay()
+        }
+      }
       const priorReceipt = sourceEvents.findLast(event => event.type === 'debug/history-replay')
       if (priorReceipt === undefined || JSON.stringify(priorReceipt.data.receipt) !== JSON.stringify(receipt)) {
         record.handle.agent.session.append('debug/history-replay', {
           version: 1, replayId: params.replayId, fingerprint: digest, receipt,
+          ...(indexes?.indexFailures?.length ? { indexFailures: indexes.indexFailures } : {}),
         })
         await this.drainSettled(record.handle.agent, params.sessionId)
       }

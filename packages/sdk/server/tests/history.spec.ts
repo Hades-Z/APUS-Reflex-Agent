@@ -129,6 +129,33 @@ describe('standard history replay', () => {
     expect(textOf(session)).toBe(messages.map(row => row.content).join('\n'))
   })
 
+  it.each(['second gap', 'unconfirmed', 'cancelled'] as const)(
+    'never crosses a missing prefix when the deferred readback is blocked: %s', async (scenario) => {
+      const session = Session.create(SessionId('readback'))
+      const messages = Array.from({ length: 10 }, (_, i) => ({ role: 'user' as const, content: `row ${i}` }))
+      const progress: number[] = []
+      let calls = 0
+      let checks = 0
+      const recheck = async () => {
+        checks++
+        if (scenario === 'cancelled') throw new DOMException('cancelled', 'AbortError')
+        return scenario === 'second gap'
+      }
+      const work = new HistoryReplayWriter('readback', messages).write(session, [], async (n) => {
+        progress.push(n)
+      }, undefined, undefined, undefined, 2, 8192, async (write) => {
+        await write()
+        calls++
+        const blocked = calls === 2 || (calls === 3 && scenario === 'second gap')
+        return { indexed: Promise.resolve(blocked ? recheck : undefined) }
+      })
+      if (scenario === 'cancelled') await expect(work).rejects.toMatchObject({ name: 'AbortError' })
+      else await work
+      expect(progress).toEqual([1])
+      expect(checks).toBe(scenario === 'second gap' ? 0 : 1)
+    },
+  )
+
   it('preserves empty historical text without generating replacement content', () => {
     const withEmpty = [
       { role: 'user' as const, content: 'Session Date: 2023/05/20\nhello' },

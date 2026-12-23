@@ -97,6 +97,8 @@ For free TerminalBench execution, `DSH_TRACE_CASE_MANIFEST` maps approved case i
 
 The service hashes the resolved `runtimeConfiguration` that the Node runtime reports, not the environment settings passed to the Loader. `run/start` and `run/end` carry the same configuration and digest. A partial report is retained without a verified digest; an unsupported or conflicting report cannot verify the configuration.
 
+For `longmemeval`, `longmemevalv2` and `membench` cases with both evaluation and case IDs, the HTTP service requires a nonblank `final_response`. Even a `completed` turn or an accepted `max-tokens` finish fails this check if it produced only reasoning. The service preserves the original finish reason and events, checks pending results on recovery without rerunning the case and leaves delivered answers unchanged. Ordinary SDK calls and tasks without a text requirement may still return empty text.
+
 The Python client accepts an explicit `monitor_context` for the current prompt. `monitor_status(session_id, run_id)` reads that run’s delivery state without starting a Session turn. Existing calls do not request native monitoring unless they supply the context.
 
 An unanswered `ask_user_question` in the root Session keeps the run `running` with `execution_state: waiting_human`. The service logs only the run and call IDs. `GET /readyz` lists these runs under `waiting_for_human`, not as stuck. An unrelated tool result cannot clear the wait. This indication does not answer a question, cancel the run or extend the deadline.

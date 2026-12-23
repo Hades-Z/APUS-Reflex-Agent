@@ -151,6 +151,24 @@ describe('Continuum coverage-preserving relevance', () => {
     expect(before).toBeLessThan(5)
   })
 
+  it('charges durable preparation to the same recall deadline and does not send an expired page', async () => {
+    const provider = fake()
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    try {
+      const result = await selectContinuumMemory(provider, {
+        ...activeConfig, evidenceSelection: true, selection: 'rank', recallTimeoutMs: 30_000,
+      }, { ...input, targets: [{ text: input.query, purposes: ['fact'] }] }, undefined, async () => {
+        now = 30_001
+        return SessionSeq(4)
+      })
+      expect(provider.calls).toHaveLength(0)
+      expect(result).toMatchObject({ failure: 'deadline', selectedIds: [], evaluation: {
+        reason: 'request-budget', preparedSeq: 4, unscoredIds: ['a', 'b'],
+      } })
+    } finally { clock.mockRestore() }
+  })
+
   it('stops issuing classification requests when the query deadline expires between batches', async () => {
     const candidates = Array.from({ length: 8 }, (_, i) => ({ ...first, id: MemoryId(`row-${i}`) }))
     let labels = 0
@@ -187,6 +205,8 @@ describe('Continuum coverage-preserving relevance', () => {
     })
     expect(sent).toBe(2)
     expect(result.evaluation.batches?.[0]?.response.answers.m0).toMatchObject({ choice: 'keep' })
+    expect(result).toMatchObject({ outcome: 'jev', selectedIds: ['row-0'], failure: 'provider-error',
+      evaluation: { reason: 'provider-error', failureStage: 'relevance' } })
     expect(result.evaluation.unscoredIds).toEqual(candidates.slice(16).map(row => row.id))
     expect(result.evaluation.rankedIds).toEqual(['row-0'])
     expect(result.evaluation.annotations).toContainEqual({ target: 0, ids: [], kind: 'range-incomplete' })

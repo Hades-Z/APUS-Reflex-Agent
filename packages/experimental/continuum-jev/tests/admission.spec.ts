@@ -1060,6 +1060,37 @@ describe('Continuum Reflex admitter service', () => {
     expect(result.selectedIds).toEqual(['one'])
   })
 
+  it('does not send a query that expired while waiting for the tag scoring slot', async () => {
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const scorePositions = vi.fn(async () => {
+      entered.resolve(undefined)
+      await release.promise
+      throw new Error('fixture stopped')
+    })
+    const jev = { ...fake([1]), scorePositions,
+      providerInfo: () => ({ id: 'fake', model: 'fake-model', endpoint: 'https://fake.invalid' }) }
+    const run = () => selectContinuumMemory(jev, { ...config, batchTagScoring: true, routeAbove: 1, recallTimeoutMs: 50 }, {
+      query: 'Who attended?', candidates: [candidate('one', 1, 'Amy', []), candidate('two', 1, 'train', [])],
+    })
+    try {
+      const first = run()
+      await entered.promise
+      const waiting = run()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      now = 51
+      release.resolve(undefined)
+      const [, result] = await Promise.all([first, waiting])
+      expect(scorePositions).toHaveBeenCalledTimes(1)
+      expect(result).toMatchObject({ failure: 'deadline', evaluation: { failureStage: 'routing' } })
+    } finally {
+      release.resolve(undefined)
+      clock.mockRestore()
+    }
+  })
+
   it('routes a query through one position batch and only uses decide for the remaining relevance questions', async () => {
     const provider = fake([0.9])
     const positions = vi.fn(async ({ count }: { count: number }) => ({

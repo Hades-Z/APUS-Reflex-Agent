@@ -372,6 +372,41 @@ it('reuses an identical scoped decision within the turn but never under a differ
   expect(await run({}, 2)).toEqual(original)
 })
 
+it('isolates an oversized excerpt and judges only its corrected revision on follow-up', async () => {
+  const h = await fixture('lite')
+  const { ctx } = await h.open()
+  await ctx.settings.mutate('jev', [{ op: 'set', path: ['endpoint'], value: 'http://127.0.0.1:1' }, { op: 'set', path: ['model'], value: 'fixture' }])
+  const pages: string[][] = []
+  vi.spyOn(ctx.jev, 'decide').mockImplementation(async (request) => {
+    const keys = Object.keys(request.questions)
+    if (keys[0]?.startsWith('m')) pages.push(keys)
+    const answers = Object.fromEntries(keys.map(key => [key, key.startsWith('m')
+      ? { type: 'choice' as const, choice: 'drop', confidence: 0.9, probabilities: { keep: 0.1, drop: 0.9 } }
+      : { type: 'noul' as const, noul: key === 'd0_fact' ? 1 : 0 }]))
+    return { kind: 'ok', spec: ctx.jev.resolve(request), response: { model: 'fixture', answers } }
+  })
+  const agent = await ctx.agentLoop.create(SessionId('bounded-page'), { provider: 'recording', model: 'recording' })
+  const selector = ctx.get('continuumMemorySelector')!
+  const query = 'What is the release date?'
+  const signal = new AbortController().signal
+  const reuseScope = {}
+  const run = async (revision: number) => {
+    const targets = await selector.direct!(agent, query, `read-${revision}`, () => true, signal, reuseScope)
+    const candidates = Array.from({ length: 33 }, (_, i) => ({ id: `r${i}`, label: 'fact', score: 1, tags: [],
+      revision: i === 0 ? revision : 1, excerpt: i === 0 && revision === 1 ? 'x'.repeat(150_000) : `Short statement ${i}.` }))
+    return selector.select(agent, { query, targets: targets ?? [], candidates, reuseScope, snapshotIdentity: 'grant',
+      recallId: `read-${revision}`, isCurrent: () => true }, signal)
+  }
+  const partial = await run(1)
+  expect(partial.evaluation?.unscoredIds).toEqual(['r0'])
+  expect(partial.evaluation?.annotations?.map(item => item.kind)).toContain('range-incomplete')
+  expect(pages.map(page => page.length)).toEqual([16, 16])
+  expect(pages.flat()).toEqual(Array.from({ length: 32 }, (_, i) => `m${i + 1}`))
+  const complete = await run(2)
+  expect(complete.evaluation?.unscoredIds).toEqual([])
+  expect(pages.slice(2)).toEqual([['m0']])
+})
+
 it('honors an explicit Web Continuum disable', async () => {
   stubWebEnvironment({ CONTINUUM_MEMORY_ENABLED: 'false' })
   const h = await fixture('lite', false, true, true)

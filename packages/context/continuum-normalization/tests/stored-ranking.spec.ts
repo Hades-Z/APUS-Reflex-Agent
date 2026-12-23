@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -149,6 +149,57 @@ describe('stored ranking adapter', () => {
   it('indexes a document and keeps the worker unexamined range', async () => {
     const { ranker } = await adapter({ 'continuum.indexDocument': contribution })
     await expect(ranker.indexDocument(record, new AbortController().signal)).resolves.toEqual(contribution)
+  })
+
+  it('rejects a foreign or misordered page without retrying an index or exposing its text', async () => {
+    const { ranker } = await adapter({
+      'continuum.normalizerInfo': { version: 1, indexPages: true },
+      'continuum.indexDocument': { ...contribution, recordId: 'record-a', revision: 3, page: 0, pages: 2,
+        stream: 27, rows: [[2, 'mi', 1, [0, 2]]] },
+      'continuum.indexPage': { page: 2, stream: 27, rows: [] },
+    })
+    const error: unknown = await ranker.indexDocument(record, new AbortController().signal).catch((cause: unknown) => cause)
+    const measured: unknown = expect.any(Number)
+    expect(error).toMatchObject({ message: 'Invalid Continuum index page sequence', indexFailure: {
+      kind: 'invalid', phase: 'decode', inputBytes: Buffer.byteLength(record.content), elapsedMs: measured, outputBytes: measured,
+    } })
+    expect(JSON.stringify(error)).not.toContain(record.content)
+  })
+
+  it('counts complete response envelopes against the shared byte budget across pages', async () => {
+    const first = { recordId: 'record-a', revision: 3, page: 0, pages: 2, stream: 27, rows: [[2, 'ab', 1, [0, 2]]],
+      ...contribution, lengths: { ...contribution.lengths, 2: 2, 3: 0, 4: 0 } }
+    const second = { page: 1, stream: 27, rows: [[2, 'bc', 1, [1, 3]]], padding: '' }
+    second.padding = 'a'.repeat(4096 - Buffer.byteLength(JSON.stringify(first) + JSON.stringify(second)))
+    const { ranker } = await adapter({
+      'continuum.normalizerInfo': { version: 1, indexPages: true },
+      'continuum.indexDocument': first, 'continuum.indexPage': second,
+    })
+    await expect(ranker.indexDocument(record, new AbortController().signal)).rejects.toMatchObject({ indexFailure: { kind: 'budget' } })
+  })
+
+  it('abandons an incomplete index when the owner cancels during a continuation', async () => {
+    const first = { recordId: 'record-a', revision: 3, page: 0, pages: 2, stream: 27, rows: [[2, 'ab', 1, [0, 2]]], ...contribution }
+    const { ranker } = await adapter({
+      'continuum.normalizerInfo': { version: 1, indexPages: true },
+      'continuum.indexDocument': first, 'continuum.indexPage': ['hang'],
+    })
+    const controller = new AbortController()
+    const outcome = ranker.indexDocument(record, controller.signal).catch((e: unknown) => e)
+    try {
+      await vi.waitFor(async () => {
+        const query = await readFile(join(roots[0]!, 'calls.jsonl'), 'utf8')
+        expect(JSON.parse(query)).toEqual({ version: 1, stream: 27, page: 1 })
+      })
+    } finally { controller.abort() }
+    await expect(outcome).resolves.toMatchObject({ indexFailure: { kind: 'cancelled' } })
+  })
+
+  it('reports the body size but not a fabricated response size for an expired indexing request', async () => {
+    const { ranker } = await adapter({ 'continuum.indexDocument': 'hang' }, 50, 1, { startupTimeoutMs: 1000, requestTimeoutMs: 1500 })
+    const error: unknown = await ranker.indexDocument(record, new AbortController().signal).catch((cause: unknown) => cause)
+    expect(error).toMatchObject({ indexFailure: { kind: 'timeout', phase: 'execution', inputBytes: Buffer.byteLength(record.content) } })
+    expect(error).not.toHaveProperty('indexFailure.outputBytes')
   })
 
   it('retries a timed-out local read once with the original scope, snapshot and groups', async () => {
@@ -359,6 +410,15 @@ describe('stored ranking adapter', () => {
     await expect(pending).rejects.toThrow('cancelled')
     const timedIt = await adapter({ 'continuum.rankStored': 'hang' }, 50)
     await expect(timedIt.ranker.rankStored(selector, 'q', { metadata: [] }, limits, new AbortController().signal)).rejects.toThrow('timed out')
+  })
+
+  it('identifies an exited local document worker without retrying the request in the transport', async () => {
+    const { ranker } = await adapter({ 'continuum.indexDocument': ['exit', contribution] })
+    await expect(ranker.indexDocument(record, new AbortController().signal)).rejects.toMatchObject({
+      indexFailure: { kind: 'transport', phase: 'execution', inputBytes: Buffer.byteLength(record.content) },
+    })
+    const calls = await readFile(join(roots[0]!, 'calls.jsonl'), 'utf8')
+    expect(calls.trim().split('\n')).toHaveLength(1)
   })
 
   it('reports worker exit and refuses a request after disposal', async () => {

@@ -80,6 +80,16 @@ interface Worker {
   readonly handle: SubprocessHandle
   readonly peer: JsonRpcLineTransport
   timing: boolean
+  indexPages: boolean
+  outputBytes: number
+}
+
+interface IndexFailure {
+  phase: string
+  kind: string
+  inputBytes: number
+  outputBytes?: number
+  elapsedMs: number
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -309,9 +319,27 @@ export default class ContinuumNormalization extends Service implements Continuum
   }
 
   async indexDocument(record: MemoryRecord, signal: AbortSignal): Promise<DocumentContribution> {
-    return this.request('continuum.indexDocument', {
-      version: 1, recordId: record.id, revision: record.revision, content: record.content,
-    }, signal, 'document indexing request', decodeDocumentContribution)
+    const started = performance.now()
+    const detail: IndexFailure = { phase: 'admission', kind: 'failed', inputBytes: Buffer.byteLength(record.content), elapsedMs: 0 }
+    try {
+      return await this.request('continuum.indexDocument', {
+        version: 1, recordId: record.id, revision: record.revision, content: record.content,
+      }, signal, 'document indexing request', decodeDocumentContribution, detail)
+    } catch (error: unknown) {
+      if (error instanceof Error && Object.isExtensible(error) && error !== signal.reason) {
+        detail.elapsedMs = performance.now() - started
+        if (this.disposed) detail.kind = 'disposed'
+        else if (signal.aborted) detail.kind = 'cancelled'
+        else if (error.message.startsWith('Continuum ranker is busy')) detail.kind = 'busy'
+        else if (/exceeds .*limit|exceeds .*budget|exceed the byte budget/.test(error.message)) detail.kind = 'budget'
+        else if (/^Invalid Continuum|^Incomplete Continuum/.test(error.message)) {
+          detail.kind = 'invalid'
+          detail.phase = 'decode'
+        } else if (error.message.startsWith('Continuum worker exited')) detail.kind = 'transport'
+        Object.assign(error, { indexFailure: detail })
+      }
+      throw error
+    }
   }
 
   async rankStored(
@@ -335,7 +363,9 @@ export default class ContinuumNormalization extends Service implements Continuum
   }
 
   /** Reserve request capacity before enqueuing; no worker is shared by simultaneous calls. */
-  private async request<T>(method: string, params: object, signal: AbortSignal, label: string, decode: (value: unknown) => T): Promise<T> {
+  private async request<T>(
+    method: string, params: object, signal: AbortSignal, label: string, decode: (value: unknown) => T, detail?: IndexFailure,
+  ): Promise<T> {
     const started = performance.now()
     const queueMs = this.config.queueTimeoutMs ?? this.config.timeoutMs
     const totalMs = this.config.requestTimeoutMs ?? Math.min(timerMax, queueMs + this.config.timeoutMs)
@@ -359,7 +389,7 @@ export default class ContinuumNormalization extends Service implements Continuum
       this.indexBytes += bytes
     }
     // Keep one admission and byte reservation across attempts. Release the slot before rejoining the queue.
-    const run = (attempt: number) => this.execute(method, params, signal, label, indexing, bytes, started, expires, attempt, decode)
+    const run = (attempt: number) => this.execute(method, params, signal, label, indexing, bytes, started, expires, attempt, decode, detail)
     const work = run(1).catch((error: unknown) => {
       if (!(error instanceof StoredReadTimeout) || signal.aborted || this.disposed || performance.now() >= expires) throw error
       return run(2)
@@ -379,7 +409,7 @@ export default class ContinuumNormalization extends Service implements Continuum
 
   private async execute<T>(
     method: string, params: object, signal: AbortSignal, label: string, indexing: boolean, bytes: number,
-    started: number, expires: number, attempt: number, decode: (value: unknown) => T,
+    started: number, expires: number, attempt: number, decode: (value: unknown) => T, detail?: IndexFailure,
   ): Promise<T> {
     const start = performance.now()
     const stop = AbortSignal.any([signal, this.lifetime.signal])
@@ -444,10 +474,17 @@ export default class ContinuumNormalization extends Service implements Continuum
       }
       if (measured) execution.addEventListener('abort', onTimeout, { once: true })
       let result: unknown
+      const outputStart = worker.outputBytes
       try {
-        result = await worker.peer.request(method, worker.timing && (trace || measured) ? { ...params, measureTiming: true } : params,
-          measured ? AbortSignal.any([stop, drain.signal]) : execution)
+        const active = measured ? AbortSignal.any([stop, drain.signal]) : execution
+        const request = worker.timing && (trace || measured) ? { ...params, measureTiming: true } : params
+        const pages = indexing && worker.indexPages
+        result = await worker.peer.request(method, pages ? { ...request, indexPages: true } : request, active)
+        if (pages && object(result) && 'page' in result) {
+          result = await this.receiveIndex(worker, result, decodeKey(params), active, outputStart)
+        }
       } finally {
+        if (detail && worker.outputBytes > outputStart) detail.outputBytes = worker.outputBytes - outputStart
         execution.removeEventListener('abort', onTimeout)
         if (check) clearImmediate(check)
       }
@@ -482,6 +519,10 @@ export default class ContinuumNormalization extends Service implements Continuum
       const expired = performance.now() >= expires || (overallTimer?.aborted === true && this.timedOut(error))
       outcome = this.disposed ? 'disposed' : signal.aborted ? 'cancelled' : this.timedOut(error) || expired ? 'timeout' : 'failed'
       if (phase === 'startup' && dispatched !== undefined) startupMs = performance.now() - dispatched
+      if (detail) {
+        detail.phase = error instanceof JsonRpcResponseError ? 'request-rejected' : phase === 'ready' ? 'execution' : phase
+        if (outcome === 'timeout' || error instanceof Error && error.message.includes('timed out')) detail.kind = 'timeout'
+      }
       if (error instanceof JsonRpcResponseError && !stop.aborted) {
         phase = error.code === -32041 ? 'snapshot-conflict' : 'request-rejected'
         throw error
@@ -509,6 +550,45 @@ export default class ContinuumNormalization extends Service implements Continuum
         })}\n`)
       }
     }
+  }
+
+  /** Consume one document on its existing worker and deadline. No partial page reaches the index store. */
+  private async receiveIndex(
+    worker: Worker, first: Record<string, unknown>, key: RecordKey, signal: AbortSignal, outputStart: number,
+  ) {
+    const { pages, stream } = first
+    if (typeof pages !== 'number' || !Number.isSafeInteger(pages) || pages < 1 || pages > this.config.maxGrams
+      || !(typeof stream === 'string' || typeof stream === 'number') || first.recordId !== key.recordId || first.revision !== key.revision
+      || !object(first.lengths)) throw invalid('Invalid Continuum index page header')
+    const postings = []
+    let grams = 0
+    const lengths = new Map<number, number>()
+    for (let page = 0; page < pages; page++) {
+      signal.throwIfAborted()
+      const reply: unknown = page === 0 ? first : await worker.peer.request('continuum.indexPage', { version: 1, stream, page }, signal)
+      if (!object(reply) || reply.stream !== stream || reply.page !== page || !Array.isArray(reply.rows)) {
+        throw invalid('Invalid Continuum index page sequence')
+      }
+      if (worker.outputBytes - outputStart > this.config.maxFrameBytes) throw invalid('Continuum index pages exceed the byte budget')
+      for (const row of reply.rows) {
+        if (!Array.isArray(row) || row.length !== 4) throw invalid('Invalid Continuum index row')
+        const fields: readonly unknown[] = row
+        const [order, term, tf, offsets] = fields
+        if (typeof order !== 'number' || typeof tf !== 'number' || !Number.isSafeInteger(tf) || tf < 1
+          || !Array.isArray(offsets) || offsets.length !== tf * 2 || (grams += tf) > this.config.maxGrams) {
+          throw invalid('Invalid Continuum index frequency')
+        }
+        lengths.set(order, (lengths.get(order) ?? 0) + tf)
+        const positions: readonly unknown[] = offsets
+        const spans = []
+        for (let i = 0; i < positions.length; i += 2) spans.push({ start: positions[i], end: positions[i + 1] })
+        postings.push({ order, term, tf, spans })
+      }
+    }
+    for (const order of directOrders) {
+      if (first.lengths[order] !== (lengths.get(Number(order)) ?? 0)) throw invalid('Incomplete Continuum index pages')
+    }
+    return { ...first, postings }
   }
 
   private waitForSlot(indexing: boolean, deadline: AbortSignal): Promise<Slot> {
@@ -576,13 +656,15 @@ export default class ContinuumNormalization extends Service implements Continuum
       throw new Error('Continuum worker has no protocol pipes')
     }
     const peer = new JsonRpcLineTransport(handle.stdout, handle.stdin)
-    const worker = { handle, peer, timing: false }
+    const worker = { handle, peer, timing: false, indexPages: false, outputBytes: 0 }
     slot.worker = worker
     peer.start()
+    handle.stdout.on('data', (chunk: Buffer | string) => { worker.outputBytes += Buffer.byteLength(chunk) })
     void handle.done.then(() => { this.onExit(slot, worker) }, () => { this.onExit(slot, worker) })
-    const info = await peer.request('continuum.normalizerInfo', { version: 1, timing: true }, signal)
+    const info = await peer.request('continuum.normalizerInfo', { version: 1, timing: true, indexPages: true }, signal)
     if (!object(info) || info.version !== 1) throw new Error('Unsupported Continuum worker protocol')
     worker.timing = info.timing === true
+    worker.indexPages = info.indexPages === true
     return worker
   }
 

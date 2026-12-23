@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { MemoryId } from '@deepseek-ai/dsh-continuum'
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
@@ -41,6 +41,73 @@ function reverseKeys(value: unknown): unknown {
 }
 
 describe('prepared-receipt durability checkpoint', () => {
+  it.each([undefined, 30_000])('accounts for routing and expansion once with an explicit or inherited deadline (%s)', async (recallTimeoutMs) => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const jev = provider()
+    const decide = jev.decide
+    jev.decide = async (request) => {
+      if (!request.questions.m0) return decide(request)
+      jev.calls.push(request)
+      const answers = Object.fromEntries(Object.keys(request.questions).map(key => [key, {
+        type: 'choice' as const, choice: 'keep', confidence: 0.9, probabilities: { keep: 0.9, drop: 0.1 },
+      }]))
+      return { kind: 'ok', spec: jev.resolve(request), response: { model: 'fake-model', answers } }
+    }
+    ctx.provide('jev', jev as never)
+    const session = ctx.sessions.create(SessionId('deadline'))
+    ctx.provide('sessionPersistence', {
+      open: async () => ({
+        read: async (offset: number, length: number) => ({ events: session.snapshotEvents().slice(offset, offset + length) }),
+        [Symbol.asyncDispose]: async () => {},
+      }),
+    } as never)
+    await ctx.plugin(ContinuumJevPlugin, { ...config, timeoutMs: 180_000, selection: 'rank', evidenceSelection: true,
+      ...(recallTimeoutMs ? { recallTimeoutMs } : {}) })
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    try {
+      const result = await ctx.get('continuumMemorySelector')!.select({ session } as Agent, {
+        ...input, targets: [{ text: input.query, purposes: ['fact'] }],
+        expandL1: async () => {
+          now = 41_000
+          return { candidates: [], evidence: { status: 'ranked', offered: 0, matched: 0, compensated: 0, rows: [] } }
+        },
+      }, new AbortController().signal)
+      if (recallTimeoutMs) {
+        expect(result).toMatchObject({ failure: 'deadline', selectedIds: [] })
+        expect(jev.calls.some(call => call.questions.m0)).toBe(false)
+      } else {
+        expect(result.selectedIds).toEqual(['a', 'b'])
+        expect(jev.calls.filter(call => call.questions.m0)).toHaveLength(1)
+      }
+    } finally { clock.mockRestore() }
+  })
+
+  it('keeps the remaining turn allowance for a smaller search after a local refusal', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const jev = provider()
+    ctx.provide('jev', jev as never)
+    const session = ctx.sessions.create(SessionId('remaining'))
+    ctx.provide('sessionPersistence', {
+      open: async () => ({
+        read: async (offset: number, length: number) => ({ events: session.snapshotEvents().slice(offset, offset + length) }),
+        [Symbol.asyncDispose]: async () => {},
+      }),
+    } as never)
+    await ctx.plugin(ContinuumJevPlugin, { ...config, routeAbove: 1, maxRecallQuestions: 1 })
+    const agent = { session } as Agent
+    const select = (rows: typeof input.candidates | [typeof candidates[0]]) =>
+      ctx.get('continuumMemorySelector')!.select(agent, { ...input, candidates: rows }, new AbortController().signal)
+    expect((await select(candidates)).failure).toBe('question-budget')
+    expect((await select([candidates[0]])).outcome).toBe('jev')
+    expect((await select([candidates[0]])).failure).toBe('question-budget')
+    expect(jev.calls).toHaveLength(1)
+  })
+
   it('accepts a receipt that becomes visible only after the first read', async () => {
     const ctx = new Context()
     contexts.push(ctx)

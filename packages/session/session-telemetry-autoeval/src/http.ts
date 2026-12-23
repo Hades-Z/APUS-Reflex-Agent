@@ -123,10 +123,18 @@ export class AutoEvalHttpSink {
    * @returns the receiver's JSON response.
    */
   send = async (batch: readonly MonitorEnvelope[], signal: AbortSignal): Promise<unknown> => {
+    const submit = await this.prepare(batch, signal)
+    return submit(signal)
+  }
+
+  /** Encode once without making a request. The caller starts a separate deadline for submission. */
+  async prepare(
+    batch: readonly MonitorEnvelope[], signal: AbortSignal, encoder = this.encoder,
+  ): Promise<(active: AbortSignal) => Promise<unknown>> {
     signal.throwIfAborted()
-    const body = this.encoder ? await this.encoder.encode(batch, signal) : JSON.stringify(batch)
+    const body = encoder ? await encoder.encode(batch, signal) : JSON.stringify(batch)
     signal.throwIfAborted()
-    return this.request(this.endpoint, 'POST', signal, body)
+    return active => this.request(this.endpoint, 'POST', active, body)
   }
 
   /**

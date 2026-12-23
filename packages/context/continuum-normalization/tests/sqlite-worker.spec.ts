@@ -38,6 +38,28 @@ const limits: HybridRankingLimits = {
 }
 
 describe('real Python worker and Node SQLite store', () => {
+  it('receives a large index over several bounded pages in source order without losing positions', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-index-pages-'))
+    roots.push(root)
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(LocalSubprocessRuntime)
+    await ctx.plugin(ContinuumNormalization, {
+      python: await pythonLauncher(root), maxFrameBytes: 65_536, maxGrams: 2_000, timeoutMs: 3_000, untaggedLimit: 2,
+    })
+    const ranker = ctx.get('continuumTextRanker')
+    if (!(ranker instanceof ContinuumNormalization)) throw new Error('provider did not register')
+    const content = Array.from({ length: 155 }, (_, i) => String.fromCharCode(0x4e00 + i)).join('')
+    const record: MemoryRecord = { id: MemoryId('pages'), revision: 1, kind: 'fact', scope: 'workspace', content,
+      status: 'active', sourceRefs: [{ sessionId: SessionId('worker'), eventSeq: SessionSeq(1) }] }
+    const result = await ranker.indexDocument(record, new AbortController().signal)
+    expect(result.complete).toBe(true)
+    expect(result.postings).toEqual(Array.from({ length: 7 }, (_, i) => i + 2).flatMap(order =>
+      Array.from({ length: 156 - order }, (_, start) => ({
+        order, term: content.slice(start, start + order), tf: 1, spans: [{ start, end: start + order }],
+      }))))
+  })
+
   it.each([1, 3])('commits sixteen session writes with the correct terms using %i workers', async (workerCount) => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-continuum-parallel-'))
     roots.push(root)
