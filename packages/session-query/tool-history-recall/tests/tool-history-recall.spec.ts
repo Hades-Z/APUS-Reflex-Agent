@@ -290,6 +290,54 @@ describe('history recall over compaction checkpoints', () => {
     expect(found).toMatch(/matched 1/u)
   })
 
+  it.each(['continuum-active', 'native'] as const)('scopes the replay question search in %s mode', async (historyMode) => {
+    const { session, call } = await mount()
+    session.append('turn/start', { turn: 1 })
+    const fact = session.append('user/message', createUserMessage({
+      source: { kind: 'user' }, content: [{ type: 'text', text: 'The train takes 45 minutes.' }],
+    }), { surfaceOp: 'append' })
+    session.append('assistant/message', {
+      turn: 1, step: 1, stream: [], message: createMessage({
+        role: 'assistant', source: { kind: 'model', provider: 'imported-history', model: 'unknown' },
+        content: [{ type: 'text', text: 'The train stops downtown.' }],
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    session.append('debug/history-replay', {
+      version: 1, replayId: 'commute', fingerprint: 'commute-history', receipt: {
+        replayId: 'commute', sessionId: session.id, replayedMessages: 2, replayedTurns: 1, admittedRecords: 0,
+        deduplicatedRecords: 0, rejectedCandidates: 0, failedCandidates: 0, uncoveredSources: 0,
+        sourcePersistence: 'durable', indexPersistence: 'durable', historyMode, canPrompt: true,
+      },
+    })
+    session.append('turn/start', { turn: 2 })
+    const question = session.append('user/message', createUserMessage({
+      source: { kind: 'user' }, content: [{ type: 'text', text: 'How long is the train ride?' }],
+    }), { surfaceOp: 'append' })
+    session.append('assistant/message', {
+      turn: 2, step: 1, stream: [], message: createMessage({
+        role: 'assistant', source: { kind: 'model', provider: MODEL, model: MODEL },
+        content: [{ type: 'tool-call', id: ToolCallId('search'), name: 'history_search', arguments: '{"query":"train"}' }],
+      }),
+    }, { surfaceOp: 'append' })
+    const found = text(await call('history_search', { query: 'TRAIN' }))
+    expect(found).toContain(`event #${fact.seq} offset 0`)
+    expect(found).toContain('User: The train takes 45 minutes.')
+    expect(found).toContain('Assistant: The train stops downtown.')
+    if (historyMode === 'continuum-active') {
+      expect(found).not.toContain('How long')
+      expect(found).not.toContain('[tool call')
+      expect(found).toContain('matched 2')
+    } else {
+      expect(found).toContain('How long')
+      expect(found).toContain('[tool call history_search]')
+    }
+    expect(text(await call('history_read', { event: question.seq }))).toContain('How long')
+    session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    session.append('turn/start', { turn: 3 })
+    expect(text(await call('history_search', { query: 'TRAIN' }))).toContain('How long')
+  })
+
   it('limits a search to one checkpoint and reports truncation', async () => {
     const mounted = await mount({ maxMatches: 1 })
     appendTurns(mounted.session, 1, 3)

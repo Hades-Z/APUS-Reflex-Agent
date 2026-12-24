@@ -1,5 +1,6 @@
 /** Bound archive exploration during the first answer after a native replay. No source text is retained. */
 import type { Context } from '@deepseek-ai/cordis'
+import { createUserMessage, lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -18,8 +19,10 @@ class LookupWindow {
   gained = false
   final = false
   delivered = false
+  emptyStop: { turn: number; step: number } | undefined
+  recovery?: { turn: number; step: number; id: string }
 
-  constructor(readonly boundary: number) {}
+  constructor(readonly boundary: number, readonly canRecover: boolean) {}
 
   private mark(key: string): void {
     if (this.seen.has(key)) return
@@ -49,7 +52,12 @@ class LookupWindow {
   }
 
   observe(event: SessionEvent): void {
-    if (event.type === 'tool/call' && lookups.has(event.data.name)) {
+    if (event.type === 'assistant/message') {
+      const { interrupted, message, stream } = event.data
+      this.emptyStop = !interrupted && lastAssistantStreamChunk(stream, 'finish')?.reason.kind === 'stop'
+        && message.content.every(block => block.type === 'reasoning' || (block.type === 'text' && !block.text.trim()))
+        ? { turn: event.data.turn, step: event.data.step } : undefined
+    } else if (event.type === 'tool/call' && lookups.has(event.data.name)) {
       this.pending.set(event.data.callId, event.data.name)
     } else if (event.type === 'tool/result') {
       const message = event.data.message
@@ -89,20 +97,25 @@ class LookupWindow {
  * @param enabled - Current memory and coverage switches.
  * @param rounds - Maximum lookup-bearing model steps, not the number of individual calls.
  * @param misses - Consecutive lookup steps without a new source or page.
+ * @returns The one steering message that must survive history projection for its scheduled step.
  */
-export function installLookupBudget(ctx: Context, enabled: () => boolean, rounds: number, misses: number): void {
-  const replay = new WeakMap<Session, number>()
+export function installLookupBudget(
+  ctx: Context, enabled: () => boolean, rounds: number, misses: number,
+): (session: Session, turn: number, step: number) => string | undefined {
+  const replay = new WeakMap<Session, LookupWindow>()
   const windows = new WeakMap<Session, LookupWindow>()
   ctx.on('session/event', (session, event) => {
     const type: string = event.type
     if (type === 'debug/history-replay') {
-      replay.set(session, Number(event.seq))
+      const { receipt } = event.data as { receipt?: { sessionId: string; canPrompt: unknown; historyMode: string } }
+      replay.set(session, new LookupWindow(Number(event.seq), receipt?.sessionId === session.id
+        && receipt.canPrompt === true && receipt.historyMode === 'continuum-active'))
       return
     }
     if (event.type === 'turn/start') {
-      const boundary = replay.get(session)
+      const window = replay.get(session)
       replay.delete(session)
-      if (boundary !== undefined && enabled()) windows.set(session, new LookupWindow(boundary))
+      if (window && enabled()) windows.set(session, window)
       else windows.delete(session)
       return
     }
@@ -111,25 +124,40 @@ export function installLookupBudget(ctx: Context, enabled: () => boolean, rounds
   })
   ctx.on('agent/inbox/claimed', ({ agent, message }) => {
     const window = windows.get(agent.session)
-    if (window && message.source.kind === 'user') windows.set(agent.session, new LookupWindow(window.boundary))
+    if (window && message.source.kind === 'user') windows.set(agent.session, new LookupWindow(window.boundary, window.canRecover))
+  })
+  ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
+    const window = windows.get(agent.session)
+    if (!window?.canRecover || window.emptyStop?.turn !== turn || window.recovery || !enabled() || signal.aborted
+      || agent.inbox.nextStep.length || agent.inbox.nextTurn.length) return
+    // Continue the same turn once, even if its tool-free answer used the last lookup step.
+    const notice = createUserMessage({
+      source: { kind: 'continuum-work', form: 'notice', summary: 'Missing visible answer' },
+      content: [{ type: 'text', text: 'Write the answer to the current question as plain text without calling tools.' }],
+    })
+    window.recovery = { turn, step: window.emptyStop.step + 1, id: notice.id }
+    window.delivered = false
+    agent.steer(notice)
   })
   ctx.on('system-prompt/assemble', async (_assembly, { agent, scope }, next) => {
     const result = await next()
     const window = agent && scope === agent && enabled() ? windows.get(agent.session) : undefined
-    if (!window || (window.rounds < rounds && window.misses < misses)) return result
+    if (!window || (!window.recovery && window.rounds < rounds && window.misses < misses)) return result
     window.final = true
     return { ...result, tools: [], sections: [...result.sections, {
       name: 'continuum:finish-history', text: finalInstruction, interpolate: false,
     }] }
   })
   ctx.on('tools/pre-execute', (exec, next) => {
-    if (exec.agent && windows.get(exec.agent.session)?.final && enabled()) {
+    const window = exec.agent && windows.get(exec.agent.session)
+    if (window?.recovery || (window?.final && enabled())) {
       return Promise.resolve({ kind: 'deny' as const, reason: 'History lookup has ended. Answer from the evidence already available.' })
     }
     return next()
   })
   ctx.on('agent/pre-step', async ({ agent }, next) => {
     const window = windows.get(agent.session)
+    if (window?.recovery && !enabled()) return { kind: 'reject' as const, reason: 'Replay answering is no longer active.' }
     if (!window?.final || !enabled()) return next()
     if (window.delivered) return { kind: 'reject' as const, reason: 'The final answer request returned another tool call.' }
     const decision = await next()
@@ -140,4 +168,8 @@ export function installLookupBudget(ctx: Context, enabled: () => boolean, rounds
     replay.delete(agent.session)
     windows.delete(agent.session)
   })
+  return (session, turn, step) => {
+    const notice = windows.get(session)?.recovery
+    return notice && notice.turn === turn && notice.step === step && enabled() ? notice.id : undefined
+  }
 }

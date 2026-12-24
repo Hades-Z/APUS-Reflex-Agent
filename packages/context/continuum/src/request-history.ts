@@ -163,6 +163,7 @@ export class ContinuumRequestHistory extends RequestHistory {
     ctx: Context,
     private readonly memory: { state(): ContinuumMemorySwitchDecision },
     private readonly config: {
+      readonly answerNotice?: ((session: Session, turn: number, step: number) => string | undefined) | undefined
       readonly historyRetainTokens?: number
       readonly evidenceRecall?: boolean | undefined
       readonly evidenceCoverageMode?: 'off' | 'shadow' | 'active' | undefined
@@ -238,7 +239,9 @@ export class ContinuumRequestHistory extends RequestHistory {
     const plan = this.work.get(session)
     const live = state.enabled && state.mode === 'active' && plan?.turn === position.turn && plan.step === position.step
       && plan.current() ? plan : undefined
-    messages = messages.filter(message => message.source.kind !== 'continuum-work' || live?.notice === message.id)
+    const answerNotice = this.config.answerNotice?.(session, position.turn, position.step)
+    messages = messages.filter(message => message.source.kind !== 'continuum-work'
+      || live?.notice === message.id || answerNotice === message.id)
     const checks = this.lookupGrants.get(session)
     const revoked = new Set<ToolCallId>()
     const failed = new Set(messages.flatMap(row => row.role === 'tool' && row.isError ? [row.toolCallId] : []))
@@ -284,7 +287,8 @@ export class ContinuumRequestHistory extends RequestHistory {
     let latestRecall: string | undefined
     let latestRuntimeContext: Message | undefined
     for (const message of messages) {
-      if (message.role === 'system' || message.role === 'developer') mandatory.add(String(message.id))
+      if (message.role === 'system' || message.role === 'developer'
+        || (message.source.kind === 'continuum-work' && message.id === answerNotice)) mandatory.add(String(message.id))
       const sourceKind: string = message.source.kind
       if (sourceKind === 'runtime-context') latestRuntimeContext = message
       if (message.source.kind === 'continuum-memory') latestRecall = String(message.id)
@@ -309,6 +313,11 @@ export class ContinuumRequestHistory extends RequestHistory {
     // Track the original recent window separately. Host messages never enter the work classifier.
     let nativeRemaining = retainTokens
     let remaining = retainTokens
+    const dependency = this.dependencies.get(session)
+    const guarded = this.config.evidenceRecall || this.config.conflict?.queryMode === 'active' || this.config.conflict?.writeMode === 'active'
+    if (guarded && latestRecall !== undefined && (dependency?.id !== latestRecall
+      || dependency.turn !== position.turn || dependency.step !== position.step
+      || dependency.isCurrent?.() === false)) mandatory.delete(latestRecall)
     for (let end = messages.length; end > 0;) {
       let start = end - 1
       const message = messages[start]
@@ -412,11 +421,6 @@ export class ContinuumRequestHistory extends RequestHistory {
         remaining -= cost
       }
     }
-    const dependency = this.dependencies.get(session)
-    const guarded = this.config.evidenceRecall || this.config.conflict?.queryMode === 'active' || this.config.conflict?.writeMode === 'active'
-    if (guarded && latestRecall !== undefined && (dependency?.id !== latestRecall
-      || dependency.turn !== position.turn || dependency.step !== position.step
-      || dependency.isCurrent?.() === false)) mandatory.delete(latestRecall)
     if (latestRecall !== undefined && dependency?.id === latestRecall) {
       const retained = new Set(messages.flatMap(message => message.role === 'user' && message.source.kind === 'user'
         && (mandatory.has(String(message.id)) || recent.has(String(message.id))) ? [String(message.id)] : []))

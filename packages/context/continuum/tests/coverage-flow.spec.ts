@@ -77,8 +77,8 @@ it('skips a self-contained translation but keeps a historical question about tra
   expect(direct).toHaveBeenCalledTimes(1)
 })
 
-it('lets the last lexical hit beyond maxPool reach the active rank selector', async () => {
-  const h = fixture('off')
+it.each(['off', 'active'] as const)('lets the last lexical hit beyond maxPool reach the active rank selector (%s)', async (mode) => {
+  const h = fixture(mode)
   for (let i = 0; i < 500; i++) h.add(`id-${String(i).padStart(3, '0')}`, `Violet ink ${i}.`)
   h.selector.direct = async (_agent, text) => [{ text, purposes: ['fact'] }]
   h.selector.runtimeConfiguration = () => ({ mode: 'active', selection: 'rank', minRelevance: 0.7, evidenceSelection: true })

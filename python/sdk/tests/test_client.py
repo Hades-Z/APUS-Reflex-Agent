@@ -769,12 +769,14 @@ def test_low_level_prompt_rejects_the_history_argument_without_starting() -> Non
         )
 
 
-@pytest.mark.parametrize("native, monitored, active, receipt_mismatch", [
-    (False, False, False, False), (True, False, False, False), (False, True, False, False),
-    (False, True, True, False), (False, True, True, True),
-], ids=["pressure", "native-import", "pressure-monitored", "continuum-active-monitored", "active-receipt-mismatch"])
+@pytest.mark.parametrize("native, monitored, active, receipt_mismatch, missing_answer", [
+    (False, False, False, False, False), (True, False, False, False, False), (False, True, False, False, False),
+    (False, True, True, False, False), (False, True, True, True, False),
+    (False, True, True, False, True), (True, False, False, False, True),
+], ids=["pressure", "native-import", "pressure-monitored", "continuum-active-monitored", "active-receipt-mismatch",
+        "no-replay-answer", "no-native-answer"])
 def test_session_run_replays_history_before_the_current_query(
-    tmp_path: Path, native: bool, monitored: bool, active: bool, receipt_mismatch: bool,
+    tmp_path: Path, native: bool, monitored: bool, active: bool, receipt_mismatch: bool, missing_answer: bool,
 ):
     calls = tmp_path / "calls.jsonl"
     script = tmp_path / "fake_two_phase_runtime.py"
@@ -811,11 +813,17 @@ with open(os.environ["CALLS"], "a") as stream:
                 result = {"sessionId": msg["params"]["sessionId"]}
         elif method == "session/prompt":
             message_id = "message-current"
-            for event in [
-                {"type": "agent/inbox/spliced", "seq": 1, "data": {"inserted": [{"id": message_id}]}},
-                {"type": "assistant/message", "seq": 2, "data": {"message": {"content": [{"type": "text", "text": "current response"}]}}},
-                {"type": "turn/end", "seq": 3, "data": {"reason": {"kind": "completed"}}},
-            ]:
+            missing = os.environ["MISSING_ANSWER"] == "1"
+            events = [
+                {"type": "agent/inbox/spliced", "data": {"inserted": [{"id": message_id}]}},
+                {"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "current response"}]}}},
+            ]
+            if missing:
+                events.reverse()
+                events[0]["data"]["message"]["content"][0]["text"] = "old reply"
+            events.append({"type": "turn/end", "data": {"reason": {"kind": "completed"}}})
+            for seq, event in enumerate(events, 1):
+                event["seq"] = seq
                 print(json.dumps({"jsonrpc": "2.0", "method": "session.event", "params": {
                     "sessionId": msg["params"]["sessionId"], "event": event,
                 }}), flush=True)
@@ -849,6 +857,7 @@ with open(os.environ["CALLS"], "a") as stream:
             "CALLS": str(calls), "NATIVE": str(int(native)), "ACTIVE": str(int(active)),
             "CAPS": "native-replay-pressure-v1" if not native and not active else "",
             "RECEIPT_MODE": "continuum-active" if active and not receipt_mismatch else "native",
+            "MISSING_ANSWER": str(int(missing_answer)),
         },
     ) as harness:
         if receipt_mismatch:
@@ -879,6 +888,12 @@ with open(os.environ["CALLS"], "a") as stream:
     assert "historyMessages" not in recorded[2]["params"]
     assert recorded[1]["params"].get("monitorContext") == monitor_context
     assert recorded[2]["params"].get("monitorContext") == monitor_context
+    if missing_answer:
+        assert result.final_response == ""
+        assert [event["type"] for event in result.events] == [
+            "user/message", "assistant/message", "agent/inbox/spliced", "turn/end",
+        ]
+        return
     assert result.final_response == "current response"
     assert [event["type"] for event in result.events] == [
         "user/message", "agent/inbox/spliced", "assistant/message", "turn/end",

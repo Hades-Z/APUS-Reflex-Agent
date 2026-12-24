@@ -34,7 +34,7 @@ description: "使用受管理的本地 Python 进程为 Continuum 的独立 L1 �
 | `python` | `python3` | 加载已安装排序包的解释器。 |
 | `maxFrameBytes` | `4194304` | 单个完整协议帧的字节上限。 |
 | `maxGrams` | `250000` | 一次查询和语料合计的窗口数量上限。 |
-| `workerCount` | `1` | 按需启动的常驻进程总数上限，包含查询专用进程，范围 1～160，不超过 `maxPendingRequests`。 |
+| `workerCount` | `1` | 按需启动的常驻进程总数上限，包含查询专用进程，范围 1～1024，不超过 `maxPendingRequests`。 |
 | `reservedQueryWorkers` | `0` | 查询与融合专用的进程数，小于 `workerCount`。同时预留同等数量的请求名额和按进程比例计算的输入字节。 |
 | `timeoutMs` | `3000` | 进程就绪后单次执行的时限，单位为毫秒。 |
 | `startupTimeoutMs` | `timeoutMs` | 独立限制单个进程的启动与握手时间，单位为毫秒。 |

@@ -487,6 +487,7 @@ class Session:
             )
 
             received = False
+            response_start = 0
             while True:
                 notification = subscription.next()
                 if not received:
@@ -497,6 +498,9 @@ class Session:
                     for buffered in claim_before_receipt(pending):
                         collect(buffered)
                     pending.clear()
+                    if history_messages:
+                        # Keep replay events for tracing, never as this prompt's reply.
+                        response_start = len(events)
                 collect(notification)
                 if (
                     notification.method == "session.status"
@@ -505,10 +509,11 @@ class Session:
                 ):
                     break
 
+        response_events = events[response_start:] if response_start else events
         result = RunResult(
             session_id=self.id,
-            final_response=final_response(events),
-            finish_reason=finish_reason(events),
+            final_response=final_response(response_events),
+            finish_reason=finish_reason(response_events),
             events=events,
             notifications=notifications,
         )

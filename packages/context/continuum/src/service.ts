@@ -6,6 +6,7 @@ import type {} from '@deepseek-ai/dsh-compaction'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createHash, randomUUID } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
+import { join } from 'node:path'
 import { SessionSeq, SessionId, SessionLogOffset, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import z from '@deepseek-ai/schemastery'
 import {
@@ -49,6 +50,7 @@ import type { HybridRecallPlan, HybridRecallRequest, RoutedCandidateDrop, Routed
 import { metadataRequest } from './metadata-routes.ts'
 import { sameService } from './service-identity.ts'
 import { ContinuumL1Index, type ContinuumHybridTextRanker, type ContinuumTextRanker, type L1QueryCategories, type L1RouteEvidence } from './l1.ts'
+import { SessionIndexPool, type IndexLease, type IndexPoolLimits } from './index-pool.ts'
 import { Bm25StoreError, type Bm25JournalMode } from './bm25-schema.ts'
 import { ContinuumMemoryIndexStore, readBm25AlgorithmVersions, type Bm25Snapshot, type Bm25StoredSource } from './bm25-store.ts'
 import type {
@@ -104,6 +106,8 @@ export interface ContinuumConfig extends ContinuumMemoryContextConfig {
   readonly userPartition?: string | undefined
   /** Deployment-owned SQLite file for the derived hybrid index; required by `hybrid`. */
   readonly indexPath?: string | undefined
+  /** Opt in to separate SQLite files for isolated sessions. Shared scopes keep the original user index. */
+  readonly sessionIndexPool?: IndexPoolLimits | undefined
   /** Read-only recovery manifest and its expected digest; both must be supplied together. */
   readonly recoveryManifestPath?: string | undefined
   readonly recoveryManifestSha256?: string | undefined
@@ -285,6 +289,11 @@ export const ContinuumConfigFields = {
   /** Trusted user mapping and derived-index location; hybrid rejects either omission at service load. */
   userPartition: z.string().min(1),
   indexPath: z.string().min(1),
+  sessionIndexPool: z.union([z.const(undefined), z.object({
+    maxOpen: z.number().step(1).min(1).max(1024).required(),
+    maxReaders: z.number().step(1).min(1).max(1024).required(),
+    maxWriters: z.number().step(1).min(1).max(1024).required(),
+  })]),
   recoveryManifestPath: z.union([z.string().min(1), z.const(undefined)]),
   recoveryManifestSha256: z.union([z.string().pattern(/^[0-9a-f]{64}$/u), z.const(undefined)]),
   recoveryIndexPath: z.union([z.string().min(1), z.const(undefined)]),
@@ -518,6 +527,12 @@ export interface ContinuumMemoryService {
 
 /** Validate cross-field hybrid obligations that the field schemas cannot express independently. */
 function assertHybridConfiguration(config: ContinuumConfig | ContinuumResolvedConfig): void {
+  const pool = config.sessionIndexPool
+  if (pool && (config.candidatePool !== 'hybrid' || config.indexPath === ':memory:' || config.recoveryIndexPath === ':memory:'
+    || ![pool.maxOpen, pool.maxReaders, pool.maxWriters].every(n => Number.isSafeInteger(n) && n >= 1 && n <= 1024)
+    || pool.maxReaders > pool.maxOpen || pool.maxWriters > pool.maxOpen)) {
+    throw new TypeError('sessionIndexPool requires a file-backed hybrid index and reader and writer limits within maxOpen')
+  }
   if (config.candidatePool !== 'hybrid') return
   if (config.userPartition === undefined || config.userPartition.length === 0 || config.userPartition.trim() !== config.userPartition) {
     throw new TypeError('candidatePool hybrid requires a nonblank, trimmed userPartition from the deployment')
@@ -628,7 +643,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     readonly readable?: Promise<void>
   }>()
   /** Derived SQLite stores shared by every Session of one user; values single-flight the open operation. */
-  private readonly hybridStores = new Map<string, Promise<ContinuumMemoryIndexStore>>()
+  private readonly sharedIndex = new SessionIndexPool({ maxOpen: 1, maxReaders: 1, maxWriters: 1 })
+  private readonly sessionIndexes?: SessionIndexPool
   private hybridPending = 0
   private readonly unindexed = new WeakSet<MemoryRecord>()
   /** The exact immutable revision can collect labels until its document enters the writer. */
@@ -1062,6 +1078,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     super(ctx, 'continuumMemory')
     this.config = config
     assertHybridConfiguration(config)
+    if (config.sessionIndexPool) this.sessionIndexes = new SessionIndexPool(config.sessionIndexPool)
     if (config.fullTextSources?.length && (config.executionAdmission !== 'verified'
       || (config.sharing !== 'session' && config.sharing !== 'scoped'))) {
       throw new TypeError('fullTextSources requires verified execution admission and session or scoped sharing')
@@ -1119,7 +1136,12 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       })
     }
     const evidenceRecall = scoped || config.evidenceRecall === true || config.evidenceCoverageMode === 'active'
+    const answerNotice = scoped && evidenceRecall ? installLookupBudget(ctx, () => {
+      const state = this.state()
+      return state.enabled && state.mode === 'active'
+    }, config.maxHistoryLookupSteps ?? 16, config.maxStalledLookups ?? 3) : undefined
     if (ctx.get('requestHistory') === undefined) new ContinuumRequestHistory(ctx, this, {
+      answerNotice,
       evidenceRecall, evidenceCoverageMode: config.evidenceCoverageMode, conflict: config.conflict,
       ...(config.historyRetainTokens === undefined ? {} : { historyRetainTokens: config.historyRetainTokens }),
     })
@@ -1143,12 +1165,6 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         },
       })
     })
-    if (scoped && evidenceRecall) {
-      installLookupBudget(ctx, () => {
-        const state = this.state()
-        return state.enabled && state.mode === 'active'
-      }, config.maxHistoryLookupSteps ?? 16, config.maxStalledLookups ?? 3)
-    }
     if (scoped) ctx.on('tools/pre-execute', async (exec, next) => {
       if (['history_search', 'history_read', 'reflex_memory', 'search_shared_history'].includes(exec.name)
         && !this.permitted('readback')) return { kind: 'deny' as const, reason: 'The current policy forbids source readback.' }
@@ -1169,10 +1185,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       const pending = [...this.admissions.values()].map(entry => entry.settled)
       for (const { controller } of this.projections.values()) controller.setSwitch({ enabled: false, mode: 'off', reflexMounted: false })
       for (const { abort } of this.admissions.values()) abort.abort()
-      if (this.hybridStores.size > 0) await Promise.allSettled(pending)
-      const opened = await Promise.allSettled([...this.hybridStores.values()])
-      await Promise.all(opened.flatMap(result => result.status === 'fulfilled' ? [result.value.close()] : []))
-      this.hybridStores.clear()
+      if (config.candidatePool === 'hybrid') await Promise.allSettled(pending)
+      await Promise.all([this.sharedIndex.close(), this.sessionIndexes?.close()])
       this.admissions.clear()
       this.projections.clear()
       this.agentsBySession.clear()
@@ -2023,9 +2037,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         if (!active()) return { complete: false, changed }
         const rows = records.slice(start, start + width)
         const keys = rows.map(({ data: { record } }) => ({ recordId: record.id, revision: record.revision }))
-        let store: ContinuumMemoryIndexStore
+        let opened: IndexLease
         try {
-          store = await this.hybridStoreFor()
+          opened = await this.hybridStoreFor(agent, 'readers')
         } catch (error: unknown) {
           // No committed algorithm exists when the first document failed before opening SQLite.
           const seed = rows[0]?.data
@@ -2039,8 +2053,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           const { writeId, attemptId, origin } = seed
           await this.indexHybridCreate(agent, record, { writeId, attemptId, origin }, signal)
           changed = true
-          store = await this.hybridStoreFor()
+          opened = await this.hybridStoreFor(agent, 'readers')
         }
+        using lease = opened
+        const { store } = lease
         const sources = await store.readSources(scopes, keys)
         const labels = new Map((await store.readTags(scopes, keys)).map(row => [row.key.recordId, row]))
         for (const { data } of rows) {
@@ -2128,7 +2144,18 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     signal: AbortSignal,
   ): Promise<readonly ContinuumRecordResolution[]> {
     const chunkSize = this.config.maxPool ?? this.config.maxCandidates
-    const store = await this.hybridStoreFor()
+    let opened: IndexLease
+    try {
+      opened = await this.hybridStoreFor(agent, 'readers')
+    } catch (error) {
+      signal.throwIfAborted()
+      if (this.sessionIndexes && this.access(agent.session)?.isolated && error instanceof Bm25StoreError && error.code === 'not-found') {
+        return keys.map(key => ({ key, unresolved: 'missing-source' as const }))
+      }
+      throw error
+    }
+    using lease = opened
+    const { store } = lease
     const sources: Bm25StoredSource[] = []
     for (let offset = 0; offset < keys.length; offset += chunkSize) {
       signal.throwIfAborted()
@@ -2218,13 +2245,15 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const userPartition = ticket.principal.userPartition
     const indexPath = this.config.indexPath
     if (userPartition === undefined || indexPath === undefined) throw new Error('Continuum hybrid read has no trusted identity')
-    let store: ContinuumMemoryIndexStore
+    let opened: IndexLease
     try {
-      store = await this.hybridStoreFor()
+      opened = await this.hybridStoreFor(agent, 'readers')
     } catch (error: unknown) {
       if (error instanceof Bm25StoreError && error.code === 'not-found') return undefined
       throw error
     }
+    using lease = opened
+    const { store } = lease
     // Rebuild only the local draft. Repeating selection would charge Jev again.
     for (let attempt = 0; attempt < 2; attempt++) {
       signal.throwIfAborted()
@@ -2248,8 +2277,13 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const userPartition = ticket.principal.userPartition
     if (userPartition === undefined) return undefined
     const snapshot = await store.readScopedQueryState(ticket.principal.scopes)
-    const currentSnapshot = async () => controller.isCurrent(ticket)
-      && await store.isQueryCurrent(ticket.principal.scopes, snapshot) && controller.isCurrent(ticket)
+    const snapshotPath = store.path
+    const currentSnapshot = async () => {
+      if (!controller.isCurrent(ticket)) return false
+      using current = await this.hybridStoreFor(agent, 'readers')
+      return current.store.path === snapshotPath && await current.store.isQueryCurrent(ticket.principal.scopes, snapshot)
+        && controller.isCurrent(ticket)
+    }
     const configured = this.hybridRankingLimits()
     const policy = this.ctx.get('continuumMemorySelector')?.runtimeConfiguration?.()
     const limits = policy?.mode === 'active' && policy.selection === 'rank' && policy.evidenceSelection
@@ -2337,9 +2371,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   ): Promise<ContinuumHybridCompletion> {
     const ranker = this.ctx.get('continuumTextRanker')
     if (!isHybridRanker(ranker)) throw new Error('Continuum hybrid recall requires a complete hybrid text ranker')
-    const store = await this.hybridStoreFor()
+    using lease = await this.hybridStoreFor(agent, 'readers')
+    const { store } = lease
     const scopes = stage.request.selector.scopes
-    if (stage.request.selector.currentSessionId !== agent.session.id
+    if (stage.request.selector.indexPath !== store.path || stage.request.selector.currentSessionId !== agent.session.id
       || scopes.some(scope => !this.readable(agent.session).includes(scope))) {
       throw new Error('The memory scope changed before retrieval completed')
     }
@@ -2452,7 +2487,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     readonly snapshotVersion: number
     readonly payloadJson: string
   }): Promise<void> {
-    const store = await this.hybridStoreFor()
+    using lease = await this.hybridStoreFor(agent, 'writers')
+    const { store } = lease
     await store.recordRecall({ ...input, sessionId: agent.session.id })
   }
 
@@ -2865,7 +2901,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       ? this.tokenizeReplayDocument(agent, record, signal, ranker, guard)
       : ranker.indexDocument({ ...record, content: indexedBody(record) }, signal))
     signal.throwIfAborted()
-    const store = await this.hybridStoreFor(contribution)
+    using lease = await this.hybridStoreFor(agent, 'writers', contribution)
+    const { store } = lease
     // Seal the pair before submission. A later classification queues its own guarded write.
     if (pair && this.pendingDocuments.get(record) === pair) this.pendingDocuments.delete(record)
     const document = store.enqueue(write, contribution, guard)
@@ -2910,7 +2947,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       contribution = await ranker.indexDocument({ ...record, content: indexedBody(record) }, signal)
       signal.throwIfAborted()
     }
-    const store = await this.hybridStoreFor(contribution)
+    using lease = await this.hybridStoreFor(agent, 'writers', contribution)
+    const { store } = lease
     const committed = await store.transition(write, contribution, { recordId: previous.id, revision: previous.revision })
     if (committed.recordId !== record.id || committed.revision !== record.revision) {
       throw new Error('Continuum hybrid transition resolved a different record identity')
@@ -2934,7 +2972,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const userPartition = this.config.userPartition
     if (userPartition === undefined) throw new Error('Continuum hybrid identity is not configured')
     signal.throwIfAborted()
-    const store = await this.hybridStoreFor()
+    using lease = await this.hybridStoreFor(agent, 'writers')
+    const { store } = lease
     await store.applyTags({
       userPartition, scope: record.scope, key: { recordId: record.id, revision: entry.revision },
       taxonomy: entry.taxonomy, tags: [...entry.tags], complete: true,
@@ -2949,11 +2988,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
   }
 
   /** Build or reopen an independent recovery target without exposing a partial snapshot. */
-  private async recoverHybridStore(): Promise<ContinuumMemoryIndexStore> {
+  private async recoverHybridStore(targetPath: string, isolated?: SessionId): Promise<ContinuumMemoryIndexStore> {
     const userPartition = this.config.userPartition as string
     const manifestPath = this.config.recoveryManifestPath as string
     const expectedDigest = this.config.recoveryManifestSha256 as string
-    const targetPath = this.config.recoveryIndexPath as string
     const bytes = await readFile(manifestPath)
     const manifestDigest = createHash('sha256').update(bytes).digest('hex')
     if (manifestDigest !== expectedDigest) throw new Bm25StoreError('recovery manifest digest does not match deployment', 'corrupt')
@@ -2964,6 +3002,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const manifest = RecoveryManifestSchema(parsed)
     if (manifest.userPartition !== userPartition) {
       throw new Bm25StoreError('recovery manifest belongs to another user', 'version-mismatch')
+    }
+    const sessions = isolated === undefined ? manifest.sessions : manifest.sessions.filter(entry => entry.sessionId === isolated)
+    if (isolated !== undefined && sessions.length !== 1) {
+      throw new Bm25StoreError('Recovery requires exactly one matching isolated session', 'source-missing')
     }
     const target = new ContinuumMemoryIndexStore({
       userPartition, path: targetPath, threadedReads: true, writeSliceMs: this.config.writeSliceMs ?? 8,
@@ -2978,7 +3020,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       ...(this.config.maxQueryTermsPerStatement === undefined ? {} : { maxQueryTermsPerStatement: this.config.maxQueryTermsPerStatement }),
     })
     try {
-      for (const entry of manifest.sessions) {
+      for (const entry of sessions) {
         const sourceBytes = await readFile(entry.logPath)
         if (createHash('sha256').update(sourceBytes).digest('hex') !== entry.sourceSha256) {
           throw new Bm25StoreError(`source digest mismatch for ${entry.sessionId}`, 'source-missing')
@@ -3008,7 +3050,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       const coverage: Record<string, unknown>[] = []
       const restoredScopes = new Set<string>()
       const recoveryLogs = new Map<string, { readonly events: readonly SessionEvent[]; readonly rootSessionId?: string }>()
-      for (const entry of manifest.sessions) {
+      for (const entry of sessions) {
         const handle = await persistence.open(SessionId(entry.sessionId), 'read')
         let log: readonly SessionEvent[]
         try {
@@ -3024,14 +3066,14 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
           events: log, ...(entry.rootSessionId === undefined ? {} : { rootSessionId: entry.rootSessionId }),
         })
       }
-      for (const entry of manifest.sessions) {
+      for (const entry of sessions) {
         const log = recoveryLogs.get(entry.sessionId)?.events
         if (log === undefined) throw new Bm25StoreError(`manifest omits source Session ${entry.sessionId}`, 'source-missing')
         const folded = foldMemoryRecordEvents(log, new MemoryRecordStore(), undefined, SessionId(entry.sessionId))
         const logical = entry.scopes.filter(scope => this.config.scopes.includes(scope))
         const access = this.scoped
-          ? new MemoryAccess(this.config, SessionId(entry.sessionId), this.sessionOnly || entry.caseId !== undefined
-            || log.some(event => event.type.startsWith('debug/history-replay'))) : undefined
+          ? new MemoryAccess(this.config, SessionId(entry.sessionId), isolated !== undefined || this.sessionOnly
+            || entry.caseId !== undefined || log.some(event => event.type.startsWith('debug/history-replay'))) : undefined
         const allowed = new Set(access?.readable(logical) ?? logical)
         for (const scope of allowed) restoredScopes.add(scope)
         const records = folded.snapshot().filter(record => record.status === 'active' && allowed.has(record.scope))
@@ -3118,33 +3160,29 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     }
   }
 
-  /** Open the configured per-user store only after the worker supplies its actual versions. */
-  private async hybridStoreFor(contribution?: DocumentContribution): Promise<ContinuumMemoryIndexStore> {
+  /** Share only an authorized corpus. A reader may outlive a prior connection to its session file. */
+  private hybridStoreFor(agent: Agent, kind: 'readers' | 'writers', contribution?: DocumentContribution): Promise<IndexLease> {
     const userPartition = this.config.userPartition
-    const indexPath = this.config.indexPath
-    if (userPartition === undefined || indexPath === undefined) throw new Error('Continuum hybrid identity is not configured')
-    const existing = this.hybridStores.get(userPartition)
-    if (existing !== undefined) return existing
-    const opening = this.config.recoveryManifestPath !== undefined
-      ? this.recoverHybridStore()
-      : (async () => {
-        const algorithm = contribution ?? await readBm25AlgorithmVersions(indexPath, userPartition)
-        const store = new ContinuumMemoryIndexStore({
-          userPartition, path: indexPath, algorithm, threadedReads: true, writeSliceMs: this.config.writeSliceMs ?? 8,
-          ...(this.config.journalMode === undefined ? {} : { journalMode: this.config.journalMode }),
-          ...(this.config.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: this.config.busyTimeoutMs }),
-          ...(this.config.maxPendingWrites === undefined ? {} : { maxPendingWrites: this.config.maxPendingWrites }),
-          ...(this.config.maxQueryTermsPerStatement === undefined
-            ? {} : { maxQueryTermsPerStatement: this.config.maxQueryTermsPerStatement }),
-        })
-        await store.open()
-        return store
-      })()
-    this.hybridStores.set(userPartition, opening)
-    opening.catch(() => {
-      if (this.hybridStores.get(userPartition) === opening) this.hybridStores.delete(userPartition)
+    const base = this.config.recoveryIndexPath ?? this.config.indexPath
+    if (userPartition === undefined || base === undefined) throw new Error('Continuum hybrid identity is not configured')
+    const isolated = this.sessionIndexes && this.access(agent.session)?.isolated ? agent.session.id : undefined
+    const indexPath = isolated === undefined ? base : join(`${base}.sessions`,
+      `${createHash('sha256').update(JSON.stringify([userPartition, isolated])).digest('hex')}.sqlite`)
+    const pool = isolated === undefined ? this.sharedIndex : this.sessionIndexes ?? this.sharedIndex
+    return pool.acquire(indexPath, kind, async () => {
+      if (this.config.recoveryManifestPath !== undefined) return this.recoverHybridStore(indexPath, isolated)
+      const algorithm = contribution ?? await readBm25AlgorithmVersions(indexPath, userPartition)
+      const store = new ContinuumMemoryIndexStore({
+        userPartition, path: indexPath, algorithm, threadedReads: true, writeSliceMs: this.config.writeSliceMs ?? 8,
+        ...(this.config.journalMode === undefined ? {} : { journalMode: this.config.journalMode }),
+        ...(this.config.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: this.config.busyTimeoutMs }),
+        ...(this.config.maxPendingWrites === undefined ? {} : { maxPendingWrites: this.config.maxPendingWrites }),
+        ...(this.config.maxQueryTermsPerStatement === undefined
+          ? {} : { maxQueryTermsPerStatement: this.config.maxQueryTermsPerStatement }),
+      })
+      await store.open()
+      return store
     })
-    return opening
   }
 
   /** Resolve every source to a real authorized event before any worker or database call. */

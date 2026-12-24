@@ -49,6 +49,17 @@ describe('hybrid Continuum configuration', () => {
     expect(() => mount(hybrid)).not.toThrow()
   })
 
+  it('leaves session pooling opt-in and bounds open, writing and reading files', () => {
+    expect(ContinuumConfig(hybrid).sessionIndexPool).toBeUndefined()
+    const pool = { maxOpen: 1024, maxReaders: 32, maxWriters: 256 }
+    expect(ContinuumConfig({ ...hybrid, sessionIndexPool: pool }).sessionIndexPool).toEqual(pool)
+    expect(() => mount({ ...legacy, sessionIndexPool: pool })).toThrow('sessionIndexPool')
+    expect(() => mount({ ...hybrid, sessionIndexPool: pool, indexPath: ':memory:' })).toThrow('sessionIndexPool')
+    for (const invalid of [{ maxOpen: 1025 }, { maxOpen: 1 }, { maxWriters: 0 }, { maxReaders: 1.5 }]) {
+      expect(() => mount({ ...hybrid, sessionIndexPool: { ...pool, ...invalid } })).toThrow()
+    }
+  })
+
   it('refuses hybrid without a trusted user partition or index path', () => {
     const { userPartition: expectedPartition, ...missingUser } = hybrid
     expect(expectedPartition).toBe('benchmark-longmemeval')

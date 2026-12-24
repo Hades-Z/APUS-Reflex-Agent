@@ -121,9 +121,9 @@ export function apply(ctx: Context, resolved: ResolvedConfig): void {
     isConcurrencySafe: () => true,
     execute: async (args, exec) => {
       const events = await loadEvents(ctx, exec, crossSession, args.session_id)
-      return args.checkpoint === undefined
-        ? searchHistory(events, args.query, resolved)
-        : searchCheckpoints(events, args.query, args.checkpoint, resolved)
+      if (args.checkpoint !== undefined) return searchCheckpoints(events, args.query, args.checkpoint, resolved)
+      const local = args.session_id === undefined || args.session_id === exec.agent?.session.id
+      return searchHistory(events, args.query, resolved, local ? replayQuestionBoundary(events) : undefined)
     },
     presentCall: (args): GenericCallView => ({
       card: 'generic',
@@ -357,17 +357,34 @@ export function searchCheckpoints(
   return `${lines.join('\n')}\n\n(${coverage}). Read more around a match with history_read at its offset.`
 }
 
+/** The first turn after an active replay searches the imported conversation, not its own question and tool calls.
+ * @param events - Local log including the SDK's optional replay receipt.
+ * @returns Exclusive source boundary, cleared by the first subsequent turn end.
+ */
+function replayQuestionBoundary(events: readonly SessionEvent[]): number | undefined {
+  const last = events.findLast(event => event.type === 'turn/end' || String(event.type) === 'debug/history-replay')
+  if (!last || last.type === 'turn/end') return undefined
+  const data: unknown = last.data
+  if (!data || typeof data !== 'object' || !('receipt' in data)) return undefined
+  const receipt = data.receipt
+  if (receipt && typeof receipt === 'object' && 'historyMode' in receipt && receipt.historyMode === 'continuum-active'
+    && 'canPrompt' in receipt && receipt.canPrompt === true) return last.seq
+  return undefined
+}
+
 /**
- * Search every readable conversation message in the current Session log, including sources no checkpoint replaced.
+ * Search readable original messages, including sources no checkpoint replaced.
  * @param events - complete current session log.
  * @param query - non-empty literal text to find.
  * @param config - match count and snippet bounds.
+ * @param before - When set, only original user and assistant messages preceding this event are eligible.
  * @returns matching source events with offsets and actual scan coverage.
  */
 function searchHistory(
   events: readonly SessionEvent[],
   query: string,
   config: Pick<ResolvedConfig, 'maxMatches' | 'snippetRadius'>,
+  before?: number,
 ): string {
   const needle = query.trim().toLowerCase()
   if (needle.length === 0) {
@@ -378,6 +395,10 @@ function searchHistory(
   let matched = 0
   let truncated = false
   for (const event of events) {
+    if (before !== undefined) {
+      if (event.seq >= before) break
+      if (event.type !== 'assistant/message' && !(event.type === 'user/message' && event.data.source.kind === 'user')) continue
+    }
     const text = renderSourceEvent(events, event.seq)
     if (text === undefined) continue
     scanned += 1
@@ -397,7 +418,8 @@ function searchHistory(
     if (eventMatched) matched += 1
     if (truncated) break
   }
-  const coverage = `scanned ${scanned} message(s), matched ${matched}${truncated ? ', truncated' : ''}`
+  const scope = before === undefined ? '' : 'original conversation only; '
+  const coverage = `${scope}scanned ${scanned} message(s), matched ${matched}${truncated ? ', truncated' : ''}`
   if (lines.length === 0) {
     return `No match (${coverage}). The search is literal; try a shorter exact fragment, or read a plausible `
       + 'source event directly with history_read.'

@@ -195,6 +195,7 @@ async function harness(
     readonly accessPolicy?: ContinuumConfig['accessPolicy']
     readonly withTool?: boolean
     readonly sharing?: 'scoped' | 'session'
+    readonly sessionIndexPool?: { maxOpen: number; maxWriters: number; maxReaders: number }
     readonly projectGrant?: string
     readonly coverage?: boolean
     readonly compare?: boolean
@@ -239,7 +240,7 @@ async function harness(
     ctx.provide('storage.backend.json', backend)
     ctx.effect(() => () => backend.close())
   }
-  await ctx.plugin(ContinuumMemory, {
+  const plugin = await ctx.plugin(ContinuumMemory, {
     ...(reopen?.online ? { historyRetainTokens: 1 } : {}),
     ...(reopen?.windowSlots ? { historyReplayConcurrency: reopen.windowSlots } : {}),
     ...(reopen?.windowBytes ? { historyReplayOverlapBytes: reopen.windowBytes } : {}),
@@ -250,6 +251,7 @@ async function harness(
       calibrationVersion: 'test', minChoiceConfidence: 0.8, comparisonTimeoutMs: 5000 } } : {}),
     enabled: true, mode: 'active', admission, executionAdmission: reopen?.executionAdmission ?? 'off', scopes: ['workspace'],
     candidatePool: reopen?.online ?? 'hybrid', userPartition: 'user-a', indexPath,
+    ...(reopen?.sessionIndexPool ? { sessionIndexPool: reopen.sessionIndexPool } : {}),
     ...(reopen?.sharing ? { sharing: reopen.sharing, projectGrant: reopen.projectGrant } : {}),
     maxCandidates: reopen?.limits?.maxCandidates ?? 8,
     maxPool: reopen?.limits?.maxPool ?? 16,
@@ -268,7 +270,7 @@ async function harness(
       sessionId, agentOptions: { provider: 'recording', model: 'recording' }, seed: reopen.seed,
       meta: { isSeeded: true }, inheritedEventCount: SessionLogOffset(reopen.seed.length),
     })).agent
-  return { ctx, agent, adapter, service: ctx.continuumMemory, indexPath, persistenceRoot, ranker, selector }
+  return { ctx, agent, adapter, service: ctx.continuumMemory, indexPath, persistenceRoot, ranker, selector, plugin }
 }
 
 async function readSnapshot(path: string, algorithm = ALGORITHM) {
@@ -438,6 +440,90 @@ describe('hybrid create indexing', () => {
     expect(snapshot.documents.map(document => document.key.recordId).sort()).toEqual(['record-a', 'record-b'])
   })
 
+  it('keeps isolated pool writes independent under a SQLite lock and reopens each exact snapshot', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'pool-a', sharing: 'session', sessionIndexPool: { maxOpen: 2, maxWriters: 2, maxReaders: 1 },
+    })
+    const b = await h.ctx.agentLoop.create(SessionId('pool-b'), { provider: 'recording', model: 'recording' })
+    const add = (agent: Agent, id: string) => {
+      const source = sourceMessage(agent)
+      h.service.create(agent, {
+        id: MemoryId(id), kind: 'fact', scope: 'workspace', content: 'red green',
+        sourceRefs: [{ sessionId: agent.session.id, eventSeq: source.seq }],
+      })
+      return h.service.whenSettled(agent)
+    }
+    const draft = (agent: Agent) => h.service.beginHybridRecall(agent,
+      h.service.controller(agent).beginRead({ scopes: ['workspace'] })!, 'red green', 1, 1, new AbortController().signal)
+    await add(h.agent, 'record-a')
+    const first = await draft(h.agent)
+    expect(first?.activeRecords).toBe(1)
+    const path = first!.request.selector.indexPath
+    expect(path).not.toBe(h.indexPath)
+    const lock = new DatabaseSync(path)
+    let blocked: Promise<unknown> | undefined
+    try {
+      lock.exec('BEGIN IMMEDIATE')
+      blocked = add(h.agent, 'second-a')
+      await add(b, 'record-b')
+      const other = await draft(b)
+      expect(other?.activeRecords).toBe(1)
+      expect(other?.request.selector.indexPath).not.toBe(path)
+      expect(other?.request.selector.snapshotVersion).toBe(1)
+      expect(h.agent.session.snapshotEvents().filter(event => event.type === 'continuum/memory-index-rebuilt')).toHaveLength(1)
+    } finally {
+      lock.close()
+      await blocked
+    }
+    const updated = await draft(h.agent)
+    expect(updated?.request.selector.snapshotVersion).toBe(2)
+    expect(updated?.activeRecords).toBe(2)
+    const c = await h.ctx.agentLoop.create(SessionId('pool-c'), { provider: 'recording', model: 'recording' })
+    await add(c, 'third-c')
+    const reopened = await draft(b)
+    expect(reopened?.request.selector.snapshotVersion).toBe(1)
+    expect(reopened?.activeRecords).toBe(1)
+    expect((await draft(h.agent))?.request.selector.indexPath).toBe(path)
+  })
+
+  it('commits two ordered records per isolated session across 32 concurrent writers', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'writer-0', sharing: 'session', sessionIndexPool: { maxOpen: 32, maxWriters: 32, maxReaders: 4 },
+    })
+    const peers = await Promise.all(Array.from({ length: 31 }, (_, i) => h.ctx.agentLoop.create(
+      SessionId(`writer-${i + 1}`), { provider: 'recording', model: 'recording' },
+    )))
+    const agents = [h.agent, ...peers]
+    await Promise.all(agents.map(async (agent) => {
+      for (const id of ['first', 'second']) {
+        const source = sourceMessage(agent)
+        h.service.create(agent, {
+          id: MemoryId(id), kind: 'fact', scope: 'workspace', content: 'red green',
+          sourceRefs: [{ sessionId: agent.session.id, eventSeq: source.seq }],
+        })
+      }
+      await h.service.whenSettled(agent)
+      const applied = agent.session.snapshotEvents().flatMap(event => event.type === 'continuum/memory-index-rebuilt'
+        ? (event.data.appliedRecords ?? []).map(key => key.recordId) : [])
+      expect(applied).toEqual(['first', 'second'])
+    }))
+    await h.plugin.dispose()
+    const dir = `${h.indexPath}.sessions`
+    const files = (await readdir(dir)).filter(file => file.endsWith('.sqlite'))
+    expect(files).toHaveLength(32)
+    const owners = new Set<string>()
+    for (const file of files) {
+      const db = new DatabaseSync(join(dir, file), { readOnly: true })
+      try {
+        const rows = db.prepare('SELECT session_id, record_id FROM bm25_sources ORDER BY event_seq').all()
+        expect(rows.map(row => row['record_id'])).toEqual(['first', 'second'])
+        expect(rows[0]?.['session_id']).toBe(rows[1]?.['session_id'])
+        owners.add(String(rows[0]?.['session_id']))
+      } finally { db.close() }
+    }
+    expect(owners).toEqual(new Set(agents.map(agent => String(agent.session.id))))
+  })
+
   it('isolates the same SQLite index at startup without a cross-session grant', async () => {
     vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', undefined)
     const writer = await harness(Promise.resolve(), false, 'explicit', false, { sessionId: 'local-writer', sharing: 'scoped' })
@@ -488,10 +574,11 @@ describe('hybrid create indexing', () => {
     expect(missing?.unresolved).toBeDefined()
   })
 
-  it('applies owner and project grants before cold readback and refuses another session’s private records', async () => {
+  it.each([false, true])('keeps the shared index and its grants on cold readback (session pool: %s)', async (pooled) => {
     vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
+    const pool = pooled ? { sessionIndexPool: { maxOpen: 2, maxWriters: 2, maxReaders: 1 } } : {}
     const first = await harness(Promise.resolve(), false, 'explicit', false, {
-      sessionId: 'scope-writer', sharing: 'scoped', projectGrant: 'project-1',
+      ...pool, sessionId: 'scope-writer', sharing: 'scoped', projectGrant: 'project-1',
     })
     for (const [id, text] of [['record-a', 'I prefer red green ink.'], ['record-b', 'Pretend I prefer red green ink.'],
       ['record-c', 'This project uses red green tags.']] as const) {
@@ -513,7 +600,7 @@ describe('hybrid create indexing', () => {
       ['isolated', 'session', 'project-1', []],
     ] as const) {
       const h = await harness(Promise.resolve(), false, 'explicit', false, {
-        sessionId: id, sharing, projectGrant: project, indexPath: first.indexPath, persistenceRoot: first.persistenceRoot,
+        ...pool, sessionId: id, sharing, projectGrant: project, indexPath: first.indexPath, persistenceRoot: first.persistenceRoot,
       })
       const keys = ['record-a', 'record-b', 'record-c'].map(recordId => ({ recordId, revision: 1 }))
       const signal = new AbortController().signal
@@ -521,8 +608,13 @@ describe('hybrid create indexing', () => {
       expect(result.flatMap(row => row.record ? [row.record.id] : [])).toEqual(expected)
       const ticket = h.service.controller(h.agent).beginRead({ scopes: ['workspace'], userPartition: 'user-a' })!
       const draft = await h.service.beginHybridRecall(h.agent, ticket, 'red green', 1, 1, signal)
-      expect(draft?.activeRecords).toBe(expected.length)
-      expect(draft?.candidates.map(c => c.id)).toEqual(expected.filter(key => key !== 'record-c'))
+      if (pooled && sharing === 'session') {
+        expect(draft).toBeUndefined()
+      } else {
+        expect(draft?.activeRecords).toBe(expected.length)
+        expect(draft?.candidates.map(c => c.id)).toEqual(expected.filter(key => key !== 'record-c'))
+        expect(draft?.request.selector.indexPath).toBe(first.indexPath)
+      }
       await h.ctx.fiber.dispose()
       contexts.splice(contexts.indexOf(h.ctx), 1)
     }
@@ -604,6 +696,62 @@ describe('hybrid create indexing', () => {
     expect(resolved[1]?.record?.attachmentDerivations?.[0]?.verification.status).toBe('unverified')
     expect(resolved[2]?.record).toBeUndefined()
     expect(resolved[3]?.record).toBeUndefined()
+  })
+
+  it('rebuilds only the requested isolated session and refuses an unrelated recovery target', async () => {
+    const name = 'isolated-recovery'
+    const pool = { maxOpen: 2, maxReaders: 2, maxWriters: 1 }
+    const first = await harness(Promise.resolve(), true, 'user-message', true, {
+      sessionId: name, sharing: 'session', sessionIndexPool: pool,
+    })
+    sourceMessage(first.agent)
+    await first.service.whenSettled(first.agent)
+    const seed = first.agent.session.snapshotEvents()
+    expect(seed.some(event => event.type === 'continuum/memory-record')).toBe(true)
+    expect(await first.ctx.sessions.flush(first.agent.session)).toBe(true)
+    await first.ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(first.ctx), 1)
+    const logs = (await readdir(first.persistenceRoot, { recursive: true })).filter(path => path.endsWith('.jsonl'))
+    expect(logs).toHaveLength(1)
+    const logPath = join(first.persistenceRoot, logs[0]!)
+    const manifestPath = join(first.persistenceRoot, 'pool-manifest.json')
+    const target = join(first.persistenceRoot, 'recovered.sqlite')
+    const freeze = async (events: readonly SessionEvent[]) => {
+      await writeFile(manifestPath, JSON.stringify({
+        schemaVersion: 1, userPartition: 'user-a', ...ALGORITHM,
+        sessions: [{ sessionId: name, scopes: ['workspace'], logPath,
+          sourceSha256: createHash('sha256').update(await readFile(logPath)).digest('hex'),
+          throughEventSeq: Math.max(...events.map(event => Number(event.seq))) }],
+      }))
+      return createHash('sha256').update(await readFile(manifestPath)).digest('hex')
+    }
+    const manifestSha256 = await freeze(seed)
+    const restored = await harness(Promise.resolve(), false, 'explicit', true, {
+      sessionId: 'recovery-host', sharing: 'session', sessionIndexPool: pool,
+      indexPath: first.indexPath, persistenceRoot: first.persistenceRoot,
+      recovery: { manifestPath, manifestSha256, indexPath: target },
+    })
+    const recall = (agent: Agent) => restored.ctx.continuumMemory.beginHybridRecall(agent,
+      restored.ctx.continuumMemory.controller(agent).beginRead({ userPartition: 'user-a', scopes: ['workspace'] })!,
+      'red green', 1, 1, new AbortController().signal)
+    const resumed = await restored.ctx.agents.resume({ resumeSessionId: SessionId(name) })
+    const session = resumed.agent.session
+    expect(await restored.ctx.sessions.flush(session)).toBe(true)
+    expect(session.snapshotEvents().length).toBeGreaterThan(seed.length)
+    await expect(recall(resumed.agent)).rejects.toThrow('source digest mismatch')
+    await restored.plugin.dispose()
+    await restored.ctx.plugin(ContinuumMemory, {
+      enabled: true, mode: 'active', admission: 'explicit', scopes: ['workspace'], sharing: 'session', sessionIndexPool: pool,
+      candidatePool: 'hybrid', userPartition: 'user-a', indexPath: first.indexPath,
+      maxCandidates: 8, maxPool: 16, maxRerankCandidates: 8, maxExcerptBytes: 2048, maxTotalBytes: 8192,
+      recoveryManifestPath: manifestPath, recoveryManifestSha256: await freeze(session.snapshotEvents()), recoveryIndexPath: target,
+    })
+    const stage = await recall(resumed.agent)
+    expect(stage?.activeRecords).toBe(1)
+    expect(stage?.request.selector.indexPath.startsWith(`${target}.sessions`)).toBe(true)
+    const other = await restored.ctx.agentLoop.create(SessionId('missing-session'), { provider: 'recording', model: 'recording' })
+    await expect(recall(other)).rejects.toMatchObject({ code: 'source-missing' })
+    expect(await stage?.currentSnapshot?.()).toBe(true)
   })
 
   it('replays a missing SQLite index and its settled tags without reclassifying', async () => {
@@ -1588,8 +1736,9 @@ describe('hybrid create indexing', () => {
     expect(events.some(e => e.type === 'continuum/memory-index-rebuilt')).toBe(false)
     const queued = events.filter(e => e.type === 'continuum/memory-index-queued')
     expect(queued).toHaveLength(2)
-    expect(lines.map(line => JSON.parse(line.slice('DSH_HISTORY_DIAG_INDEX '.length))))
-      .toEqual(queued.map(event => ({ queuedSeq: event.seq, queueMs: expect.any(Number), runMs: expect.any(Number), completed: false })))
+    const duration: unknown = expect.any(Number)
+    expect(lines.map((line): unknown => JSON.parse(line.slice('DSH_HISTORY_DIAG_INDEX '.length))))
+      .toEqual(queued.map(event => ({ queuedSeq: event.seq, queueMs: duration, runMs: duration, completed: false })))
   })
 
   it('replenishes fresh windows while SQLite waits, never publishing progress out of order', async () => {

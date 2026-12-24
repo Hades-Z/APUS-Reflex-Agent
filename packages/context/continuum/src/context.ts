@@ -958,13 +958,20 @@ export function installContinuumMemoryControllerContext(
         && config.evidenceCoverageMode && config.evidenceCoverageMode !== 'off' && !prefix
         && (selectorSettings === undefined || selectorSettings.mode === 'active')
         ? new EvidencePass(agent.session, query.text, config, selector.assessCoverage.bind(selector)) : undefined
+      // A coverage check may reorder a bounded prefix, but must not discard an exhaustive pass.
+      const prepare = (pool: readonly MemoryCandidate[], available: readonly MemoryRecord[], classified = false) => {
+        const offered = coverage?.prepare(pool, available, classified) ?? pool
+        if (!allHits || offered === pool) return offered
+        const ids = new Set(offered.map(row => row.id))
+        return [...offered, ...pool.filter(row => !ids.has(row.id))]
+      }
       const original = prioritize(freshness.kept)
       const survey = targets?.some(target => target.purposes.includes('collection'))
       const corpus = survey ? prefix ?? controller.authorizedCorpus(ticket) ?? [] : []
       const scan = collectionFragments(corpus, config.maxExcerptBytes)
       const scanned = scan.rows
       const proposed = survey ? scanned : coverage && !hybrid
-        ? coverage.prepare(original, (controller.authorizedCorpus(ticket) ?? []).filter(record =>
+        ? prepare(original, (controller.authorizedCorpus(ticket) ?? []).filter(record =>
           controller.isIndexedSource(ticket, record) && !alreadyPresentIn(record.content, existingMessages)))
         : coverage && hybridStage?.currentSnapshot && !hybridStage.draft.unsettled.length
           ? original.map(item => item.score > 0 ? coverage.restore(item) : item) : original
@@ -1154,7 +1161,7 @@ export function installContinuumMemoryControllerContext(
           }
           const normal = prioritize(filter(completed.candidates).kept)
           const freshL1 = coverage && completed.active && hybridStage.currentSnapshot
-            ? coverage.prepare(normal, (completed.alternatives ?? []).filter(record =>
+            ? prepare(normal, (completed.alternatives ?? []).filter(record =>
               !alreadyPresentIn(record.content, existingMessages)), true) : normal
           if (config.evidenceCoverageMode === 'active' && coverage && hybridStage.currentSnapshot && (!await hybridStage.currentSnapshot() || !stillAuthorized())) {
             return { candidates: [], evidence: completed.evidence, gateEvidence: completed.gateEvidence, active: false }

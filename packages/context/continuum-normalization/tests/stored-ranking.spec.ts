@@ -10,11 +10,16 @@ import type { DocumentContribution, HybridRankingLimits, SnapshotSelector } from
 import type { ContinuumHybridTextRanker } from '@deepseek-ai/dsh-continuum/src/l1.ts'
 import ContinuumNormalization from '../src/index.ts'
 
-it('accepts 128 shared workers plus 32 dedicated query workers without changing the default', () => {
-  const config = { workerCount: 160, reservedQueryWorkers: 32, maxPendingRequests: 192 }
-  expect(ContinuumNormalization.Config(config)).toMatchObject(config)
-  expect(ContinuumNormalization.Config({}).workerCount).toBe(1)
-  expect(() => ContinuumNormalization.Config({ ...config, workerCount: 161 })).toThrow()
+it('accepts a configured 256-worker pool and the 1024-worker ceiling while preserving existing defaults', () => {
+  const configured = { workerCount: 256, reservedQueryWorkers: 32, maxPendingRequests: 320 }
+  expect(ContinuumNormalization.Config(configured)).toMatchObject(configured)
+  const ceiling = { workerCount: 1024, reservedQueryWorkers: 64, maxPendingRequests: 1024 }
+  expect(ContinuumNormalization.Config(ceiling)).toMatchObject(ceiling)
+  expect(ContinuumNormalization.Config({})).toMatchObject({ workerCount: 1, reservedQueryWorkers: 0, maxPendingRequests: 1 })
+  const existing = { workerCount: 160, reservedQueryWorkers: 32, maxPendingRequests: 192 }
+  expect(ContinuumNormalization.Config(existing)).toMatchObject(existing)
+  expect(() => ContinuumNormalization.Config({ ...configured, workerCount: 1025 })).toThrow()
+  expect(() => ContinuumNormalization.Config({ ...configured, reservedQueryWorkers: 1024 })).toThrow()
 })
 
 const contexts: Context[] = []
@@ -146,6 +151,35 @@ const fusion = {
 }
 
 describe('stored ranking adapter', () => {
+  it('uses a configured 256-worker pool on demand without starting the whole pool', async () => {
+    const { ranker } = await adapter({ 'continuum.indexDocument': contribution, 'continuum.rankStored': draft }, 3000, 256,
+      { workerCount: 256, reservedQueryWorkers: 8 })
+    const signal = new AbortController().signal
+    const spawned = vi.spyOn(LocalSubprocessRuntime.prototype, 'spawn')
+    try {
+      await expect(ranker.indexDocument(record, signal)).resolves.toEqual(contribution)
+      expect(spawned).toHaveBeenCalledTimes(1)
+      await expect(ranker.rankStored(selector, 'q', { metadata: [] }, limits, signal)).resolves.toMatchObject({ snapshotVersion: 7 })
+      expect(spawned).toHaveBeenCalledTimes(2)
+      await Promise.all([1, 2, 3].map(() => ranker.indexDocument(record, signal)))
+      expect(spawned).toHaveBeenCalledTimes(4)
+    } finally { spawned.mockRestore() }
+  })
+
+  it('keeps document byte reservations and query admission with a large configured pool', async () => {
+    const { ranker } = await adapter({ 'continuum.indexDocument': contribution, 'continuum.rankStored': draft }, 3000, 256,
+      { workerCount: 256, reservedQueryWorkers: 64, maxPendingBytes: 2560 })
+    const signal = new AbortController().signal
+    const large = { ...record, content: '界'.repeat(600) }
+    await expect(ranker.indexDocument(large, signal)).rejects.toThrow('input byte budget exceeded')
+    await expect(ranker.rankStored(selector, 'q', { metadata: [] }, limits, signal)).resolves.toMatchObject({ snapshotVersion: 7 })
+  })
+
+  it('rejects a query reservation that leaves no shared worker for a large configured pool', async () => {
+    await expect(adapter({}, 3000, 256, { workerCount: 256, reservedQueryWorkers: 256 }))
+      .rejects.toThrow('reservedQueryWorkers < workerCount <= maxPendingRequests')
+  })
+
   it('indexes a document and keeps the worker unexamined range', async () => {
     const { ranker } = await adapter({ 'continuum.indexDocument': contribution })
     await expect(ranker.indexDocument(record, new AbortController().signal)).resolves.toEqual(contribution)

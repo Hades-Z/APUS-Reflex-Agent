@@ -17,6 +17,12 @@ export const contributionRules = {
   fact: 'A statement gives the requested subject’s attribute or a fact needed to identify it, even as background to another request.',
 } as const
 
+/** A time unit or an explicit temporal relation distinguishes an interval from a physical length. */
+export function asksForInterval(text: string): boolean {
+  return /\bhow (?:many (?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)|long (?:ago|until|before|after|since))\b/iu.test(text)
+    || /多久|(?:多少|几)个?(?:小时|分钟|秒|天|周|月|年)/iu.test(text)
+}
+
 /** Select a judgement rule from the question alone, never from candidate text.
  * @param query - Bounded user question.
  * @returns The contribution a single record can make to the answer.
@@ -30,10 +36,12 @@ export function evidenceKind(query: string): keyof typeof contributionRules {
   const target = /\b(?:budget|target|goal|aim for|how much should I|how many should I)\b|目标|预算/iu
   const quantity = /\b(?:how many|how often|number of|count of)\b|多少次|几次|多少个|几个/iu.test(q)
   if (advice.test(q) && !quantity && !target.test(q) && !pastAdvice) return 'preference'
-  if (/\b(?:how many days .*since|when|chronological|happened first|in what order)\b|先后|哪天|什么时候|顺序/iu.test(q)) return 'time'
+  const interval = asksForInterval(q)
+  if (interval && /\b(?:ago|since|before|after|until)\b|[钟时秒天周月年][前后]/iu.test(q)) return 'time'
+  if (/^(?:when\b|in what order\b)|\b(?:chronological|happened first)\b|先后|哪天|什么时候|何时|顺序/iu.test(q)) return 'time'
   if (/\b(?:average[ds]?|averaging)\b|平均|日均|周均|月均/iu.test(q)
     && !/\b(?:should|would|will|target|goal|aim|plan|budget|estimate)\b|目标|计划|预算|建议|应该/iu.test(q)) return 'measurement'
-  if (/\b(?:how long|how much time|how many (?:minutes|hours|days|weeks)|duration)\b|多久|多少(?:时间|小时|天)/iu.test(q)) return 'duration'
+  if (interval || /\b(?:how long (?:have|has|had|did|do|does|will)|how much time|duration)\b|多少时间/iu.test(q)) return 'duration'
   if (/\b(?:should|would|budget|plan to|will|might|estimate)\b|预计|打算|计划|预算/iu.test(q)) return 'fact'
   if (quantity) return 'count'
   const money = /\b(?:spent|spend|paid|pay|expenses?|purchases?|costs?|spending)\b|花费|支出|开销|花了|支付|费用/iu
