@@ -70,7 +70,9 @@ With `evidenceSelection` enabled, one completed purchase, event, date, duration,
 
 Before scoring, keep the leading match and defer recognizable restatements. Different values, dates and corrections remain distinct. Active coverage checks flag repeated purchase descriptions and adjustments such as refunds. A matching price does not identify a transaction. An open-ended list is not proof of a complete total.
 
-With `evidenceSelection` and `rank`, the active product asks Jev to choose `keep` or `drop` for each candidate retrieved for the current goals. At most 128 keeps advance in descending decision confidence, with stable input order on ties. Links inform the decision; neither lexical coverage nor `minRelevance` overrides a keep. Classification only annotates the selected quotes and never grants access or changes their order.
+With `evidenceSelection` and `rank`, the active product asks Jev to choose `keep` or `drop` for each candidate retrieved for the current goals. Each linked quote carries its own speaker and statement date when available. A baseline, endpoint, limitation or counterexample can matter without answering the whole question. At most 128 keeps advance in descending decision confidence, with stable input order on ties. Neither lexical coverage nor `minRelevance` overrides a keep.
+
+Classification never grants access or changes the ranking. For each nominated pair of fresh quotes, Jev checks both directions under the existing question, byte and time limits. `requires` identifies a quote that would mislead without its peer. A useful premise alone, ambiguous direction or a prior quote does not create this dependency. `no-supporting-evidence` means a complete classification found only background for that goal among the selected quotes. It says nothing about unexamined history.
 
 With evidence selection, a failed category call stops selection even for small pools. Read `evaluation.emptyReason` to distinguish missing candidates, empty categories, no eligible candidates and scores below the floor. A failed judgement instead records `failureStage` and, when the provider returned one, `httpStatus` in the decision evaluation or admission receipt. The plugin does not copy the upstream error message.
 
@@ -92,6 +94,8 @@ For the same user write and taxonomy, recovery reuses a completed classification
 
 <a id="model-experience"></a>
 **Work decisions.** `workDecision` is off by default. Configure `mode`, `maxQuestions` per turn, `maxWaitMs` per decision, a calibrated `logOdds` cutoff and `ruleVersion`. One choice question compares positive and negative options for each label on each supplied group. Read all pairs, not just the winning option. A missing or zero probability prevents applying that batch. The caller must also enable work selection and authorize transmission. `shadow` records judgements without applying them. A logical question count does not establish the number of model encodings.
+
+With an active [history allowance range](../../context/continuum/README.md) and a fresh work batch, Jev can answer a second choice question, `historyBudget`, in the same request. It chooses `decrease`, `default` or `increase` relative to the configured default. The two questions cost two units of `maxQuestions`. When only one unit remains or the extra question would exceed the local byte limit, work classification takes priority. No separate budget call is made. Reused labels do not carry a previous budget choice.
 
 In the same choice question, `needsUpdate` links an earlier statement to group 0 only if that group explicitly qualifies or corrects the same fact. The link uses the original group identifiers. An uncertain relation does not force unrelated evidence into the request.
 

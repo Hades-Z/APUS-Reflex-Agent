@@ -140,6 +140,77 @@ describe('Continuum coverage-preserving relevance', () => {
     expect(result.evaluation.annotations).toContainEqual({ target: 1, ids: [], kind: 'membership-unresolved' })
   })
 
+  it('binds only an explicit one-way delivery requirement between fresh keeps in the same goal', async () => {
+    const query = 'Which release passed verification?'
+    const candidates = [{ ...first, excerpt: 'Release 8 passed.' }, { ...second, excerpt: 'Release 8 passed on Linux only.' }]
+    const policy = { ...activeConfig, selection: 'rank' as const, evidenceSelection: true }
+    const targets = [{ text: query, purposes: ['fact'] }]
+    const run = async (labels: string[], prior = false) => {
+      const keys: string[] = []
+      const result = await selectContinuumMemory({ ...fake(), decide: async (request) => {
+        keys.push(...Object.keys(request.questions))
+        const answers = Object.fromEntries(Object.keys(request.questions).map(key => [key, key.startsWith('m')
+          ? { type: 'choice' as const, choice: 'keep', confidence: 0.6, probabilities: { keep: 0.6, drop: 0.4 } }
+          : { type: 'noul' as const, noul: labels.includes(key) ? 1 : 0 }]))
+        return { kind: 'ok', spec: fake().resolve(request), response: { model: 'fake-model', answers } }
+      } }, policy, { query, targets, candidates: prior ? candidates.slice(0, 1) : candidates,
+        ...(prior ? { earlier: { targets, candidates: candidates.slice(1) } } : {}) })
+      expect(result.selectedIds).toEqual(prior ? ['a'] : ['a', 'b'])
+      return { keys, required: result.evaluation.annotations?.filter(row => row.kind === 'requires') }
+    }
+    expect((await run(['q0_premise0_1'])).required).toEqual([])
+    expect((await run(['q0_premise0_1', 'q0_requires0_1'])).required).toEqual([{ target: 0, kind: 'requires', ids: ['a', 'b'] }])
+    expect((await run(['q0_requires0_1', 'q0_requires1_0'])).required).toEqual([])
+    expect((await run(['q0_requires0_1'], true)).keys).not.toContain('q0_requires0_1')
+  })
+
+  it('reports a background-only goal without treating partial, conflicting or unjudged evidence as absent', async () => {
+    const query = 'What was shipped? Which release did it replace?'
+    const targets = [{ text: 'What was shipped?', purposes: ['fact'] }, { text: 'Which release did it replace?', purposes: ['time'] }]
+    const run = async (label: string, budget = 64) => selectContinuumMemory({ ...fake(), decide: async (request) => {
+      const answers = Object.fromEntries(Object.keys(request.questions).map(key => [key, key === 'm0'
+        ? { type: 'choice' as const, choice: 'keep', confidence: 0.55, probabilities: { keep: 0.55, drop: 0.45 } }
+        : { type: 'noul' as const, noul: key === 'q0_direct0' || key === label ? 1 : 0 }]))
+      return { kind: 'ok', spec: fake().resolve(request), response: { model: 'fake-model', answers } }
+    } }, { ...activeConfig, selection: 'rank', evidenceSelection: true, maxRecallQuestions: budget },
+    { query, targets, candidates: [{ ...first, excerpt: 'We shipped the stable release.' }] })
+    const gap = { target: 1, kind: 'no-supporting-evidence', ids: [] }
+    const result = await run('q1_background0')
+    expect(result.selectedIds).toEqual(['a'])
+    expect(result.evaluation.annotations).toContainEqual(gap)
+    for (const label of ['q1_supplement0', 'q1_counter0', 'q1_condition0', '']) {
+      expect((await run(label)).evaluation.annotations).not.toContainEqual(gap)
+    }
+    const incomplete = await run('q1_background0', 1)
+    expect(incomplete.evaluation.annotations).not.toContainEqual(gap)
+    expect(incomplete.evaluation.annotations).toContainEqual({ target: 1, kind: 'classification-incomplete', ids: [] })
+  })
+
+  it('asks for complementary evidence on the active goals and keeps a linked statement clock separate from its effective time', async () => {
+    const query = 'Which policy applied when the process moved?'
+    const provider = fake()
+    const result = await selectContinuumMemory({ ...provider, decide: async (request) => {
+      provider.calls.push(request)
+      const answers = Object.fromEntries(Object.keys(request.questions).map(key => [key,
+        { type: 'choice' as const, choice: 'drop', confidence: 0.8, probabilities: { keep: 0.2, drop: 0.8 } }]))
+      return { kind: 'ok', spec: provider.resolve(request), response: { model: 'fake-model', answers } }
+    } }, { ...activeConfig, selection: 'rank', evidenceSelection: true }, {
+      query, targets: [{ text: query, purposes: ['time', 'compare'] }], candidates: [
+        { ...first, role: 'user', excerpt: 'The move finished today.', date: '2031-03-04',
+          linked: [{ id: 'b', kind: 'update', newer: true }] },
+        { ...second, role: 'assistant', excerpt: 'A new rule might start tomorrow.', date: '2031-03-02' },
+      ],
+    })
+    const rule = provider.calls[0]!.questions.m0!.instructions
+    expect(rule).toContain('today=2031-03-04')
+    expect(rule).toContain('tomorrow=2031-03-03')
+    expect(rule).toContain('assistant (statement: 2031-03-02)')
+    expect(rule).toContain('one endpoint')
+    expect(rule).toContain('baseline')
+    expect(provider.calls).toHaveLength(1)
+    expect(result.selectedIds).toEqual([])
+  })
+
   it('does not materialize quotations for unused label questions', () => {
     let reads = 0
     const row = { ...first, get excerpt() { reads++; return 'Violet ink' } }

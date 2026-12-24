@@ -433,6 +433,158 @@ describe('Continuum request history', () => {
     expect(history.project(session, [query, call], position)).toEqual([query])
   })
 
+  it('applies a bounded budget only to the authorized step in both preview and dispatch', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('budget-control'))
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, {
+      historyRetainTokens: 128, historyRetainRange: { min: 1, max: 2048 },
+    })
+    const pair = workPair('scan', 'read', { path: 'log.txt' }, 'independent observation '.repeat(80))
+    const question = user('Compare this with the earlier observation.')
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', question, { surfaceOp: 'append' })
+    const input = [question, ...pair]
+    const point = { turn: 1, step: 2 }
+    const plan = { ...point, current: () => true, groups: [{ ids: pair.map(row => row.id), priority: 0 }] }
+    const allowance = () => session.snapshotEvents().findLast(event => event.type === 'continuum/history-projection')?.data.historyRetainTokens
+    history.bindWork(session, { ...plan, budgetChoice: 'increase' })
+    expect(history.preview(session, input, point)).toEqual(input)
+    expect(history.project(session, input, point)).toEqual(input)
+    expect(allowance()).toBe(2048)
+    history.bindWork(session, { ...plan, budgetChoice: 'decrease' })
+    expect(history.project(session, input, point)).toEqual([question])
+    expect(allowance()).toBe(1)
+    history.project(session, input, { ...point, step: 3 })
+    expect(allowance()).toBe(128)
+    for (const changed of [{ shadow: true }, { current: () => false }, { turn: 2 }]) {
+      history.bindWork(session, { ...plan, budgetChoice: 'increase', ...changed })
+      history.project(session, input, point)
+      expect(allowance()).toBe(128)
+    }
+  })
+
+  it('previews the same complete lookup without publishing a view or consuming its read grant', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('preview-lookup'))
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, {
+      historyRetainTokens: 1024, evidenceRecall: true,
+    })
+    const question = user('Check the release notes')
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', question, { surfaceOp: 'append' })
+    const pair = workPair('release', 'memory_search', { query: 'release' }, 'Release frozen')
+    const input = [question, ...pair]
+    let authorized = true
+    history.guardLookup(session, pair[1].toolCallId, () => authorized)
+    const point = { turn: 1, step: 2 }
+    const before = session.seq
+    expect(history.preview(session, input, point)).toEqual(input)
+    expect(session.seq).toBe(before)
+    expect(history.project(session, input, point)).toEqual(input)
+    expect(session.seq).toBe(before + 1)
+    authorized = false
+    expect(history.preview(session, input, point)).toEqual([question])
+    expect(session.seq).toBe(before + 1)
+    expect(history.project(session, input, point)).toEqual([question])
+  })
+
+  it('does not carry a lookup grant to a replacement question in the same turn', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('replace-question'))
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, {
+      historyRetainTokens: 4096, evidenceRecall: true,
+    })
+    const first = user('Trace the previous release')
+    const second = user('Stop that investigation. Review only the new archive.')
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', first, { surfaceOp: 'append' })
+    const pair = workPair('trace', 'memory_search', { query: 'release' }, 'Prior release notes')
+    const prior = [first, ...pair]
+    history.guardLookup(session, pair[1].toolCallId, () => true)
+    expect(history.project(session, prior, { turn: 1, step: 2 })).toEqual(prior)
+    session.append('user/message', second, { surfaceOp: 'append' })
+    expect(history.project(session, [...prior, second], { turn: 1, step: 3 })).toEqual([first, second])
+  })
+
+  it.each([false, true])('retains authorized evidence across an oversized group, work plan: %s', async (useWork) => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    for (const plugin of [LlmRuntime, SessionStore, SessionProjectionRegistry, TokenMeter]) await ctx.plugin(plugin)
+    const session = ctx.sessions.create(SessionId('lookup-after-gap'))
+    const query = user('Compare two published versions')
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', query, { surfaceOp: 'append' })
+    const a = workPair('before', 'memory_search', { query: 'previous revision' }, 'Previous revision: blue')
+    const b = workPair('after', 'history_read', { event: 12 }, 'Current revision: amber')
+    const gap = workPair('archive', 'read', { file_path: 'archive' }, 'raw data '.repeat(4000))
+    const latest = workPair('check', 'read', { file_path: 'README' }, 'New instructions')
+    const native = [...a, ...b, ...gap, ...latest]
+    const cost = [...a, ...b, ...latest].reduce((n, m) => n + ctx.tokenMeter.estimateMessage(m), 0)
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, {
+      historyRetainTokens: cost, evidenceRecall: true,
+    })
+    const plan = workPlan(native)
+    if (useWork) history.bindWork(session, plan)
+    let current = true
+    history.guardLookup(session, a[1].toolCallId, () => current)
+    const messages = [query, ...native]
+    expect(history.preview(session, messages, plan)).toEqual([query, ...a, ...b, ...latest])
+    expect(history.project(session, messages, plan)).toEqual([query, ...a, ...b, ...latest])
+    current = false
+    expect(history.project(session, messages, plan)).toEqual([query, ...b, ...latest])
+    history.restrictHistory(session, plan.turn, plan.step, new Set())
+    expect(history.project(session, messages, plan)).toEqual([query])
+  })
+
+  it('prefers an earlier lookup over optional reads, but not over the latest feedback or a failure', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    for (const plugin of [LlmRuntime, SessionStore, SessionProjectionRegistry, TokenMeter]) await ctx.plugin(plugin)
+    const session = ctx.sessions.create(SessionId('lookup-before-read'))
+    const query = user('Check the release against earlier requirements')
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', query, { surfaceOp: 'append' })
+    const prior = workPair('first', 'memory_search', { query: 'release' }, 'Original requirement')
+    const optional = workPair('other', 'read', { file_path: 'log' }, 'notes '.repeat(50))
+    const newest = workPair('latest', 'read', { file_path: 'current' }, 'Current version')
+    const price = (group: typeof prior) => group.reduce((sum, m) => sum + ctx.tokenMeter.estimateMessage(m), 0)
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, {
+      historyRetainTokens: Math.max(price(prior), price(optional)) + price(newest), evidenceRecall: true,
+    })
+    const point = { turn: 1, step: 4 }
+    history.guardLookup(session, prior[1].toolCallId, () => true)
+    expect(history.project(session, [query, ...prior, ...optional, ...newest], point)).toEqual([query, ...prior, ...newest])
+    const failure = { ...optional[1], isError: true }
+    expect(history.project(session, [query, ...prior, optional[0], failure, ...newest], point)).toEqual([
+      query, optional[0], failure, ...newest,
+    ])
+  })
+
+  it('does not let a failed duplicate call ID stand in for authorization of a successful result', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('ambiguous-search-results'))
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, {
+      historyRetainTokens: 1024, evidenceRecall: true,
+    })
+    const input = user('Check archived material')
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', input, { surfaceOp: 'append' })
+    const saved = workPair('reused', 'memory_search', { query: 'before' }, 'Private detail')
+    const [call, message] = workPair('reused', 'memory_search', { query: 'after' }, 'Not authorized')
+    const failure = { ...message, isError: true }
+    const position = { turn: 1, step: 3 }
+    expect(history.project(session, [input, call, failure], position)).toEqual([input, call, failure])
+    expect(history.project(session, [input, ...saved, call, failure], position)).toEqual([input])
+  })
+
   it('keeps the newest identical history lookup as a complete pair without hiding different evidence', async () => {
     const ctx = new Context()
     contexts.push(ctx)

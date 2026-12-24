@@ -49,6 +49,21 @@ describe('hybrid Continuum configuration', () => {
     expect(() => mount(hybrid)).not.toThrow()
   })
 
+  it('keeps the configured history allowance inside a positive, ordered work range', () => {
+    const work = { mode: 'active' as const, maxRefs: 12, maxAgeMs: 60000, maxBytes: 4096 }
+    const options = (min: number, max: number, historyRetainTokens = 8192) => ({
+      ...legacy, historyRetainTokens, workContext: { ...work, historyRetainRange: { min, max } },
+    })
+    expect(ContinuumConfig({ ...legacy, workContext: work }).workContext?.historyRetainRange).toBeUndefined()
+    expect(ContinuumConfig(options(2048, 12288)).workContext?.historyRetainRange).toEqual({ min: 2048, max: 12288 })
+    expect(() => mount(options(512, 512, 512))).not.toThrow()
+    expect(() => mount(options(2048, 4096, 3072))).not.toThrow()
+    for (const invalid of [options(16384, 4096), options(1024, 2048), options(8193, 16384),
+      options(0, 8192), options(1.25, 8192), options(1, Number.MAX_SAFE_INTEGER + 1)]) {
+      expect(() => mount(invalid)).toThrow()
+    }
+  })
+
   it('leaves session pooling opt-in and bounds open, writing and reading files', () => {
     expect(ContinuumConfig(hybrid).sessionIndexPool).toBeUndefined()
     const pool = { maxOpen: 1024, maxReaders: 32, maxWriters: 256 }

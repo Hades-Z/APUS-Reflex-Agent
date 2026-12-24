@@ -83,6 +83,8 @@ const roles = {
 }
 const relations = {
   premise: 'B supplies a missing premise, referent or unit for A.',
+  requires: 'For this goal, would showing A without B mislead the reader? Require an indispensable qualification, '
+    + 'correction or premise in B about the same subject under the applicable conditions. Mere relevance or extra detail is not enough.',
   matches: 'The attribute in B meets the condition in A.',
   response: 'B responds to A about the same object. Distinguish a requested recommendation from agreement.',
   tendency: 'A and B independently support the same tentative preference, not merely suggestions.',
@@ -258,7 +260,11 @@ function sourceAt(rows: readonly MemorySelectionCandidate[], i: number): MemoryS
   return row
 }
 
-function quote(row: MemorySelectionCandidate): string {
+/** Quote a candidate with its own attribution and calendar, including when used as a peer.
+ * @param row - Authorized excerpt from the current candidate set.
+ * @returns Quoted source material, not evidence of the event date.
+ */
+export function quote(row: MemorySelectionCandidate): string {
   const { excerpt, date, role } = row
   return dateHints(excerpt, date) + `${role ?? 'source'}${date ? ` (statement: ${date})` : ''}: «${excerpt}»`
 }
@@ -339,9 +345,11 @@ export function jointQuestions(rows: readonly MemorySelectionCandidate[], target
  * @param rows - Selected quotes in presentation order.
  * @param targets - Current goals, in the order the user supplied them.
  * @param fresh - Number of new quotes. Previously visible ones only participate in new relations.
+ * @param checkDelivery - In active rank mode, check whether one new quote would mislead without another.
  * @returns Fixed classification questions and a decoder for their positive responses.
  */
-export function evidenceQuestions(rows: readonly MemorySelectionCandidate[], targets: readonly MemoryTarget[], fresh = rows.length) {
+export function evidenceQuestions(rows: readonly MemorySelectionCandidate[], targets: readonly MemoryTarget[], fresh = rows.length,
+  checkDelivery = false) {
   const entries: { key: string; annotation: MemoryAnnotation }[] = []
   const questions: Record<string, ReturnType<typeof question>> = {}
   for (const [target, goal] of targets.entries()) {
@@ -358,6 +366,11 @@ export function evidenceQuestions(rows: readonly MemorySelectionCandidate[], tar
     const kinds = new Set(goal.purposes.flatMap(purpose => byPurpose[purpose] ?? []))
     for (const [a, b] of evidencePairs(rows, [goal])) {
       if (a >= fresh && b >= fresh) continue
+      // A prior quote is not part of this delivery. Its position cannot guard a fresh quote.
+      if (checkDelivery && a < fresh && b < fresh) {
+        add('requires', relations.requires, [a, b])
+        add('requires', relations.requires, [b, a])
+      }
       for (const kind of kinds) {
         add(kind, relations[kind], [a, b])
         if (!['same', 'add', 'average', 'dispute', 'tendency'].includes(kind)) add(kind, relations[kind], [b, a])

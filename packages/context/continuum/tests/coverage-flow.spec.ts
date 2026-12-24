@@ -51,9 +51,9 @@ function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePas
   }
   installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['own'] }), config, () => selector,
     undefined, (_, id) => ({ tags: [], facets: [{ start: 0, end: 4, labels: labels.get(id) ?? [] }] }))
-  async function run(query = 'What did the hotel and train cost in total?') {
+  async function run(query = 'What did the hotel and train cost in total?', pending?: ReturnType<typeof human>) {
     session.append('turn/start', { turn: 1 })
-    const messages = [human(query)]
+    const messages = [human(query), ...(pending ? [pending] : [])]
     const result = await agentEvents(ctx, agent).waterfall('agent/pre-step', {
       messages, turn: 1, step: 1, signal: new AbortController().signal,
     }, () => Promise.resolve({ kind: 'enter' as const, messages }))
@@ -93,6 +93,19 @@ it.each(['off', 'active'] as const)('lets the last lexical hit beyond maxPool re
   expect(result.text).toContain('Violet ink 499.')
 })
 
+it('does not deduplicate a fact against a pending snapshot outside the history budget', async () => {
+  const h = fixture('off')
+  const content = 'The transfer requires a signed receipt.'
+  h.add('transfer', content)
+  const pending = human(content)
+  const snapshot = createUserMessage({ source: { kind: 'runtime-context', form: 'snapshot',
+    sections: [{ name: 'progress', text: content }] }, content: pending.content })
+  const { text } = await h.run('What does the transfer require?', snapshot)
+  expect(text).toContain(content)
+  const view = h.session.snapshotEvents().findLast(event => event.type === 'continuum/history-projection')
+  expect(view?.data.retainedMessageIds).not.toContain(snapshot.id)
+})
+
 it('offers the verified statement date even without a coverage pass, not a date inferred from the purchase', async () => {
   const h = fixture('off')
   const content = 'I bought a train ticket last winter.'
@@ -110,6 +123,24 @@ it('offers the verified statement date even without a coverage pass, not a date 
   }
   await h.run('When did I buy my train ticket?')
   expect(batches[0]).toContainEqual(expect.objectContaining({ id: 'train', date: '2026-01-08', role: 'user', excerpt: content }))
+})
+
+it.each([true, false])('shows only a verified statement date in active rank recall (consistent: %s)', async (consistent) => {
+  const h = fixture('off')
+  const text = 'The maintenance interval changes next quarter.'
+  const entry = h.session.append('user/message', human(text), { surfaceOp: 'append' })
+  const source = { sessionId: h.session.id, eventSeq: entry.seq }
+  h.controller.observe(h.store.create({ id: MemoryId('schedule'), kind: 'fact', content: text, scope: 'own', sourceRefs: [source],
+    sourceTimes: [{ source, role: 'user', sourceSessionIndex: 0, messageIndex: 0, rawMessageIndex: 0,
+      statementTime: { raw: '2025/03/06', value: consistent ? '2025-03-06' : '2025-03-07', precision: 'day',
+        granularity: 'session', zone: 'unspecified' } }],
+  }))
+  h.selector.direct = async (_, query) => [{ text: query, purposes: ['time'] }]
+  h.selector.runtimeConfiguration = () => ({ mode: 'active', selection: 'rank', evidenceSelection: true, minRelevance: 0.7 })
+  const shown = await h.run('When does the maintenance interval change?')
+  expect(shown.text).toContain(text)
+  expect(shown.text).toContain(consistent ? 'User statement; original session: 2025-03-06' : 'User statement; original session date unknown')
+  expect(shown.text).not.toContain('2025-03-07')
 })
 
 it('offers the next duration statement in the same conversation without transferring a different trip', async () => {
@@ -422,6 +453,22 @@ it.each([false, true])('delivers a gap even without room for both the full quote
   expect(text).toContain('membership-unresolved')
   expect(text).not.toContain('I may attend')
   if (selected) expect(text).toContain('delivery-incomplete')
+})
+
+it.each(['quote', 'fact'])('distinguishes a missing quotation from an empty factual lookup (%s)', async (purpose) => {
+  const h = fixture('off')
+  h.add('related', 'The release review happened on Friday.')
+  h.selector.runtimeConfiguration = () => ({ mode: 'active', selection: 'rank', evidenceSelection: true, minRelevance: 0.7 })
+  h.selector.direct = async (_, text) => [{ text, purposes: [purpose] }]
+  h.selector.select = async (_, request) => ({ mode: 'active', outcome: 'jev', selectedIds: [],
+    baselineIds: request.candidates.map(row => row.id), evaluation: thresholdEvidence([]) })
+  const { text } = await h.run('What was the release review recommendation?')
+  expect(text).not.toContain('Friday')
+  if (purpose === 'quote') {
+    expect(text).toContain('history_search')
+    expect(text).toContain('history_read')
+    expect(text).toContain('does not establish absence')
+  } else expect(text).toBe('')
 })
 
 it('delivers a required pair together or reports the missing premise, not an orphaned amount', async () => {

@@ -7,7 +7,7 @@ import type {
 import type { ContinuumHybridTextRanker, L1QueryCategories } from './l1.ts'
 import type { MemoryRecord } from './records.ts'
 import { rankedMemoryCandidate, type MemoryCandidate } from './retrieval.ts'
-import { evidenceMatches, evidenceSpan, evidenceTerms, rankEvidence, searchSubject, withSourcePeers } from './evidence-recall.ts'
+import { evidenceMatches, evidenceSpan, evidenceTerms, exchangePeers, rankEvidence, searchSubject, withSourcePeers } from './evidence-recall.ts'
 
 /** Identify the worker's scoped read conflict without relying on a shared module instance.
  * @param error - Failure returned by the ranking transport.
@@ -146,6 +146,12 @@ function supplementMetadata(draft: HybridDraft, records: readonly MemoryRecord[]
     const key = { recordId: String(record.id), revision: record.revision }
     const span = evidenceSpan(item)
     put({ key, rank: 0, score: 0, matchedTerms, sourceSpans: span ? [span] : [] })
+  }
+  // Only the unrestricted rank pass can offer additional exchanges without displacing ordinary matches.
+  if (request.limits.rankAll) {
+    for (const { record } of exchangePeers(matches, records)) {
+      put({ key: { recordId: record.id, revision: record.revision }, rank: 0, score: 0, matchedTerms: [], sourceSpans: [] })
+    }
   }
   const kept = [...rows.values()].slice(0, maxPool)
   const keys = new Map(kept.map(row => [keyOf(row.key), row.key]))

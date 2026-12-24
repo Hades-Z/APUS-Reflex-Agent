@@ -47,7 +47,7 @@ it.each(['elapsed', 'active-time'])('honours the evaluation recall clock %s acro
     session.append('turn/start', { turn: 1 })
     const agent = { session } as import('@deepseek-ai/dsh-agent').Agent
     if (mode === 'elapsed') {
-      expect(selector.beginRecall).toBeUndefined()
+      expect(selector.beginRecall === undefined).toBe(true)
     } else {
       let now = 0
       const timer = vi.spyOn(performance, 'now').mockImplementation(() => now)
@@ -112,10 +112,12 @@ it.each([
   }
 })
 
-it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'lesson-wrong-version'], ['typesafe', 'work'], ['typesafe', 'work-shadow'], ['typesafe', 'work-invalid'], ['typesafe', 'work-delta'], ['typesafe', 'work-pair'], ['typesafe', 'work-independent'], ['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['typesafe', 'purpose'], ['typesafe', 'turn-budget'], ['typesafe', 'incomplete-labels'], ['typesafe', 'coverage'], ['typesafe', 'unbound'], ['typesafe', 'http-error'], ['openjev', 'invalidate'], ['openjev', 'missing'], ['openjev', 'mismatch'], ['openjev', 'read-error'], ['openjev', 'flush-error'], ['openjev', 'unload-prepared'], ['openjev', 'unload-inflight']] as const)('prepares %s evidence durably with %s', async (protocol, scenario) => {
+it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'lesson-wrong-version'], ['typesafe', 'work'], ['typesafe', 'work-shadow'], ['typesafe', 'work-invalid'], ['typesafe', 'work-delta'], ['typesafe', 'work-pair'], ['typesafe', 'work-independent'], ['typesafe', 'work-grow'], ['typesafe', 'work-shrink'], ['typesafe', 'work-default'], ['typesafe', 'work-limited'], ['typesafe', 'work-bad-budget'], ['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['typesafe', 'purpose'], ['typesafe', 'turn-budget'], ['typesafe', 'incomplete-labels'], ['typesafe', 'coverage'], ['typesafe', 'unbound'], ['typesafe', 'http-error'], ['openjev', 'invalidate'], ['openjev', 'missing'], ['openjev', 'mismatch'], ['openjev', 'read-error'], ['openjev', 'flush-error'], ['openjev', 'unload-prepared'], ['openjev', 'unload-inflight']] as const)('prepares %s evidence durably with %s', async (protocol, scenario) => {
   const unbound = scenario === 'unbound'
   const lesson = scenario.startsWith('lesson')
   const work = scenario.startsWith('work')
+  const adaptive = ['work-grow', 'work-shrink', 'work-default', 'work-limited', 'work-bad-budget'].includes(scenario)
+  const budgetQuestion = adaptive && scenario !== 'work-limited'
   const relation = scenario === 'work-pair' || scenario === 'work-independent'
   const exhausted = scenario === 'turn-budget'
   const partial = scenario === 'incomplete-labels'
@@ -147,7 +149,13 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
       if (work) {
         const preview = stored.events.findLast(event => event.type === 'continuum/history-projection')
         expect(preview?.data).toMatchObject({ work: { phase: 'prepared', ruleVersion: 'work-test' } })
-        expect(Object.keys(input.questions)).toEqual(['work'])
+        expect(Object.keys(input.questions)).toEqual(budgetQuestion ? ['work', 'historyBudget'] : ['work'])
+        if (budgetQuestion) {
+          expect(input.state).toMatchObject({ historyBudget: { min: 1, base: 128, max: 4096 } })
+          const budget = input.questions.historyBudget
+          if (budget?.type !== 'choice') throw new Error('Expected a bounded history decision')
+          expect(Object.keys(budget.criteria).sort()).toEqual(['decrease', 'default', 'increase'])
+        }
         const question = input.questions.work
         if (question?.type !== 'choice') throw new Error('One complete paired classification required')
         const positive = ['g0_gap', 'g0_counter']
@@ -157,7 +165,13 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
         const probabilities = Object.fromEntries(weights.map(([key, value]) => [key, value / total]))
         if (scenario === 'work-invalid') delete probabilities.g0_gap
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ model: 'fixture-model', answers: { work: { type: 'choice', choice: 'g0_counter', confidence: 20 / total, probabilities } } }))
+        const choice = scenario === 'work-grow' ? 'increase' : scenario === 'work-shrink' ? 'decrease' : 'default'
+        const budget = { type: 'choice', choice: scenario === 'work-bad-budget' ? 'unbounded' : choice, confidence: 0.9,
+          probabilities: Object.fromEntries(['decrease', 'default', 'increase'].map(name => [name, name === choice ? 0.9 : 0.05])) }
+        response.end(JSON.stringify({ model: 'fixture-model', answers: {
+          work: { type: 'choice', choice: 'g0_counter', confidence: 20 / total, probabilities },
+          ...(budgetQuestion ? { historyBudget: budget } : {}),
+        } }))
         return
       }
       const prepared = stored.events.findLast(event => event.type === 'continuum/memory-decision')
@@ -215,14 +229,18 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
       } },
       { id: 'continuum-jev', name: 'cordis:relevance', config: {
         mode: 'active', selection: scenario === 'evidence' || coverage ? 'rank' : 'threshold', evidenceSelection: scenario === 'evidence' || coverage || purpose,
-        ...(work ? { workDecision: { mode: 'active', maxQuestions: 2, maxWaitMs: 4000, ruleVersion: 'work-test', logOdds: 2 } } : {}),
+        ...(work ? { workDecision: { mode: 'active', maxQuestions: scenario === 'work-limited' ? 1 : 2,
+          maxWaitMs: 4000, ruleVersion: 'work-test', logOdds: 2 } } : {}),
         ...(exhausted ? { maxRecallQuestions: 17 } : {}),
         timeoutMs: 5000, maxRequestBytes: 32768, sessionDataClasses: ['workspace'],
         privacyPolicy: { mode: 'controlled', approvedRemoteIds: ['fixture-provider'], approvedRemoteDataClasses: ['workspace'] },
       } },
       { id: 'continuum-memory', name: 'cordis:memory', config: {
-        ...(relation ? { historyRetainTokens: 128 } : {}),
-        ...(work || lesson ? { sharing: 'session', workContext: { mode: scenario === 'work-shadow' ? 'shadow' : 'active', maxRefs: 16, maxBytes: 8192, maxAgeMs: 60000, advice: true } } : {}),
+        ...(relation || adaptive ? { historyRetainTokens: 128 } : {}),
+        ...(work || lesson ? { sharing: 'session', workContext: {
+          mode: scenario === 'work-shadow' ? 'shadow' : 'active', maxRefs: 16, maxBytes: 8192, maxAgeMs: 60000, advice: !adaptive,
+          ...(adaptive ? { historyRetainRange: { min: 1, max: 4096 } } : {}),
+        } } : {}),
         ...(coverage ? { evidenceCoverageMode: 'active' } : {}),
         ...(purpose ? { evidenceRecall: true, sharing: 'session' } : {}),
         enabled: true, mode: 'active', admission: 'explicit', scopes: ['workspace'], maxCandidates: 8, maxExcerptBytes: 200, maxTotalBytes: 2048,
@@ -235,12 +253,12 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
         jev: Jev, relevance: ContinuumJev, memory: ContinuumMemory,
       })
     })
-    const recorder = work ? installRequestDispatchRecorder(ctx) : undefined
+    const recorder = work || scenario === 'purpose' ? installRequestDispatchRecorder(ctx) : undefined
     if (scenario === 'work-delta') ctx.tools.register(defineContentToolFixture({
       name: 'check_status', description: 'Check the current operation.', parameters: {},
       async execute() { return [{ type: 'text', text: 'Confirmation still pending' }] },
     }))
-    const reply = work ? 'Submitted, but readback failed.'.repeat(relation ? 90 : 1) : 'saved'
+    const reply = work ? 'Submitted, but readback failed.'.repeat(relation || adaptive ? 90 : 1) : 'saved'
     const adapter = new MockAdapter([textResponse(reply),
       ...(scenario === 'work-delta' ? [toolCallResponse('poll', 'check_status', {})] : []),
       ...(purpose ? [toolCallResponse('memory-1', 'memory_search', { query: 'release PIN only', limit: 1 })] : []),
@@ -285,7 +303,13 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
       expect(view.messages.map(message => [message.id, message.role, message.content]))
         .toEqual(sent.map(message => [message.id, message.role, message.content]))
       expect(events.filter(event => event.type === 'continuum/memory-decision')).toHaveLength(0)
-      expect(events.findLast(event => event.type === 'continuum/history-projection')?.data.retainedMessageIds).toEqual(sent.map(m => m.id))
+      const finalView = events.findLast(event => event.type === 'continuum/history-projection')?.data
+      expect(finalView?.retainedMessageIds).toEqual(sent.map(m => m.id))
+      if (adaptive) {
+        expect(finalView?.historyRetainTokens).toBe(scenario === 'work-grow' ? 4096 : scenario === 'work-shrink' ? 1 : 128)
+        expect(JSON.stringify(sent).includes(reply)).toBe(scenario === 'work-grow')
+        expect(JSON.stringify(sent).includes(sourceText)).toBe(scenario !== 'work-shrink')
+      }
       return
     }
     const firstRequest = adapter.requests[0]?.messages ?? []
@@ -411,6 +435,18 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
       expect(JSON.stringify(found)).toContain('premise for previous excerpt 1')
       expect(JSON.stringify(found)).not.toContain('Release date is Friday.')
       expect(adapter.requests[2]?.messages.some(message => message.source?.kind === 'continuum-memory')).toBe(true)
+      await recorder?.whenSettled(sessionId)
+      recorder?.()
+      const events = agent.session.snapshotEvents()
+      const dispatch = events.findLast(event => event.type === 'llm/dispatch')
+      if (!dispatch) throw new Error('Missing dispatch after the lookup')
+      const sent = adapter.requests[2]!.messages
+      const view = await buildRequestView(ctx, { sessionId, dispatchSeq: dispatch.seq })
+      expect(view.messages.map(message => [message.id, message.role, message.content]))
+        .toEqual(sent.map(message => [message.id, message.role, message.content]))
+      const projectedSteps = events.flatMap(event => event.type === 'continuum/history-projection'
+        && event.data.turn === dispatch.data.turn ? [event.data.step] : [])
+      expect(projectedSteps).toEqual([1, 2])
       expect(recalled?.source).toMatchObject({ recordIds: ['b'] })
       expect(JSON.stringify(recalled)).toContain('Goal 1: direct')
       expect(JSON.stringify(recalled)).toContain('Release date is Friday.')

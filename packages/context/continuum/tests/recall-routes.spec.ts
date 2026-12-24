@@ -183,6 +183,55 @@ describe('recall route orchestration', () => {
     expect((await buildHybridDraft(ranker({ draft: unsettled }), options, signal)).candidateKeys).toEqual([])
   })
 
+  it('uses each matching turn to nominate its own reply and follow-up without borrowing a different conversation', async () => {
+    const fact = (id: string, index: number, content: string, role: 'user' | 'assistant' = 'user', segment = 1): MemoryRecord => {
+      const source = { sessionId, eventSeq: SessionSeq(index + 10) }
+      return { ...record(id, content), sourceRefs: [source], sourceTimes: [{ source, role, sourceSessionIndex: segment,
+        messageIndex: index, rawMessageIndex: index, statementTime: null }] }
+    }
+    const authorized = [
+      fact('initial', 0, 'The relay has two options.'),
+      fact('second', 4, 'Which relay setting uses copper?'),
+      fact('reply', 5, 'Use the left terminal.', 'assistant'),
+      fact('update', 6, 'I chose that one instead.'),
+      fact('unrelated', 8, 'Next, draw a circle.'),
+      fact('boundary', 5, 'This is the other answer.', 'assistant', 2),
+      { ...fact('private', 5, 'Private terminal.', 'assistant'), scope: 'private' },
+      { ...fact('stale', 5, 'The prototype.', 'assistant'), status: 'deactivated' as const },
+    ]
+    const rank = ranker({ draft: draftWith(route('metadata')), fusion: routes => ({
+      fusedCases: routes.flatMap(r => r.rows.map(row => fused(row.key.recordId, row.score))), unranked: [],
+    }) })
+    const options = request({ query: 'Which relay setting did I choose?', authorized,
+      selector: { ...selector, currentSessionId: sessionId }, limits: limits({ rankAll: true }) })
+    const signal = new AbortController().signal
+    const draft = await buildHybridDraft(rank, options, signal)
+    const plan = await completeHybridRecall(rank, draft, { ...options, tags: [] }, signal)
+    const rows = toMemoryCandidates(plan, recordsOf(...authorized), { maxExcerptBytes: 80 }).candidates
+    expect(rows.map(item => item.id).sort()).toEqual(['initial', 'reply', 'second', 'update'])
+    for (const id of ['reply', 'update']) {
+      const peer = rows.find(row => row.id === id)
+      expect(peer?.lexicalHit).toBe(false)
+      expect(peer?.routeFacts.matchedTerms).toEqual([])
+    }
+  })
+
+  it('anchors a bounded excerpt on co-occurring subject terms rather than the first unrelated mention', async () => {
+    const source = record('maintenance', `Pressure readings pending. ${'🌿 archived logs. '.repeat(100)}Pump pressure was not stable.`)
+    const options = request({ query: 'Pump pressure', authorized: [source], selector: { ...selector, currentSessionId: sessionId },
+      limits: limits({ rankAll: true }) })
+    const rank = ranker({ draft: draftWith(route('metadata')), fusion: () => ({
+      fusedCases: [fused('maintenance', 1)], unranked: [],
+    }) })
+    const signal = new AbortController().signal
+    const draft = await buildHybridDraft(rank, options, signal)
+    const plan = await completeHybridRecall(rank, draft, { ...options, tags: [] }, signal)
+    const [candidate] = toMemoryCandidates(plan, recordsOf(source), { maxExcerptBytes: 45 }).candidates
+    expect(candidate?.excerpt).toContain('Pump pressure was not stable.')
+    expect(candidate?.excerpt).toBe(source.content.slice(candidate?.excerptStart, candidate?.excerptEnd))
+    expect(Buffer.byteLength(candidate?.excerpt ?? '')).toBeLessThanOrEqual(45)
+  })
+
   it('reserves a slot for a verified prior readback without replacing the first hit or bypassing fusion', async () => {
     const saved = record('readback', 'Previously verified source.')
     const readback = { id: saved.id, record: saved, score: 0, excerpt: saved.content, excerptStart: 0, excerptEnd: saved.content.length }

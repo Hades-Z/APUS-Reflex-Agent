@@ -2,6 +2,7 @@
 import { createUserMessage, type Message, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import { z } from 'zod'
+import type { RecallBudgetKey } from './context.ts'
 import type { WorkEvidence } from './persistence.ts'
 import type { WorkPlan } from './request-history.ts'
 
@@ -11,6 +12,10 @@ export interface WorkSettings {
   readonly maxBytes: number
   readonly maxAgeMs: number
   readonly advice: boolean
+  /** Optional inclusive limits around the configured recent-history token allowance. */
+  readonly historyRetainRange?: { readonly min: number; readonly max: number } | undefined
+  /** Independent query allowances. Unlisted fields keep their configured value. */
+  readonly recallBudgetRanges?: Readonly<Partial<Record<RecallBudgetKey, { readonly min: number; readonly max: number }>>> | undefined
 }
 
 const workSchema = z.object({

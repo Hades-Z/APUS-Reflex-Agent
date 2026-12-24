@@ -1,4 +1,4 @@
-import type { WorkGroup } from './work-context.ts'
+import type { WorkGroup, WorkSettings } from './work-context.ts'
 import type { WorkEvidence } from './persistence.ts'
 import { observeAssistantSources } from './source-excerpt.ts'
 import type { Context } from '@deepseek-ai/cordis'
@@ -33,13 +33,26 @@ function isCompleteToolGroup(group: readonly Message[]): boolean {
     && results.every(result => result.role === 'tool' && unanswered.delete(result.toolCallId))
 }
 
+function isLookup(name: string): boolean {
+  return name === 'history_read' || name === 'history_search' || name === 'memory_search'
+}
+
+/** Earlier lookups must stand alone. Never elevate a side effect or a failed sibling as evidence. */
+function lookupEvidence(group: readonly Message[]): boolean {
+  const [assistant, ...results] = group
+  return assistant?.role === 'assistant'
+    && assistant.content.every(block => block.type !== 'tool-call' || isLookup(block.name))
+    && results.every(result => result.role === 'tool' && !result.isError
+      && result.content.some(block => block.type === 'text' && block.text.trim()))
+}
+
 /** Only identical, successful, read-only history calls can replace one another as an entire pair. */
 function historyPairKey(group: readonly Message[]): string | undefined {
   const [assistant, result] = group
   if (group.length !== 2 || assistant?.role !== 'assistant' || assistant.content.length !== 1
     || result?.role !== 'tool' || result.isError || !result.content.every(block => block.type === 'text')) return undefined
   const call = assistant.content[0]
-  if (call?.type !== 'tool-call' || (call.name !== 'history_read' && call.name !== 'history_search' && call.name !== 'memory_search')) return undefined
+  if (call?.type !== 'tool-call' || !isLookup(call.name)) return undefined
   return JSON.stringify([call.name, call.arguments, result.content])
 }
 
@@ -62,6 +75,8 @@ export interface WorkPlan {
   readonly evidence?: WorkEvidence
   readonly notice?: string
   readonly shadow?: boolean
+  /** Relative to the configured default, not the preceding step. */
+  readonly budgetChoice?: 'decrease' | 'default' | 'increase' | undefined
 }
 
 /** A tie-breaker for competing groups, not evidence that two commands had the same effect.
@@ -98,6 +113,8 @@ function repeatedOutput(messages: readonly Message[], work: WorkPlan, prices: Re
 
 /** Select complete authorized messages, retaining their original order. */
 export class ContinuumRequestHistory extends RequestHistory {
+  /** Immutable choices for the work judge; it cannot supply its own token count. */
+  readonly historyBudget?: Readonly<{ min: number; base: number; max: number }>
   private readonly work = new WeakMap<Session, WorkPlan>()
 
   /** Bind an immutable selection to one step. Neither comparison nor dispatch repeats its decisions.
@@ -126,7 +143,12 @@ export class ContinuumRequestHistory extends RequestHistory {
    */
   guardLookup(session: Session, callId: ToolCallId, current: () => boolean): void {
     const checks = this.lookupGrants.get(session) ?? new Map<ToolCallId, () => boolean>()
-    checks.set(callId, current)
+    const goal = () => this.ctx.get('sessionProjections')?.stateOf(session, 'goal')?.current?.goal
+    const owner = goal()
+    checks.set(callId, () => {
+      const active = goal()
+      return owner?.id === active?.id && owner?.revision === active?.revision && current()
+    })
     this.lookupGrants.set(session, checks)
   }
 
@@ -165,12 +187,20 @@ export class ContinuumRequestHistory extends RequestHistory {
     private readonly config: {
       readonly answerNotice?: ((session: Session, turn: number, step: number) => string | undefined) | undefined
       readonly historyRetainTokens?: number
+      readonly historyRetainRange?: WorkSettings['historyRetainRange']
       readonly evidenceRecall?: boolean | undefined
       readonly evidenceCoverageMode?: 'off' | 'shadow' | 'active' | undefined
       readonly conflict?: { readonly queryMode?: 'off' | 'shadow' | 'active'; readonly writeMode?: 'off' | 'shadow' | 'active' } | undefined
     },
   ) {
+    const range = config.historyRetainRange
+    const base = config.historyRetainTokens
+    if (range && (base === undefined || ![range.min, base, range.max].every(value => Number.isSafeInteger(value) && value > 0)
+      || range.min > base || base > range.max)) {
+      throw new RangeError('Expected positive integer tokens: historyRetainRange.min <= historyRetainTokens <= historyRetainRange.max')
+    }
     super(ctx)
+    if (range && base !== undefined) this.historyBudget = Object.freeze({ min: range.min, base, max: range.max })
     this.meter = ctx.get('tokenMeter')
     ctx.on('session/event', (session, event) => {
       if (event.type === 'turn/end') {
@@ -229,11 +259,37 @@ export class ContinuumRequestHistory extends RequestHistory {
     } finally { this.bindWork(session, plan) }
   }
 
+  /** Try the same selection as dispatch without appending a projection or advancing source observations.
+   * @param session - Session whose current grants must authorize this view.
+   * @param messages - Original messages available at this position.
+   * @param position - Turn and step being prepared.
+   * @param pending - Accepted input not yet appended to the Session. Only human input is mandatory.
+   * @returns A provisional view; dispatch always checks the current grants again.
+   */
+  preview(
+    session: Session, messages: readonly Message[], position: { turn: number; step: number }, pending: readonly Message[] = [],
+  ): Message[] {
+    const known = new Set(messages.map(message => message.id))
+    const next = pending.filter(message => !known.has(message.id))
+    return this.select(session, next.length ? [...messages, ...next] : messages, position, false, undefined, next)
+  }
+
   override project(
     session: Session,
     messages: readonly Message[],
     position: { readonly turn: number; readonly step: number },
     capture?: (event: SessionEvent<'continuum/history-projection'>) => void,
+  ): Message[] {
+    return this.select(session, messages, position, true, capture)
+  }
+
+  private select(
+    session: Session,
+    messages: readonly Message[],
+    position: { readonly turn: number; readonly step: number },
+    record: boolean,
+    capture?: (event: SessionEvent<'continuum/history-projection'>) => void,
+    pending: readonly Message[] = [],
   ): Message[] {
     const state = this.memory.state()
     const plan = this.work.get(session)
@@ -244,11 +300,19 @@ export class ContinuumRequestHistory extends RequestHistory {
       || live?.notice === message.id || answerNotice === message.id)
     const checks = this.lookupGrants.get(session)
     const revoked = new Set<ToolCallId>()
-    const failed = new Set(messages.flatMap(row => row.role === 'tool' && row.isError ? [row.toolCallId] : []))
+    // Only one unambiguous failure may be shown without a successful lookup's read grant.
+    const results = new Map<ToolCallId, 'failure' | 'success' | 'ambiguous'>()
     for (const message of messages) {
+      if (message.role !== 'tool') continue
+      const id = message.toolCallId
+      results.set(id, results.has(id) ? 'ambiguous' : message.isError ? 'failure' : 'success')
+    }
+    const latestQuestion = messages.findLastIndex(message => message.role === 'user' && message.source.kind === 'user')
+    for (const [index, message] of messages.entries()) {
       if (message.role !== 'assistant') continue
-      if (message.content.some(block => block.type === 'tool-call' && block.name === 'memory_search' && !failed.has(block.id)
-        && (!state.enabled || state.mode !== 'active' || !checks?.get(block.id)?.()))) {
+      if (message.content.some(block => block.type === 'tool-call' && block.name === 'memory_search' && results.get(block.id) !== 'failure'
+        && (results.get(block.id) !== 'success' || index < latestQuestion || !state.enabled || state.mode !== 'active'
+          || !checks?.get(block.id)?.()))) {
         for (const id of toolCallIds(message)) revoked.add(id)
       }
     }
@@ -257,14 +321,17 @@ export class ContinuumRequestHistory extends RequestHistory {
     if (!state.enabled || state.mode !== 'active') {
       return this.config.evidenceRecall ? messages.filter(message => message.source.kind !== 'continuum-memory') : [...messages]
     }
-    const retainTokens = this.config.historyRetainTokens
+    const budget = this.historyBudget
+    const choice = !live?.shadow && live?.budgetChoice
+    const retainTokens = !budget ? this.config.historyRetainTokens
+      : choice === 'increase' ? budget.max : choice === 'decrease' ? budget.min : budget.base
     if (retainTokens === undefined || !Number.isSafeInteger(retainTokens) || retainTokens < 1) {
       throw new Error('Continuum active request history requires a positive historyRetainTokens budget')
     }
     // Existing Session event-read migration is deferred; this view only reads committed source events.
     // oxlint-disable-next-line typescript/no-deprecated
     const events = session.snapshotEvents()
-    if (this.config.evidenceCoverageMode === 'active') observeAssistantSources(session, events)
+    if (record && this.config.evidenceCoverageMode === 'active') observeAssistantSources(session, events)
     const limit = this.limits.get(session)
     const restricted = limit?.turn === position.turn && limit.step === position.step ? limit : undefined
     const permitted = new Set<string>()
@@ -282,6 +349,9 @@ export class ContinuumRequestHistory extends RequestHistory {
       }
       if (Number(event.seq) <= currentTurnStart || event.type !== 'user/message') continue
       if (event.data.source.kind === 'user') mandatory.add(String(event.data.id))
+    }
+    for (const message of pending) {
+      if (message.role === 'user' && message.source.kind === 'user') mandatory.add(message.id)
     }
     const currentGoal = this.ctx.get('sessionProjections')?.stateOf(session, 'goal')?.current?.goal
     let latestRecall: string | undefined
@@ -304,6 +374,11 @@ export class ContinuumRequestHistory extends RequestHistory {
 
     const recent = new Set<string>()
     const lookups = new Set<string>()
+    const currentReads = new Set<string>()
+    const optionalReads: { group: readonly Message[]; cost: number }[] = []
+    let reclaimable = 0
+    let hasLatest = false
+    let pastTail = false
     const lastInput = this.config.evidenceRecall
       ? messages.findLastIndex(message => message.role === 'user' && message.source.kind === 'user' && mandatory.has(String(message.id))) : -1
     const work = !restricted && !live?.shadow ? live : undefined
@@ -319,6 +394,7 @@ export class ContinuumRequestHistory extends RequestHistory {
       || dependency.turn !== position.turn || dependency.step !== position.step
       || dependency.isCurrent?.() === false)) mandatory.delete(latestRecall)
     for (let end = messages.length; end > 0;) {
+      if (pastTail && end <= lastInput + 1) break
       let start = end - 1
       const message = messages[start]
       if (message === undefined) {
@@ -342,6 +418,8 @@ export class ContinuumRequestHistory extends RequestHistory {
             if (lookups.has(key)) continue
             lookups.add(key)
           }
+          const first = group[0]
+          if (!restricted && first && lookupEvidence(group)) currentReads.add(first.id)
         }
       } else {
         if (message.role === 'assistant' && toolCallIds(message).length > 0) continue
@@ -349,6 +427,7 @@ export class ContinuumRequestHistory extends RequestHistory {
         // A stale goal, older recall, or superseded task snapshot never returns through the recent tail.
         if (message.source.kind === 'goal' || message.source.kind === 'continuum-memory' || hasTaskSection(message)) continue
       }
+      if (pastTail && !currentReads.has(group[0]?.id ?? '')) continue
       const cost = group.reduce((total, member) => total + (this.meter?.estimateMessage(member) ?? estimateMessage(member)), 0)
       if (work) {
         if (message.source.kind !== 'continuum-work') nativeRemaining -= cost
@@ -370,14 +449,37 @@ export class ContinuumRequestHistory extends RequestHistory {
         prices.set(JSON.stringify(group.map(member => member.id)), cost)
         continue
       }
-      if (cost > remaining) break
+      if (cost > remaining) {
+        if (restricted || lastInput < 0 || start <= lastInput) break
+        // Beyond a gap only complete, still-readable evidence for the current question may return.
+        pastTail = true
+        if (!currentReads.has(group[0]?.id ?? '') || cost > remaining + reclaimable) continue
+        // Reclaim the oldest optional observations first, only if the entire lookup fits.
+        while (cost > remaining) {
+          const displaced = optionalReads.pop()
+          if (!displaced) break
+          for (const member of displaced.group) recent.delete(member.id)
+          remaining += displaced.cost
+          reclaimable -= displaced.cost
+        }
+      }
+      if (!restricted && lastInput >= 0 && start > lastInput && message.role === 'tool') {
+        const first = group[0]
+        if (hasLatest && first?.role === 'assistant' && first.content.every(block => block.type === 'tool-call' && block.name === 'read')
+          && group.slice(1).every(result => result.role === 'tool' && !result.isError)) {
+          optionalReads.push({ group, cost })
+          reclaimable += cost
+        }
+        hasLatest = true
+      }
       for (const member of group) recent.add(String(member.id))
       remaining -= cost
     }
     if (work) {
       // The live group membership must still match the one whose meaning was assessed.
       const groups = new Map(work.groups.map(group => [group.ids[0], group]))
-      const ranked = work.groups.toSorted((a, b) => a.priority - b.priority)
+      const priority = (group: WorkGroup) => currentReads.has(group.ids[0] ?? '') ? Math.min(group.priority, 1) : group.priority
+      const ranked = work.groups.toSorted((a, b) => priority(a) - priority(b))
       const latest = work.groups[0]
       const receipt = ranked[0]
       // Compare only when the two intact groups compete. New observations and errors take precedence.
@@ -395,7 +497,7 @@ export class ContinuumRequestHistory extends RequestHistory {
       for (const group of candidates) {
         // Observation keys already exclude superseded copies. Distinct stable results can coexist.
         const nominated = (group.related && !hasRelated) || group.recurring
-        if (hasFeedback && group.priority >= 2 && !nominated && !nativeTail.has(group.ids[0] ?? '')) continue
+        if (hasFeedback && priority(group) >= 2 && !nominated && !nativeTail.has(group.ids[0] ?? '')) continue
         const pending = [group]
         const add = new Set<string>()
         let cost = 0
@@ -430,6 +532,7 @@ export class ContinuumRequestHistory extends RequestHistory {
       recent.delete(work.notice)
     }
     const view = messages.filter(message => mandatory.has(String(message.id)) || recent.has(String(message.id)))
+    if (!record) return view
     // The route's window is the one this dispatch just recorded; absent means the fit check cannot run.
     const capacityStatus = session.requestContext()?.contextWindow === undefined ? 'unknown' as const : undefined
     const recorded = session.append('continuum/history-projection', {

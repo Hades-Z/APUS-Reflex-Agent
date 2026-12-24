@@ -194,6 +194,7 @@ async function harness(
     readonly maxPendingWrites?: number
     readonly accessPolicy?: ContinuumConfig['accessPolicy']
     readonly withTool?: boolean
+    readonly withLookup?: boolean
     readonly sharing?: 'scoped' | 'session'
     readonly sessionIndexPool?: { maxOpen: number; maxWriters: number; maxReaders: number }
     readonly projectGrant?: string
@@ -222,6 +223,7 @@ async function harness(
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(AgentLoop, { agents: [] })
   const adapter = new MockAdapter([
+    ...(reopen?.withLookup ? [toolCallResponse('lookup-1', 'memory_search', { query: 'red green setting' })] : []),
     ...(reopen?.withTool ? [toolCallResponse('tool-1', 'check', {})] : []), textResponse('first answer'), textResponse('second answer'),
   ])
   ctx.llm.registerAdapter(['recording'], adapter)
@@ -235,6 +237,10 @@ async function harness(
   if (withTags) await ctx.plugin(TestAdmitter)
   let selector!: TestSelector
   await ctx.plugin({ name: 'test-selector', apply: (ctx) => { selector = new TestSelector(ctx) } })
+  if (reopen?.withLookup) {
+    const mounted: ContinuumMemorySelector = selector
+    mounted.direct = async (_, text) => [{ text, purposes: ['fact'] }]
+  }
   if (reopen?.compare) {
     const backend = new JsonStorageBackend(join(persistenceRoot, 'comparison-store'))
     ctx.provide('storage.backend.json', backend)
@@ -1042,6 +1048,69 @@ describe('hybrid create indexing', () => {
       taxonomy: { version: 'taxonomy-1', sha256: 'a'.repeat(64) }, tags: ['preference'],
     }, new AbortController().signal)
     expect(whole).not.toHaveBeenCalled()
+  })
+
+  it('reuses a verified hybrid answer source without rescoring the unchanged snapshot', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'recheck-snapshot', sharing: 'session', withLookup: true,
+    })
+    const source = sourceMessage(h.agent)
+    const record = h.service.create(h.agent, {
+      id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content: 'red green: expect a steady signal',
+      sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }],
+    })
+    await h.service.whenSettled(h.agent)
+    const { session } = h.agent
+    session.append('turn/start', { turn: 1 })
+    const input = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Check red green.' }] })
+    session.append('user/message', input, { surfaceOp: 'append' })
+    const project = async (step: number) => {
+      const messages = step === 1 ? [input] : []
+      const decision = await agentEvents(h.ctx, h.agent).waterfall('agent/pre-step', {
+        messages, turn: 1, step, signal: new AbortController().signal,
+      }, () => Promise.resolve({ kind: 'enter' as const, messages }))
+      if (decision.kind !== 'enter') throw new Error('Expected authorized access')
+      for (const message of decision.messages) if (message !== input) session.append('user/message', message, { surfaceOp: 'append' })
+      const history = h.ctx.get('requestHistory') as import('@deepseek-ai/dsh-session').RequestHistory | undefined
+      if (!history) throw new Error('Missing hybrid request history')
+      return history.project(session, session.deriveMessages(), { turn: 1, step })
+        .filter(message => message.source.kind === 'continuum-memory').map(message => message.id)
+    }
+    const first = await project(1)
+    expect(first).toHaveLength(1)
+    expect(await project(2)).toEqual(first)
+    expect(h.selector.calls).toBe(1)
+    h.service.deactivate(h.agent, record.id, record.revision)
+    await h.service.whenSettled(h.agent)
+    expect(await project(3)).toEqual([])
+  })
+
+  it('delivers the reloaded hybrid lookup as a paired observation in the next request', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'hybrid-observation', sharing: 'session', withLookup: true,
+    })
+    const source = sourceMessage(h.agent)
+    const content = 'red green calibration: channel delta'
+    const record = h.service.create(h.agent, {
+      id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content,
+      sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }],
+    })
+    await h.service.whenSettled(h.agent)
+    const resolved = await h.service.resolveRecordKeys(h.agent, [{ recordId: record.id, revision: 1 }], new AbortController().signal)
+    expect(resolved[0]?.record).toEqual(record)
+    const choose = h.selector.select.bind(h.selector)
+    h.selector.select = async (agent, input) => input.query === 'red green setting'
+      ? choose(agent, input) : { mode: 'active', outcome: 'jev', baselineIds: [], selectedIds: [], evaluation: thresholdEvidence([]) }
+    h.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Check the instrument.' }] }))
+    await h.agent.whenIdle()
+    expect(h.adapter.requests).toHaveLength(2)
+    expect(JSON.stringify(h.adapter.requests[0]?.messages)).not.toContain(content)
+    const sent = h.adapter.requests[1]!.messages
+    const observation = sent.find(message => message.role === 'tool')
+    expect(observation).toMatchObject({ isError: false })
+    expect(JSON.stringify(observation?.content)).toContain(content)
+    expect(sent.some(message => message.role === 'assistant' && message.content.some(block =>
+      block.type === 'tool-call' && block.name === 'memory_search' && block.id === observation?.toolCallId))).toBe(true)
   })
 
   it('can offer a verified local readback outside the hybrid pool but not a stale or invented revision', async () => {

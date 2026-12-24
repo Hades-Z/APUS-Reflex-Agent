@@ -319,6 +319,10 @@ export const ContinuumConfigFields = {
     maxBytes: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).required(),
     maxAgeMs: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).required(),
     advice: z.boolean().default(false),
+    historyRetainRange: z.union([z.const(undefined), z.object({
+      min: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).required(),
+      max: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).required(),
+    })]),
   })]),
   historyRetainTokens: z.number().step(1).min(1).default(8192),
   /** Bounded parallelism for online and replay judgements; index commits stay in source order. */
@@ -1078,6 +1082,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     super(ctx, 'continuumMemory')
     this.config = config
     assertHybridConfiguration(config)
+    const range = config.workContext?.historyRetainRange
+    if (range && ctx.get('requestHistory') !== undefined) {
+      throw new TypeError('historyRetainRange requires Continuum to provide the request history')
+    }
     if (config.sessionIndexPool) this.sessionIndexes = new SessionIndexPool(config.sessionIndexPool)
     if (config.fullTextSources?.length && (config.executionAdmission !== 'verified'
       || (config.sharing !== 'session' && config.sharing !== 'scoped'))) {
@@ -1141,7 +1149,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       return state.enabled && state.mode === 'active'
     }, config.maxHistoryLookupSteps ?? 16, config.maxStalledLookups ?? 3) : undefined
     if (ctx.get('requestHistory') === undefined) new ContinuumRequestHistory(ctx, this, {
-      answerNotice,
+      answerNotice, historyRetainRange: range,
       evidenceRecall, evidenceCoverageMode: config.evidenceCoverageMode, conflict: config.conflict,
       ...(config.historyRetainTokens === undefined ? {} : { historyRetainTokens: config.historyRetainTokens }),
     })

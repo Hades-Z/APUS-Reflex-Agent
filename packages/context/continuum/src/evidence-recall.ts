@@ -81,32 +81,85 @@ export interface EvidenceHit {
 
 /** Find a literal token in the source, preserving original UTF-16 offsets for both retrieval modes.
  * @param hit - Query terms or the independent source cue for this record.
- * @returns The first matching body span, or no span for metadata-only matches.
+ * @returns The first hit in the sentence matching the most distinct terms, or no span for metadata alone.
  */
 export function evidenceSpan(hit: EvidenceHit): { start: number; end: number } | undefined {
   const terms = hit.anchor ? [hit.anchor] : hit.matchedTerms
-  for (const token of indexedBody(hit.record).matchAll(/[\p{L}\p{N}_-]+/gu)) {
+  if (!terms.length) return undefined
+  const found = new Set<string>()
+  let best: { start: number; end: number } | undefined
+  let first: typeof best
+  let score = 0
+  for (const token of indexedBody(hit.record).matchAll(/[\p{L}\p{N}_-]+|[.!?。！？\r\n]/gu)) {
+    if (/^[.!?。！？\r\n]$/u.test(token[0])) {
+      found.clear()
+      first = undefined
+      continue
+    }
     const value = token[0].toLowerCase()
     const parts = value.split('-')
     for (const term of terms) {
+      if (found.has(term)) continue
       if (value === term || parts.includes(term) || (/^[a-z]{3,}[a-rt-z]$/u.test(term) && parts.includes(`${term}s`))) {
-        return { start: token.index, end: token.index + token[0].length }
-      }
-      if (/[^\p{Script=Latin}\d_-]/u.test(term) && value.includes(term)) {
+        first ??= { start: token.index, end: token.index + token[0].length }
+      } else if (/[^\p{Script=Latin}\d_-]/u.test(term) && value.includes(term)) {
         const offset = value.length === token[0].length ? value.indexOf(term) : 0
-        return { start: token.index + offset, end: token.index + offset + term.length }
+        first ??= { start: token.index + offset, end: token.index + offset + term.length }
+      } else continue
+      found.add(term)
+      if (found.size > score) {
+        best = first
+        score = found.size
+        if (score === terms.length) return best
       }
     }
   }
-  return undefined
+  return best
 }
 
-function sourceGroup(record: MemoryRecord): string | undefined {
+function sourceGroup(record: MemoryRecord, role: 'user' | 'assistant' = 'user'): string | undefined {
   const ref = record.sourceRefs[0]
   const [entry] = record.sourceTimes ?? []
   if (record.kind !== 'fact' || record.sourceRefs.length !== 1 || record.sourceTimes?.length !== 1
-    || entry?.role !== 'user' || entry.source.sessionId !== ref.sessionId || entry.source.eventSeq !== ref.eventSeq) return undefined
+    || entry?.role !== role || entry.source.sessionId !== ref.sessionId || entry.source.eventSeq !== ref.eventSeq) return undefined
   return JSON.stringify([memoryDomain(record), ref.sessionId, entry.sourceSessionIndex])
+}
+
+/** Nominate adjacent parts of a matched exchange, never infer endorsement or lexical relevance.
+ * @param hits - Direct matches from the authorized snapshot, before expanding neighbours.
+ * @param records - Independently readable records in the same session.
+ * @returns Additional candidates only; all must still resolve against the live index and pass selection.
+ */
+export function exchangePeers(hits: readonly EvidenceHit[], records: readonly MemoryRecord[]): EvidenceHit[] {
+  const adjacent = new Set<string>()
+  const direct = new Set(hits.map(hit => hit.record.id))
+  const position = (record: MemoryRecord, offset: number, role: 'user' | 'assistant') => {
+    const time = record.sourceTimes?.[0]
+    if (!time?.role) return undefined
+    const group = sourceGroup(record, time.role)
+    if (!group) return undefined
+    return JSON.stringify([group, time.messageIndex + offset, time.rawMessageIndex + offset, role])
+  }
+  for (const { record, matchedTerms } of hits) {
+    const role = record.sourceTimes?.[0]?.role
+    if (!role || !matchedTerms.some(word => !generic.test(word) && !countContext.test(word))) continue
+    const paired = role === 'user' ? position(record, 1, 'assistant') : position(record, -1, 'user')
+    if (paired) adjacent.add(paired)
+  }
+  const peers: EvidenceHit[] = []
+  for (const record of records) {
+    const role = record.sourceTimes?.[0]?.role
+    if (!role || record.status !== 'active' || direct.has(record.id)) continue
+    const key = position(record, 0, role)
+    if (!key) continue
+    if (!adjacent.has(key)) {
+      // A correction or anaphoric follow-up can omit every noun from the preceding turn.
+      if (role !== 'user' || !adjacent.has(position(record, -1, 'assistant') ?? '')
+        || !/\b(?:it|that|those|these|instead|actually|correction)\b|(?:那个|这个|它|改为|更正)/iu.test(indexedBody(record))) continue
+    }
+    peers.push({ record, matchedTerms: [], score: 0 })
+  }
+  return peers
 }
 
 /** Offer a related user statement only when source metadata and a separate textual cue link it to a hit.

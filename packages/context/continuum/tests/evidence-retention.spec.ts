@@ -2,6 +2,9 @@ import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, createAssistantMessage, createToolResultMessage, ToolCallId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import ToolRuntime from '@deepseek-ai/dsh-tools'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import type { MemoryRecord } from '../src/records.ts'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
   ContinuumMemoryController, ContinuumRequestHistory, MemoryId, MemoryRecordStore,
@@ -76,7 +79,102 @@ function harness(overrides?: {
   return { step, add, original, other, session, controller, projection, fail: () => { fail = true } }
 }
 
+async function lookupFixture() {
+  const ctx = new Context()
+  onTestFinished(() => ctx.fiber.dispose())
+  await ctx.plugin(SystemPrompt)
+  await ctx.plugin(ToolRuntime)
+  const session = Session.create(SessionId('evidence-review'))
+  const agent = { session } as Agent
+  const records = new MemoryRecordStore()
+  const source = session.append('user/message', question('The calibration offset is minus seven.'), { surfaceOp: 'append' })
+  const fact = records.create({ id: MemoryId('offset'), kind: 'fact', scope: 'workspace',
+    content: 'The calibration offset is minus seven.', sourceRefs: [{ sessionId: session.id, eventSeq: source.seq }] })
+  let visible: readonly MemoryRecord[] = [fact]
+  let principal = 'lab'
+  const controller = new ContinuumMemoryController(records, { enabled: true, mode: 'active', reflexMounted: true }, {
+    authority: { resolve: () => ({ scopes: ['workspace'], userPartition: principal }), visible: () => visible },
+  })
+  controller.observe(fact)
+  const selector: ContinuumMemorySelector = {
+    direct: async (_, text) => [{ text, purposes: ['fact'] }],
+    runtimeConfiguration: () => ({ mode: 'active', selection: 'rank', evidenceSelection: true, minRelevance: 0.7 }),
+    select: async (_, { candidates }) => {
+      const ids = candidates.map(row => row.id)
+      return { mode: 'active', baselineIds: ids, selectedIds: ids, outcome: 'jev', evaluation: thresholdEvidence(ids) }
+    },
+  }
+  ctx.provide('continuumMemorySelector', selector)
+  const history = new ContinuumRequestHistory(ctx, controller, { historyRetainTokens: 2048, evidenceRecall: true })
+  installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['workspace'] }), {
+    memorySearchLimit: 2, maxCandidates: 2, maxExcerptBytes: 256, maxTotalBytes: 1024, evidenceRecall: true,
+  }, () => selector)
+  session.append('turn/start', { turn: 1 })
+  const input = question('Verify the instrument reading.')
+  session.append('user/message', input, { surfaceOp: 'append' })
+  const step = (step: number) => agentEvents(ctx, agent).waterfall('agent/pre-step', {
+    messages: [input], turn: 1, step, signal: new AbortController().signal,
+  }, () => Promise.resolve({ kind: 'enter' as const, messages: [input] }))
+  await step(1)
+  const id = ToolCallId('check-offset')
+  const args = { query: 'calibration offset' }
+  const result = await ctx.tools.execute({ name: 'memory_search', callId: id, arguments: args, agent, signal: new AbortController().signal })
+  expect(result.isError).toBeFalsy()
+  expect(JSON.stringify(result.content)).toContain(fact.content)
+  const call = createAssistantMessage({ source: { model: 'test', provider: 'test' },
+    content: [{ type: 'tool-call', id, name: 'memory_search', arguments: JSON.stringify(args) }] })
+  const answer = createToolResultMessage({ callId: id, isError: false, content: result.content })
+  const projected = () => history.project(session, [input, call, answer], { turn: 1, step: 2 }).map(m => m.id)
+  const searchAgain = () => ctx.tools.execute({ name: 'memory_search', callId: ToolCallId('retry-offset'),
+    arguments: { query: 'another observation' }, agent, signal: new AbortController().signal })
+  return { fact, input, call, answer, projected, step, selector, searchAgain, history, session,
+    setVisible: (rows: MemoryRecord[]) => { visible = rows },
+    changeReader: () => { principal = 'other' } }
+}
+
 describe('authorized evidence across steps', () => {
+  it('keeps a rehydrated lookup only while the complete source and its reader are still authorized', async () => {
+    const h = await lookupFixture()
+    const copy = structuredClone(h.fact)
+    h.setVisible([copy])
+    expect(h.projected()).toEqual([h.input.id, h.call.id, h.answer.id])
+    for (const change of [{ content: 'Changed text' }, { revision: 2 }, { scope: 'other' },
+      { sourceRefs: [{ sessionId: SessionId('other'), eventSeq: copy.sourceRefs[0].eventSeq }] as const }]) {
+      h.setVisible([{ ...copy, ...change }])
+      expect(h.projected()).toEqual([h.input.id])
+    }
+    h.setVisible([copy])
+    h.changeReader()
+    expect(h.projected()).toEqual([h.input.id])
+  })
+
+  it('preserves a settled empty follow-up as a scoped result, not as evidence of absence', async () => {
+    const h = await lookupFixture()
+    h.selector.select = async (_, input) => ({ mode: 'active', outcome: 'jev', selectedIds: [],
+      baselineIds: input.candidates.map(row => row.id), evaluation: thresholdEvidence([]) })
+    const result = await h.searchAgain()
+    expect(result.isError).toBeFalsy()
+    expect(JSON.stringify(result.content)).toContain('does not establish absence')
+    const id = ToolCallId('retry-offset')
+    const call = createAssistantMessage({ source: { provider: 'test', model: 'test' },
+      content: [{ type: 'tool-call', id, name: 'memory_search', arguments: JSON.stringify({ query: 'another observation' }) }] })
+    const response = createToolResultMessage({ callId: id, content: result.content, isError: false })
+    const visible = () => h.history.project(h.session, [h.input, h.call, h.answer, call, response], { turn: 1, step: 2 })
+    expect(visible()).toEqual([h.input, h.call, h.answer, call, response])
+    h.changeReader()
+    expect(visible()).toEqual([h.input])
+  })
+
+  it('stops new searches on a failed direction without revoking the settled evidence', async () => {
+    const h = await lookupFixture()
+    h.selector.direct = async () => undefined
+    await h.step(2)
+    expect((await h.searchAgain()).isError).toBe(true)
+    expect(h.projected()).toEqual([h.input.id, h.call.id, h.answer.id])
+    h.setVisible([])
+    expect(h.projected()).toEqual([h.input.id])
+  })
+
   it('lets the next decision recheck a prior fact alongside a new candidate, not the previous answer', async () => {
     const h = harness()
     expect(await h.step(1)).toEqual(['rent'])
