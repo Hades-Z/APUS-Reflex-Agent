@@ -1,6 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
-import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import {
@@ -51,7 +51,7 @@ function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePas
   }
   installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['own'] }), config, () => selector,
     undefined, (_, id) => ({ tags: [], facets: [{ start: 0, end: 4, labels: labels.get(id) ?? [] }] }))
-  async function run(query = 'What did the hotel and train cost in total?', pending?: ReturnType<typeof human>) {
+  async function run(query = 'What did the hotel and train cost in total?', pending?: UserMessage) {
     session.append('turn/start', { turn: 1 })
     const messages = [human(query), ...(pending ? [pending] : [])]
     const result = await agentEvents(ctx, agent).waterfall('agent/pre-step', {
