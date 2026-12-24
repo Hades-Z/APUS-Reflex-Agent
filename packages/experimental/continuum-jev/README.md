@@ -95,7 +95,7 @@ For the same user write and taxonomy, recovery reuses a completed classification
 
 In the same choice question, `needsUpdate` links an earlier statement to group 0 only if that group explicitly qualifies or corrects the same fact. The link uses the original group identifiers. An uncertain relation does not force unrelated evidence into the request.
 
-`recallClock` defaults to `elapsed`. `active-time` requires a finite `maxRecallQuestions` and charges the union of retrieval intervals in a turn, including queueing and durable preparation. A gap spent only running an ordinary tool does not consume this allowance. A restored turn with no trusted balance cannot obtain a new allowance. Cancellation, provider limits and the caller’s own deadline still apply.
+`recallClock` defaults to `elapsed`. The evaluation overlay accepts `CONTINUUM_JEV_RECALL_CLOCK` and `CONTINUUM_JEV_MAX_RECALL_QUESTIONS`. Set the latter to a positive integer before selecting `active-time`. This mode requires a finite `maxRecallQuestions` and charges the union of retrieval intervals in a turn, including queueing and durable preparation. A gap spent only running an ordinary tool does not consume this allowance. A restored turn with no trusted balance cannot obtain a new allowance. Cancellation, provider limits and the caller’s own deadline still apply.
 
 ## Model Experience
 

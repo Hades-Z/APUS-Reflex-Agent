@@ -41,6 +41,41 @@ function reverseKeys(value: unknown): unknown {
 }
 
 describe('prepared-receipt durability checkpoint', () => {
+  it.each(['elapsed', 'active-time'] as const)('checks the %s budget again after a long tool run', async (recallClock) => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('tool-interval'))
+    const jev = provider()
+    ctx.provide('jev', jev as never)
+    ctx.provide('sessionPersistence', { open: async () => ({
+      read: async (offset: number, length: number) => ({ events: session.snapshotEvents().slice(offset, offset + length) }),
+      [Symbol.asyncDispose]: async () => {},
+    }) } as never)
+    await ctx.plugin(ContinuumJevPlugin, { ...config, recallClock, maxRecallQuestions: 4, recallTimeoutMs: 30000 })
+    const selector = ctx.get('continuumMemorySelector')!
+    const agent = { session } as Agent
+    const read = async () => {
+      const close = selector.beginRecall?.(agent, 1)
+      try { return await selector.select(agent, input, new AbortController().signal) } finally { close?.() }
+    }
+    let now = 0
+    const timer = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    try {
+      session.append('turn/start', { turn: 1 })
+      expect((await read()).selectedIds).toEqual(['b'])
+      now += 90000
+      if (recallClock === 'elapsed') {
+        expect((await read()).failure).toBe('deadline')
+        expect(jev.calls).toHaveLength(1)
+      } else {
+        expect((await read()).selectedIds).toEqual(['b'])
+        expect((await read()).failure).toBe('question-budget')
+        expect(jev.calls).toHaveLength(2)
+      }
+    } finally { timer.mockRestore() }
+  })
+
   it.each([undefined, 30_000])('accounts for routing and expansion once with an explicit or inherited deadline (%s)', async (recallTimeoutMs) => {
     const ctx = new Context()
     contexts.push(ctx)

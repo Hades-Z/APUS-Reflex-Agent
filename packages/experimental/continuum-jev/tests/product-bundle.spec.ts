@@ -451,6 +451,7 @@ it('loads evaluation Continuum defaults through the product Loader', async () =>
   expect(effectiveConfig(entries.find(entry => entry.options.id === 'continuum-jev'))).toMatchObject({
     mode: 'active',
     selection: 'rank',
+    relevanceConcurrency: 1,
     privacyPolicy: {
       mode: 'cloud-approved',
       cloudApproval: true,

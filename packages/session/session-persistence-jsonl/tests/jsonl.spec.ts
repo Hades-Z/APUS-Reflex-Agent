@@ -1546,6 +1546,62 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
 
 
 
+  it('reuses verified raw events across appends but refuses a damaged committed prefix', async () => {
+    const header = meta('raw-live-readback', '/work')
+    const path = rawLogPath(root, header.cwd, header.id)
+    const log = oneTurnLog()
+    await using writer = await ctx.sessionPersistence.create(header)
+    await writer.append(log.slice(0, 3))
+    const first = await readAll(ctx.sessionPersistence, header.id)
+    await writer.append(log.slice(3))
+    const next = await readAll(ctx.sessionPersistence, header.id)
+    expect(next.events).toEqual(log)
+    expect(first.events).toEqual(log.slice(0, 3))
+    expect(next.events[1]).toBe(first.events[1])
+    expect(Object.isFrozen(next.events[3]?.data)).toBe(true)
+
+    await writer.append([{ type: 'turn/start', seq: SessionSeq(6), time: 9, data: { turn: 2 } }])
+    const damaged = await readFile(path)
+    damaged[damaged.indexOf(0x0A) + 1] = 0
+    await writeFile(path, damaged)
+    await expect(readAll(ctx.sessionPersistence, header.id)).rejects.toThrow(/unparsable committed event/)
+  })
+
+  it('keeps an incomplete raw line out of the next readback checkpoint', async () => {
+    const header = meta('raw-partial-line', '/work')
+    const path = rawLogPath(root, header.cwd, header.id)
+    const log = oneTurnLog()
+    await using writer = await ctx.sessionPersistence.create(header)
+    await writer.append(log.slice(0, 3))
+    const first = await readAll(ctx.sessionPersistence, header.id)
+    const suffix = eventLines(log.slice(3)) + '\n'
+    await appendFile(path, suffix.slice(0, 20))
+    const partial = await readAll(ctx.sessionPersistence, header.id)
+    expect(partial.events).toEqual(first.events)
+    expect(partial.events[0]).toBe(first.events[0])
+    await appendFile(path, suffix.slice(20))
+    const complete = await readAll(ctx.sessionPersistence, header.id)
+    expect(complete.events).toEqual(log)
+    expect(complete.events[0]).not.toBe(partial.events[0])
+    await appendFile(path, JSON.stringify({ type: 'future/required', seq: 6, time: 7, data: {} }) + '\n')
+    await expect(readAll(ctx.sessionPersistence, header.id)).rejects.toThrow(/future\/required/)
+  })
+
+  it.each([0, 1])('reads the full raw log when a prefix cannot fit in %i bytes', async (maxReadbackBytes) => {
+    const limited = new Context()
+    liveContexts.push(limited)
+    await limited.plugin(JsonlSessionPersistence, { root, compression: 'none', maxReadbackBytes })
+    const header = meta('raw-readback-budget', '/work')
+    const log = oneTurnLog()
+    await using writer = await limited.sessionPersistence.create(header)
+    await writer.append(log.slice(0, 3))
+    const first = await readAll(limited.sessionPersistence, header.id)
+    await writer.append(log.slice(3))
+    const next = await readAll(limited.sessionPersistence, header.id)
+    expect(next.events).toEqual(log)
+    expect(next.events[0]).not.toBe(first.events[0])
+  })
+
   it('reads one current file revision once for concurrent readers and sees the next append', async () => {
     const header = meta('current-singleflight', '/work')
     const path = rawLogPath(root, header.cwd, header.id)

@@ -64,6 +64,8 @@ export interface AutoEvalMonitorOptions {
     readonly prepare?: (
       entries: readonly MonitorEnvelope[], signal: AbortSignal, finishing: boolean,
     ) => Promise<(signal: AbortSignal) => Promise<unknown>>
+    /** Maximum time to collect a partial history batch before reading it back. Zero or absent disables waiting. */
+    readonly replayReadDelayMs?: number
     /** Independent deadline for encoding, sending, and each receipt lookup. */
     readonly attemptTimeoutMs: number
     /** Reads one receipt query for the accepted position; unset skips closure confirmation. */
@@ -135,6 +137,8 @@ interface ActiveRun {
   queue: (QueuedRecord | RootRange)[]
   /** Whether a scheduled drain is already queued on the microtask queue. */
   draining: boolean
+  /** One non-sliding read deadline for the first queued replay range. */
+  replayReadTimer?: ReturnType<typeof setTimeout>
   error: Error | undefined
   messageBound?: true
   /** Monotonic start of terminal handling for live runs with timing enabled. Never used to date an event. */
@@ -150,6 +154,8 @@ interface ActiveRun {
 
 /** Release the live Session without closing the delivery queue that outlives it. */
 function detachSession(run: ActiveRun): void {
+  clearTimeout(run.replayReadTimer)
+  delete run.replayReadTimer
   const { unwatch, withdraw } = run
   delete run.unwatch
   delete run.withdraw
@@ -166,6 +172,7 @@ interface RootRange {
   through: number
   history: Set<number>
   capturedAt?: number
+  readDue?: number
 }
 
 interface RangeTiming {
@@ -217,6 +224,8 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     if (automatic !== undefined && (
       !Number.isSafeInteger(automatic.maxAttempts) || automatic.maxAttempts < 1
       || !Number.isSafeInteger(automatic.retryDelayMs) || automatic.retryDelayMs < 0 || automatic.retryDelayMs > 0x7fffffff
+      || (automatic.replayReadDelayMs !== undefined && (!Number.isSafeInteger(automatic.replayReadDelayMs)
+        || automatic.replayReadDelayMs < 0 || automatic.replayReadDelayMs > 0x7fffffff))
       || (automatic.localTimeoutMs !== undefined && (!Number.isSafeInteger(automatic.localTimeoutMs)
         || automatic.localTimeoutMs < 1 || automatic.localTimeoutMs > 0x7fffffff))
       || !Number.isSafeInteger(automatic.attemptTimeoutMs) || automatic.attemptTimeoutMs < 1 || automatic.attemptTimeoutMs > 0x7fffffff
@@ -565,6 +574,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     }
     delete run.replayPrefix
     this.bindTurn(session, identity, messageId, true)
+    if (run.queue.length) this.scheduleDrain(run)
   }
 
   private bindTurn(session: Session, identity: NativeRunIdentity, messageId: string, replay?: true): void {
@@ -878,6 +888,8 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
       } else {
         range = { seq, through: seq, history: new Set() }
         if (process.env.DSH_HISTORY_DIAGNOSTICS === '1') range.capturedAt = performance.now()
+        const wait = this.options.automaticDelivery.replayReadDelayMs
+        if (prefix && wait) range.readDue = performance.now() + wait
         run.queue.push(range)
       }
       if (record.attributes['monitor.source_phase'] === 'history_replay') range.history.add(seq)
@@ -933,7 +945,23 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     }
     while (run.queue.length > 0 && run.pending < this.options.pendingHandoffs) {
       const first = run.queue[0]
-      if (run.pending && first && 'through' in first) break
+      if (first && 'through' in first) {
+        if (run.pending) break
+        // Only an unbound replay can wait. A second queue entry is an ordering barrier.
+        if (!run.ended && run.replayPrefix && run.queue.length === 1 && first.readDue !== undefined
+          && first.through - first.seq + 1 < Math.min(this.options.pendingHandoffs, this.options.limits.batchItems)) {
+          const remaining = first.readDue - performance.now()
+          if (remaining > 0) {
+            run.replayReadTimer ??= setTimeout(() => {
+              delete run.replayReadTimer
+              this.scheduleDrain(run)
+            }, Math.ceil(remaining))
+            break
+          }
+        }
+        clearTimeout(run.replayReadTimer)
+        delete run.replayReadTimer
+      }
       const next = run.queue.shift()
       if (next) this.startWrite(run, next)
     }
@@ -991,7 +1019,7 @@ export default class AutoEvalMonitorBackend extends SessionTelemetryBackend {
     const started = process.env.DSH_HISTORY_DIAGNOSTICS === '1' ? performance.now() : undefined
     if (started !== undefined) run.finishStarted = started
     const backlog = started === undefined ? undefined : run.outbox.status().pending
-    if (run.messageBound && this.options.deliveryIndex && this.options.automaticDelivery) {
+    if ((run.messageBound || run.replayPrefix) && this.options.deliveryIndex && this.options.automaticDelivery) {
       const live = this.host.sessions.get(SessionId(run.root))
       if (live && this.registry.of(live) === run.identity) run.finalFlush = this.host.sessions.flush(live)
     }

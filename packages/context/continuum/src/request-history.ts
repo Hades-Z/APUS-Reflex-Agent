@@ -1,3 +1,4 @@
+import type { WorkGroup } from './work-context.ts'
 import type { WorkEvidence } from './persistence.ts'
 import { observeAssistantSources } from './source-excerpt.ts'
 import type { Context } from '@deepseek-ai/cordis'
@@ -56,7 +57,7 @@ function estimateRequestWithoutMeter(request: GenerateOptions): number {
 export interface WorkPlan {
   readonly turn: number
   readonly step: number
-  readonly groups: readonly { readonly ids: readonly string[]; readonly priority: number; readonly requires?: readonly string[] }[]
+  readonly groups: readonly WorkGroup[]
   readonly current: () => boolean
   readonly evidence?: WorkEvidence
   readonly notice?: string
@@ -303,6 +304,8 @@ export class ContinuumRequestHistory extends RequestHistory {
       ? messages.findLastIndex(message => message.role === 'user' && message.source.kind === 'user' && mandatory.has(String(message.id))) : -1
     const work = !restricted && !live?.shadow ? live : undefined
     const prices = new Map<string, number>()
+    const nativeTail = new Set<string>()
+    const failures = new Set<string>()
     // Track the original recent window separately. Host messages never enter the work classifier.
     let nativeRemaining = retainTokens
     let remaining = retainTokens
@@ -349,6 +352,12 @@ export class ContinuumRequestHistory extends RequestHistory {
           }
           continue
         }
+        const first = group[0]
+        if (first && nativeRemaining >= 0) {
+          nativeTail.add(first.id)
+          if (group.some(member => member.role === 'tool' && (member.isError || member.content.some(block =>
+            block.type === 'text' && /\bexit (?:code|status):?\s*-?[1-9]/iu.test(block.text))))) failures.add(first.id)
+        }
         prices.set(JSON.stringify(group.map(member => member.id)), cost)
         continue
       }
@@ -369,7 +378,15 @@ export class ContinuumRequestHistory extends RequestHistory {
         ranked.splice(ranked.indexOf(latest), 1)
         ranked.unshift(latest)
       }
-      for (const group of ranked) {
+      // Keep the existing error context ahead of optional lookups. A latest result still goes first.
+      const protectedGroup = (item: WorkGroup) => item === latest || failures.has(item.ids[0] ?? '')
+      const candidates = failures.size ? ranked.toSorted((a, b) => Number(protectedGroup(b)) - Number(protectedGroup(a))) : ranked
+      let hasFeedback = false
+      let hasRelated = false
+      for (const group of candidates) {
+        // Observation keys already exclude superseded copies. Distinct stable results can coexist.
+        const nominated = (group.related && !hasRelated) || group.recurring
+        if (hasFeedback && group.priority >= 2 && !nominated && !nativeTail.has(group.ids[0] ?? '')) continue
         const pending = [group]
         const add = new Set<string>()
         let cost = 0
@@ -390,6 +407,8 @@ export class ContinuumRequestHistory extends RequestHistory {
         }
         if (cost > remaining) continue
         for (const id of add) recent.add(id)
+        if (group.ids.length > 1 && add.size) hasFeedback = true
+        if (group.related && add.size) hasRelated = true
         remaining -= cost
       }
     }

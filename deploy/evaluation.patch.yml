@@ -195,6 +195,9 @@
         # which records the model sees.
         mode: !!js 'process.env.CONTINUUM_JEV_MODE || "active"'
         selection: rank
+        # Long tool runs may use active-time only with an explicit per-turn question limit.
+        recallClock: !!js 'process.env.CONTINUUM_JEV_RECALL_CLOCK ?? "elapsed"'
+        maxRecallQuestions: !!js 'process.env.CONTINUUM_JEV_MAX_RECALL_QUESTIONS === undefined ? undefined : Number(process.env.CONTINUUM_JEV_MAX_RECALL_QUESTIONS)'
         # Paired options use one question per record. Never fall back to the split legacy route.
         batchTagScoring: !!js 'process.env.CONTINUUM_JEV_NO_MATCH_TAGS === "true" || process.env.CONTINUUM_JEV_SINGLE_QUESTION_TAGS === "true" || process.env.CONTINUUM_JEV_BATCH_TAG_SCORING === "true"'
         singleQuestionTags: !!js 'process.env.CONTINUUM_JEV_NO_MATCH_TAGS === "true" || process.env.CONTINUUM_JEV_SINGLE_QUESTION_TAGS === "true"'

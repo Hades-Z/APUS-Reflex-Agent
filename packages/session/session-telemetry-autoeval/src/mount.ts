@@ -27,6 +27,8 @@ export interface Config {
   /** Additional disk slots for unconfirmed batches or recovery, within maxQueueBytes. */
   readonly reserveQueueItems?: number
   readonly batchItems: number
+  /** Maximum delay in milliseconds before reading back a partial automatic replay batch. */
+  readonly replayReadDelayMs?: number
   /** Optional maximum UTF-8 bytes of one JSON request body. */
   readonly batchBytes?: number
   readonly maxAttempts: number
@@ -47,6 +49,7 @@ export const Config: z<Config> = z.object({
   summaryRequestBytes: z.number().step(1).min(1),
   maxStartupRecoverySessionBytes: z.number().step(1).min(1),
   batchBytes: z.number().step(1).min(1),
+  replayReadDelayMs: z.number().step(1).min(0).max(0x7fffffff).default(5_000),
   batchItems: z.number().step(1).min(1).required(), maxAttempts: z.number().step(1).min(1).required(),
   retryDelayMs: z.number().step(1).min(0).required(), attemptTimeoutMs: z.number().step(1).min(1).required(),
   localTimeoutMs: z.number().step(1).min(1).max(0x7fffffff),
@@ -82,6 +85,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       ...(config.batchBytes === undefined ? {} : { batchBytes: config.batchBytes }) },
     automaticDelivery: {
       maxAttempts: config.maxAttempts, retryDelayMs: config.retryDelayMs, attemptTimeoutMs: config.attemptTimeoutMs,
+      ...(config.replayReadDelayMs === undefined ? {} : { replayReadDelayMs: config.replayReadDelayMs }),
       ...(config.localTimeoutMs === undefined ? {} : { localTimeoutMs: config.localTimeoutMs }),
       prepare: (batch, signal, ended) => sink.prepare(batch, signal, ended ? finishing : encoder),
       lookup: sink.lookup,

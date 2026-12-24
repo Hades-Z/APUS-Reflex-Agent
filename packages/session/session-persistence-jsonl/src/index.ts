@@ -797,13 +797,16 @@ class JsonlSessionPersistence extends SessionPersistence {
       if (digest.copy().digest('hex') === prior.digest) resumable = prior
     }
     let continuation: SessionLogScanner | undefined
+    const budget = this.config.maxReadbackBytes ?? 0
+    const retain = budget > 0 && this.tracker.hasWriter(expectedId)
+      && (this.compression === 'zstd' || buffer.byteLength <= budget)
+      ? (scanner: SessionLogScanner) => { continuation = scanner } : undefined
     try {
       if (this.compression === 'zstd') {
-        const reuse = (this.config.maxReadbackBytes ?? 0) > 0 && this.tracker.hasWriter(expectedId)
-        parsed = await this.readZstdPrefix(buffer, signal, resumable, reuse ? (scanner) => { continuation = scanner } : undefined)
+        parsed = await this.readZstdPrefix(buffer, signal, resumable, retain)
       } else {
         signal?.throwIfAborted()
-        const { meta, inheritedEventCount, events, committedBytes } = scanLog(buffer)
+        const { meta, inheritedEventCount, events, committedBytes } = scanLog(buffer, resumable?.scanner, retain)
         signal?.throwIfAborted()
         parsed = {
           meta,
@@ -861,7 +864,7 @@ class JsonlSessionPersistence extends SessionPersistence {
       const verifiedPrefixBytes = resumable?.bytes ?? 0
       process.stderr.write(`DSH_HISTORY_DIAG_JSONL ${JSON.stringify({
         readBytes: timing.readBytes, hashedBytes, verifiedPrefixBytes,
-        decodedBytes: buffer.length - (continuation ? verifiedPrefixBytes : 0),
+        decodedBytes: buffer.length - (this.compression === 'none' || continuation ? verifiedPrefixBytes : 0),
         validatedEvents: suffix.length, reusedEvents: reused,
         readMs: loaded - timing.started, verifyMs: performance.now() - loaded,
       })}\n`)

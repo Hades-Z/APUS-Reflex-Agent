@@ -5,7 +5,8 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { boot } from '@deepseek-ai/dsh-app-boot'
+import { fileURLToPath } from 'node:url'
+import { boot, loadOptionalPatches } from '@deepseek-ai/dsh-app-boot'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import LlmRuntime, { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
@@ -24,6 +25,46 @@ import { bundledTaxonomy, loadTaxonomy } from '../src/taxonomy.ts'
 
 const bundledTaxonomySnapshot = loadTaxonomy(bundledTaxonomy)
 import { expect, it, vi } from 'vitest'
+
+it.each(['elapsed', 'active-time'])('honours the evaluation recall clock %s across an idle tool interval', async (mode) => {
+  const root = await mkdtemp(join(tmpdir(), 'continuum-clock-'))
+  let ctx: Context | undefined
+  try {
+    vi.stubEnv('CONTINUUM_JEV_RECALL_CLOCK', mode === 'elapsed' ? undefined : mode)
+    vi.stubEnv('CONTINUUM_JEV_MAX_RECALL_QUESTIONS', mode === 'elapsed' ? undefined : '48')
+    vi.stubEnv('CONTINUUM_MEMORY_TAGS_PATH', fileURLToPath(new URL('../config/l1-memory-tags-interface-children.json', import.meta.url)))
+    const path = fileURLToPath(new URL('../../../../deploy/evaluation.patch.yml', import.meta.url))
+    const insert = (loadOptionalPatches('test', path) ?? []).flatMap(row => row.insert ?? [])
+      .filter(entry => entry.id === 'continuum-jev').map(entry => ({ ...entry, name: 'cordis:relevance' }))
+    const configPath = join(root, 'cordis.yml')
+    await writeFile(configPath, JSON.stringify([{ id: 'sessions', name: 'cordis:sessions' }]))
+    ctx = await boot('test', configPath, [{ insert }], (context) => {
+      Object.assign(context.loader.builtins, { relevance: ContinuumJev, sessions: SessionStore })
+    })
+    const selector = ctx.get('continuumMemorySelector')!
+    expect(selector.runtimeConfiguration?.().mode).toBe('active')
+    const session = ctx.sessions.create(SessionId('clock-evaluation'))
+    session.append('turn/start', { turn: 1 })
+    const agent = { session } as import('@deepseek-ai/dsh-agent').Agent
+    if (mode === 'elapsed') {
+      expect(selector.beginRecall).toBeUndefined()
+    } else {
+      let now = 0
+      const timer = vi.spyOn(performance, 'now').mockImplementation(() => now)
+      try {
+        const close = selector.beginRecall?.(agent, 1)
+        now += 6000
+        expect(close?.()).toBe(174000)
+        now += 240000
+        expect(selector.beginRecall?.(agent, 1)()).toBe(174000)
+      } finally { timer.mockRestore() }
+    }
+  } finally {
+    vi.unstubAllEnvs()
+    await ctx?.fiber.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 it.each([{}, { selection: 'rank' }, { selection: 'threshold' }] as const)('mounts an active Loader entry with selection %j', async (selection) => {
   const root = await mkdtemp(join(tmpdir(), 'continuum-active-config-'))

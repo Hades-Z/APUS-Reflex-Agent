@@ -12,10 +12,25 @@ import AgentRegistry from '@deepseek-ai/dsh-agent'
 import Jev from '../../../experimental/apus-dsh-jev-plugin/src/index.ts'
 import ContinuumMemory from '../src/service.ts'
 import { ContinuumRequestHistory } from '../src/request-history.ts'
+import { applyWorkAnswers, prepareWork } from '../src/work-context.ts'
 import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 
 const contexts: Context[] = []
 afterEach(async () => { await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose())) })
+
+function workPair(key: string, name: string, args: object, text: string) {
+  const id = ToolCallId(key)
+  return [createAssistantMessage({ source: { provider: 'test', model: 'test' },
+    content: [{ type: 'tool-call', name, arguments: JSON.stringify(args), id }] }),
+  createToolResultMessage({ callId: id, content: [{ type: 'text', text }], isError: false })] as const
+}
+
+function workPlan(messages: readonly ReturnType<typeof workPair>[number][]) {
+  const time = Date.now()
+  const refs = messages.map(({ id }, index) => ({ id, time, turn: 1, step: Math.floor(index / 2) + 1 }))
+  return prepareWork({ turn: 1, refs }, messages, { mode: 'active', maxRefs: 64, maxBytes: 4096, maxAgeMs: 60000, advice: false },
+    { turn: 1, step: messages.length / 2 + 1 }, () => true)
+}
 
 function user(text: string) {
   return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
@@ -191,6 +206,127 @@ describe('Continuum request history', () => {
     history.bindWork(session, { ...point, current: () => true,
       groups: [latest, receipt, prior].map((group, i) => ({ ids: group.map(m => m.id), priority: [0, -1, 2][i]! })) })
     expect(history.project(session, [...prior, ...receipt, ...latest], point)).toEqual(change === 'repeat' ? receipt : latest)
+  })
+
+  it.each([
+    ['git switch -c preview', 'Created and selected preview', true],
+    ['git checkout -b preview', '已切换到新分支 preview', true],
+    ['git switch preview', 'Switched to branch preview\n[exit code: 1]', false],
+    ['git switch preview', 'Switched to branch preview\n[timed out after 200ms]', false],
+    ['git status', 'Switched to branch preview', false],
+    ['git switch preview || echo unavailable', 'unavailable', false],
+    ['git switch preview; echo done', 'done', false],
+    ['git status; git switch preview', 'aktiver Zweig: preview', true],
+    ['git switch preview && ls | sort', 'active', true],
+    ['git switch preview | sort', 'active', false],
+    ['git switch -c preview; git status', '新分支：preview', true],
+    ['git switch -c preview; ls | sort', '新分支：preview', true],
+    ['git switch -c preview | sort', 'preview', false],
+  ] as const)('binds a workspace operation to its invocation, not the wording of %s: %s', (command, text, expected) => {
+    const messages = workPair('first', 'bash', { command }, text)
+    expect(workPlan(messages).groups[0]?.priority === -1).toBe(expected)
+  })
+
+  it('distinguishes file windows but invalidates all old windows on a native edit', () => {
+    const first = workPair('first', 'read', { file_path: 'notes', offset: 3, limit: 2 }, 'first')
+    const other = workPair('other', 'read', { file_path: 'notes', offset: 8, limit: 2 }, 'second')
+    const repeat = workPair('repeat', 'read', { file_path: 'notes', limit: 2, offset: 3 }, 'latest')
+    const edit = workPair('edit', 'edit', { file_path: 'notes' }, 'changed')
+    expect(workPlan([...first, ...other, ...repeat]).groups.map(g => g.ids[0])).toEqual([repeat[0].id, other[0].id])
+    expect(workPlan([...first, ...other, ...edit]).groups.map(g => g.ids[0])).toEqual([edit[0].id])
+  })
+
+  it('keeps new feedback and an earlier error when their combined cost displaces a receipt', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    for (const plugin of [LlmRuntime, SessionStore, SessionProjectionRegistry, TokenMeter]) await ctx.plugin(plugin)
+    const session = ctx.sessions.create(SessionId('work-feedback'))
+    const receipt = workPair('operation', 'write', { file_path: 'out' }, 'created'.repeat(100))
+    const failure = workPair('error', 'bash', { command: 'make' }, 'failed'.repeat(80) + '\n[exit code: 1]')
+    const latest = workPair('new', 'read', { file_path: 'trace' }, 'new evidence'.repeat(55))
+    const native = [...receipt, ...failure, ...latest]
+    const cost = (pair: typeof latest) => pair.reduce((n, m) => n + ctx.tokenMeter.estimateMessage(m), 0)
+    const historyRetainTokens = cost(receipt) + Math.max(cost(failure), cost(latest))
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) },
+      { historyRetainTokens })
+    const plan = workPlan(native)
+    history.bindWork(session, plan)
+    expect(history.project(session, native, plan)).toEqual([...failure, ...latest])
+  })
+
+  it('uses a verified result from any tool but never upgrades a failure or a disputed result', () => {
+    const result = workPair('publish', 'make_artifact', {}, 'Artifact ready')
+    const inspect = workPair('inspect', 'read', { file_path: 'README' }, 'notes')
+    const plan = workPlan([...result, ...inspect])
+    const rank = (tags: string[]) => applyWorkAnswers(plan, {
+      phase: 'settled', ruleVersion: 'fixture', requestDigest: 'fixture', groups: [result.map(m => m.id)], labels: [tags],
+    }, false).plan.groups.at(-1)?.priority
+    expect(rank(['result', 'verified'])).toBe(-1)
+    expect(rank(['result', 'verified', 'counter'])).toBe(0)
+    const failed = workPair('failed', 'bash', { command: 'make' }, '[exit code: 2]')
+    const guarded = applyWorkAnswers(workPlan([...failed, ...inspect]), {
+      phase: 'settled', ruleVersion: 'fixture', requestDigest: 'fixture', groups: [failed.map(m => m.id)], labels: [['result', 'verified']],
+    }, false)
+    expect(guarded.plan.groups.at(-1)?.priority).not.toBe(-1)
+  })
+
+  it('uses the last observed follow-up of a repeated lookup instead of padding the window', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    for (const plugin of [LlmRuntime, SessionStore, SessionProjectionRegistry, TokenMeter]) await ctx.plugin(plugin)
+    const session = ctx.sessions.create(SessionId('work-lookup'))
+    const cue = workPair('start', 'read', { file_path: 'config' }, 'inputs')
+    const needed = workPair('expected', 'read', { file_path: 'spec' }, 'expected behaviour')
+    const filler = workPair('other', 'read', { file_path: 'log' }, 'other lines '.repeat(200))
+    const latest = workPair('latest', 'read', { file_path: 'config' }, 'inputs')
+    const native = [...cue, ...needed, ...filler, ...latest]
+    const budget = [...filler, ...latest].reduce((n, m) => n + ctx.tokenMeter.estimateMessage(m), 0)
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) },
+      { historyRetainTokens: budget })
+    const plan = workPlan(native)
+    history.bindWork(session, plan)
+    expect(history.project(session, native, plan)).toEqual([...needed, ...latest])
+    const older = workPair('noise', 'read', { file_path: 'old' }, 'unrelated')
+    const withoutCue = [...older, ...filler, ...needed, ...latest]
+    const unrelated = workPlan(withoutCue)
+    history.bindWork(session, unrelated)
+    expect(history.project(session, withoutCue, unrelated)).toEqual([...needed, ...latest])
+  })
+
+  it.each([true, false])('recovers an older repeated result across an oversized gap only when stable: %s', async (stable) => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    for (const plugin of [LlmRuntime, SessionStore, SessionProjectionRegistry, TokenMeter]) await ctx.plugin(plugin)
+    const session = ctx.sessions.create(SessionId('work-reuse'))
+    const args = { command: 'inspect --state' }
+    const prior = workPair('prior', 'bash', args, stable ? 'available' : 'pending')
+    const result = workPair('result', 'bash', args, 'available')
+    const gap = workPair('gap', 'read', { file_path: 'log' }, 'detail '.repeat(5000))
+    const latest = workPair('latest', 'read', { file_path: 'next' }, 'instructions')
+    const native = [...prior, ...result, ...gap, ...latest]
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) },
+      { historyRetainTokens: 1024 })
+    const plan = workPlan(native)
+    history.bindWork(session, plan)
+    expect(history.project(session, native, plan)).toEqual(stable ? [...result, ...latest] : [...latest])
+  })
+
+  it('retains distinct stable observations together without sending older copies', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    for (const plugin of [LlmRuntime, SessionStore, SessionProjectionRegistry, TokenMeter]) await ctx.plugin(plugin)
+    const session = ctx.sessions.create(SessionId('independent-reuse'))
+    const a = (id: string) => workPair(id, 'read', { file_path: 'spec' }, 'contract')
+    const b = (id: string) => workPair(id, 'bash', { command: 'inspect' }, 'state')
+    const newest = [...a('third'), ...b('fourth')]
+    const gap = workPair('big', 'read', { file_path: 'data' }, 'detail '.repeat(5000))
+    const note = workPair('next', 'read', { file_path: 'note' }, 'next')
+    const native = [...a('first'), ...b('second'), ...newest, ...gap, ...note]
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) },
+      { historyRetainTokens: 1024 })
+    const plan = workPlan(native)
+    history.bindWork(session, plan)
+    expect(history.project(session, native, plan)).toEqual([...newest, ...note])
   })
 
   it('keeps the current runtime policies even when the work selection has no matching reference', async () => {

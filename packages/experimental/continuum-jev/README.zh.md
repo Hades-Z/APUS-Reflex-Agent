@@ -95,7 +95,7 @@ bundle 将 Reflex 服务设为 `mode: active`，并使用受控出站策略，�
 
 同一道选择题中的 `needsUpdate` 判断第 0 组是否明确更正或限定了前面记录中的同一事实。只有肯定判定才按原始组标识绑定依赖。关系不明时，不要求无关材料一起进入请求。
 
-`recallClock` 默认采用连续计时 `elapsed`。`active-time` 要求有限的 `maxRecallQuestions`，按同一轮检索时间区间的并集计时，包含排队和持久化确认。普通工具独占的时间不消耗这份额度。恢复时无法核实余额的旧轮次不能获得新额度。取消、提供方限制和调用方自身期限仍然生效。
+`recallClock` 默认采用连续计时 `elapsed`。评测配置可通过 `CONTINUUM_JEV_RECALL_CLOCK` 和 `CONTINUUM_JEV_MAX_RECALL_QUESTIONS` 指定计时方式与每轮题数上限。选择 `active-time` 前须将后者设为正整数。此模式要求有限的 `maxRecallQuestions`，按同一轮检索时间区间的并集计时，包含排队和持久化确认。普通工具独占的时间不消耗这份额度。恢复时无法核实余额的旧轮次不能获得新额度。取消、提供方限制和调用方自身期限仍然生效。
 
 ## Model Experience
 

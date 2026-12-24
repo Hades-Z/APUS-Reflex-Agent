@@ -46,26 +46,62 @@ export function workProjection(settings: WorkSettings): ProjectionDefinition<'co
 }
 
 export interface WorkGroup {
-  readonly ids: string[]
+  readonly ids: readonly string[]
   readonly priority: number
+  readonly related?: boolean
+  readonly recurring?: boolean
+  readonly resultCandidate?: boolean
   readonly requires?: readonly string[]
 }
 
+interface Observation {
+  key?: string
+  file?: string
+  window?: boolean
+  transition?: boolean
+  masked?: boolean
+  target?: string
+  paths?: readonly string[]
+}
+
+/** Record the requested window, not a claim about how much of it was returned. */
+function fileObservation(file: string, start?: number, count?: number): Observation {
+  return { file, window: start !== undefined, key: JSON.stringify(['file', file, start, count]) }
+}
+
 /** Identify repeated observations and workspace transitions, never grant execution permission. */
-function observation(tool: string, args: string): { key?: string; transition?: boolean } {
+function observation(tool: string, args: string): Observation {
   let value: unknown
   try { value = JSON.parse(args) } catch { return {} }
   if (!value || typeof value !== 'object') return {}
   if (tool === 'read' || tool === 'write' || tool === 'edit') {
-    if ('path' in value && typeof value.path === 'string' && value.path) return { key: `file:${value.path}` }
+    const path = 'path' in value ? value.path : undefined
+    const file = 'file_path' in value ? value.file_path : path
+    if (typeof file !== 'string' || !file || (path !== undefined && path !== file)) return {}
+    if (tool !== 'read') return fileObservation(file)
+    const offset = 'offset' in value ? value.offset : 1
+    const limit = 'limit' in value ? value.limit : undefined
+    if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 1
+      || (limit !== undefined && (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1))) return {}
+    return fileObservation(file, offset, limit)
   }
   if (tool === 'bash' && 'command' in value && typeof value.command === 'string') {
     const command = value.command.trim()
-    const read = /^(?:cat|sed[ \t]+-n[ \t]+(['"]?)\d+(?:,\d+)?p\1)[ \t]+(?:--[ \t]+)?([\w./][\w./-]*)$/u.exec(command)
-    if (read?.[2]) return { key: `file:${read[2]}` }
-    // A workspace switch makes old file contents unsafe even when its outcome is unavailable.
-    const transition = /(?:^|[;&|\n])\s*git\s+(?:-C\s+\S+\s+)?(?:checkout|switch|reset|restore|rebase|merge)(?:\s|$)/u.test(command)
-    return { key: `command:${command}`, transition }
+    const read = /^(?:cat|sed[ \t]+-n[ \t]+(['"]?)(\d+)(?:,(\d+))?p\1)[ \t]+(?:--[ \t]+)?([\w./][\w./-]*)$/u.exec(command)
+    if (read?.[4]) {
+      if (!read[2]) return fileObservation(read[4])
+      return fileObservation(read[4], Number(read[2]), Number(read[3] ?? read[2]) - Number(read[2]) + 1)
+    }
+    const change = /(?:^|[;&|\n])\s*git\s+(?:-C\s+\S+\s+)?(?:checkout|switch|reset|restore|rebase|merge)(?=\s|$)/u.exec(command)
+    const suffix = change && command.slice(change.index + change[0].length)
+    // A pipeline after && belongs to the following command, not to this operation.
+    const piped = suffix !== null && (/^[^&;\n]*\|/u.test(suffix) || suffix.includes('||'))
+    const masked = piped || (suffix !== null && /[;\n]/u.test(suffix))
+    const target = masked && suffix && !piped
+      ? /^\s+-[bBcC]\s+['"]?([\w./-]+)['"]?(?:\s|;|$)/u.exec(suffix)?.[1] : undefined
+    // A matching path nominates an earlier group; it never proves the file is unchanged.
+    const paths = command.match(/(?:[\w.-]+\/)+[\w.-]+|[\w-]+\.[\w-]+/gu) ?? []
+    return { key: `command:${command}`, transition: !!change, paths, masked, ...(target ? { target } : {}) }
   }
   return {}
 }
@@ -84,6 +120,15 @@ export function prepareWork(state: WorkState, messages: readonly Message[], sett
   const refs = new Map(state.refs.slice(-settings.maxRefs).filter(row => row.time >= earliest).map(row => [row.id, row]))
   const groups: WorkGroup[] = []
   const observed = new Set<string>()
+  // Only the current turn can supply a previously observed follow-up to a repeated lookup.
+  const cues = new Set<string>()
+  const paths = new Set<string>()
+  const followUps = new Set<string>()
+  const latestLookup = new Map<string, { id: string; step: number; text: string }>()
+  const stable = new Set<string>()
+  let next: { step: number; id: string } | undefined
+  const touched = new Set<string>()
+  const replaced = new Set<string>()
   let workspaceChanged = false
   let latestReceipt = false
   let results: Extract<Message, { role: 'tool' }>[] = []
@@ -104,26 +149,70 @@ export function prepareWork(state: WorkState, messages: readonly Message[], sett
     if (message.role !== 'assistant') continue
     const calls = message.content.filter(block => block.type === 'tool-call')
     const observations = calls.map(call => observation(call.name, call.arguments))
-    const stale = observations.some(({ key }) => key !== undefined && (observed.has(key) || (workspaceChanged && key.startsWith('file:'))))
-    for (const { key, transition } of observations) {
+    let related = false
+    if (ref.turn === position.turn) {
+      for (const [index, item] of observations.entries()) {
+        const { key, transition } = item
+        // Match the two most recent actual returns, not a predicted next call or any older matching text.
+        const call = calls[index]
+        if (key && !workspaceChanged && !transition && call && (call.name === 'read' || call.name === 'bash')) {
+          const newer = latestLookup.get(key)
+          const result = feedback.find(row => row.toolCallId === call.id)
+          const block = result?.content.length === 1 ? result.content[0] : undefined
+          if (newer) latestLookup.delete(key)
+          if (block?.type === 'text' && block.text && !result?.isError) {
+            if (newer && newer.step !== ref.step && newer.text === block.text) stable.add(newer.id)
+            else if (!observed.has(key)) latestLookup.set(key, { id: message.id, step: ref.step, text: block.text })
+          }
+        }
+        if (!workspaceChanged) {
+          for (const path of item.file ? [item.file] : item.paths ?? []) {
+            if (ref.step === position.step - 1) paths.add(path)
+            else if (paths.has(path)) related = true
+          }
+        }
+        if (!key || transition) continue
+        if (ref.step === position.step - 1) cues.add(key)
+        else if (cues.delete(key) && next?.step === ref.step + 1) followUps.add(next.id)
+      }
+      next = { step: ref.step, id: message.id }
+    }
+    const stale = observations.some(({ key, file, window }) => (key !== undefined && observed.has(key))
+      || (file !== undefined && (workspaceChanged || replaced.has(file) || (!window && touched.has(file)))))
+    for (const { key, file, window, transition } of observations) {
+      if (file) {
+        touched.add(file)
+        if (!window) replaced.add(file)
+      }
       if (key !== undefined) observed.add(key)
       if (transition) workspaceChanged = true
     }
     // An unknown relationship is not a dependency. A known replacement still wins before ranking.
     if (stale) continue
-    // A confirmed transition is a historical event, not a claim about the current checkout.
+    // A transition is worth reviewing even in an unfamiliar locale. Never infer success or current state.
     // Pair by call id so another command's output cannot promote this group.
-    const receipt = !latestReceipt && ref.turn === position.turn && calls.some((call, index) => {
-      const result = feedback.find(row => row.toolCallId === call.id)
-      if (!result || result.isError) return false
+    const paired = calls.map(call => feedback.find(row => row.toolCallId === call.id))
+    const usable = ref.turn === position.turn && calls.length > 0 && calls.length === feedback.length
+      && paired.every(result => result && !result.isError && !result.content.some(block => block.type === 'text'
+        && /\[(?:exit code: (?!0\])|timed out |killed by signal:|stopped:|still running )/iu.test(block.text)))
+    const resultCandidate = usable && observations.every(item => !item.masked)
+    const receipt = !latestReceipt && usable && calls.some((call, index) => {
       if (call.name === 'write' || call.name === 'edit') return true
-      return observations[index]?.transition && result.content.some(block => block.type === 'text'
-        && /^(?:Switched to |HEAD is now at |Already on )/mu.test(block.text))
+      const item = observations[index]
+      if (!item?.transition) return false
+      // Later shell commands can hide the exit status. Only elevate evidence tied to this target.
+      return paired[index]?.content.some(block => block.type === 'text' && block.text.trim()
+        && (!item.masked || (item.target && block.text.split(/[^\w./-]+/u).includes(item.target))))
     })
     if (receipt) latestReceipt = true
-    groups.push({ ids, priority: receipt ? -1 : groups.length === 0 ? 0 : 2 })
+    groups.push({ ids, priority: receipt ? -1 : groups.length === 0 ? 0 : 2, related, resultCandidate })
   }
-  return { ...position, current, groups }
+  return { ...position, current, groups: groups.map((group) => {
+    const id = group.ids[0]
+    if (!id || group.priority !== 2) return group
+    if (followUps.has(id)) return { ...group, priority: 1 }
+    return group.resultCandidate && stable.has(id) ? { ...group, recurring: true } : group
+  }) }
 }
 
 /** Keep the whole quoted group or skip it. Never pass reasoning blocks or a history lookup back for classification.
@@ -194,7 +283,10 @@ export function applyWorkAnswers(plan: WorkPlan, evidence: WorkEvidence, advice:
     const anchor = matches[0]
     const correction = anchor && anchor !== group && anchor.ids[0] && tags.includes('needsUpdate')
       && JSON.stringify(anchor.ids) === JSON.stringify(evidence.groups[0]) ? anchor.ids[0] : undefined
-    return { ...group, priority: Math.min(priority, group.priority),
+    const disputed = priority === 0 || tags.includes('needsUpdate')
+    const verified = group.resultCandidate && !disputed && tags.includes('result') && tags.includes('verified')
+    const rank = verified ? -1 : disputed && group.priority < 0 ? 0 : Math.min(priority, group.priority)
+    return { ...group, priority: rank,
       ...(correction ? { requires: [...group.requires ?? [], correction] } : {}) }
   })
   if (!advice || !gaps.size) return { plan: { ...plan, groups, evidence } }

@@ -21,9 +21,10 @@ const history = [
   { role: 'assistant' as const, content: 'I will remember that.' },
   { role: 'user' as const, content: 'He moved to Paris.' },
 ]
+const nativeHistory = history.map(({ role, content }) => ({ role, content: [{ type: 'text' as const, text: content }] }))
 
 describe('verified settled history reuse through the SDK server', () => {
-  it('rebinds the old prefix without repeating historical judgements', async () => {
+  it.each(['events', 'reference'] as const)('rebinds a nonzero replay prefix via %s without repeating historical judgements', async (source) => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-sdk-history-reuse-'))
     let context: Context | undefined
     try {
@@ -73,14 +74,14 @@ describe('verified settled history reuse through the SDK server', () => {
       const server = new HarnessSdkJsonRpcServer(context, {
         request: async () => { throw new Error('unexpected host request') },
         notify: () => {},
-      }, { recordLlmDispatch: true, debugHistoryReplay: true })
+      }, { recordLlmDispatch: true, debugHistoryReplay: true, approvalPolicy: 'never' })
       const initialized = await server.initialize({ cwd: root, provider: 'recording', model: 'recording' })
       expect(initialized.capabilities).toContain('history-reuse-v1')
       const oldSessionId = 'old-replay-session'
       const oldReplayId = 'old-replay-id'
       console.log('reuse-test: before old replay')
       const oldResult = await server.handleRequest('debug/session/replay-history', {
-        sessionId: oldSessionId, replayId: oldReplayId, historyMessages: history,
+        sessionId: oldSessionId, replayId: oldReplayId, historyMessages: nativeHistory,
       })
       expect(oldResult).toMatchObject({ canPrompt: true })
       console.log('reuse-test: old replay complete')
@@ -90,7 +91,7 @@ describe('verified settled history reuse through the SDK server', () => {
       const start = oldEvents.findIndex(event => event.type === 'debug/history-replay-intent')
       const end = oldEvents.findLastIndex(event => event.type === 'debug/history-replay'
         && event.data.receipt.canPrompt)
-      expect(start).toBeGreaterThanOrEqual(0)
+      expect(start).toBeGreaterThan(0)
       expect(end).toBeGreaterThan(start)
       const newSessionId = 'new-replay-session'
       const newReplayId = 'new-replay-id'
@@ -99,7 +100,7 @@ describe('verified settled history reuse through the SDK server', () => {
         sessionId: newSessionId, replayId: newReplayId, historyMessages: history,
         settledReuse: {
           sourceSessionId: oldSessionId, sourceReplayId: oldReplayId,
-          sourceEvents: oldEvents.slice(start, end + 1),
+          ...(source === 'events' ? { sourceEvents: oldEvents.slice(start, end + 1) } : { sourceThroughSeq: oldEvents[end]?.seq }),
         },
       })
       expect(newResult).toMatchObject({ canPrompt: true, sessionId: newSessionId, replayId: newReplayId })

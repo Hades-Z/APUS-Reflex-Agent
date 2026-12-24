@@ -109,6 +109,53 @@ it.each(['replay', 'manual', 'sdk'] as const)('bounds root copies and delivers a
   }
 })
 
+it.each([30_000, 25])('drains a partial replay range on finish or after %i ms', async (replayReadDelayMs) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-replay-coalesce-'))
+  const ctx = new Context()
+  const storage = new JsonStorageBackend(join(root, 'queue'))
+  const sent: MonitorEnvelope[] = []
+  try {
+    const index = await storage.kv.open({ name: 'index', version: 1, tables: ['runs'], hasGlobal: false, layout: 'per-record' })
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'sessions'), compression: 'zstd' })
+    await ctx.plugin(AutoEvalMonitorBackend, {
+      kv: storage.kv, deliveryIndex: index, limits: { maxBytes: 65536, batchItems: 4 }, pendingHandoffs: 8,
+      automaticDelivery: { maxAttempts: 1, retryDelayMs: 1, attemptTimeoutMs: 2000, replayReadDelayMs },
+      send: async (batch) => {
+        sent.push(...batch)
+        return { status: 'accepted', durable: true, count: batch.length }
+      },
+    })
+    const backend = ctx.sessionTelemetry
+    if (!(backend instanceof AutoEvalMonitorBackend)) throw new Error('native monitor did not mount')
+    const session = ctx.sessions.create(SessionId('replay-batched'))
+    await using _writer = await ctx.sessionPersistence.create(session.header)
+    await backend.beginReplay(session, { runId: 'coalesce', triggerKind: 'evaluation', traceUserId: 'qa' })
+    const start = Number(session.seq)
+    const read = vi.spyOn(ctx.sessionPersistence, 'open')
+    const rows = () => sent.filter(row => row.source_session_id === session.id).map(row => row.seq)
+    for (let turn = 1; turn <= 3; turn++) {
+      backend.withReplaySource(session, () => session.append('turn/start', { turn }))
+      backend.withReplaySource(session, () => session.append('turn/end', { turn, reason: { kind: 'completed' } }))
+      if (turn === 1 && replayReadDelayMs === 30_000) {
+        await ctx.sessions.flush(session)
+        expect(read).not.toHaveBeenCalledWith(session.id, 'read')
+      }
+      if (turn === 2) await vi.waitFor(() => { expect(rows()).toEqual([start, start + 1, start + 2, start + 3]) })
+    }
+    if (replayReadDelayMs === 25) await vi.waitFor(() => { expect(rows()).toHaveLength(6) })
+    await backend.finish('coalesce', 'succeeded')
+    await vi.waitFor(() => { expect(sent.at(-1)?.final).toBe(true) })
+    expect(rows()).toEqual(Array.from({ length: 6 }, (_, i) => start + i))
+    expect(read.mock.calls.filter(([id, mode]) => id === session.id && mode === 'read')).toHaveLength(2)
+  } finally {
+    vi.restoreAllMocks()
+    await ctx.fiber.dispose()
+    await storage.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 it('retains a summary request captured between two live log ranges', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-online-summary-'))
   const ctx = new Context()

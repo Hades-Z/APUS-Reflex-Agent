@@ -531,17 +531,26 @@ export class SessionLogScanner {
 }
 
 /**
- * Parse a complete or torn JSONL buffer into its preserved event prefix. This
- * compatibility wrapper supplies the first record separately, then delegates
- * event rows to {@link SessionLogScanner}.
- *
- * @param buffer - the raw bytes of the log file (header line first).
+ * Parse raw JSONL, resuming only from a verified, complete record boundary.
+ * @param buffer - the stable file including its header and any torn tail.
+ * @param verified - exclusive scanner for a byte-identical prefix of this file.
+ * @param retain - receives the scanner only when every input byte was committed.
  * @returns the header, preserved event prefix, and byte offset safe to append at.
  */
-export function scanLog(buffer: Buffer): SessionLogScan {
-  const headerEnd = buffer.indexOf(0x0A)
-  if (headerEnd === -1) throw new Error('empty or header-less session log')
-  const scanner = new SessionLogScanner(buffer.subarray(0, headerEnd + 1))
-  scanner.write(buffer.subarray(headerEnd + 1))
-  return scanner.finish()
+export function scanLog(
+  buffer: Buffer,
+  verified?: SessionLogScanner,
+  retain?: (scanner: SessionLogScanner) => void,
+): SessionLogScan {
+  let scanner = verified
+  if (!scanner) {
+    const headerEnd = buffer.indexOf(0x0A)
+    if (headerEnd === -1) throw new Error('empty or header-less session log')
+    scanner = new SessionLogScanner(buffer.subarray(0, headerEnd + 1))
+  }
+  scanner.write(buffer.subarray(scanner.checkpoint().inputBytes))
+  if (!retain || scanner.checkpoint().committedBytes !== buffer.byteLength) return scanner.finish()
+  const prefix = scanner.snapshot()
+  retain(scanner)
+  return prefix
 }

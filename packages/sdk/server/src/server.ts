@@ -581,7 +581,7 @@ function settledReplayReuse(value: unknown, params: Pick<DebugHistoryReplayParam
     : params.historyTimeline === undefined || canonicalHistoryJson(storedTimeline) !== canonicalHistoryJson(params.historyTimeline)) {
     throw new TypeError('settledReuse timeline does not match the accepted messages')
   }
-  new HistoryReplayWriter(sourceReplayId, params.historyMessages).verifyPrefix(events.slice(Number(first.seq) + 1))
+  new HistoryReplayWriter(sourceReplayId, params.historyMessages).verifyPrefix(events.slice(1))
   if (events.some(event => event.type === 'llm/dispatch' || event.type === 'tool/call' || event.type === 'tool/result'
     || event.type === 'agent/inbox/spliced')) {
     throw new TypeError('settledReuse cannot contain an old answer, tool result, or current-query dispatch')
