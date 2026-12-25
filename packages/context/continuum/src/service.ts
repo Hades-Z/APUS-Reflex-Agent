@@ -251,6 +251,13 @@ export const ContinuumConfigFields = {
   taskGrant: z.string().min(1),
   sharedGrant: z.string().min(1),
   evidenceRecall: z.boolean().default(false),
+  evidencePlan: z.union([z.const(undefined), z.object({
+    mode: z.union([z.const('off'), z.const('shadow'), z.const('active')]).default('off'),
+    scanRefs: z.union([z.const(undefined), z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER)]),
+    maxRetainedRefs: z.union([z.const(undefined), z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER)]),
+    pageRows: z.union([z.const(undefined), z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER)]),
+    pointBudget: z.union([z.const(undefined), z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER)]),
+  })]),
   maxHistoryLookupSteps: z.number().step(1).min(1).default(16),
   maxStalledLookups: z.number().step(1).min(1).default(3),
   evidenceCoverageMode: z.union([z.const('off'), z.const('shadow'), z.const('active')]).default('off'),
@@ -1090,6 +1097,13 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     super(ctx, 'continuumMemory')
     this.config = config
     assertHybridConfiguration(config)
+    const plan = config.evidencePlan
+    if (plan?.mode === 'active') {
+      if (ctx.get('requestHistory') !== undefined) throw new TypeError('evidencePlan requires Continuum request history')
+      if (plan.pageRows !== undefined && (!plan.maxRetainedRefs || plan.pageRows > plan.maxRetainedRefs)) {
+        throw new RangeError('evidencePlan.pageRows requires maxRetainedRefs and must not exceed it')
+      }
+    }
     const recallBudgets = resolveRecallBudgets(config.workContext)
     const range = config.workContext?.historyRetainRange
     if ((range || recallBudgets) && ctx.get('requestHistory') !== undefined) {
@@ -1158,7 +1172,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         scope.sessionProjections.register(workProjection({ ...work, maxRefs: recallBudgets?.maxRefs?.max ?? work.maxRefs }))
       })
     }
-    const evidenceRecall = scoped || config.evidenceRecall === true || config.evidenceCoverageMode === 'active'
+    const evidenceRecall = scoped || config.evidenceRecall === true || config.evidenceCoverageMode === 'active' || plan?.mode === 'active'
     const answerNotice = scoped && evidenceRecall ? installLookupBudget(ctx, () => {
       const state = this.state()
       return state.enabled && state.mode === 'active'
@@ -1166,7 +1180,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     recallBudgets?.maxStalledLookups?.base ?? config.maxStalledLookups ?? 3, lookupStepLimits, lookupProgress) : undefined
     if (ctx.get('requestHistory') === undefined) new ContinuumRequestHistory(ctx, this, {
       answerNotice, historyRetainRange: range,
-      evidenceRecall, evidenceCoverageMode: config.evidenceCoverageMode, conflict: config.conflict,
+      evidenceRecall, evidencePlan: config.evidencePlan, historyAllowed: () => this.permitted('readback') && this.permitted('recall'),
+      evidenceCoverageMode: config.evidenceCoverageMode, conflict: config.conflict,
       ...(config.historyRetainTokens === undefined ? {} : { historyRetainTokens: config.historyRetainTokens }),
     })
     // An empty selection cannot carry guidance. Keep it separate from source-backed memory and its byte budget.
@@ -1235,7 +1250,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         maxCandidates: config.maxCandidates, maxExcerptBytes: config.maxExcerptBytes, maxTotalBytes: config.maxTotalBytes,
         evidenceCoverageMode: config.evidenceCoverageMode, maxSourceReads: config.maxSourceReads,
         maxEvidencePasses: config.maxEvidencePasses,
-        evidenceRecall, candidatePool: config.candidatePool, maxPool: config.maxPool, maxRerankCandidates: config.maxRerankCandidates,
+        evidenceRecall, evidencePlan: config.evidencePlan, candidatePool: config.candidatePool,
+        maxPool: config.maxPool, maxRerankCandidates: config.maxRerankCandidates,
         admission: config.admission ?? 'explicit',
         trace: config.trace, requireSelector: config.requireSelector, conflict: config.conflict,
       }
@@ -2316,7 +2332,8 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const limits = policy?.mode === 'active' && policy.selection === 'rank' && policy.evidenceSelection
       ? { ...configured, rankAll: true, maxPool: Math.max(configured.maxPool, snapshot.activeRecords) } : configured
     const rootSessionId = this.rootSessionFor(agent.session)
-    const authorized = this.config.evidenceRecall || this.config.evidenceCoverageMode === 'active' || this.access(agent.session)
+    const authorized = this.config.evidenceRecall || this.config.evidenceCoverageMode === 'active'
+      || this.config.evidencePlan?.mode === 'active' || this.access(agent.session)
       ? controller.authorizedCorpus(ticket)?.filter(record => record.sourceRefs.every(ref => ref.sessionId === agent.session.id)) ?? []
       : undefined
     const verified: MemoryCandidate[] = []

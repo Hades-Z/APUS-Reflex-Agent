@@ -49,6 +49,13 @@ describe('hybrid Continuum configuration', () => {
     expect(() => mount(hybrid)).not.toThrow()
   })
 
+  it('rejects a page larger than the authorized retention allocation and preserves legacy defaults', () => {
+    expect(ContinuumConfig(legacy).evidencePlan).toBeUndefined()
+    expect(() => mount({ ...legacy, evidencePlan: { mode: 'active', pageRows: 5, maxRetainedRefs: 4 } })).toThrow(/pageRows/u)
+    expect(() => mount({ ...legacy, evidencePlan: { mode: 'active', pageRows: 4 } })).toThrow(/maxRetainedRefs/u)
+    expect(() => mount({ ...legacy, evidencePlan: { mode: 'active', pageRows: 129, maxRetainedRefs: 160 } })).not.toThrow()
+  })
+
   it('validates each adaptive recall budget without changing the fixed profile', () => {
     const work = { mode: 'active' as const, maxRefs: 128, maxAgeMs: 60000, maxBytes: 16384 }
     const profile = (ranges: true | Record<string, { min: number; base?: number; max: number }>) =>

@@ -550,6 +550,111 @@ describe('Continuum request history', () => {
     expect(history.project(session, input, point)).toEqual([question])
   })
 
+  it('delivers an intact authorized lookup on the next step even when the optional history budget is exhausted', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('first-lookup-delivery'))
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, {
+      historyRetainTokens: 1, evidenceRecall: true, evidencePlan: { mode: 'active' },
+    })
+    const question = user('Which fixtures are already installed?')
+    const [call, result] = workPair('fixtures', 'memory_search', { query: 'installed fixtures' }, 'The west room already has a bracket.')
+    const next = { turn: 1, step: 2 }
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', question, { surfaceOp: 'append' })
+    session.append('step/start', { turn: 1, step: 1 })
+    session.append('assistant/message', { turn: 1, step: 1, stream: [], message: call }, { surfaceOp: 'append' })
+    session.append('tool/result', { turn: 1, step: 1, message: result }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 1, step: 1 })
+    let authorized = true
+    history.guardLookup(session, result.toolCallId, () => authorized, [], undefined, 'The west room already has a bracket.')
+    const native = session.deriveMessages()
+    const before = session.seq
+    expect(history.preview(session, native, next)).toEqual([question, call, result])
+    expect(session.seq).toBe(before)
+    expect(history.project(session, native, next)).toEqual([question, call, result])
+    expect(history.project(session, [question, call], next)).toEqual([question])
+    authorized = false
+    expect(history.project(session, native, next)).toEqual([question])
+  })
+
+  it('requires a live session read grant and an unchanged native result to keep a history read above the soft limit', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('native-read'))
+    let allowed = true
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, {
+      historyRetainTokens: 1, evidenceRecall: true, evidencePlan: { mode: 'active' }, historyAllowed: () => allowed,
+    })
+    const input = user('Check the original request')
+    const [call, result] = workPair('native', 'history_read', { event: 1 }, 'Use the south wall.')
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', input, { surfaceOp: 'append' })
+    const step = { turn: 1, step: 1 }
+    session.append('step/start', step)
+    session.append('assistant/message', { ...step, message: call, stream: [] }, { surfaceOp: 'append' })
+    session.append('tool/call', { ...step, callId: result.toolCallId, name: 'history_read', arguments: '{"event":1}' })
+    session.append('tool/result', { ...step, message: result }, { surfaceOp: 'append' })
+    const next = { turn: 1, step: 2 }
+    const native = session.deriveMessages()
+    expect(history.project(session, native, next)).toEqual([input, call, result])
+    expect(history.preview(session, [input, call, { ...result, content: [{ type: 'text', text: 'Use the east wall.' }] }], next))
+      .toEqual([input])
+    allowed = false
+    expect(history.project(session, native, next)).toEqual([input])
+  })
+
+  it('does not recover unverified imported messages from the token tail after history use is forbidden', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('history-off'))
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, {
+      evidencePlan: { mode: 'active' }, evidenceRecall: true, historyRetainTokens: 8192,
+    })
+    appendTurn(session, 1, 'Old statement', 'Old response', 'Old evidence')
+    session.append('turn/start', { turn: 2 })
+    const current = user('Do not use my history. Translate this phrase.')
+    session.append('user/message', current, { surfaceOp: 'append' })
+    expect(history.project(session, session.deriveMessages(), { turn: 2, step: 1 })).toEqual([current])
+  })
+
+  it('does not infer a delivered round from an unpaired projection and assistant reply', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('missing-dispatch'))
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, {
+      historyRetainTokens: 8192, evidenceRecall: true, evidencePlan: { mode: 'active' },
+    })
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', user('Question'), { surfaceOp: 'append' })
+    const step = { turn: 1, step: 1 }
+    session.append('step/start', step)
+    history.project(session, session.deriveMessages(), step)
+    const prefixEnd = session.snapshotEvents().at(-1)!.seq
+    const message = createAssistantMessage({ source: { provider: 'test', model: 'test' }, content: [{ type: 'text', text: 'Reply' }] })
+    session.append('assistant/message', { ...step, prefixEnd, message, stream: [] }, { surfaceOp: 'append' })
+    session.append('step/end', step)
+    expect(() => history.project(session, session.deriveMessages(), { turn: 1, step: 2 })).toThrow(/dispatch/u)
+  })
+
+  it('never dispatches an opt-in plan without a known input and output allowance', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) }, {
+      historyRetainTokens: 1, evidenceRecall: true, evidencePlan: { mode: 'active' },
+    })
+    const request = { provider: 'test', model: 'test', messages: [user('Inspect')] }
+    expect(() => { history.assertRequestFits(request, undefined) }).toThrow(/capacity/u)
+    expect(() => { history.assertRequestFits(request, 1024) }).toThrow(/output/u)
+    expect(() => { history.assertRequestFits({ ...request, maxTokens: 32 }, 1024) }).not.toThrow()
+    expect(() => { history.assertRequestFits({ ...request, maxTokens: 1024 }, 1024) }).toThrow(/before dispatch/u)
+  })
+
   it('does not carry a lookup grant to a replacement question in the same turn', async () => {
     const ctx = new Context()
     contexts.push(ctx)

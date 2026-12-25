@@ -152,12 +152,135 @@ describe('prepared-receipt durability checkpoint', () => {
       ...input, candidates: rows, targets: [{ text: 'test', purposes: ['fact'] }],
     }, new AbortController().signal)
     try {
-      await vi.waitFor(() => expect(pages).toHaveLength(2))
+      await vi.waitFor(() => { expect(pages).toHaveLength(2) })
     } finally { first.resolve(undefined) }
     const selection = await result
     expect(pages.map(page => page.length)).toEqual([16, 16])
     expect(reads).toEqual([2])
     expect(selection.selectedIds).toEqual(rows.slice(0, 32).map(row => row.id))
+  })
+
+  it.each([['m0', 'success'], ['m16', 'success'], ['m0', 'retention'], ['m0', 'failed'], ['m0', 'cancelled']] as const)(
+    'bounds refills behind slow page %s and commits only the confirmed prefix (%s)', async (slow, status) => {
+      const ctx = new Context()
+      contexts.push(ctx)
+      await ctx.plugin(SessionStore)
+      const session = ctx.sessions.create(SessionId('rolling-selection'))
+      const jev = provider()
+      const release = Promise.withResolvers<undefined>()
+      const controller = new AbortController()
+      const pages: string[][] = []
+      const verified = new Set<string>()
+      let running = 0
+      let peak = 0
+      ctx.provide('sessionPersistence', { open: async () => ({
+        read: async (offset: number, length: number) => {
+          const events = session.snapshotEvents().slice(offset, offset + length)
+          for (const event of events) {
+            if (event.type !== 'continuum/memory-decision') continue
+            for (const key of Object.keys(event.data.evaluation?.request?.questions ?? {})) verified.add(key)
+          }
+          return { events }
+        },
+        [Symbol.asyncDispose]: async () => {},
+      }) } as never)
+      jev.decide = async (request) => {
+        const keys = Object.keys(request.questions)
+        if (!keys[0]?.startsWith('m')) return { kind: 'ok', spec: jev.resolve(request), response: { model: 'fake-model',
+          answers: Object.fromEntries(keys.map(key => [key, { type: 'noul' as const, noul: 0.05 }])) } }
+        expect(keys.every(key => verified.has(key))).toBe(true)
+        pages.push(keys)
+        peak = Math.max(peak, ++running)
+        try {
+          if (request.questions[slow]) {
+            await release.promise
+            if (status === 'failed') return { kind: 'unknown', spec: jev.resolve(request),
+              failure: { code: 'transport', message: 'offline' } }
+          }
+          const answers = Object.fromEntries(keys.map(key => [key, { type: 'choice' as const, choice: 'keep', confidence: 0.9,
+            probabilities: { keep: 0.9, drop: 0.1 } }]))
+          return { kind: 'ok', spec: jev.resolve(request), response: { model: 'fake-model', answers } }
+        } finally { running-- }
+      }
+      ctx.provide('jev', { ...jev, sessionScheduling: true } as never)
+      await ctx.plugin(ContinuumJevPlugin, { ...config, selection: 'rank', evidenceSelection: true,
+        relevanceConcurrency: 2, maxRecallQuestions: status === 'failed' || status === 'cancelled' ? 80 : 48 })
+      const rows = Array.from({ length: 81 }, (_, i) => ({ ...candidates[0], id: MemoryId(`item-${i}`), excerpt: `item ${i}` }))
+      const selector = ctx.get('continuumMemorySelector')!
+      const agent = { session } as Agent
+      const retentionLimit = status === 'retention' ? 34 : 80
+      const result = selector.select(agent, { ...input, evidencePlan: true, retentionLimit,
+        candidates: rows, targets: [{ text: input.query, purposes: ['fact'] }] }, controller.signal)
+      let startedBeforeRelease: string[] = []
+      try {
+        await vi.waitFor(() => { expect(pages).toHaveLength(3) }, { timeout: 600, interval: 5 })
+        startedBeforeRelease = pages.map(page => page[0]!)
+        if (status === 'cancelled') controller.abort(new Error('cancel pending ranking'))
+      } finally {
+        release.resolve(undefined)
+        await Promise.allSettled([result])
+      }
+      expect(startedBeforeRelease).toEqual(['m0', 'm16', 'm32'])
+      expect(peak).toBe(2)
+      expect(running).toBe(0)
+      expect(pages.flat()).toEqual(rows.slice(0, Math.min(retentionLimit, 48)).map((_, i) => `m${i}`))
+      if (status === 'cancelled') {
+        await expect(result).rejects.toThrow('cancel pending ranking')
+        return
+      }
+      const selected = await result
+      if (status === 'failed') expect(selected.failure).toBe('transport')
+      if (status === 'retention') expect(selected.failure).toBe('retention-limit')
+      const completed = status === 'failed' ? 0 : Math.min(retentionLimit, 48)
+      expect(selected.selectedIds).toEqual(rows.slice(0, completed).map(row => row.id))
+      expect(selected.evaluation?.unscoredIds).toEqual(rows.slice(completed).map(row => row.id))
+      if (status === 'success') expect((await selector.select(agent, input, new AbortController().signal)).failure).toBe('question-budget')
+      expect(pages).toHaveLength(3)
+    })
+
+  it('stops a rolling refill still waiting for durable confirmation when the preceding request fails', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('rolling-refusal'))
+    const jev = provider()
+    const release = Promise.withResolvers<undefined>()
+    const reads: number[] = []
+    const sent: string[] = []
+    ctx.provide('sessionPersistence', { open: async () => ({
+      read: async (offset: number, length: number) => {
+        reads.push(length)
+        if (reads.length === 2) {
+          release.resolve(undefined)
+          await new Promise<void>(resolve => setImmediate(resolve))
+        }
+        return { events: session.snapshotEvents().slice(offset, offset + length) }
+      },
+      [Symbol.asyncDispose]: async () => {},
+    }) } as never)
+    jev.decide = async (request) => {
+      const keys = Object.keys(request.questions)
+      sent.push(keys[0]!)
+      if (request.questions.m16) {
+        await release.promise
+        return { kind: 'unknown', spec: jev.resolve(request), failure: { code: 'transport', message: 'offline' } }
+      }
+      const answers = Object.fromEntries(keys.map(key => [key, { type: 'choice' as const, choice: 'keep', confidence: 0.9,
+        probabilities: { keep: 0.9, drop: 0.1 } }]))
+      return { kind: 'ok', spec: jev.resolve(request), response: { model: 'fake-model', answers } }
+    }
+    ctx.provide('jev', { ...jev, sessionScheduling: true } as never)
+    await ctx.plugin(ContinuumJevPlugin, { ...config, selection: 'rank', evidenceSelection: true,
+      relevanceConcurrency: 2, maxRecallQuestions: 64 })
+    const rows = Array.from({ length: 64 }, (_, i) => ({ ...candidates[0], id: MemoryId(`row-${i}`), excerpt: `row ${i}` }))
+    const selector = ctx.get('continuumMemorySelector')!
+    const result = await selector.select({ session } as Agent, { ...input, evidencePlan: true, candidates: rows,
+      targets: [{ text: input.query, purposes: ['fact'] }] }, new AbortController().signal)
+    expect(reads).toEqual([2, 1])
+    expect(sent).toEqual(['m0', 'm16'])
+    expect(result.failure).toBe('transport')
+    expect(result.selectedIds).toEqual(rows.slice(0, 16).map(row => row.id))
+    expect(result.evaluation?.unscoredIds).toEqual(rows.slice(16).map(row => row.id))
   })
 
   it('never ranks a later page past a failed one or starts a third page on failure', async () => {

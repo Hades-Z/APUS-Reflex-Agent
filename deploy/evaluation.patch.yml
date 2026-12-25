@@ -210,6 +210,7 @@
         minRelevance: !!js 'Number(process.env.CONTINUUM_MIN_RELEVANCE ?? 0.7)'
         tagsPath: !!js 'process.env.CONTINUUM_MEMORY_TAGS_PATH || "/workspace/packages/experimental/continuum-jev/config/l1-memory-tags-interface-children.json"'
         protectLexicalRecall: true
+        recallTimeoutMs: 360000
         timeoutMs: 180000
         # 请求最多含 16 个候选摘录（每条最多 2048 字节）和重复查询，32 KiB 无法覆盖完整 JSON。
         maxRequestBytes: 131072

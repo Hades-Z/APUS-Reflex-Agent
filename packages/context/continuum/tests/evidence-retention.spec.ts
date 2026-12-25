@@ -81,7 +81,7 @@ function harness(overrides?: {
   return { step, add, original, other, session, controller, projection, fail: () => { fail = true } }
 }
 
-async function lookupFixture(vote?: Parameters<typeof workVotes>[0]) {
+async function lookupFixture(vote?: Parameters<typeof workVotes>[0], planned = false) {
   const ctx = new Context()
   const workContext = { mode: 'active' as const, maxRefs: 32, maxAgeMs: 60000, maxBytes: 65536, advice: false }
   if (vote) new SessionProjectionRegistry(ctx).register(workProjection(workContext))
@@ -123,6 +123,7 @@ async function lookupFixture(vote?: Parameters<typeof workVotes>[0]) {
   const history = new ContinuumRequestHistory(ctx, controller, { historyRetainTokens: 2048, evidenceRecall: true })
   installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['workspace'] }), {
     memorySearchLimit: 2, maxCandidates: vote ? 128 : 2, maxExcerptBytes: 256, maxTotalBytes: 1024, evidenceRecall: true,
+    ...(planned ? { evidencePlan: { mode: 'active' as const } } : {}),
     ...(vote ? { workContext, workAllowed: () => true, recallBudgets: {
       maxExcerptBytes: { min: 1024, base: 2048, max: 8192 }, maxTotalBytes: { min: 32768, base: 131072, max: 262144 },
       memorySearchLimit: { min: 4, base: 12, max: 24 }, lookupLimit: { min: 8, base: 32, max: 128 },
@@ -131,9 +132,9 @@ async function lookupFixture(vote?: Parameters<typeof workVotes>[0]) {
   session.append('turn/start', { turn: 1 })
   const input = question('Verify the instrument reading.')
   session.append('user/message', input, { surfaceOp: 'append' })
-  const step = (step: number, turn = 1) => agentEvents(ctx, agent).waterfall('agent/pre-step', {
-    messages: [input], turn, step, signal: new AbortController().signal,
-  }, () => Promise.resolve({ kind: 'enter' as const, messages: [input] }))
+  const step = (step: number, turn = 1, current = input) => agentEvents(ctx, agent).waterfall('agent/pre-step', {
+    messages: [current], turn, step, signal: new AbortController().signal,
+  }, () => Promise.resolve({ kind: 'enter' as const, messages: [current] }))
   await step(1)
   const id = ToolCallId('check-offset')
   const args = { query: 'calibration offset' }
@@ -167,6 +168,18 @@ describe('authorized evidence across steps', () => {
     expect(h.history.preview(h.session, [h.input, call, result], point)).toContainEqual(result)
     const changed = { ...result, content: [{ type: 'text' as const, text: 'No calibration is necessary.' }] }
     expect(h.history.preview(h.session, [h.input, call, changed], point)).toEqual([h.input])
+  })
+
+  it('revokes lookup authority for a replacement input with identical text without resetting the turn allowance', async () => {
+    const h = await lookupFixture(undefined, true)
+    await h.step(2)
+    expect(h.projected()).toEqual([h.input.id, h.call.id, h.answer.id])
+    const replacement = question('Verify the instrument reading.')
+    await h.step(3, 1, replacement)
+    // A late projection of the old request must not recover the old window's read permission.
+    expect(h.projected()).toEqual([h.input.id])
+    expect((await h.search(2)).isError).toBe(false)
+    expect((await h.search(3)).isError).toBe(true)
   })
 
   it('starts a new fixed search allowance when the turn changes without a delivered end event', async () => {
@@ -273,7 +286,7 @@ describe('authorized evidence across steps', () => {
     expect(await h.step(3)).not.toContain('rent')
   })
 
-  it('renders the completed hybrid excerpt that received the judgement, not the same-ID draft', async () => {
+  it.each([false, true])('renders the judged hybrid excerpt, not the same-ID draft (multiple points: %s)', async (points) => {
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())
     const session = Session.create(SessionId('excerpt'))
@@ -293,10 +306,12 @@ describe('authorized evidence across steps', () => {
       maxPool: 2, maxRerankCandidates: 2, maxCandidates: 1, routeAbove: 2, rrfK: 60, bm25K1: 1.2, bm25B: 0.75,
       maxQueryTermsPerStatement: 500, queryCacheEntries: 0, maxPostingRows: 100, maxSourceSpansPerTerm: 1, protectLexicalRecall: true,
     }
+    const queries: string[] = []
     const provider = {
-      async beginHybridRecall() {
+      async beginHybridRecall(_agent: Agent, _ticket: object, query: string) {
+        queries.push(query)
         return {
-          draft, tags: [], activeRecords: 1,
+          draft, tags: [], activeRecords: 1, currentSnapshot: async () => true,
           request: { selector: { scopes: ['workspace'], userPartition: 'u', algorithmVersion: 'test', indexPath: 'test' },
             query: 'What was paid?', metadata: [], limits },
           candidates: [{ id: record.id, record, score: 1, excerptStart: 0, excerptEnd: 13, excerpt: 'Estimate: 40.' }],
@@ -316,6 +331,7 @@ describe('authorized evidence across steps', () => {
       async recordHybridRecall() {},
     }
     const selector: ContinuumMemorySelector = {
+      ...(points ? { direct: async () => [{ text: 'paid', purposes: ['fact'] }] } : {}),
       select: async (_, input) => {
         const result = await input.expandL1?.({ taxonomy: { version: 'v1', sha256: 'a'.repeat(64) }, tags: ['payments'] })
         expect(result?.candidates[0]?.excerpt).toBe('Paid: 25.')
@@ -325,6 +341,7 @@ describe('authorized evidence across steps', () => {
     }
     installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['workspace'] }), {
       ...limits, candidatePool: 'hybrid', maxExcerptBytes: 13, maxTotalBytes: 1024,
+      ...(points ? { evidenceRecall: true, maxSourceReads: 2, evidencePlan: { mode: 'active' as const, pointBudget: 16 } } : {}),
     }, () => selector, undefined, undefined, undefined, () => provider)
     const messages = [question('What was paid?')]
     const result = await agentEvents(ctx, { session } as Agent).waterfall('agent/pre-step', {
@@ -332,6 +349,7 @@ describe('authorized evidence across steps', () => {
     }, () => Promise.resolve({ kind: 'enter' as const, messages }))
     expect(result.kind).toBe('enter')
     const rendered = result.kind === 'enter' ? JSON.stringify(result.messages[1]?.content) : ''
+    expect(queries).toEqual(points ? ['What was paid?', 'paid'] : ['What was paid?'])
     expect(rendered).toContain('Paid: 25.')
     expect(rendered).not.toContain('Estimate: 40.')
     expect(session.snapshotEvents().findLast(event => event.type === 'continuum/memory-recall-decision')?.data.selectionFacts)

@@ -1,3 +1,4 @@
+import type { MemorySelectionCandidate } from './index.ts'
 import { memorySearchTerms, type MemoryId } from '@deepseek-ai/dsh-continuum'
 
 /** A single excerpt need not answer all parts of a compound question. */
@@ -125,6 +126,50 @@ export function orderScoringPool<T extends { readonly label: string; readonly ex
     else remainder.push(item)
   }
   return [...offered, ...remainder, ...restated, ...copies]
+}
+
+/**
+ * Preserve the leading page and move a bounded number of complementary quotes ahead of its tail.
+ * @param rows - Unique authorized candidates in their original ranking order.
+ * @param terms - Topic terms already extracted for peer selection, indexed by original position.
+ * @param query - Active retrieval goals without inactive alternatives.
+ * @param width - Existing provider page capacity, not an additional allowance.
+ * @returns A permutation for judgement only. The original order still resolves tied keeps.
+ */
+export function orderEvidencePages(
+  rows: readonly MemorySelectionCandidate[], terms: readonly Set<string>[], query: string, width: number,
+): readonly MemorySelectionCandidate[] {
+  if (rows.length <= width) return rows
+  const lead = rows.slice(0, width)
+  const linked = new Set(lead.flatMap(row => row.linked?.map(link => link.id) ?? []))
+  const anchors = new Set<string>(lead.map(row => row.id))
+  const missing = topicTerms(query)
+  for (let i = 0; i < width; i++) for (const term of terms[i] ?? []) missing.delete(term)
+  const promoted = new Set<MemorySelectionCandidate>()
+  const routes = new Map<number, { rank: number; row: MemorySelectionCandidate }[]>()
+  for (let i = width; i < rows.length && promoted.size < width; i++) {
+    const row = rows[i]
+    if (!row) continue
+    const before = missing.size
+    for (const term of terms[i] ?? []) if (term.length >= 3 || /[^\p{Script=Latin}]/u.test(term)) missing.delete(term)
+    if (missing.size < before || linked.has(row.id) || row.linked?.some(link => anchors.has(link.id))) {
+      promoted.add(row)
+      continue
+    }
+    for (const { point, rank } of row.pointRanks ?? []) {
+      const list = routes.get(point) ?? []
+      list.push({ rank, row })
+      routes.set(point, list)
+    }
+  }
+  // One shared overview may match every point. Let each route nominate its next distinct source.
+  for (const [, list] of [...routes].sort(([a], [b]) => a - b)) {
+    if (promoted.size === width) break
+    const next = list.sort((a, b) => a.rank - b.rank).find(item => !promoted.has(item.row))
+    if (next) promoted.add(next.row)
+  }
+  const tail = rows.slice(width).filter(row => !promoted.has(row))
+  return [...lead, ...promoted, ...orderScoringPool(tail, query, width)]
 }
 
 /**

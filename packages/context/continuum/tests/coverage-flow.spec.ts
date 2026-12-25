@@ -16,7 +16,8 @@ import { thresholdEvidence, workVotes } from './threshold-evidence.ts'
 const human = (text: string) => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
 
 function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePasses = 2, maxSourceReads = 4,
-  linksFor?: ContinuumMemoryContextConfig['linksFor'], vote?: Parameters<typeof workVotes>[0]) {
+  linksFor?: ContinuumMemoryContextConfig['linksFor'], vote?: Parameters<typeof workVotes>[0],
+  evidencePlan?: ContinuumMemoryContextConfig['evidencePlan']) {
   const ctx = new Context()
   const workContext = { mode: 'active' as const, maxRefs: 32, maxAgeMs: 60000, maxBytes: 65536, advice: false }
   if (vote) new SessionProjectionRegistry(ctx).register(workProjection(workContext))
@@ -26,7 +27,7 @@ function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePas
   const store = new MemoryRecordStore()
   const controller = new ContinuumMemoryController(store, { mode: 'active', enabled: true, reflexMounted: true })
   const config = {
-    maxEvidencePasses, maxSourceReads, evidenceRecall: true, evidenceCoverageMode: mode,
+    maxEvidencePasses, maxSourceReads, evidenceRecall: true, evidenceCoverageMode: mode, evidencePlan,
     maxPool: 8, maxRerankCandidates: linksFor ? 4 : 2, maxCandidates: 2, ...(linksFor ? { linksFor } : {}),
     maxTotalBytes: bytes, maxExcerptBytes: 100,
     ...(vote ? { maxPool: 17, maxRerankCandidates: 17, maxCandidates: 17, workContext, workAllowed: () => true,
@@ -476,6 +477,68 @@ it('nominates a classified preference with zero shared words without expanding t
   expect(h.batches).toEqual([['a']])
   expect(result.text).toContain('Earl Grey')
   expect(result.text).not.toContain('Secret')
+})
+
+it('delivers the 129th settled quote when the page and render budgets both allow it', async () => {
+  const h = fixture('off', 65536, 2, 4, undefined, undefined, { mode: 'active', maxRetainedRefs: 160, pageRows: 129 })
+  for (let i = 0; i < 129; i++) h.add(`sample-${i}`, `Quartz observation ${i}.`)
+  h.selector.direct = async (_, text) => [{ text, purposes: ['fact'] }]
+  h.selector.runtimeConfiguration = () => ({ mode: 'active', selection: 'rank', evidenceSelection: true, minRelevance: 0.7 })
+  let last: string | undefined
+  h.selector.select = async (_, input) => {
+    expect(input.retentionLimit).toBe(160)
+    const ids = input.candidates.map(row => row.id)
+    expect(ids).toHaveLength(129)
+    last = input.candidates[128]?.excerpt
+    const evaluation = thresholdEvidence(ids)
+    return { mode: 'active', outcome: 'jev', selectedIds: ids, baselineIds: ids, evaluation: {
+      ...evaluation, policy: { selection: 'rank', evidenceSelection: true, minRelevance: 0.7 },
+      response: { answers: Object.fromEntries(ids.map((_, i) => [`m${i}`, { type: 'choice', choice: 'keep', confidence: 0.6 }])) },
+    } }
+  }
+  const result = await h.run('Show the quartz observations.')
+  expect(last).toBeDefined()
+  expect(result.text).toContain(last)
+  expect(result.text.match(/\[memory:/gu)).toHaveLength(129)
+})
+
+it('does not suppress distinct earlier payments just because the new query repeats their text', async () => {
+  const h = fixture('off', 1200, 2, 4, undefined, undefined, { mode: 'active' })
+  h.add('fee-1', 'Toll paid: 15 euros.')
+  h.add('fee-2', 'Toll paid: 15 euros.')
+  h.selector.direct = async (_, text) => [{ text, purposes: ['fact'] }]
+  await h.run('Which day did I write “Toll paid: 15 euros.” twice?')
+  expect(h.batches[0]?.toSorted()).toEqual(['fee-1', 'fee-2'])
+})
+
+it('keeps leading whole-query results and gives an independent point a bounded chance before duplicate hits', async () => {
+  const h = fixture('off', 1200, 2, 4, undefined, undefined, { mode: 'active', pointBudget: 12, scanRefs: 2 })
+  for (const key of ['a', 'b', 'c']) h.add(key, `Cedar patch inspection at plaza ${key}.`)
+  h.add('d', 'The Lagoon is open.')
+  h.add('private', 'Lagoon cameras inspected.', 'other')
+  h.selector.direct = async (_, text) => [text, 'Lagoon', 'Lagoon'].map(point => ({ text: point, purposes: ['fact'] }))
+  const all: string[] = []
+  h.selector.select = async (_, input) => {
+    all.push(...input.candidates.map(row => row.id))
+    return { mode: 'active', outcome: 'jev', selectedIds: [], baselineIds: all }
+  }
+  await h.run('Cedar patch inspection Lagoon')
+  expect(all.slice(0, 3)).toEqual(['a', 'b', 'd'])
+  expect(all.toSorted()).toEqual(['a', 'b', 'c', 'd'])
+})
+
+it('keeps the original lexical candidate ahead of bounded collection supplements', async () => {
+  const h = fixture('off', 1200, 2, 4, undefined, undefined, { mode: 'active', scanRefs: 2 })
+  for (let index = 0; index < 12; index++) h.add(`other-${index}`, 'Sunlight warmed the bench.')
+  h.add('anchored', 'I attended the Orchid festival.')
+  h.selector.direct = async (_, text) => [{ text, purposes: ['collection'] }]
+  h.selector.select = async (_, input) => {
+    expect(input.candidates[0]?.id).toBe('anchored')
+    expect(input.candidates.map(row => row.id)).toEqual(['anchored', 'other-0', 'other-1'])
+    expect(input.incompleteRange).toBe(true)
+    return { mode: 'active', outcome: 'jev', selectedIds: [], baselineIds: [] }
+  }
+  await h.run('Orchid festival')
 })
 
 it('scans the entire authorized original and binds a late fragment to its source without leaking excluded text', async () => {

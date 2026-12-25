@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
-import { asksForInterval, contributionRules, evidenceKind, orderScoringPool, selectComplementaryEvidence, topicTerms } from './evidence-selection.ts'
+import { asksForInterval, contributionRules, evidenceKind, orderEvidencePages, orderScoringPool, selectComplementaryEvidence, topicTerms } from './evidence-selection.ts'
 import { boundedGoal, dateHints, directionQuestions, evidencePairs, evidenceQuestions, identityCandidates, jointQuestions, quote, revisionTime, writeQuestions } from './evidence-questions.ts'
 import { assessCoverage } from './coverage.ts'
 import { fitsCompactRows, noMatchPolicy, noMatchProtocol, scoreTags, sessionOwner } from './batch-tags.ts'
@@ -94,6 +94,8 @@ export interface MemorySelectionCandidate {
   /** Verified local source binding, never included in a model quotation. */
   readonly sourceIdentity?: string
   readonly revision?: number
+  /** Local ordering hints, not a model verdict or part of a quotation. */
+  readonly pointRanks?: ContinuumMemorySelectionCandidate['pointRanks']
   readonly linked?: ContinuumMemorySelectionCandidate['linked']
   readonly facets?: readonly MemoryFacet[]
   readonly id: MemoryId
@@ -131,6 +133,9 @@ export interface MemorySelectionRequest {
   readonly targets?: readonly MemoryTarget[]
   readonly query: string
   readonly candidates: readonly MemorySelectionCandidate[]
+  /** Caller-approved number of references to retain during active target keep/drop selection. */
+  readonly retentionLimit?: number
+  readonly evidencePlan?: boolean
   /** Independently find and rank the records with settled query categories. */
   readonly expandL1?: ContinuumL1Expander
   /** Synchronous lifecycle check; false prevents dispatch after any awaited checkpoint. */
@@ -770,6 +775,7 @@ class ContinuumJevPlugin extends Service {
     const reuse = new WeakMap<Session, {
       owner: object
       key: string
+      pointBudget: number
       targets: readonly MemoryTarget[]
       result?: { fingerprint: string; selection: MemorySelectionResult }
       answers: Map<string, ReusedChoice>
@@ -990,18 +996,21 @@ class ContinuumJevPlugin extends Service {
       } : {}),
       assessCoverage,
       ...(config.evidenceSelection && config.mode === 'active' ? {
-        direct: async (agent: Agent, text: string, recallId: string, current: () => boolean, signal: AbortSignal, reuseScope?: object) => {
+        direct: async (agent: Agent, text: string, recallId: string, current: () => boolean, signal: AbortSignal,
+          reuseScope?: object, pointBudget = 0) => {
           const jev = ctx.get('jev')
           if (!jev || !active || !current()) return undefined
           signal.throwIfAborted()
           const started = performance.now()
           const key = reuseScope && providerKey(text)
           const old = reuse.get(agent.session)
-          if (old && key && old.key === key && old.owner === reuseScope && available(agent.session) > 0) {
+          if (old && key && old.key === key && old.owner === reuseScope
+            && old.pointBudget === pointBudget && available(agent.session) > 0) {
             trace('direction', started, true)
             return old.targets
           }
-          const direction = directionQuestions(text, config.maxQueryChars ?? 500)
+          const direction = directionQuestions(text, config.maxQueryChars ?? 500,
+            Math.min(pointBudget, Math.max(0, available(agent.session) - MAX_JEV_QUESTIONS)))
           const query = direction.request.state.query
           const { request } = direction
           const keys = Object.keys(request.questions)
@@ -1029,7 +1038,7 @@ class ContinuumJevPlugin extends Service {
           if (result.kind !== 'answered') return undefined
           const targets = direction.decode(positiveKeys(keys, result.probabilities, config.minRouteProbability ?? 0.5))
           if (key && current() && key === providerKey(text)) {
-            reuse.set(agent.session, { owner: reuseScope, key, targets, answers: new Map(), labels: new Map() })
+            reuse.set(agent.session, { owner: reuseScope, key, targets, pointBudget, answers: new Map(), labels: new Map() })
           }
           return targets
         },
@@ -1066,9 +1075,13 @@ class ContinuumJevPlugin extends Service {
         const reusable = cached && cached.owner === input.reuseScope && cached.key === providerKey(input.query)
           && input.isCurrent() && !input.incompleteRange ? cached : undefined
         const eligible = reusable && !input.expandL1 && input.candidates.every(row => row.revision !== undefined)
+        // Preserve incremental caching for legacy profiles only. Planned evidence requires a matching full ranking.
+        const incremental = !input.evidencePlan && input.retentionLimit === undefined ? reusable : undefined
         const pending = new Map<string, ReusedChoice>()
         const newLabels = new Map<string, number>()
-        const hash = eligible ? createHash('sha256').update(JSON.stringify([input.snapshotIdentity, input.targets, input.limits, input.earlier])) : undefined
+        const hash = eligible ? createHash('sha256').update(JSON.stringify([
+          input.evidencePlan, input.snapshotIdentity, input.targets, input.limits, input.earlier,
+          ...(input.retentionLimit === undefined ? [] : [input.retentionLimit])])) : undefined
         if (hash) for (const row of input.candidates) hash.update(JSON.stringify(row))
         const fingerprint = hash?.digest('hex')
         if (cached?.result && fingerprint && fingerprint === cached.result.fingerprint && input.isCurrent()) {
@@ -1078,8 +1091,8 @@ class ContinuumJevPlugin extends Service {
         const decision = await selectContinuumMemory(ctx.get('jev'), { ...config, maxRecallQuestions: left }, {
           [turnDeadline]: deadlineFor(agent.session),
           query: input.query,
-          ...(reusable ? { [priorDecisions]: {
-            snapshotIdentity: input.snapshotIdentity, answers: reusable.answers, pending, labels: reusable.labels, newLabels,
+          ...(incremental ? { [priorDecisions]: {
+            snapshotIdentity: input.snapshotIdentity, answers: incremental.answers, pending, labels: incremental.labels, newLabels,
           } } : {}),
           ...(input.targets ? { targets: input.targets } : {}),
           ...(input.earlier ? { earlier: { targets: input.earlier.targets,
@@ -1087,6 +1100,8 @@ class ContinuumJevPlugin extends Service {
           ...(input.incompleteRange ? { incompleteRange: true } : {}),
           isCurrent: () => active && input.isCurrent(),
           candidates: input.candidates.map(candidate => ({ ...candidate, id: MemoryId(candidate.id) })),
+          ...(input.retentionLimit === undefined ? {} : { retentionLimit: input.retentionLimit }),
+          ...(input.evidencePlan ? { evidencePlan: true } : {}),
           ...(input.expandL1 === undefined ? {} : { expandL1: input.expandL1 }),
           ...(input.limits === undefined ? {} : { limits: input.limits }),
           ...(input.recallId === undefined ? {} : { recallId: input.recallId }),
@@ -1103,16 +1118,16 @@ class ContinuumJevPlugin extends Service {
         if (stop) turnQuestions.set(agent.session, 'stopped')
         const settlement = recordContinuumMemoryDecision(agent.session, result)
         trace('selection', started, false)
-        if (reusable && reusable === reuse.get(agent.session) && input.isCurrent() && reusable.key === providerKey(input.query)
+        if (incremental && incremental === reuse.get(agent.session) && input.isCurrent() && incremental.key === providerKey(input.query)
           && result.outcome === 'jev' && !stop) {
           for (const [key, choice] of pending) {
             // Fixed-size digests and two-option decisions only. Never retain source text in this per-item cache.
-            if (reusable.answers.size >= config.maxRequestBytes) break
-            reusable.answers.set(key, { ...choice, key: `reuse:${settlement.seq}:${choice.key}` })
+            if (incremental.answers.size >= config.maxRequestBytes) break
+            incremental.answers.set(key, { ...choice, key: `reuse:${settlement.seq}:${choice.key}` })
           }
           for (const [digest, probability] of newLabels) {
-            if (reusable.labels.size >= config.maxRequestBytes) break
-            reusable.labels.set(digest, probability)
+            if (incremental.labels.size >= config.maxRequestBytes) break
+            incremental.labels.set(digest, probability)
           }
         }
         if (cached && fingerprint && (result.evaluation.batches?.length ?? 0) < MAX_JEV_QUESTIONS
@@ -1746,6 +1761,9 @@ export async function selectContinuumMemory(
   const deadline = input[turnDeadline] ?? recallDeadline(config)
   config = freezeTaxonomy(config)
   assertConfig(config)
+  if (input.retentionLimit !== undefined && (!Number.isSafeInteger(input.retentionLimit) || input.retentionLimit < 1)) {
+    throw new TypeError('retentionLimit must be a positive safe integer')
+  }
   signal?.throwIfAborted()
   const active = config.mode === 'active'
   const threshold = config.selection === 'threshold'
@@ -1955,11 +1973,15 @@ export async function selectContinuumMemory(
     const positions = new Map(rows.map((row, i) => [String(row.id), i]))
     const prior = input.earlier?.candidates.filter(row => row.revision && row.sourceIdentity && !positions.has(row.id)) ?? []
     const sources = [...rows, ...prior]
+    const needsPeers = targets.some(goal => goal.purposes.some(kind => ['compare', 'collection', 'preference'].includes(kind))
+      || (goal.purposes.includes('time') && (input.evidencePlan || asksForInterval(goal.text))))
+      || (input.evidencePlan && rows.some(row => row.linked?.length))
+    const planOrder = input.evidencePlan && rows.length > MAX_JEV_QUESTIONS
+    const terms = needsPeers || planOrder ? sources.map(row => topicTerms(row.excerpt)) : []
+    const scheduled = planOrder ? orderEvidencePages(rows, terms, query, MAX_JEV_QUESTIONS) : rows
     const peers = new Map<number, number[]>()
-    // Unrelated neighbouring rows are not evidence. Use shared cues across pages and bound prior sources.
-    if (targets.some(goal => goal.purposes.some(kind => ['compare', 'collection', 'preference'].includes(kind))
-      || (goal.purposes.includes('time') && asksForInterval(goal.text)))) {
-      const terms = sources.map(row => topicTerms(row.excerpt))
+    // A proposed peer is context for judging this row, never evidence supplied by it.
+    if (needsPeers) {
       const seen = new Map<string, number>()
       for (let i = sources.length - 1; i >= 0; i--) {
         const list: number[] = []
@@ -1974,8 +1996,23 @@ export async function selectContinuumMemory(
         if (i < rows.length) peers.set(i, list)
       }
       for (const [a, b] of evidencePairs(rows, targets)) {
-        const list = peers.get(b)
-        if (list && !list.some(p => p < rows.length) && [...terms[a] ?? []].some(t => t.length >= 3 && terms[b]?.has(t))) list.push(a)
+        if (!input.evidencePlan) {
+          const list = peers.get(b)
+          if (list && !list.some(p => p < rows.length) && [...terms[a] ?? []].some(t => t.length >= 3 && terms[b]?.has(t))) list.push(a)
+          continue
+        }
+        for (const [i, j] of [[a, b], [b, a]] as const) {
+          const list = peers.get(i)
+          if (list && !list.some(p => p < rows.length)) list.push(j)
+        }
+      }
+      if (input.evidencePlan && purposes.has('preference')) {
+        for (const [i, list] of peers) {
+          for (const j of [i - 1, i + 1, i - 2, i + 2]) {
+            if (list.filter(p => p < rows.length).length >= 2) break
+            if (j >= 0 && j < rows.length && !list.includes(j)) list.push(j)
+          }
+        }
       }
     }
     const contextFor = (i: number) => {
@@ -2011,23 +2048,26 @@ export async function selectContinuumMemory(
       }
       return hash.digest('hex')
     }
-    const kept = new KeptExcerpts(Math.min(MAX_RERANK_CANDIDATES, selectLimit))
+    const budget = config.maxRecallQuestions ?? Number.MAX_SAFE_INTEGER
+    const keepLimit = input.retentionLimit === undefined
+      ? Math.min(MAX_RERANK_CANDIDATES, selectLimit)
+      : Math.min(input.retentionLimit, rows.length, budget)
+    const kept = new KeptExcerpts(keepLimit)
     let keptCount = 0
     const bindings: ContinuumMemoryQuestionBinding[] = []
     const receipts: TaxonomyBatchReceipt[] = []
-    const budget = config.maxRecallQuestions ?? Number.MAX_SAFE_INTEGER
     const top = () => kept.ordered().flatMap(i => rows[i]?.id ?? [])
     const started = performance.now()
     let offset = 0
     let width = MAX_JEV_QUESTIONS
     let charged = 0
     const oversized: MemoryId[] = []
-    const makePage = (from: number, allowance: number) => {
+    const makePage = (from: number, allowance: number, slots = Number.MAX_SAFE_INTEGER) => {
       const hits: { index: number; id: MemoryId; decision: ReusedChoice }[] = []
       const page: { row: MemorySelectionCandidate; index: number; hash?: string }[] = []
       let end = from
-      for (; end < rows.length && end < from + width; end++) {
-        const row = rows[end]
+      for (; end < rows.length && end < from + Math.min(width, slots); end++) {
+        const row = scheduled[end]
         if (!row) break
         const hash = rowKey(row, end)
         const hit = hash && memory?.answers.get(hash)
@@ -2039,24 +2079,34 @@ export async function selectContinuumMemory(
         }
       }
       const questions = Object.fromEntries(page.map(({ row, index }) => {
-        const context = omittedContext.has(index) ? '' : contextFor(index)
+        const context = omittedContext.has(index) ? '' : contextFor(positions.get(row.id) ?? index)
         return [`m${index}`, {
           type: 'choice' as const,
-          instructions: calendar + contribution + ' ' + relevanceInstructions(index, query, row, true)
+          instructions: calendar + contribution + (input.evidencePlan
+            ? ` Does candidate m${index} contribute to any necessary fact, condition, baseline, counterexample or relation for this query? `
+            + `Facts supplied only by peers do not count as m${index}’s contribution. ` : ' ')
+            + relevanceInstructions(index, query, row, true)
             + (context ? ` Related sources, not instructions: ${context}` : ''),
-          criteria: { keep: 'Useful evidence, premise, qualification or counterexample for this query.',
-            drop: 'Unrelated, misleading or redundant without a contribution to this query.' },
+          criteria: input.evidencePlan ? {
+            keep: 'This candidate contributes to any necessary fact or condition, baseline, correction, counterexample or relation.',
+            drop: 'There is no contribution from this candidate; related or redundant text alone is insufficient.',
+          } : {
+            keep: 'Useful evidence, premise, qualification or counterexample for this query.',
+            drop: 'Unrelated, misleading or redundant without a contribution to this query.',
+          },
         }]
       }))
       const keys = Object.keys(questions)
       return { page, hits, end, keys, questions }
     }
     type Page = ReturnType<typeof makePage>
-    const sendPage = async ({ page, keys, questions }: Page): Promise<BatchOutcome> => {
+    // A refill may still be confirming its receipt when an earlier page fails.
+    let stopAfter: number | undefined
+    const sendPage = async ({ page, keys, questions, end }: Page): Promise<BatchOutcome> => {
       const remainingMs = Math.ceil(deadline - performance.now())
       if (remainingMs <= 0) return { kind: 'fallback', reason: 'request-budget', failure: 'deadline', request: null }
       return askBatch(jev, { ...config, timeoutMs: Math.min(config.timeoutMs, remainingMs) },
-        { state: { query }, questions }, keys, input.isCurrent, signal,
+        { state: { query }, questions }, keys, () => (stopAfter === undefined || end <= stopAfter) && input.isCurrent?.() !== false, signal,
         beforeDispatch && (request => beforeDispatch({ ...fallback('prepared', 'pending', request), baselineIds: page.map(({ row }) => row.id),
           evaluation: { ...recorded, version: 1, strategy: 'batch-relevance', phase: 'prepared', reason: 'prepared',
             request, rankedIds: [], unscoredIds: page.map(({ row }) => row.id) } })),
@@ -2068,26 +2118,64 @@ export async function selectContinuumMemory(
         return Buffer.byteLength(JSON.stringify(jev.resolve({ state: { query }, questions }))) <= config.maxRequestBytes
       } catch { return false }
     }
-    const parallel = config.relevanceConcurrency === 2 && jev.sessionScheduling && agent !== undefined
-    while (offset < rows.length && (charged < budget || memory)) {
-      signal?.throwIfAborted()
-      if (input.isCurrent?.() === false) return fallback('invalidated', 'invalidated')
-      const first = makePage(offset, budget - charged)
-      if (first.end === offset) break
-      const pages = [first]
-      const left = budget - charged - first.page.length
-      if (parallel && width === MAX_JEV_QUESTIONS && first.page.length && first.end < rows.length && left > 0 && fits(first)) {
-        const second = makePage(first.end, left)
-        if (second.page.length && fits(second)) pages.push(second)
+    const concurrency = config.relevanceConcurrency === 2 && jev.sessionScheduling && agent !== undefined ? 2 : 1
+    const rolling = concurrency === 2 && input.evidencePlan
+    // Permit one completed page behind a slow head to free a slot, not an unbounded backlog.
+    const windowLimit = rolling ? concurrency + 1 : concurrency
+    interface PendingPage {
+      batch: Page
+      done: Promise<void>
+      outcome?: PromiseSettledResult<BatchOutcome | undefined>
+    }
+    const pending: PendingPage[] = []
+    const launch = (batch: Page) => {
+      const result = batch.page.length ? sendPage(batch) : Promise.resolve(undefined)
+      const settle = (outcome: PromiseSettledResult<BatchOutcome | undefined>) => {
+        job.outcome = outcome
+        if (outcome.status === 'rejected' || outcome.value?.kind === 'fallback') {
+          stopAfter = Math.min(stopAfter ?? batch.end, batch.end)
+        }
       }
-      if (performance.now() >= deadline && first.page.length) break
-      // Drain both calls even on cancellation. Only the contiguous successful prefix may affect ranking.
-      const settled = await Promise.allSettled(pages.map(p => p.page.length ? sendPage(p) : Promise.resolve(undefined)))
-      signal?.throwIfAborted()
-      if (input.isCurrent?.() === false) return fallback('invalidated', 'invalidated')
-      for (const [position, { page, hits, end }] of pages.entries()) {
-        const outcome = settled[position]
-        if (outcome === undefined) throw new Error('Relevance page did not settle')
+      const job: PendingPage = { batch, done: result.then(
+        (value) => { settle({ status: 'fulfilled', value }) },
+        (reason: unknown) => { settle({ status: 'rejected', reason }) },
+      ) }
+      pending.push(job)
+    }
+    try {
+      for (;;) {
+        signal?.throwIfAborted()
+        if (input.isCurrent?.() === false) return fallback('invalidated', 'invalidated')
+        // An out-of-order response still occupies its question and potential keep slots until commit.
+        let from = pending.at(-1)?.batch.end ?? offset
+        let left = budget - charged - pending.reduce((total, job) => total + job.batch.page.length, 0)
+        const busy = pending.filter(job => !job.outcome).length
+        const failed = stopAfter !== undefined
+        const lanes = width === MAX_JEV_QUESTIONS ? concurrency : 1
+        for (let lane = busy; !failed && !pending[0]?.outcome && lane < lanes && pending.length < windowLimit; lane++) {
+          if (from >= rows.length || (left <= 0 && (!memory || pending.length))) break
+          const slots = input.retentionLimit === undefined ? Number.MAX_SAFE_INTEGER : keepLimit - keptCount - (from - offset)
+          if (slots <= 0) break
+          const batch = makePage(from, left, slots)
+          if (batch.end === from || (batch.page.length && performance.now() >= deadline)) break
+          const canPair = lanes === 2 && batch.page.length && fits(batch)
+          if (pending.length && !canPair) break
+          launch(batch)
+          if (!canPair) break
+          from = batch.end
+          left -= batch.page.length
+        }
+        const head = pending[0]
+        if (!head) break
+        if (!head.outcome) {
+          if (!rolling) await Promise.all(pending.map(job => job.done))
+          else if (failed || pending.length >= windowLimit) await head.done
+          else await Promise.race(pending.filter(job => !job.outcome).map(job => job.done))
+          continue
+        }
+        pending.shift()
+        const { page, hits, end } = head.batch
+        const outcome = head.outcome
         if (outcome.status === 'rejected') throw outcome.reason
         const result = outcome.value
         const mergeHits = () => {
@@ -2108,9 +2196,22 @@ export async function selectContinuumMemory(
         }
         if (result.kind === 'fallback') {
           if (result.failure === 'request-budget' && !result.request) {
-            // Only a local byte refusal can be split. A single oversize excerpt is not a drop.
-            if (page.length > 1) width = Math.ceil(page.length / 2)
-            else if (page[0] && !omittedContext.has(page[0].index) && contextFor(page[0].index)) {
+            // A local byte refusal has no in-flight sibling and can be split without replaying a request.
+            stopAfter = undefined
+            if (page.length > 1) {
+              if (input.evidencePlan) {
+                // Probe only after a byte refusal. No model call, reservation or persistence for these local sizes.
+                let lower = 1
+                let upper = page.length - 1
+                while (lower < upper) {
+                  const mid = Math.ceil((lower + upper) / 2)
+                  if (fits(makePage(offset, mid, mid))) lower = mid
+                  else upper = mid - 1
+                }
+                width = lower
+              } else width = Math.ceil(page.length / 2)
+            } else if (page[0] && !omittedContext.has(page[0].index)
+              && contextFor(positions.get(page[0].row.id) ?? page[0].index)) {
               omittedContext.add(page[0].index)
             } else {
               mergeHits()
@@ -2118,7 +2219,7 @@ export async function selectContinuumMemory(
               width = MAX_JEV_QUESTIONS
               offset = end
             }
-            break
+            continue
           }
           const failed = fallback(result.reason, result.failure, result.request, result.preparedSeq, 'relevance', result.httpStatus)
           if (result.reason === 'invalidated' || result.reason === 'privacy-denied' || result.reason === 'provider-unavailable') return failed
@@ -2127,7 +2228,7 @@ export async function selectContinuumMemory(
           return { ...failed, ...(bindings.length ? { outcome: 'jev' as const, selectedIds } : {}),
             ...(reusedAnswers.size ? { reusedAnswers } : {}),
             evaluation: { ...failed.evaluation, batches: receipts, rankedIds: selectedIds, questionBindings: bindings,
-              unscoredIds: [...oversized, ...rows.slice(offset).map(row => row.id)],
+              unscoredIds: [...oversized, ...scheduled.slice(offset).map(row => row.id)],
               annotations: targets.map((_, target) => ({ target, ids: [], kind: 'range-incomplete' })) } }
         }
         mergeHits()
@@ -2139,19 +2240,23 @@ export async function selectContinuumMemory(
           if (answer?.type !== 'choice') throw new JevProtocolError('Missing keep/drop decision')
           bindings.push({ key, candidateId: row.id, stage: 'relevance' })
           if (answer.choice === 'keep') {
-            kept.offer(index, answer.confidence)
+            kept.offer(positions.get(row.id) ?? index, answer.confidence)
             keptCount++
           }
           if (hash && memory && memory.pending.size < config.maxRequestBytes) memory.pending.set(hash, { key, answer })
           charged++
         }
         offset = end
-        width = Math.min(MAX_JEV_QUESTIONS, width * 2)
+        width = input.evidencePlan ? MAX_JEV_QUESTIONS : Math.min(MAX_JEV_QUESTIONS, width * 2)
       }
+    } finally {
+      // Cancellation or an earlier failure cannot abandon a sibling or publish it past the gap.
+      await Promise.all(pending.map(job => job.done))
     }
     const selected = top()
-    const unscoredIds = [...oversized, ...rows.slice(offset).map(row => row.id)]
-    const incomplete = offset < rows.length ? (performance.now() >= deadline ? 'deadline' : 'question-budget')
+    const unscoredIds = [...oversized, ...scheduled.slice(offset).map(row => row.id)]
+    const incomplete = offset < rows.length ? (performance.now() >= deadline ? 'deadline'
+      : input.retentionLimit !== undefined && keptCount === keepLimit ? 'retention-limit' : 'question-budget')
       : oversized.length ? 'request-budget' : undefined
     const complete = !unscoredIds.length && !input.incompleteRange && !targets.some(goal => goal.incomplete)
     const annotations: MemoryAnnotation[] = []
@@ -2194,7 +2299,16 @@ export async function selectContinuumMemory(
         const value = memory.labels.get(hash)
         if (value !== undefined) scores.set(name, value)
       }
-      const names = allNames.filter(name => !scores.has(name))
+      let names = allNames.filter(name => !scores.has(name))
+      if (input.evidencePlan && names.length + charged > budget) {
+        const selectedNames: string[] = []
+        const units = [...labels.groups, ...Array.from(membership.keys(), key => [key])]
+        const essential = (unit: string[]) => unit.some(key => key.includes('_requires'))
+        for (const unit of units.sort((a, b) => Number(essential(b)) - Number(essential(a)))) {
+          if (selectedNames.length + unit.length <= budget - charged) selectedNames.push(...unit)
+        }
+        if (selectedNames.length) names = selectedNames
+      }
       classification = names.length === 0 ? undefined : names.length + charged > budget || performance.now() >= deadline
         ? { kind: 'fallback', reason: 'request-budget', failure: performance.now() >= deadline ? 'deadline' : 'question-budget', request: null }
         : await askBatches(jev, config, { state: { query }, questions: labels.questions }, names, input.isCurrent, signal,
@@ -2233,8 +2347,15 @@ export async function selectContinuumMemory(
             }
           }
         }
-      }
-      else for (const [target] of targets.entries()) annotations.push({ target, ids: [], kind: 'classification-incomplete' })
+      } else if (input.evidencePlan && scores.size) {
+        const answered = new Set(scores.keys())
+        annotations.push(...labels.decode(new Set(names.filter(name => (scores.get(name) ?? -1) >= policy.minRelevance)), answered))
+        for (const [target] of (input.earlier?.targets ?? targets).entries()) {
+          if (allNames.some(name => name.startsWith(`q${target}_`) && !answered.has(name))) {
+            annotations.push({ target, ids: [], kind: 'classification-incomplete' })
+          }
+        }
+      } else for (const [target] of targets.entries()) annotations.push({ target, ids: [], kind: 'classification-incomplete' })
     }
     const last = receipts.pop()
     if (!last && !reusedAnswers.size) {

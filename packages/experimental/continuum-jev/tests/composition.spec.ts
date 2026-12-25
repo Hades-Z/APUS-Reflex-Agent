@@ -10,7 +10,7 @@ import { boot, loadOptionalPatches } from '@deepseek-ai/dsh-app-boot'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import LlmRuntime, { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { buildRequestView, installRequestDispatchRecorder } from '@deepseek-ai/dsh-session-query'
@@ -24,6 +24,12 @@ import ContinuumJev from '../src/index.ts'
 import { bundledTaxonomy, loadTaxonomy } from '../src/taxonomy.ts'
 
 const bundledTaxonomySnapshot = loadTaxonomy(bundledTaxonomy)
+
+class BoundedAdapter extends MockAdapter {
+  override async resolveModel(provider: string, model: string) {
+    return { ...await super.resolveModel(provider, model), context: { contextWindow: 32768 }, defaultMaxTokens: 2048 }
+  }
+}
 import { expect, it, vi } from 'vitest'
 
 it.each(['elapsed', 'active-time'])('honours the evaluation recall clock %s across an idle tool interval', async (mode) => {
@@ -54,13 +60,87 @@ it.each(['elapsed', 'active-time'])('honours the evaluation recall clock %s acro
       try {
         const close = selector.beginRecall?.(agent, 1)
         now += 6000
-        expect(close?.()).toBe(174000)
+        expect(close?.()).toBe(360_000 - 6_000)
         now += 240000
-        expect(selector.beginRecall?.(agent, 1)()).toBe(174000)
+        expect(selector.beginRecall?.(agent, 1)()).toBe(360_000 - 6_000)
       } finally { timer.mockRestore() }
     }
   } finally {
     vi.unstubAllEnvs()
+    await ctx?.fiber.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it.each([1, 8192])('keeps five recorded inference rounds without refreshing inherited input (optional budget %i)', async (historyRetainTokens) => {
+  const root = await mkdtemp(join(tmpdir(), 'continuum-round-history-'))
+  let ctx: Context | undefined
+  let recorder: ReturnType<typeof installRequestDispatchRecorder> | undefined
+  try {
+    const configPath = join(root, 'cordis.yml')
+    await writeFile(configPath, JSON.stringify([
+      { id: 'projection', name: 'cordis:projection' }, { id: 'llm', name: 'cordis:llm' }, { id: 'sessions', name: 'cordis:sessions' },
+      { id: 'persistence', name: 'cordis:persistence', config: { root: join(root, 'sessions'), compression: 'none' } },
+      { id: 'prompt', name: 'cordis:prompt' }, { id: 'tools', name: 'cordis:tools' }, { id: 'agents', name: 'cordis:agents' },
+      { id: 'loop', name: 'cordis:loop', config: { agents: [] } },
+      { id: 'jev', name: 'cordis:jev', config: { endpoint: 'http://127.0.0.1:1', model: 'fixture' } },
+      { id: 'continuum-memory', name: 'cordis:memory', config: {
+        enabled: true, mode: 'active', admission: 'explicit', scopes: ['workspace'],
+        evidencePlan: { mode: 'active' }, historyRetainTokens,
+      } },
+    ]))
+    ctx = await boot('test', configPath, [], (context) => {
+      Object.assign(context.loader.builtins, {
+        projection: SessionProjectionRegistry, llm: LlmRuntime, sessions: SessionStore, persistence: JsonlSessionPersistence,
+        prompt: SystemPrompt, tools: ToolRuntime, agents: AgentRegistry, loop: AgentLoop, jev: Jev, memory: ContinuumMemory,
+      })
+    })
+    recorder = installRequestDispatchRecorder(ctx)
+    const count = historyRetainTokens === 1 ? 7 : 52
+    const adapter = new BoundedAdapter(Array.from({ length: count }, (_, index) => textResponse(`independent reply ${index + 1}`)))
+    ctx.llm.registerAdapter(['recording'], adapter)
+    const sessionId = SessionId('round-history')
+    const agent = await ctx.agentLoop.create(sessionId, { provider: 'recording', model: 'recording' })
+    const inputs: string[] = []
+    for (let turn = 1; turn <= count; turn++) {
+      const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: `Independent question ${turn}` }] })
+      inputs.push(message.id)
+      agent.followup(message)
+      await agent.whenIdle()
+      await recorder.whenSettled(sessionId)
+    }
+    expect(adapter.requests).toHaveLength(count)
+    const inputIds = (index: number) => adapter.requests[index]?.messages.filter(m => m.source.kind === 'user').map(m => m.id)
+    expect(inputIds(5)).toEqual(inputs.slice(0, 6))
+    expect(inputIds(6)).toEqual(inputs.slice(1, 7))
+    expect(inputIds(count - 1)).toEqual(inputs.slice(-6))
+    const final = adapter.requests[6]!.messages
+    const replies = final.filter(m => m.role === 'assistant').flatMap(m => m.content).flatMap(b => b.type === 'text' ? [b.text] : [])
+    expect(replies).toEqual([2, 3, 4, 5, 6].map(index => `independent reply ${index}`))
+    const dispatch = agent.session.snapshotEvents().findLast(event => event.type === 'llm/dispatch')
+    if (!dispatch) throw new Error('Missing request dispatch')
+    const view = await buildRequestView(ctx, { sessionId, dispatchSeq: dispatch.seq })
+    expect(view.messages).toEqual(adapter.requests.at(-1)?.messages)
+    await ctx.sessions.flush(agent.session)
+    await using handle = await ctx.sessionPersistence.open(sessionId, 'read')
+    const stored = await handle.read()
+    const restored = Session.fromRestore(sessionId, stored.events, handle.header, handle.inheritedEventCount, stored.eventState)
+    const history: unknown = ctx.get('requestHistory')
+    if (!(history instanceof ContinuumRequestHistory)) throw new Error('Missing Continuum history')
+    const point = { turn: count + 1, step: 1 }
+    restored.append('turn/start', { turn: point.turn })
+    const next = () => history.preview(restored, restored.deriveMessages(), point).filter(m => m.source.kind === 'user').map(m => m.id)
+    expect(next()).toEqual(inputs.slice(-5))
+    if (count === 52) {
+      expect(history.recentSource(restored, inputs[1]!)).toBe(false)
+      expect(history.recentSource(restored, inputs[2]!)).toBe(true)
+      const chosen = inputs[count - 6]!
+      history.bindWork(restored, { ...point, current: () => true, groups: [{ ids: [chosen], priority: 0 }],
+        evidence: { phase: 'settled', ruleVersion: 'round-test', requestDigest: 'fixture', groups: [[chosen]], labels: [['condition']] } })
+      expect(next()).toEqual(inputs.slice(-6))
+    }
+  } finally {
+    recorder?.()
     await ctx?.fiber.dispose()
     await rm(root, { recursive: true, force: true })
   }
@@ -112,7 +192,7 @@ it.each([
   }
 })
 
-it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'lesson-wrong-version'], ['typesafe', 'work'], ['typesafe', 'work-shadow'], ['typesafe', 'work-invalid'], ['typesafe', 'work-delta'], ['typesafe', 'work-pair'], ['typesafe', 'work-independent'], ['typesafe', 'work-grow'], ['typesafe', 'work-shrink'], ['typesafe', 'work-default'], ['typesafe', 'work-limited'], ['typesafe', 'work-bad-budget'], ['typesafe', 'work-ten'], ['typesafe', 'work-ten-history'], ['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['typesafe', 'ratio'], ['typesafe', 'ratio-correction'], ['typesafe', 'purpose'], ['typesafe', 'turn-budget'], ['typesafe', 'incomplete-labels'], ['typesafe', 'coverage'], ['typesafe', 'unbound'], ['typesafe', 'http-error'], ['openjev', 'invalidate'], ['openjev', 'missing'], ['openjev', 'mismatch'], ['openjev', 'read-error'], ['openjev', 'flush-error'], ['openjev', 'unload-prepared'], ['openjev', 'unload-inflight']] as const)('prepares %s evidence durably with %s', async (protocol, scenario) => {
+it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'lesson-wrong-version'], ['typesafe', 'work'], ['typesafe', 'work-shadow'], ['typesafe', 'work-invalid'], ['typesafe', 'work-delta'], ['typesafe', 'work-pair'], ['typesafe', 'work-independent'], ['typesafe', 'work-grow'], ['typesafe', 'work-shrink'], ['typesafe', 'work-default'], ['typesafe', 'work-limited'], ['typesafe', 'work-bad-budget'], ['typesafe', 'work-ten'], ['typesafe', 'work-ten-history'], ['openjev', 'rank'], ['typesafe', 'rank'], ['typesafe', 'evidence'], ['typesafe', 'ratio'], ['typesafe', 'first-delivery'], ['typesafe', 'plan-only'], ['typesafe', 'page'], ['typesafe', 'page-limited'], ['typesafe', 'page-revoked'], ['typesafe', 'page-filter'], ['typesafe', 'carry-recall'], ['typesafe', 'rank-deadline'], ['typesafe', 'rank-timeout'], ['typesafe', 'rank-revoked'], ['typesafe', 'rank-empty'], ['typesafe', 'rank-reordered'], ['typesafe', 'ratio-correction'], ['typesafe', 'purpose'], ['typesafe', 'turn-budget'], ['typesafe', 'incomplete-labels'], ['typesafe', 'coverage'], ['typesafe', 'unbound'], ['typesafe', 'http-error'], ['openjev', 'invalidate'], ['openjev', 'missing'], ['openjev', 'mismatch'], ['openjev', 'read-error'], ['openjev', 'flush-error'], ['openjev', 'unload-prepared'], ['openjev', 'unload-inflight']] as const)('prepares %s evidence durably with %s', async (protocol, scenario) => {
   const unbound = scenario === 'unbound'
   const lesson = scenario.startsWith('lesson')
   const work = scenario.startsWith('work')
@@ -123,7 +203,13 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
   const exhausted = scenario === 'turn-budget'
   const partial = scenario === 'incomplete-labels'
   const correction = scenario === 'ratio-correction'
-  const ratio = scenario === 'ratio' || correction
+  const paging = scenario === 'page' || scenario === 'page-limited' || scenario === 'page-revoked' || scenario === 'page-filter'
+  const carry = scenario === 'carry-recall'
+  const timedRank = scenario.startsWith('rank-')
+  const reordered = scenario === 'rank-reordered'
+  const delivery = scenario === 'first-delivery' || carry || timedRank
+  const standalone = scenario === 'plan-only'
+  const ratio = scenario === 'ratio' || correction || delivery || paging || standalone
   const purpose = scenario === 'purpose' || exhausted || partial || ratio
   const coverage = scenario === 'coverage' || unbound
   const invalidate = scenario === 'invalidate'
@@ -214,11 +300,11 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
         const lookup = JSON.stringify(input.state).includes('inspection base')
         const answers = Object.fromEntries(Object.entries(input.questions).map(([key, question]) => {
           if (!lookup && question.instructions === undefined) throw new Error(`Missing instructions for ${key}`)
-          const keep = lookup || question.instructions?.split('Related sources')[0]?.includes('36 passed')
+          const keep = paging || lookup || question.instructions?.split('Related sources')[0]?.includes('36 passed')
           return [key, question.type === 'choice' ? {
             type: 'choice', choice: keep ? 'keep' : 'drop', confidence: 0.95,
             probabilities: keep ? { keep: 0.95, drop: 0.05 } : { keep: 0.05, drop: 0.95 },
-          } : { type: 'noul', noul: ['q0_supplement0', 'q0_compare0_1', correction ? 'q0_requires1_0' : 'q0_requires0_1'].includes(key) ? 0.95 : 0.05 }]
+          } : { type: 'noul', noul: ['q0_supplement0', 'q0_compare0_1', correction || paging ? 'q0_requires1_0' : 'q0_requires0_1'].includes(key) ? 0.95 : 0.05 }]
         }))
         response.end(JSON.stringify({ model: 'fixture-model', answers }))
         return
@@ -255,13 +341,15 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
       { id: 'tools', name: 'cordis:tools' }, { id: 'agents', name: 'cordis:agents' },
       { id: 'loop', name: 'cordis:loop', config: { agents: [] } },
       { id: 'jev', name: 'cordis:jev', config: {
+        ...(reordered ? { maxConcurrentRequests: 2, maxConcurrentPerSession: 2 } : {}),
         endpoint: `http://127.0.0.1:${address.port}`, providerId: 'fixture-provider', model: 'fixture-model', protocol, effort: 'high',
       } },
       { id: 'continuum-jev', name: 'cordis:relevance', config: {
         mode: 'active', selection: scenario === 'evidence' || coverage || ratio ? 'rank' : 'threshold', evidenceSelection: scenario === 'evidence' || coverage || purpose,
         ...(work ? { workDecision: { mode: 'active', maxQuestions: ten ? 12 : scenario === 'work-limited' ? 1 : 2,
           maxWaitMs: 4000, ruleVersion: 'work-test', logOdds: 2 } } : {}),
-        ...(exhausted ? { maxRecallQuestions: 17 } : {}),
+        ...(exhausted || scenario === 'page-limited' ? { maxRecallQuestions: 17 } : {}),
+        ...(reordered ? { relevanceConcurrency: 2 } : {}),
         timeoutMs: 5000, maxRequestBytes: 32768, sessionDataClasses: ['workspace'],
         privacyPolicy: { mode: 'controlled', approvedRemoteIds: ['fixture-provider'], approvedRemoteDataClasses: ['workspace'] },
       } },
@@ -273,7 +361,9 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
           ...(adaptive ? { historyRetainRange: { min: 1, max: 4096 } } : {}),
         } } : {}),
         ...(coverage ? { evidenceCoverageMode: 'active' } : {}),
-        ...(purpose ? { evidenceRecall: true, sharing: 'session' } : {}),
+        ...(standalone ? { evidencePlan: { mode: 'active', pointBudget: 12 } } : purpose ? { evidenceRecall: true, sharing: 'session' } : {}),
+        ...(paging ? { evidencePlan: { mode: 'active', maxRetainedRefs: 4, pageRows: 1 } } : {}),
+        ...(delivery ? { evidencePlan: { mode: 'active' }, historyRetainTokens: 1 } : {}),
         enabled: true, mode: 'active', admission: 'explicit', scopes: ['workspace'], maxCandidates: 8, maxExcerptBytes: 200, maxTotalBytes: 2048,
       } },
     ]))
@@ -285,18 +375,142 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
       })
     })
     const recorder = work || scenario === 'purpose' || ratio ? installRequestDispatchRecorder(ctx) : undefined
+    if (timedRank) {
+      const keep = scenario !== 'rank-empty'
+      const refill = Promise.withResolvers<undefined>()
+      const jev = ctx.jev
+      const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+      const ranking = vi.spyOn(jev, 'decide').mockImplementation(async (request) => {
+        const spec = jev.resolve(request)
+        if (reordered && request.questions.m0) await refill.promise
+        if (request.questions[reordered ? 'm32' : 'm16']) {
+          refill.resolve(undefined)
+          return { kind: 'unknown', spec, failure: { code: 'timeout', message: 'Fixture timeout' } }
+        }
+        const chosen = reordered ? 'm16' : 'm0'
+        const answers = Object.fromEntries(Object.keys(request.questions).map(key => [key, key.startsWith('m')
+          ? { type: 'choice' as const, choice: keep && key === chosen ? 'keep' : 'drop', confidence: 0.95,
+            probabilities: keep && key === chosen ? { keep: 0.95, drop: 0.05 } : { keep: 0.05, drop: 0.95 } }
+          : { type: 'noul' as const, noul: key === 'd0_fact' ? 1 : 0 }]))
+        if (request.questions.m0 && scenario === 'rank-deadline') clock.mockReturnValue(60_000)
+        return { kind: 'ok', spec, response: { model: 'fixture-model', answers } }
+      })
+      try {
+        const memory = ctx.continuumMemory
+        const adapter = new BoundedAdapter([textResponse('Noted.'), () => {
+          if (scenario === 'rank-revoked') memory.deactivate(agent, MemoryId('reading-0'), 1)
+          return toolCallResponse('after-cutoff', 'memory_search', { query: 'Check the inspection notes.' })
+        }, textResponse('Done.')])
+        ctx.llm.registerAdapter(['recording'], adapter)
+        const agent = await ctx.agentLoop.create(sessionId, { provider: 'recording', model: 'recording' })
+        const ask = (text: string) => {
+          agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+        }
+        ask('Inspection log')
+        await agent.whenIdle()
+        const source = agent.session.snapshotEvents().find(event => event.type === 'user/message')
+        if (!source) throw new Error('Missing inspection source')
+        const title = 'Cedar forest water survey station daily field notes'
+        for (let i = 0; i < (reordered ? 49 : 17); i++) {
+          const content = reordered ? i === 48 ? 'Quartz sample weighed 22 grams.' : `${title}: plot ${i}.`
+            : `Inspection reading ${i} recorded.`
+          ctx.continuumMemory.create(agent, { id: MemoryId(`reading-${i}`), kind: 'fact', scope: 'workspace',
+            content, sourceRefs: [{ sessionId, eventSeq: source.seq }] })
+        }
+        ask(reordered ? `Which ${title} mention quartz?` : 'Which inspection readings were recorded?')
+        await agent.whenIdle()
+        await recorder?.whenSettled(sessionId)
+        const events = agent.session.snapshotEvents()
+        const settled = events.findLast(event => event.type === 'continuum/memory-decision' && event.data.evaluation?.phase === 'settled')
+        if (settled?.type !== 'continuum/memory-decision') throw new Error('Missing settled memory decision')
+        expect(settled.data).toMatchObject({ outcome: 'jev', failure: scenario === 'rank-deadline' ? 'deadline' : 'timeout',
+          evaluation: { failureStage: 'relevance', phase: 'settled' } })
+        expect(settled.data.evaluation?.unscoredIds).toHaveLength(reordered ? 17 : 1)
+        expect(settled.data.selectedIds).toEqual(keep ? [reordered ? 'reading-48' : 'reading-0'] : [])
+        if (reordered) {
+          expect(settled.data.baselineIds.at(-1)).toBe('reading-48')
+          expect(settled.data.evaluation?.questionBindings?.[16]).toMatchObject({ key: 'm16', candidateId: 'reading-48' })
+        }
+        expect(events.findLast(event => event.type === 'tool/result')?.data.message)
+          .toMatchObject({ toolCallId: 'after-cutoff', isError: true })
+        const first = adapter.requests[1]?.messages.find(m => m.source.kind === 'continuum-memory')
+        expect(first?.source).toMatchObject({ recordIds: settled.data.selectedIds })
+        expect(JSON.stringify(first?.content)).toContain('range-incomplete')
+        expect(JSON.stringify(first?.content).match(/\[memory:/gu) ?? []).toHaveLength(keep ? 1 : 0)
+        expect(ranking.mock.calls.map(([request]) => Object.keys(request.questions)[0]))
+          .toEqual(reordered ? ['d0_quote', 'm0', 'm16', 'm32']
+            : scenario === 'rank-deadline' ? ['d0_quote', 'm0'] : ['d0_quote', 'm0', 'm16'])
+        if (reordered) expect(JSON.stringify(first?.content)).toContain('Quartz sample weighed 22 grams.')
+        expect(adapter.requests).toHaveLength(3)
+        const final = adapter.requests[2]!.messages
+        expect(final.filter(m => m.source.kind === 'continuum-memory')).toEqual(keep && scenario !== 'rank-revoked' ? [first] : [])
+        const dispatch = events.findLast(event => event.type === 'llm/dispatch')
+        if (!dispatch) throw new Error('Missing post-timeout dispatch')
+        expect((await buildRequestView(ctx, { sessionId, dispatchSeq: dispatch.seq })).messages).toEqual(final)
+      } finally {
+        refill.resolve(undefined)
+        clock.mockRestore()
+        ranking.mockRestore()
+        recorder?.()
+      }
+      return
+    }
     if (scenario === 'work-delta') ctx.tools.register(defineContentToolFixture({
       name: 'check_status', description: 'Check the current operation.', parameters: {},
       async execute() { return [{ type: 'text', text: 'Confirmation still pending' }] },
     }))
+    if (carry) {
+      ctx.tools.register(defineContentToolFixture({ name: 'check_status', description: 'Check status.', parameters: {},
+        async execute() { return [{ type: 'text', text: 'Inspection complete.' }] },
+      }))
+      ctx.on('agent/request', async (request, next) => {
+        const events = request.agent.session.snapshotEvents()
+        const step = events.findLast(event => event.type === 'step/start')
+        if (step?.data.turn === 2 && step.data.step === 3) {
+          const history: unknown = ctx?.get('requestHistory')
+          if (history instanceof ContinuumRequestHistory) history.clearRecall(request.agent.session)
+        }
+        return next()
+      })
+    }
     const copies = scenario === 'work-ten-history' ? 150 : relation || adaptive ? 90 : 1
     const reply = work ? 'Submitted, but readback failed.'.repeat(copies) : 'saved'
-    const adapter = new MockAdapter([textResponse(reply),
+    let expirePage: (() => void) | undefined
+    let pageCursor: string | undefined
+    const pageReads: { error: boolean; content: unknown }[] = []
+    if (scenario === 'page') {
+      const tools = ctx.tools
+      ctx.on('agent/request', async (request, next) => {
+        if (pageCursor) {
+          for (const key of ['page-2', 'another-call']) {
+            const read = await tools.execute({ name: 'memory_search', callId: ToolCallId(key), agent: request.agent,
+              arguments: { query: 'What percentage passed the Kiln inspection?', cursor: pageCursor, limit: 1 },
+              signal: new AbortController().signal })
+            pageReads.push({ error: read.isError, content: read.content })
+          }
+        }
+        return next()
+      })
+    }
+    const Adapter = paging || delivery || standalone ? BoundedAdapter : MockAdapter
+    const adapter = new Adapter([textResponse(reply),
       ...(scenario === 'work-delta' ? [toolCallResponse('poll', 'check_status', {})] : []),
-      ...(purpose ? [toolCallResponse('memory-1', 'memory_search', { query: ratio ? 'Kiln inspection base' : 'release PIN only', limit: 1 })] : []),
+      ...(paging ? [(request: import('@deepseek-ai/dsh-llm').GenerateOptions) => {
+        const recall = request.messages.find(m => m.source.kind === 'continuum-memory')
+        const cursor = /cursor=([\w-]+)/u.exec(JSON.stringify(recall?.content))?.[1]
+        pageCursor = cursor
+        expirePage?.()
+        return toolCallResponse('page-2', 'memory_search', { query: 'What percentage passed the Kiln inspection?', cursor, limit: 1,
+          ...(scenario === 'page-filter' ? { source: 'assistant' } : {}) })
+      }] : purpose && !standalone ? [toolCallResponse('memory-1', 'memory_search', { query: ratio ? 'Kiln inspection base' : 'release PIN only', limit: 1 })] : []),
+      ...(carry ? [toolCallResponse('poll', 'check_status', {})] : []),
       textResponse(ratio ? 'Reviewed' : 'PIN 7319; Friday')])
     ctx.llm.registerAdapter(['recording'], adapter)
     const agent = await ctx.agentLoop.create(sessionId, { provider: 'recording', model: 'recording' })
+    if (scenario === 'page-revoked') {
+      const memory = ctx.continuumMemory
+      expirePage = () => { memory.deactivate(agent, MemoryId('b'), 1) }
+    }
     const sourceText = scenario === 'work-pair' ? 'I thought the release was complete.' : 'Here is what I know about the release.'
     agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: sourceText }] }))
     await agent.whenIdle()
@@ -460,6 +674,34 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
       if (ratio) {
         await recorder?.whenSettled(sessionId)
         recorder?.()
+        if (standalone) {
+          expect(requests[0]?.questions).toHaveProperty('n0_0')
+          expect(JSON.stringify(recalled?.content)).toContain('36 passed')
+          expect(adapter.requests).toHaveLength(2)
+          return
+        }
+        if (paging) {
+          expect(JSON.stringify(recalled?.content)).toContain('cursor=')
+          const final = adapter.requests[2]!.messages
+          const results = final.filter(m => m.role === 'tool')
+          expect(results).toHaveLength(1)
+          if (scenario === 'page-limited') expect(JSON.stringify(recalled?.content)).toContain('classification-incomplete')
+          if (scenario === 'page-filter' || scenario === 'page-revoked') {
+            expect(results[0]?.isError).toBe(true)
+            expect(JSON.stringify(final)).not.toContain('40 tiles')
+            return
+          }
+          expect(results[0]?.isError).toBe(false)
+          expect(JSON.stringify(final)).toContain('36 passed')
+          expect(JSON.stringify(final)).toContain('40 tiles')
+          expect(JSON.stringify(results[0]?.content)).not.toContain('cursor=')
+          if (scenario === 'page') {
+            expect(pageReads.map(read => read.error)).toEqual([false, true])
+            expect(pageReads[0]?.content).toEqual(results[0]?.content)
+          }
+          expect(requests.filter(request => request.questions.m0)).toHaveLength(1)
+          return
+        }
         const initial = JSON.stringify(recalled?.content)
         expect(initial).toContain('36 passed')
         expect(initial).not.toContain('40 tiles')
@@ -474,7 +716,13 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
         expect(JSON.stringify(tool?.content)).toContain('compare with previous excerpt')
         expect(JSON.stringify(tool?.content)).not.toContain('Check the baseline')
         expect(final.some(message => message.id === recalled?.id)).toBe(true)
-        const dispatch = agent.session.snapshotEvents().findLast(event => event.type === 'llm/dispatch')
+        if (carry) {
+          expect(adapter.requests).toHaveLength(4)
+          expect(adapter.requests[3]?.messages.some(message => message.id === recalled?.id)).toBe(true)
+          expect(adapter.requests[3]?.messages.some(message => message.id === tool?.id)).toBe(true)
+        }
+        const dispatch = agent.session.snapshotEvents().findLast(event => event.type === 'llm/dispatch'
+          && event.data.turn === 2 && event.data.step === 2)
         if (!dispatch) throw new Error('Missing inspection dispatch')
         const view = await buildRequestView(ctx, { sessionId, dispatchSeq: dispatch.seq })
         expect(view.messages.map(message => [message.id, message.content])).toEqual(final.map(message => [message.id, message.content]))

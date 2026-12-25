@@ -254,6 +254,133 @@ describe('Continuum coverage-preserving relevance', () => {
     expect(result.evaluation.annotations).toContainEqual({ target: 0, kind: 'context-incomplete', ids: [] })
   })
 
+  it('shows both event endpoints in the first keep/drop judgement without treating either as the other', async () => {
+    const query = 'How many days passed between intake and release?'
+    const targets = [{ text: query, purposes: ['time'] }]
+    const candidates = [
+      { ...first, role: 'user' as const, date: '2032-04-13', excerpt: 'Intake occurred 2032-04-01.' },
+      { ...second, role: 'user' as const, date: '2032-04-14', excerpt: 'Release approved 2032-04-12.' },
+    ]
+    const provider = fake()
+    const result = await selectContinuumMemory(provider, { ...activeConfig, selection: 'rank', evidenceSelection: true },
+      { query, targets, candidates, evidencePlan: true })
+    const firstQuestion = provider.calls[0]?.questions.m0?.instructions
+    expect(firstQuestion).toContain('Candidate m0: «Intake occurred 2032-04-01.»')
+    expect(firstQuestion).toContain('Release approved 2032-04-12.')
+    expect(firstQuestion).toContain('2032-04-14')
+    expect(result.selectedIds).toEqual([])
+    expect(provider.calls.flatMap(call => Object.keys(call.questions)).filter(key => /^m\d+$/u.test(key)))
+      .toEqual(['m0', 'm1'])
+  })
+
+  it('places the user’s available equipment and movement limit beside the proposed action on the first judgement', async () => {
+    const query = 'What is a workable way for me to photograph the parade?'
+    const targets = [{ text: query, purposes: ['preference'] }]
+    const candidates = [
+      { ...first, role: 'user' as const, excerpt: 'I plan to photograph the parade from above.' },
+      { ...second, role: 'user' as const, excerpt: 'I have a tripod for my camera.' },
+      { ...first, id: MemoryId('c'), role: 'user' as const, excerpt: 'My knee injury prevents climbing stairs.' },
+    ]
+    const provider = fake()
+    await selectContinuumMemory(provider, { ...activeConfig, selection: 'rank', evidenceSelection: true },
+      { query, targets, candidates, evidencePlan: true })
+    const question = provider.calls[0]?.questions.m0?.instructions
+    expect(question).toContain('Candidate m0: «I plan to photograph the parade from above.»')
+    expect(question).toContain('I have a tripod for my camera.')
+    expect(question).toContain('My knee injury prevents climbing stairs.')
+    expect(provider.calls.flatMap(call => Object.keys(call.questions)).filter(key => /^m\d+$/u.test(key)))
+      .toEqual(['m0', 'm1', 'm2'])
+  })
+
+  it('asks whether this candidate contributes to any necessary condition without crediting a peer’s facts', async () => {
+    const query = 'Which route can I take with my luggage?'
+    const targets = [{ text: query, purposes: ['preference'] }]
+    const provider = fake()
+    await selectContinuumMemory(provider, { ...activeConfig, selection: 'rank', evidenceSelection: true }, {
+      evidencePlan: true, query, targets, candidates: [
+        { ...first, role: 'user', excerpt: 'I carry a large suitcase.' },
+        { ...second, role: 'user', excerpt: 'The north path has stairs.' },
+      ],
+    })
+    const question = provider.calls[0]?.questions.m0
+    expect(question?.instructions).toContain('Does candidate m0 contribute to any necessary fact, condition, baseline, counterexample or relation')
+    expect(question?.instructions).toContain('Facts supplied only by peers do not count as m0’s contribution')
+    expect(question).toHaveProperty('criteria.keep', expect.stringContaining('any necessary fact or condition'))
+    expect(question).toHaveProperty('criteria.drop', expect.stringContaining('no contribution from this candidate'))
+    expect(provider.calls[0]?.questions.m1).toBeDefined()
+  })
+
+  it('does not attach an unrelated neighbor to a fact-only keep/drop question', async () => {
+    const query = 'Which batch had a valid calibration?'
+    const provider = fake()
+    await selectContinuumMemory(provider, { ...activeConfig, selection: 'rank', evidenceSelection: true }, {
+      evidencePlan: true, query, targets: [{ text: query, purposes: ['fact'] }], candidates: [
+        { ...first, excerpt: 'The batch passed calibration.' },
+        { ...second, excerpt: 'My garden contains mint.' },
+      ],
+    })
+    expect(provider.calls[0]?.questions.m0?.instructions).not.toContain('garden contains mint')
+    expect(provider.calls[0]?.questions.m1?.instructions).not.toContain('batch passed calibration')
+  })
+
+  it('rejudges a changed competitor set instead of reusing one stale confidence, but reuses a complete unchanged result', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('full-batch-reuse'))
+    const provider = fake()
+    let relevanceCalls = 0
+    provider.decide = async (request) => {
+      provider.calls.push(request)
+      if (Object.keys(request.questions).some(key => /^m\d+$/u.test(key))) relevanceCalls++
+      const answers: Record<string, { type: 'noul'; noul: number } | {
+        type: 'choice'
+        choice: string
+        confidence: number
+        probabilities: Record<string, number>
+      }> = {}
+      for (const [key, question] of Object.entries(request.questions)) {
+        const keep = key === 'm0' ? relevanceCalls === 1 ? 0.9 : 0.55 : 0.75
+        answers[key] = question.type === 'choice'
+          ? { type: 'choice', choice: 'keep', confidence: keep, probabilities: { keep, drop: 1 - keep } }
+          : { type: 'noul', noul: key === 'd0_fact' ? 1 : 0 }
+      }
+      return { kind: 'ok', spec: provider.resolve(request), response: { model: 'fake-model', answers } }
+    }
+    ctx.provide('jev', { ...provider, isReady: () => true, providerInfo: () => ({ id: 'fake', model: 'fake-model',
+      endpoint: 'http://127.0.0.1:1', executionDomain: 'local' }) } as never)
+    ctx.provide('sessionPersistence', { open: async () => ({
+      read: async (offset: number, length: number) => ({ events: session.snapshotEvents().slice(offset, offset + length) }),
+      [Symbol.asyncDispose]: async () => {},
+    }) } as never)
+    await ctx.plugin(ContinuumJevPlugin, { ...activeConfig, selection: 'rank', evidenceSelection: true })
+    session.append('turn/start', { turn: 1 })
+    const selector = ctx.get('continuumMemorySelector')!
+    const agent = { session } as Agent
+    const query = 'Which measurement establishes calibration?'
+    const scope = {}
+    const signal = new AbortController().signal
+    expect(await selector.direct?.(agent, query, 'reuse-1', () => true, signal, scope)).toBeDefined()
+    const targets = [{ text: query, purposes: ['fact'] }]
+    const a = { ...first, revision: 1, excerpt: 'Calibration passed on the first measurement.' }
+    const b = { ...second, revision: 1, excerpt: 'A later measurement qualified the calibration.' }
+    const common = { query, targets, evidencePlan: true, reuseScope: scope, snapshotIdentity: 'same-authorized-snapshot', isCurrent: () => true }
+    expect((await selector.select(agent, { ...common, candidates: [a] }, signal)).selectedIds).toEqual(['a'])
+    const changed = await selector.select(agent, { ...common, candidates: [a, b] }, signal)
+    expect(changed.selectedIds).toEqual(['b', 'a'])
+    expect(provider.calls.filter(call => Object.keys(call.questions).some(key => /^m\d+$/u.test(key)))
+      .map(call => Object.keys(call.questions).filter(key => /^m\d+$/u.test(key))))
+      .toEqual([['m0'], ['m0', 'm1']])
+    expect((await selector.select(agent, { ...common, candidates: [a, b] }, signal)).selectedIds).toEqual(['b', 'a'])
+    expect(relevanceCalls).toBe(2)
+    const bounded = await selector.select(agent, { ...common, candidates: [a, b], retentionLimit: 1 }, signal)
+    expect(bounded.selectedIds).toEqual(['a'])
+    expect(bounded.evaluation?.unscoredIds).toEqual(['b'])
+    expect(await selector.direct?.(agent, query, 'points', () => true, signal, scope, 12)).toBeDefined()
+    expect(Object.keys(provider.calls.at(-1)!.questions)).toContain('n0_0')
+    expect(Object.keys(provider.calls.at(-1)!.questions).length).toBeLessThanOrEqual(12)
+  })
+
   it('uses a cross-batch premise and a bound earlier observation before deciding what to keep', async () => {
     const query = 'What percentage of units passed?'
     const targets = [{ text: query, purposes: ['compare'] }]
@@ -344,6 +471,224 @@ describe('Continuum coverage-preserving relevance', () => {
     expect(result.evaluation.unscoredIds).toEqual([])
   })
 
+  it('gives each subquery a distinct early quote even when the same overview matches every subject', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('planned-points'))
+    const agent = { session } as Agent
+    const store = new MemoryRecordStore()
+    const controller = new ContinuumMemoryController(store, { enabled: true, mode: 'active', reflexMounted: true })
+    const question = 'Cedar forest water survey station daily field notes Lagoon Summit'
+    const source = ctx.sessions.create(SessionId('archived-measurements'))
+    const add = (id: string, content: string, scope = 'workspace') => {
+      const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: content }] })
+      const event = source.append('user/message', message, { surfaceOp: 'append' })
+      controller.observe(store.create({ id: MemoryId(id), kind: 'fact', scope, content,
+        sourceRefs: [{ sessionId: source.id, eventSeq: event.seq }] }))
+    }
+    add('a', 'Overview: Cedar forest water survey station daily field notes Lagoon Summit.')
+    add('b', 'Lagoon: depth 5 metres.')
+    add('c', 'Summit: elevation 600 metres.')
+    add('private', 'Summit: private note.', 'excluded')
+    for (let i = 0; i < 172; i++) add(`plot-${i}`, `Cedar forest water survey station daily field notes: plot ${i}.`)
+    const provider = fake()
+    provider.decide = async (request) => {
+      provider.calls.push(request)
+      const answers = Object.fromEntries(Object.entries(request.questions).map(([key, item]) => {
+        if (item.instructions === undefined) throw new Error(`Missing instructions for ${key}`)
+        const keep = /depth 5|elevation 600/u.test(item.instructions)
+        return [key, { type: 'choice' as const, choice: keep ? 'keep' : 'drop', confidence: 0.9,
+          probabilities: { keep: keep ? 0.9 : 0.1, drop: keep ? 0.1 : 0.9 } }]
+      }))
+      return { kind: 'ok', spec: provider.resolve(request), response: { model: 'fake-model', answers } }
+    }
+    ctx.provide('jev', provider as never)
+    ctx.provide('sessionPersistence', { open: async () => ({
+      read: async (offset: number, length: number) => ({ events: session.snapshotEvents().slice(offset, offset + length) }),
+      [Symbol.asyncDispose]: async () => {},
+    }) } as never)
+    await ctx.plugin(ContinuumJevPlugin, { ...activeConfig, selection: 'rank', evidenceSelection: true, maxRecallQuestions: 32 })
+    const selector = { ...ctx.get('continuumMemorySelector')!,
+      direct: async () => [question, 'Lagoon', 'Summit'].map(text => ({ text, purposes: ['fact'] })),
+    }
+    installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['workspace'] }), {
+      maxCandidates: 8, maxRerankCandidates: 128, maxPool: 200, maxExcerptBytes: 128, maxTotalBytes: 4096,
+      maxSourceReads: 2, evidenceRecall: true, evidencePlan: { mode: 'active', scanRefs: 8 },
+    }, () => selector)
+    const messages = [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: question }] })]
+    const result = await agentEvents(ctx, agent).waterfall('agent/pre-step', {
+      turn: 1, step: 1, messages, signal: new AbortController().signal,
+    }, async () => ({ kind: 'enter' as const, messages }))
+    const decision = latestContinuumMemoryDecision(session.snapshotEvents())
+    expect(decision?.baselineIds).toHaveLength(175)
+    expect(decision?.baselineIds.slice(0, 128)).not.toContain('b')
+    expect(decision?.baselineIds.slice(0, 128)).not.toContain('c')
+    expect(provider.calls.map(call => Object.keys(call.questions).length)).toEqual([16, 16])
+    expect(JSON.stringify(provider.calls)).not.toMatch(/private note|pointRanks/u)
+    const text = result.kind === 'enter' ? JSON.stringify(result.messages[1]?.content) : ''
+    expect(text).toContain('depth 5')
+    expect(text).toContain('elevation 600')
+  })
+
+  it('gives a second factual retrieval point a turn even when no peer context is requested', async () => {
+    const candidates = Array.from({ length: 80 }, (_, i) => ({ ...first, id: MemoryId(`reading-${i}`), excerpt: `Basalt reading ${i}.` }))
+    const targets = ['Basalt', 'Quartz'].map(text => ({ text, purposes: ['fact'] }))
+    const jev = fake()
+    jev.decide = async (request) => {
+      const answers = Object.fromEntries(Object.entries(request.questions).map(([key, question]) => {
+        if (question.instructions === undefined) throw new Error(`Missing instructions for ${key}`)
+        const keep = question.instructions.includes('Quartz reading 85.')
+        return [key, { type: 'choice' as const, choice: keep ? 'keep' : 'drop', confidence: 0.9,
+          probabilities: { keep: keep ? 0.9 : 0.1, drop: keep ? 0.1 : 0.9 } }]
+      }))
+      return { kind: 'ok', spec: jev.resolve(request), response: { model: 'fake-model', answers } }
+    }
+    const result = await selectContinuumMemory(jev, { ...activeConfig, selection: 'rank', evidenceSelection: true,
+      maxRecallQuestions: 32 }, { query: 'Basalt and Quartz', targets, evidencePlan: true,
+      candidates: [...candidates, { ...second, excerpt: 'Quartz reading 85.' }] })
+    expect(result.selectedIds).toEqual(['b'])
+    expect(result.evaluation.unscoredIds).toHaveLength(49)
+  })
+
+  it('gives missing subjects and a linked qualifier early decisions without changing the input or tie order', async () => {
+    const candidates: MemorySelectionCandidate[] = Array.from({ length: 420 }, (_, i) => ({
+      ...first, id: MemoryId(`sample-${i}`), excerpt: `North intake observation ${i}.`,
+    }))
+    candidates[0] = { ...first, excerpt: 'North intake: provisional reading.',
+      linked: [{ id: 'correction', kind: 'update', newer: false }] }
+    candidates[386] = { ...second, id: MemoryId('south'), excerpt: 'South outlet: 19 litres.' }
+    candidates[401] = { ...second, id: MemoryId('correction'), excerpt: 'The sensor had not been calibrated.' }
+    const query = 'Compare the North intake and South outlet readings.'
+    const targets = ['North intake', 'South outlet'].map(text => ({ text, purposes: ['compare'] }))
+    const run = async (evidencePlan: boolean, budget: number) => {
+      const provider = fake()
+      provider.decide = async (request) => {
+        provider.calls.push(request)
+        const answers = Object.fromEntries(Object.keys(request.questions).map(key => [key, {
+          type: 'choice' as const, choice: 'keep', confidence: 0.8, probabilities: { keep: 0.8, drop: 0.2 },
+        }]))
+        return { kind: 'ok', spec: provider.resolve(request), response: { model: 'fake-model', answers } }
+      }
+      const result = await selectContinuumMemory(provider, { ...activeConfig, selection: 'rank', evidenceSelection: true,
+        maxRecallQuestions: budget, maxRequestBytes: 131072 }, { query, targets, candidates, evidencePlan })
+      const judged = result.evaluation.questionBindings?.map(row => row.candidateId) ?? []
+      expect(judged).toHaveLength(budget)
+      expect(result.baselineIds).toEqual(candidates.map(row => row.id))
+      expect(provider.calls.flatMap(req => Object.keys(req.questions))).toEqual(judged.map((_, i) => `m${i}`))
+      expect(result.selectedIds).toEqual(candidates.filter(row => judged.includes(row.id)).map(row => row.id))
+      expect([...judged, ...result.evaluation.unscoredIds].sort()).toEqual(candidates.map(row => row.id).sort())
+      return judged
+    }
+    const baseline = await run(false, 96)
+    expect(baseline).toEqual(candidates.slice(0, 96).map(row => row.id))
+    const planned = await run(true, 96)
+    expect(planned.slice(0, 16)).toEqual(baseline.slice(0, 16))
+    expect(planned.slice(16, 32)).toEqual(expect.arrayContaining(['south', 'correction']))
+    expect(baseline.filter(id => !planned.includes(id))).toHaveLength(2)
+  })
+
+  it('fills a byte-limited page instead of halving it and leaving room for two more judgements', async () => {
+    const query = 'Which mineral?'
+    const candidates = Array.from({ length: 20 }, (_, i) => ({ ...first, id: MemoryId(`sample-${i}`),
+      excerpt: `测量记录 ${String(i).padStart(2, '0')}：${'青石'.repeat(32)}` }))
+    const run = async (count: number, maxRequestBytes: number) => {
+      const provider = fake()
+      const sizes: number[] = []
+      provider.decide = async (request) => {
+        const spec = provider.resolve(request)
+        sizes.push(Buffer.byteLength(JSON.stringify(spec)))
+        provider.calls.push(request)
+        const answers = Object.fromEntries(Object.keys(request.questions).map(key => [key, {
+          type: 'choice' as const, choice: 'drop', confidence: 0.9, probabilities: { keep: 0.1, drop: 0.9 },
+        }]))
+        return { kind: 'ok', spec, response: { model: 'fake-model', answers } }
+      }
+      const result = await selectContinuumMemory(provider, { ...activeConfig, selection: 'rank', evidenceSelection: true,
+        maxRecallQuestions: count, maxRequestBytes }, { query, targets: [{ text: query, purposes: ['fact'] }],
+        candidates: candidates.slice(0, count), evidencePlan: true })
+      expect(result.evaluation.unscoredIds).toEqual([])
+      expect(result.selectedIds).toEqual([])
+      expect(Math.max(...sizes)).toBeLessThanOrEqual(maxRequestBytes)
+      const pages = provider.calls.map(req => Object.keys(req.questions))
+      expect(pages.flat()).toEqual(candidates.slice(0, count).map((_, i) => `m${i}`))
+      return { sizes, counts: pages.map(page => page.length) }
+    }
+    const ten = await run(10, 131072)
+    const limit = ten.sizes[0]! + 128 // Allow the second page to use two-digit question keys.
+    const full = await run(20, limit)
+    expect(full.counts).toEqual([10, 10])
+    const exact = await run(20, Math.max(...full.sizes))
+    expect(exact.counts).toEqual([10, 10])
+
+    const single = await run(1, 131072)
+    const normal = await run(16, 131072)
+    const mixedLimit = normal.sizes[0]! + 128
+    candidates[0]!.excerpt += 'x'.repeat(mixedLimit - single.sizes[0]!)
+    const mixed = await run(17, mixedLimit)
+    expect(mixed.sizes[0]).toBe(mixedLimit)
+    expect(mixed.counts).toEqual([1, 16])
+  })
+
+  it('retains all 129 explicit keeps when the caller allows 129 references', async () => {
+    const provider = fake()
+    const candidates = Array.from({ length: 129 }, (_, i) => ({ ...first, id: MemoryId(`row-${i}`) }))
+    provider.decide = async (request) => {
+      provider.calls.push(request)
+      return { kind: 'ok', spec: provider.resolve(request), response: { model: 'fake-model',
+        answers: Object.fromEntries(Object.keys(request.questions).map(key => [key, key.startsWith('m')
+          ? { type: 'choice' as const, choice: 'keep', confidence: 0.8, probabilities: { keep: 0.8, drop: 0.2 } }
+          : { type: 'noul' as const, noul: 0 }])) } }
+    }
+    const result = await selectContinuumMemory(provider, { ...activeConfig, selection: 'rank', evidenceSelection: true,
+      maxRecallQuestions: 160 }, { query: 'Which facts?', targets: [{ text: 'Which facts?', purposes: ['fact'] }],
+      candidates, retentionLimit: 129 })
+    expect(result.selectedIds).toEqual(candidates.map(candidate => candidate.id))
+    expect(result.evaluation.unscoredIds).toEqual([])
+    expect(result.evaluation.annotations?.map(row => row.kind)).not.toContain('delivery-incomplete')
+  })
+
+  it('stops keep/drop batches at the retention allowance and reports unjudged rows', async () => {
+    const provider = fake()
+    const candidates = Array.from({ length: 150 }, (_, i) => ({ ...first, id: MemoryId(`row-${i}`) }))
+    provider.decide = async (request) => {
+      provider.calls.push(request)
+      return { kind: 'ok', spec: provider.resolve(request), response: { model: 'fake-model',
+        answers: Object.fromEntries(Object.keys(request.questions).map(key => [key, key.startsWith('m')
+          ? { type: 'choice' as const, choice: 'keep', confidence: 0.8, probabilities: { keep: 0.8, drop: 0.2 } }
+          : { type: 'noul' as const, noul: 0 }])) } }
+    }
+    const result = await selectContinuumMemory(provider, { ...activeConfig, selection: 'rank', evidenceSelection: true,
+      maxRecallQuestions: 200 }, { query: 'Which facts?', targets: [{ text: 'Which facts?', purposes: ['fact'] }],
+      candidates, retentionLimit: 129 })
+    expect(provider.calls.flatMap(call => Object.keys(call.questions)).filter(key => /^m\d+$/u.test(key)))
+      .toEqual(candidates.slice(0, 129).map((_, i) => `m${i}`))
+    expect(result.selectedIds).toEqual(candidates.slice(0, 129).map(candidate => candidate.id))
+    expect(result.evaluation.unscoredIds).toEqual(candidates.slice(129).map(candidate => candidate.id))
+    expect(result.evaluation.annotations).toContainEqual({ target: 0, kind: 'range-incomplete', ids: [] })
+  })
+
+  it('bounds the authorized retention count by the remaining question budget', async () => {
+    const provider = fake()
+    provider.decide = async (request) => {
+      provider.calls.push(request)
+      return { kind: 'ok', spec: provider.resolve(request), response: { model: 'fake-model',
+        answers: Object.fromEntries(Object.keys(request.questions).map(key => [key,
+          { type: 'choice' as const, choice: 'keep', confidence: 0.8, probabilities: { keep: 0.8, drop: 0.2 } }])) } }
+    }
+    const candidates = [first, second, { ...first, id: MemoryId('c') }]
+    const result = await selectContinuumMemory(provider, { ...activeConfig, selection: 'rank', evidenceSelection: true,
+      maxRecallQuestions: 2 }, { query: 'Which facts?', targets: [{ text: 'Which facts?', purposes: ['fact'] }],
+      candidates, retentionLimit: 129 })
+    expect(result.selectedIds).toEqual(['a', 'b'])
+    expect(result.evaluation.unscoredIds).toEqual(['c'])
+    expect(provider.calls.flatMap(call => Object.keys(call.questions))).toEqual(['m0', 'm1'])
+  })
+
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Infinity])('rejects invalid retention allowance %s', async (retentionLimit) => {
+    await expect(selectContinuumMemory(fake(), activeConfig, { ...input, retentionLimit })).rejects.toThrow('retentionLimit must be a positive safe integer')
+  })
+
   it('does not assign a retained record to every collection or reorder it by membership', async () => {
     const goals = ['How many trips?', 'How many jobs?']
     const result = await selectContinuumMemory({ ...fake(), decide: async (request) => {
@@ -385,6 +730,26 @@ describe('Continuum coverage-preserving relevance', () => {
     expect((await run(['q0_premise0_1', 'q0_requires0_1'])).required).toEqual([{ target: 0, kind: 'requires', ids: ['a', 'b'] }])
     expect((await run(['q0_requires0_1', 'q0_requires1_0'])).required).toEqual([])
     expect((await run(['q0_requires0_1'], true)).keys).not.toContain('q0_requires0_1')
+  })
+
+  it('uses only complete independent role groups when a second goal cannot be fully classified', async () => {
+    const targets = ['Which outlet was installed?', 'Which outlet was tested?'].map(text => ({ text, purposes: ['fact'] }))
+    const asked: string[] = []
+    const result = await selectContinuumMemory({ ...fake(), decide: async (request) => {
+      const keys = Object.keys(request.questions)
+      asked.push(...keys)
+      const answers = Object.fromEntries(keys.map(key => [key, key === 'm0'
+        ? { type: 'choice' as const, choice: 'keep', confidence: 0.8, probabilities: { keep: 0.8, drop: 0.2 } }
+        : { type: 'noul' as const, noul: key.endsWith('_direct0') ? 1 : 0 }]))
+      return { kind: 'ok', spec: fake().resolve(request), response: { model: 'fake-model', answers } }
+    } }, { ...activeConfig, selection: 'rank', evidenceSelection: true, maxRecallQuestions: 8 }, {
+      query: targets.map(goal => goal.text).join(' '), targets, evidencePlan: true, candidates: [first],
+    })
+    expect(result.selectedIds).toEqual(['a'])
+    expect(asked).toEqual(['m0', 'q0_direct0', 'q0_supplement0', 'q0_condition0', 'q0_counter0', 'q0_background0'])
+    expect(result.evaluation.annotations).toEqual([
+      { target: 0, ids: ['a'], kind: 'direct' }, { target: 1, ids: [], kind: 'classification-incomplete' },
+    ])
   })
 
   it('reports a background-only goal without treating partial, conflicting or unjudged evidence as absent', async () => {

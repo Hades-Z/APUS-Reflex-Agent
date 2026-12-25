@@ -1,6 +1,6 @@
 /** Binary Jev decisions on source excerpts. No generated text becomes evidence. */
 import type { MemoryTarget, MemoryAnnotation } from '@deepseek-ai/dsh-continuum'
-import type { JevRequest } from '@deepseek-ai/dsh-experimental-apus-dsh-jev-plugin'
+import { MAX_JEV_QUESTIONS, type JevRequest } from '@deepseek-ai/dsh-experimental-apus-dsh-jev-plugin'
 import type { MemorySelectionCandidate } from './index.ts'
 import { asksForInterval, evidenceKind, topicTerms } from './evidence-selection.ts'
 import { day } from './coverage.ts'
@@ -137,12 +137,77 @@ function purposeCues(text: string): string[] {
   return [...cues]
 }
 
-/** Derive active goals only from user-visible text, keeping choices separate from claims.
+const wordSegments = new Intl.Segmenter(undefined, { granularity: 'word' })
+const graphemeSegments = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+const scopeCue = /\b(?:not|without|except|exclude|unless|if|when|before|after|as of)\b|(?:不含|排除|不包括|未|非|仅|只|除|如果|当|截至|之前|之后)/iu
+const relationalCue = /\b(?:versus|against|between|compared?|than|respectively)\b|(?:和|与|分别|哪个|哪|更|相比|比)/iu
+
+type QuerySpan = { start: number; end: number; text: string; clause: string; clauseStart: number; clauseEnd: number }
+
+function querySpans(text: string, sourceStart: number): QuerySpan[] {
+  const candidates = new Map<string, QuerySpan>()
+  for (const match of text.matchAll(/[^，,；;。.!?！？]+/gu)) {
+    const clause = match[0]
+    const base = match.index
+    const add = (start: number, end: number) => {
+      const value = text.slice(start, end)
+      if (value.trim().length < 2 || value.length >= text.trim().length * 0.75) return
+      const absoluteStart = sourceStart + start
+      candidates.set(`${absoluteStart}:${sourceStart + end}`, {
+        start: absoluteStart, end: sourceStart + end, text: value, clause,
+        clauseStart: sourceStart + base, clauseEnd: sourceStart + base + clause.length,
+      })
+    }
+    const words = [...wordSegments.segment(clause)].filter(segment => segment.isWordLike)
+    for (const size of [1, 2, 3, 5]) for (let i = 0; i + size <= words.length; i++) {
+      const first = words[i]
+      const last = words[i + size - 1]
+      if (!first || !last) continue
+      const from = first.index
+      const to = last.index + last.segment.length
+      if (/^[\p{L}\p{N}\p{M}\s'\-]+$/u.test(clause.slice(from, to))
+        && /[\p{Script=Latin}\p{N}]/u.test(clause.slice(from, to))) add(base + from, base + to)
+    }
+    const glyphs = [...graphemeSegments.segment(clause)]
+    for (const size of [2, 3, 4, 5]) for (let i = 0; i + size <= glyphs.length; i++) {
+      const window = glyphs.slice(i, i + size)
+      if (!window.every(glyph => /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(glyph.segment))) continue
+      const first = window[0]
+      const last = window.at(-1)
+      if (!first || !last) continue
+      add(base + first.index, base + last.index + last.segment.length)
+    }
+  }
+  return [...candidates.values()]
+}
+
+function chooseSpans(spans: readonly QuerySpan[], count: number, length: number): QuerySpan[] {
+  const selected: QuerySpan[] = []
+  const rank = (span: QuerySpan) => Math.min(span.text.length, 12) + (/\p{N}/u.test(span.text) ? 1 : 0)
+    - (/^(?:which|who|where|when|what|how)\b/iu.test(span.text) ? 2 : 0)
+  const compatible = (span: QuerySpan) => selected.every(other =>
+    Math.max(0, Math.min(span.end, other.end) - Math.max(span.start, other.start)) * 2
+      < Math.min(span.end - span.start, other.end - other.start))
+  for (let bucket = 0; bucket < count; bucket++) {
+    const options = spans.filter(span => Math.min(count - 1, Math.floor(span.start * count / Math.max(length, 1))) === bucket)
+      .sort((a, b) => rank(b) - rank(a) || a.start - b.start)
+    const candidate = options.find(compatible)
+    if (candidate) selected.push(candidate)
+  }
+  for (const span of spans.toSorted((a, b) => rank(b) - rank(a) || a.start - b.start)) {
+    if (selected.length >= count) break
+    if (compatible(span)) selected.push(span)
+  }
+  return selected.sort((a, b) => a.start - b.start)
+}
+
+/** Derive active goals and optional verbatim retrieval points from the user's question.
  * @param original - Original user question, including any visible alternatives.
  * @param limit - Maximum number of source code units, excluding the omission marker.
- * @returns Fixed questions and a decoder preserving all goals not explicitly withdrawn.
+ * @param questionBudget - Remaining direction decisions; omitted for legacy goal-only behavior.
+ * @returns Questions and a decoder preserving original goals and their source wording.
  */
-export function directionQuestions(original: string, limit = original.length) {
+export function directionQuestions(original: string, limit = original.length, questionBudget = 0) {
   const query = boundedGoal(original, limit)
   const incomplete = query !== original
   const body = query.replace(/^\s*(?:current (?:date|time)|当前(?:日期|时间))\s*[:：][^\n]*\n/iu, '')
@@ -160,21 +225,73 @@ export function directionQuestions(original: string, limit = original.length) {
   const entries = parts.flatMap((text, i) => Object.entries(purposes).map(([purpose, rule]) => ({
     key: `d${i}_${purpose}`, value: question(`For goal «${text}» in the full query: ${rule}`),
   })))
+  const questions = Object.fromEntries(entries.map(row => [row.key, row.value]))
+  const spare = incomplete ? 0 : Math.max(0, Math.min(MAX_JEV_QUESTIONS, questionBudget) - entries.length)
+  const nominations: { goal: number; span: QuerySpan; key: string }[] = []
+  if (spare > 0) {
+    let cursor = 0
+    for (const [goal, text] of parts.entries()) {
+      const sourceStart = original.indexOf(text, cursor)
+      if (sourceStart < 0) continue
+      cursor = sourceStart + text.length
+      const spans = chooseSpans(querySpans(text, sourceStart), Math.ceil(spare / 2), original.length)
+      for (const span of spans.slice(0, spare - nominations.length)) {
+        const key = `n${goal}_${nominations.length}`
+        nominations.push({ goal, span, key })
+        questions[key] = question(`For the original goal «${text}», is the phrase at 原文位置 ${span.start}:${span.end}：«${span.text}» `
+          + 'an independently searchable center with all essential negation, conditions, subject and time still present? '
+          + 'Do not invent an entity, date or comparison baseline. A phrase that needs missing context is not a center.')
+      }
+    }
+  }
+  const attachments: { center: number; fragment: number; key: string }[] = []
+  for (const [center, chosen] of nominations.entries()) {
+    for (const [fragment, other] of nominations.entries()) {
+      if (Object.keys(questions).length >= Math.min(MAX_JEV_QUESTIONS, questionBudget)) break
+      if (center === fragment || other.goal !== chosen.goal || other.span.clauseStart !== chosen.span.clauseStart
+        || other.span.start < chosen.span.end && chosen.span.start < other.span.end) continue
+      const key = `a${chosen.goal}_${fragment}_${center}`
+      attachments.push({ center, fragment, key })
+      questions[key] = question(`For the same original goal «${parts[chosen.goal]}», does the original fragment `
+        + `«${other.span.text}» at ${other.span.start}:${other.span.end} apply to center «${chosen.span.text}» `
+        + `at ${chosen.span.start}:${chosen.span.end}? It may apply to multiple centers; answer false if uncertain. `
+        + 'Do not create a missing subject, condition or comparison baseline.')
+    }
+  }
   return {
-    request: { state: { query }, questions: Object.fromEntries(entries.map(row => [row.key, row.value])) } satisfies JevRequest,
+    request: { state: { query }, questions } satisfies JevRequest,
     decode(positive: ReadonlySet<string>): MemoryTarget[] {
+      const activeGoals = new Set<number>()
       const active = parts.flatMap((text, i) => {
         // A judgement alone cannot discard a goal. Its immediate successor must explicitly replace it.
         const next = parts[i + 1]
         if (!incomplete && next && positive.has(`d${i}_withdrawn`)
           && (/^instead(?=\s*[,，:]|\s+(?:how|when|where|who|what|which)\b)/iu.test(next)
             || /^(?:scratch that\b|replace (?:that|the previous)\b|改问|换成|取消上一|撤回上一)/iu.test(next))) return []
+        activeGoals.add(i)
         const kinds = Object.keys(purposes).filter(kind => kind !== 'withdrawn' && positive.has(`d${i}_${kind}`))
         const inferred = [...(kinds.length ? [] : ['fact']), ...purposeCues(text).filter(kind => !kinds.includes(kind))]
         return [{ text, purposes: [...kinds, ...inferred], ...(inferred.length ? { inferredPurposes: inferred } : {}),
           ...(incomplete ? { incomplete: true } : {}) }]
       })
-      return active.length ? active : [{ text: query, purposes: ['fact'] }]
+      const goals: MemoryTarget[] = active.length ? active : [{ text: query, purposes: ['fact'] }]
+      const seen = new Set(goals.map(goal => goal.text))
+      for (const [i, nomination] of nominations.entries()) {
+        if (!activeGoals.has(nomination.goal) || !positive.has(nomination.key)) continue
+        const attached = attachments.filter(item => item.center === i && positive.has(item.key))
+          .map(item => nominations[item.fragment]?.span).filter((span): span is QuerySpan => !!span)
+        const start = Math.min(nomination.span.start, ...attached.map(span => span.start))
+        const end = Math.max(nomination.span.end, ...attached.map(span => span.end))
+        const text = original.slice(start, end).trim()
+        const condition = scopeCue.exec(nomination.span.clause)
+        if (condition && (!text.includes(nomination.span.clause.slice(condition.index).trim())
+          || !text.includes(nomination.span.clause.slice(0, condition.index).trim()))) continue
+        if (relationalCue.test(nomination.span.clause) && text !== nomination.span.clause.trim()) continue
+        if (!text || seen.has(text) || text.length >= (parts[nomination.goal]?.length ?? 0) * 0.8) continue
+        seen.add(text)
+        goals.push({ text, purposes: goals.find(goal => goal.text === parts[nomination.goal])?.purposes ?? ['fact'] })
+      }
+      return goals
     },
   }
 }
@@ -417,18 +534,18 @@ export function evidenceQuestions(rows: readonly MemorySelectionCandidate[], tar
       }
     }
   }
+  // Roles for one quote and both directions of a relation must each settle as a unit.
+  const groups = Map.groupBy(entries, ({ annotation }) => JSON.stringify([annotation.target, annotation.ids.toSorted()]))
   return {
     questions,
-    decode(positive: ReadonlySet<string>): MemoryAnnotation[] {
-      const groups = new Map<string, { target: number; ids: readonly string[]; group: MemoryAnnotation[] }>()
-      for (const { annotation, key } of entries) {
-        const id = JSON.stringify([annotation.target, annotation.ids.toSorted()])
-        const row = groups.get(id) ?? { target: annotation.target, ids: annotation.ids, group: [] as MemoryAnnotation[] }
-        if (positive.has(key)) row.group.push(annotation)
-        groups.set(id, row)
-      }
+    groups: [...groups.values()].map(group => group.map(entry => entry.key)),
+    decode(positive: ReadonlySet<string>, answered?: ReadonlySet<string>): MemoryAnnotation[] {
       const result: MemoryAnnotation[] = []
-      for (const { target, ids, group } of groups.values()) {
+      for (const entries of groups.values()) {
+        const first = entries[0]
+        if (!first || (answered && entries.some(entry => !answered.has(entry.key)))) continue
+        const { target, ids } = first.annotation
+        const group = entries.flatMap(({ key, annotation }) => positive.has(key) ? [annotation] : [])
         const labels = new Set(group.map(item => item.kind))
         const conflict = labels.has('background') && labels.size > 1 || labels.has('direct') && labels.has('counter')
           || labels.has('add') && (labels.has('same') || labels.has('includes') || labels.has('split'))

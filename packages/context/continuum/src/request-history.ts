@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { WorkGroup, WorkSettings } from './work-context.ts'
 import type { WorkEvidence } from './persistence.ts'
 import { observeAssistantSources } from './source-excerpt.ts'
+import { historyDisabled, RecentRounds } from './round-history.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import type { AssistantMessage, GenerateOptions, Message, ToolCallId } from '@deepseek-ai/dsh-llm'
@@ -167,6 +168,34 @@ export class ContinuumRequestHistory extends RequestHistory {
   /** Immutable choices for the work judge; it cannot supply its own token count. */
   readonly historyBudget?: Readonly<{ min: number; base: number; max: number }>
   private readonly work = new WeakMap<Session, WorkPlan>()
+  private readonly rounds = new WeakMap<Session, RecentRounds>()
+  private readonly pendingView = new WeakMap<Session, {
+    seq: number
+    turn: number
+    step: number
+    receipts: Set<string>
+  }>()
+  private readonly dispatched = new WeakMap<Session, Set<string>>()
+
+  /**
+   * Verify that the initiating recall or tool result crossed the current turn's dispatch boundary.
+   * @param session - Exact session that owns the frozen selection.
+   * @param receipt - Native recall or tool call identity, qualified by kind.
+   * @returns False after a restart or when only a preview or an unbound projection exists.
+   */
+  delivered(session: Session, receipt: string): boolean { return this.dispatched.get(session)?.has(receipt) === true }
+
+  /**
+   * Keep automatic retrieval separate from Jev's recent-round choices.
+   * @param session - Owner of the original message.
+   * @param id - Native identity of a human source, never a quoted text match.
+   * @returns Whether the source belongs to one of the last fifty completed rounds.
+   */
+  recentSource(session: Session, id: string): boolean { return this.rounds.get(session)?.includes(id) === true }
+  private readonly historicalRecalls = new WeakMap<Session, Map<string, {
+    readonly required: readonly string[]
+    readonly current: () => boolean
+  }>>()
 
   /** Bind an immutable selection to one step. Neither comparison nor dispatch repeats its decisions.
    * @param session - Owner of the authorized message groups.
@@ -230,11 +259,22 @@ export class ContinuumRequestHistory extends RequestHistory {
    * @param session - native session owning the recall and its evidence.
    * @param messageId - exact ID of the new recall message.
    * @param requiredIds - original statements which must survive projection together.
-   * @param position - owning step and optional read authority checked again at projection.
+   * @param position - Owning step and independent authorization checks for retrieval and historical reuse.
    */
   guardRecall(session: Session, messageId: string, requiredIds: readonly string[],
-    position?: { turn: number; step: number; isCurrent?: () => boolean }): void {
-    this.dependencies.set(session, { id: messageId, required: [...new Set(requiredIds)], ...position })
+    position?: { turn: number; step: number; isCurrent?: () => boolean; historical?: () => boolean }): void {
+    const { historical, ...scope } = position ?? {}
+    const required = [...new Set(requiredIds)]
+    this.dependencies.set(session, { id: messageId, required, ...scope })
+    if (historical && this.config.evidencePlan?.mode === 'active') {
+      const history = this.historicalRecalls.get(session) ?? new Map<string, { required: readonly string[]; current: () => boolean }>()
+      const owner = this.ctx.get('sessionProjections')?.stateOf(session, 'goal')?.current?.goal
+      history.set(messageId, { required, current: () => {
+        const latest = this.ctx.get('sessionProjections')?.stateOf(session, 'goal')?.current?.goal
+        return latest?.id === owner?.id && latest?.revision === owner?.revision && historical()
+      } })
+      this.historicalRecalls.set(session, history)
+    }
   }
 
   constructor(
@@ -245,6 +285,8 @@ export class ContinuumRequestHistory extends RequestHistory {
       readonly historyRetainTokens?: number
       readonly historyRetainRange?: WorkSettings['historyRetainRange']
       readonly evidenceRecall?: boolean | undefined
+      readonly evidencePlan?: { readonly mode?: 'off' | 'shadow' | 'active' } | undefined
+      readonly historyAllowed?: () => boolean
       readonly evidenceCoverageMode?: 'off' | 'shadow' | 'active' | undefined
       readonly conflict?: { readonly queryMode?: 'off' | 'shadow' | 'active'; readonly writeMode?: 'off' | 'shadow' | 'active' } | undefined
     },
@@ -259,9 +301,22 @@ export class ContinuumRequestHistory extends RequestHistory {
     if (range && base !== undefined) this.historyBudget = Object.freeze({ min: range.min, base, max: range.max })
     this.meter = ctx.get('tokenMeter')
     ctx.on('session/event', (session, event) => {
+      const view = this.pendingView.get(session)
+      if (view && Object.is(event.type, 'llm/dispatch')) {
+        const data: unknown = event.data
+        if (typeof data === 'object' && data && 'sessionId' in data && data.sessionId === session.id
+          && 'prefixEnd' in data && data.prefixEnd === view.seq && 'turn' in data && data.turn === view.turn
+          && 'step' in data && data.step === view.step) {
+          this.dispatched.set(session, view.receipts)
+        }
+        this.pendingView.delete(session)
+      }
       if (event.type === 'turn/end') {
+        this.pendingView.delete(session)
+        this.dispatched.delete(session)
         this.lookupGrants.delete(session)
         this.dependencies.delete(session)
+        this.historicalRecalls.delete(session)
         this.work.delete(session)
       }
     })
@@ -288,7 +343,16 @@ export class ContinuumRequestHistory extends RequestHistory {
    */
   override assertRequestFits(request: GenerateOptions, contextWindow: number | undefined): void {
     const state = this.memory.state()
-    if (!state.enabled || state.mode !== 'active' || contextWindow === undefined) return
+    if (!state.enabled || state.mode !== 'active') return
+    if (this.config.evidencePlan?.mode === 'active') {
+      if (!Number.isSafeInteger(contextWindow) || !contextWindow || contextWindow < 1) {
+        throw new Error('Continuum evidence delivery requires a known model capacity before dispatch')
+      }
+      if (!Number.isSafeInteger(request.maxTokens) || !request.maxTokens || request.maxTokens < 1) {
+        throw new Error('Continuum evidence delivery requires an explicit output reservation before dispatch')
+      }
+    }
+    if (contextWindow === undefined) return
     const inputTokens = this.meter?.measureRequest(request) ?? estimateRequestWithoutMeter(request)
     const outputTokens = request.maxTokens ?? 0
     const totalTokens = inputTokens + outputTokens
@@ -365,6 +429,7 @@ export class ContinuumRequestHistory extends RequestHistory {
       results.set(id, results.has(id) ? 'ambiguous' : message.isError ? 'failure' : 'success')
     }
     const latestQuestion = messages.findLastIndex(message => message.role === 'user' && message.source.kind === 'user')
+    const currentInput = messages[latestQuestion]
     for (const [index, message] of messages.entries()) {
       if (message.role !== 'assistant') continue
       if (message.content.some(block => block.type === 'tool-call' && block.name === 'memory_search' && results.get(block.id) !== 'failure'
@@ -427,9 +492,96 @@ export class ContinuumRequestHistory extends RequestHistory {
     if (latestRuntimeContext !== undefined && hasTaskSection(latestRuntimeContext, !!live && !live.shadow && !restricted)) {
       mandatory.add(String(latestRuntimeContext.id))
     }
+    const inputIndex = currentInput ? messages.indexOf(currentInput) : -1
+    const historyAllowed = this.config.evidencePlan?.mode === 'active' && !restricted && this.config.historyAllowed?.() !== false
+      && !historyDisabled(currentInput?.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n') ?? '')
+    const recentIds = new Set<string>()
+    const historical = new Map<string, readonly string[]>()
+    let optionalTokens = retainTokens
+    const tracker = this.config.evidencePlan?.mode === 'active' ? this.rounds.get(session) ?? new RecentRounds() : undefined
+    if (tracker) {
+      this.rounds.set(session, tracker)
+      const rounds = tracker.read(session.id, events, session.inheritedEventCount)
+      if (historyAllowed) for (const id of rounds.slice(-5).flat()) recentIds.add(id)
+      const evidence = historyAllowed && !live?.shadow ? live?.evidence : undefined
+      if (evidence?.phase === 'settled' && evidence.labels?.length === evidence.groups.length) {
+        const selected = new Set<string>()
+        for (const [i, group] of evidence.groups.entries()) {
+          if (evidence.labels[i]?.some(label => ['counter', 'condition', 'gap', 'requirement', 'result', 'finding'].includes(label))) {
+            for (const id of group) selected.add(id)
+          }
+        }
+        const surface = new Map<string, Message>(messages.map(message => [message.id, message]))
+        for (const round of rounds.slice(0, -5).reverse()) {
+          if (!round.some(id => selected.has(id))) continue
+          const originals = round.map(id => surface.get(id))
+          if (!originals.every((m): m is Message => !!m && (m.source.kind === 'user'
+            || (m.role === 'assistant' && m.content.every(block => block.type === 'text'))))) continue
+          const cost = originals.reduce((sum, m) => sum + (this.meter?.estimateMessage(m) ?? estimateMessage(m)), 0)
+          if (cost > optionalTokens) continue
+          optionalTokens -= cost
+          for (const id of round) recentIds.add(id)
+        }
+      }
+    }
+    if (historyAllowed) {
+      const native = new Map<string, Message>()
+      for (const event of events) {
+        const message = event.type === 'user/message' && (event.data.source.kind === 'user' || event.data.source.kind === 'continuum-memory')
+          ? event.data : event.type === 'assistant/message' && event.data.message.content.every(block => block.type === 'text')
+            ? event.data.message : undefined
+        if (message && recentIds.has(message.id)) native.set(message.id, message)
+      }
+      const grants = this.historicalRecalls.get(session)
+      for (const [index, message] of messages.entries()) {
+        if (!isDeepStrictEqual(message, native.get(message.id))) continue
+        if (message.source.kind === 'continuum-memory') {
+          const grant = grants?.get(message.id)
+          if (index <= inputIndex || !grant?.current()) continue
+          historical.set(message.id, grant.required)
+        }
+        mandatory.add(message.id)
+      }
+    }
     if (latestRecall !== undefined && (restricted === undefined || restricted.recall === latestRecall)) mandatory.add(latestRecall)
 
-    const recent = new Set<string>()
+    const protectedLookup = new Set<string>()
+    if (historyAllowed && position.step > 1) {
+      const native = new Map<string, SessionEvent<'assistant/message' | 'tool/result'>>()
+      const calls = new Map<ToolCallId, SessionEvent<'tool/call'>['data']>()
+      for (const event of events) {
+        if (event.type === 'tool/call' && event.data.turn === position.turn) calls.set(event.data.callId, event.data)
+        if ((event.type === 'assistant/message' || event.type === 'tool/result') && event.data.turn === position.turn) {
+          native.set(event.data.message.id, event)
+        }
+      }
+      for (let start = inputIndex + 1; start < messages.length; start++) {
+        const call = messages[start]
+        if (call?.role !== 'assistant') continue
+        const prior = native.get(call.id)
+        if (prior?.type !== 'assistant/message' || !isDeepStrictEqual(call, prior.data.message)) continue
+        const ids = toolCallIds(call)
+        if (!ids.length || !call.content.every((block) => {
+          if (block.type !== 'tool-call') return block.type === 'text'
+          if (block.name === 'memory_search') return checks?.get(block.id)?.current() === true
+          const original = calls.get(block.id)
+          return isLookup(block.name) && this.config.historyAllowed?.() === true && original?.step === prior.data.step
+            && original.name === block.name && original.arguments === block.arguments
+        })) continue
+        const group = messages.slice(start, start + 1 + ids.length)
+        if (prior.data.step !== position.step - 1 && !group.slice(1).some(row => recentIds.has(row.id))) continue
+        if (!isCompleteToolGroup(group) || !lookupEvidence(group)) continue
+        if (group.slice(1).every((message) => {
+          const original = native.get(message.id)
+          return original?.type === 'tool/result' && original.data.step === prior.data.step
+            && isDeepStrictEqual(message, original.data.message)
+        })) {
+          for (const message of group) protectedLookup.add(message.id)
+        }
+        start += group.length - 1
+      }
+    }
+    const recent = new Set(protectedLookup)
     const lookups = new Set<string>()
     const currentReads = new Set<string>()
     const optionalReads: { group: readonly Message[]; cost: number }[] = []
@@ -443,11 +595,11 @@ export class ContinuumRequestHistory extends RequestHistory {
     const nativeTail = new Set<string>()
     const failures = new Set<string>()
     // Track the original recent window separately. Host messages never enter the work classifier.
-    let nativeRemaining = retainTokens
-    let remaining = retainTokens
+    let nativeRemaining = optionalTokens
+    let remaining = optionalTokens
     const dependency = this.dependencies.get(session)
-    const guarded = this.config.evidenceRecall || this.config.conflict?.queryMode === 'active' || this.config.conflict?.writeMode === 'active'
-    if (guarded && latestRecall !== undefined && (dependency?.id !== latestRecall
+    const guarded = !!tracker || this.config.evidenceRecall || this.config.conflict?.queryMode === 'active' || this.config.conflict?.writeMode === 'active'
+    if (guarded && latestRecall !== undefined && !historical.has(latestRecall) && (dependency?.id !== latestRecall
       || dependency.turn !== position.turn || dependency.step !== position.step
       || dependency.isCurrent?.() === false)) mandatory.delete(latestRecall)
     if (guarded && latestRecall !== undefined && mandatory.has(latestRecall)) {
@@ -473,9 +625,13 @@ export class ContinuumRequestHistory extends RequestHistory {
       const group = messages.slice(start, end)
       end = start
       if (restricted && !group.every(member => permitted.has(String(member.id)))) continue
+      if (tracker && !restricted && !historyAllowed && (inputIndex < 0 || start < inputIndex)) continue
+      if (!restricted && tracker && group.some(member => tracker.owns(member.id) && !recentIds.has(member.id))
+        && !group.some(member => protectedLookup.has(member.id))) continue
       if (message.role === 'tool') {
         // Dropping a broken group preserves the order and IDs of every surviving message.
-        if (!isCompleteToolGroup(group)) continue
+        if (!isCompleteToolGroup(group) || protectedLookup.has(group[0]?.id ?? '')) continue
+        if (tracker && lookupEvidence(group)) continue
         if (lastInput !== -1 && start > lastInput) {
           const key = historyPairKey(group)
           if (key !== undefined) {
@@ -588,11 +744,15 @@ export class ContinuumRequestHistory extends RequestHistory {
         remaining -= cost
       }
     }
-    if (latestRecall !== undefined && dependency?.id === latestRecall) {
+    if (historical.size || (latestRecall !== undefined && dependency?.id === latestRecall)) {
       const retained = new Set(messages.flatMap(message => message.role === 'user' && message.source.kind === 'user'
         && (mandatory.has(String(message.id)) || recent.has(String(message.id))) ? [String(message.id)] : []))
-      if (!dependency.required.every(id => retained.has(id))) mandatory.delete(latestRecall)
+      for (const [id, required] of historical) if (!required.every(ref => retained.has(ref))) mandatory.delete(id)
+      if (latestRecall !== undefined && dependency?.id === latestRecall && !dependency.required.every(id => retained.has(id))) {
+        mandatory.delete(latestRecall)
+      }
     }
+    if (tracker && !restricted && !historyAllowed && latestRecall) mandatory.delete(latestRecall)
     if (checks?.size) checkLookupGroups(messages, checks, recent, mandatory)
     if (work?.notice && work.groups.find(row => row.ids[0] === work.notice)?.requires?.some(id => !mandatory.has(id) && !recent.has(id))) {
       recent.delete(work.notice)
@@ -612,6 +772,14 @@ export class ContinuumRequestHistory extends RequestHistory {
       historyRetainTokens: retainTokens,
       ...(capacityStatus === undefined ? {} : { capacityStatus }),
     })
+    if (this.config.evidencePlan?.mode === 'active' && !capture) {
+      const receipts = new Set<string>()
+      for (const message of view) {
+        if (message.source.kind === 'continuum-memory') receipts.add(`recall:${message.id}`)
+        if (message.role === 'tool' && !message.isError) receipts.add(`call:${message.toolCallId}`)
+      }
+      this.pendingView.set(session, { seq: recorded.seq, turn: position.turn, step: position.step, receipts })
+    }
     if (recorded.data.work) capture?.(recorded)
     return view
   }
