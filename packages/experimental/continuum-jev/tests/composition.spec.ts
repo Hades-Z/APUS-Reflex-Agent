@@ -213,7 +213,8 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
       if (ratio) {
         const lookup = JSON.stringify(input.state).includes('inspection base')
         const answers = Object.fromEntries(Object.entries(input.questions).map(([key, question]) => {
-          const keep = lookup || question.instructions.split('Related sources')[0]?.includes('36 passed')
+          if (!lookup && question.instructions === undefined) throw new Error(`Missing instructions for ${key}`)
+          const keep = lookup || question.instructions?.split('Related sources')[0]?.includes('36 passed')
           return [key, question.type === 'choice' ? {
             type: 'choice', choice: keep ? 'keep' : 'drop', confidence: 0.95,
             probabilities: keep ? { keep: 0.95, drop: 0.05 } : { keep: 0.05, drop: 0.95 },
@@ -463,8 +464,11 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
         expect(initial).toContain('36 passed')
         expect(initial).not.toContain('40 tiles')
         expect(initial).toContain('Check the baseline')
-        expect(Object.values(requests[1]!.questions).some(q => q.instructions.includes('36 passed') && q.instructions.includes('40 tiles'))).toBe(true)
-        const final = adapter.requests[2]!.messages
+        expect(Object.values(requests[1]!.questions).some(q => q.instructions?.includes('36 passed') && q.instructions.includes('40 tiles'))).toBe(true)
+        const final = adapter.requests[2]!.messages.map((message) => {
+          if (message.id === undefined) throw new Error('History preview requires a durable message ID')
+          return message
+        })
         const tool = final.find(message => message.role === 'tool')
         expect(JSON.stringify(tool?.content)).toContain('40 tiles')
         expect(JSON.stringify(tool?.content)).toContain('compare with previous excerpt')

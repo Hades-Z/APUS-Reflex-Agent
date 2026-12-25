@@ -234,7 +234,7 @@ describe('Continuum coverage-preserving relevance', () => {
     const jev = fake()
     await selectContinuumMemory(jev, { ...activeConfig, selection: 'rank', evidenceSelection: true, maxQueryChars: 80 },
       { query, targets: goals, candidates: [first] })
-    expect(jev.calls[0]?.state?.query).toContain('exclude archived units?')
+    expect(jev.calls[0]?.state).toMatchObject({ query: expect.stringContaining('exclude archived units?') })
   })
 
   it('omits auxiliary quotes before sacrificing an otherwise affordable keep decision', async () => {
