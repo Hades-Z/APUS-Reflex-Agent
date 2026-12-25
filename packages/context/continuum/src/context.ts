@@ -94,10 +94,10 @@ export type RecallBudgets = Readonly<Partial<Record<RecallBudgetKey, Readonly<{ 
 /** Configuration for the deterministic memory context consumer. */
 interface EvidencePlanSettings {
   readonly mode?: 'off' | 'shadow' | 'active'
-  readonly scanRefs?: number
-  readonly maxRetainedRefs?: number
-  readonly pageRows?: number
-  readonly pointBudget?: number
+  readonly scanRefs?: number | undefined
+  readonly maxRetainedRefs?: number | undefined
+  readonly pageRows?: number | undefined
+  readonly pointBudget?: number | undefined
 }
 
 export interface ContinuumMemoryContextConfig extends MemoryRetrievalConfig {

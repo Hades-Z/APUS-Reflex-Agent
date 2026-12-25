@@ -110,7 +110,7 @@ it.each([1, 8192])('keeps five recorded inference rounds without refreshing inhe
       await recorder.whenSettled(sessionId)
     }
     expect(adapter.requests).toHaveLength(count)
-    const inputIds = (index: number) => adapter.requests[index]?.messages.filter(m => m.source.kind === 'user').map(m => m.id)
+    const inputIds = (index: number) => adapter.requests[index]?.messages.filter(m => m.source?.kind === 'user').map(m => m.id)
     expect(inputIds(5)).toEqual(inputs.slice(0, 6))
     expect(inputIds(6)).toEqual(inputs.slice(1, 7))
     expect(inputIds(count - 1)).toEqual(inputs.slice(-6))
@@ -433,7 +433,7 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
         }
         expect(events.findLast(event => event.type === 'tool/result')?.data.message)
           .toMatchObject({ toolCallId: 'after-cutoff', isError: true })
-        const first = adapter.requests[1]?.messages.find(m => m.source.kind === 'continuum-memory')
+        const first = adapter.requests[1]?.messages.find(m => m.source?.kind === 'continuum-memory')
         expect(first?.source).toMatchObject({ recordIds: settled.data.selectedIds })
         expect(JSON.stringify(first?.content)).toContain('range-incomplete')
         expect(JSON.stringify(first?.content).match(/\[memory:/gu) ?? []).toHaveLength(keep ? 1 : 0)
@@ -443,7 +443,7 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
         if (reordered) expect(JSON.stringify(first?.content)).toContain('Quartz sample weighed 22 grams.')
         expect(adapter.requests).toHaveLength(3)
         const final = adapter.requests[2]!.messages
-        expect(final.filter(m => m.source.kind === 'continuum-memory')).toEqual(keep && scenario !== 'rank-revoked' ? [first] : [])
+        expect(final.filter(m => m.source?.kind === 'continuum-memory')).toEqual(keep && scenario !== 'rank-revoked' ? [first] : [])
         const dispatch = events.findLast(event => event.type === 'llm/dispatch')
         if (!dispatch) throw new Error('Missing post-timeout dispatch')
         expect((await buildRequestView(ctx, { sessionId, dispatchSeq: dispatch.seq })).messages).toEqual(final)
@@ -496,7 +496,7 @@ it.each([['typesafe', 'lesson'], ['typesafe', 'lesson-expired'], ['typesafe', 'l
     const adapter = new Adapter([textResponse(reply),
       ...(scenario === 'work-delta' ? [toolCallResponse('poll', 'check_status', {})] : []),
       ...(paging ? [(request: import('@deepseek-ai/dsh-llm').GenerateOptions) => {
-        const recall = request.messages.find(m => m.source.kind === 'continuum-memory')
+        const recall = request.messages.find(m => m.source?.kind === 'continuum-memory')
         const cursor = /cursor=([\w-]+)/u.exec(JSON.stringify(recall?.content))?.[1]
         pageCursor = cursor
         expirePage?.()
