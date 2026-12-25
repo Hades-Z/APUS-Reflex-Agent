@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { WorkGroup, WorkSettings } from './work-context.ts'
 import type { WorkEvidence } from './persistence.ts'
 import { observeAssistantSources } from './source-excerpt.ts'
@@ -31,6 +32,56 @@ function isCompleteToolGroup(group: readonly Message[]): boolean {
   const unanswered = new Set(calls)
   return calls.length === results.length && unanswered.size === calls.length
     && results.every(result => result.role === 'tool' && unanswered.delete(result.toolCallId))
+}
+
+interface LookupGrant {
+  readonly current: () => boolean
+  readonly calls: readonly ToolCallId[]
+  readonly recall?: string | undefined
+  readonly result?: string | undefined
+  readonly qualifies: readonly { call?: ToolCallId; recall?: string; included: boolean }[]
+}
+
+/** Remove incomplete groups and propagate missing prerequisites in either direction. */
+function checkLookupGroups(messages: readonly Message[], grants: ReadonlyMap<ToolCallId, LookupGrant>,
+  recent: Set<string>, mandatory: Set<string>) {
+  const groups = new Map<ToolCallId, readonly Message[]>()
+  for (const [index, call] of messages.entries()) {
+    if (call.role !== 'assistant' || !recent.has(call.id)) continue
+    const ids = toolCallIds(call)
+    if (!ids.some(id => grants.has(id))) continue
+    const group = messages.slice(index, index + 1 + ids.length)
+    const intact = isCompleteToolGroup(group) && group.every((result) => {
+      if (!recent.has(result.id)) return false
+      if (result.role !== 'tool' || result.isError) return true
+      const expected = grants.get(result.toolCallId)?.result
+      return expected === undefined || (result.content.length === 1 && result.content[0]?.type === 'text'
+        && result.content[0].text === expected)
+    })
+    for (const member of group) {
+      if (!intact) recent.delete(member.id)
+      else if (member.role === 'tool' && !member.isError && grants.has(member.toolCallId)) groups.set(member.toolCallId, group)
+    }
+  }
+  const remove = (id: ToolCallId) => {
+    for (const member of groups.get(id) ?? []) {
+      recent.delete(member.id)
+      if (member.role === 'tool') groups.delete(member.toolCallId)
+    }
+  }
+  // No iteration adds a message. A cycle survives only if all its original quotes fit.
+  let size: number
+  do {
+    size = groups.size + mandatory.size
+    for (const [id, grant] of grants) {
+      if ((grant.recall && !mandatory.has(grant.recall)) || grant.calls.some(key => !groups.has(key))) remove(id)
+      for (const dependent of grant.qualifies) {
+        if (dependent.included && groups.has(id)) continue
+        if (dependent.call) remove(dependent.call)
+        if (dependent.recall) mandatory.delete(dependent.recall)
+      }
+    }
+  } while (groups.size + mandatory.size < size)
 }
 
 function isLookup(name: string): boolean {
@@ -126,7 +177,7 @@ export class ContinuumRequestHistory extends RequestHistory {
     else this.work.delete(session)
   }
   private readonly meter: TokenMeter | undefined
-  private readonly lookupGrants = new WeakMap<Session, Map<ToolCallId, () => boolean>>()
+  private readonly lookupGrants = new WeakMap<Session, Map<ToolCallId, LookupGrant>>()
   private readonly limits = new WeakMap<Session, { turn: number; step: number; allowed: ReadonlySet<number>; recall?: string }>()
   private readonly dependencies = new WeakMap<Session, {
     id: string
@@ -140,15 +191,20 @@ export class ContinuumRequestHistory extends RequestHistory {
    * @param session - Owning session.
    * @param callId - Original memory search invocation.
    * @param current - Live read and version check; a restored session has no implicit grant.
+   * @param calls - Earlier calls whose successful results must accompany this quote.
+   * @param recall - Earlier automatic recall required by this result, if any.
+   * @param result - Exact authorized tool output, when known.
+   * @param qualifies - Earlier quotes that now require this result and whether it still includes their premise.
    */
-  guardLookup(session: Session, callId: ToolCallId, current: () => boolean): void {
-    const checks = this.lookupGrants.get(session) ?? new Map<ToolCallId, () => boolean>()
+  guardLookup(session: Session, callId: ToolCallId, current: () => boolean,
+    calls: readonly ToolCallId[] = [], recall?: string, result?: string, qualifies: LookupGrant['qualifies'] = []): void {
+    const checks = this.lookupGrants.get(session) ?? new Map<ToolCallId, LookupGrant>()
     const goal = () => this.ctx.get('sessionProjections')?.stateOf(session, 'goal')?.current?.goal
     const owner = goal()
-    checks.set(callId, () => {
+    checks.set(callId, { calls: [...calls], recall, result, qualifies: [...qualifies], current: () => {
       const active = goal()
       return owner?.id === active?.id && owner?.revision === active?.revision && current()
-    })
+    } })
     this.lookupGrants.set(session, checks)
   }
 
@@ -205,6 +261,7 @@ export class ContinuumRequestHistory extends RequestHistory {
     ctx.on('session/event', (session, event) => {
       if (event.type === 'turn/end') {
         this.lookupGrants.delete(session)
+        this.dependencies.delete(session)
         this.work.delete(session)
       }
     })
@@ -312,7 +369,7 @@ export class ContinuumRequestHistory extends RequestHistory {
       if (message.role !== 'assistant') continue
       if (message.content.some(block => block.type === 'tool-call' && block.name === 'memory_search' && results.get(block.id) !== 'failure'
         && (results.get(block.id) !== 'success' || index < latestQuestion || !state.enabled || state.mode !== 'active'
-          || !checks?.get(block.id)?.()))) {
+          || !checks?.get(block.id)?.current()))) {
         for (const id of toolCallIds(message)) revoked.add(id)
       }
     }
@@ -393,6 +450,13 @@ export class ContinuumRequestHistory extends RequestHistory {
     if (guarded && latestRecall !== undefined && (dependency?.id !== latestRecall
       || dependency.turn !== position.turn || dependency.step !== position.step
       || dependency.isCurrent?.() === false)) mandatory.delete(latestRecall)
+    if (guarded && latestRecall !== undefined && mandatory.has(latestRecall)) {
+      const original = events.findLast(event => event.type === 'user/message' && event.data.id === latestRecall)
+      const delivered = messages.filter(message => message.id === latestRecall)
+      if (delivered.length !== 1 || (original?.type === 'user/message'
+        && (!isDeepStrictEqual(original.data.content, delivered[0]?.content)
+          || !isDeepStrictEqual(original.data.source, delivered[0]?.source)))) mandatory.delete(latestRecall)
+    }
     for (let end = messages.length; end > 0;) {
       if (pastTail && end <= lastInput + 1) break
       let start = end - 1
@@ -478,7 +542,8 @@ export class ContinuumRequestHistory extends RequestHistory {
     if (work) {
       // The live group membership must still match the one whose meaning was assessed.
       const groups = new Map(work.groups.map(group => [group.ids[0], group]))
-      const priority = (group: WorkGroup) => currentReads.has(group.ids[0] ?? '') ? Math.min(group.priority, 1) : group.priority
+      const priority = (group: WorkGroup) => !group.repeatedLookup && currentReads.has(group.ids[0] ?? '')
+        ? Math.min(group.priority, 1) : group.priority
       const ranked = work.groups.toSorted((a, b) => priority(a) - priority(b))
       const latest = work.groups[0]
       const receipt = ranked[0]
@@ -528,6 +593,7 @@ export class ContinuumRequestHistory extends RequestHistory {
         && (mandatory.has(String(message.id)) || recent.has(String(message.id))) ? [String(message.id)] : []))
       if (!dependency.required.every(id => retained.has(id))) mandatory.delete(latestRecall)
     }
+    if (checks?.size) checkLookupGroups(messages, checks, recent, mandatory)
     if (work?.notice && work.groups.find(row => row.ids[0] === work.notice)?.requires?.some(id => !mandatory.has(id) && !recent.has(id))) {
       recent.delete(work.notice)
     }

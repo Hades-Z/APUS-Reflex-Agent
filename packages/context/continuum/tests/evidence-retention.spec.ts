@@ -1,3 +1,5 @@
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { workProjection } from '../src/work-context.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, createAssistantMessage, createToolResultMessage, ToolCallId, type UserMessage } from '@deepseek-ai/dsh-llm'
@@ -10,7 +12,7 @@ import {
   ContinuumMemoryController, ContinuumRequestHistory, MemoryId, MemoryRecordStore,
   installContinuumMemoryControllerContext, type ContinuumMemorySelector,
 } from '../src/index.ts'
-import { thresholdEvidence } from './threshold-evidence.ts'
+import { thresholdEvidence, workVotes } from './threshold-evidence.ts'
 
 function question(text: string) {
   return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
@@ -79,8 +81,10 @@ function harness(overrides?: {
   return { step, add, original, other, session, controller, projection, fail: () => { fail = true } }
 }
 
-async function lookupFixture() {
+async function lookupFixture(vote?: Parameters<typeof workVotes>[0]) {
   const ctx = new Context()
+  const workContext = { mode: 'active' as const, maxRefs: 32, maxAgeMs: 60000, maxBytes: 65536, advice: false }
+  if (vote) new SessionProjectionRegistry(ctx).register(workProjection(workContext))
   onTestFinished(() => ctx.fiber.dispose())
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
@@ -90,16 +94,27 @@ async function lookupFixture() {
   const source = session.append('user/message', question('The calibration offset is minus seven.'), { surfaceOp: 'append' })
   const fact = records.create({ id: MemoryId('offset'), kind: 'fact', scope: 'workspace',
     content: 'The calibration offset is minus seven.', sourceRefs: [{ sessionId: session.id, eventSeq: source.seq }] })
-  let visible: readonly MemoryRecord[] = [fact]
+  const other = vote && records.create({ id: MemoryId('instrument'), kind: 'fact', scope: 'workspace',
+    content: 'Instrument reading needs a baseline.', sourceRefs: [{ sessionId: session.id, eventSeq: source.seq }] })
+  const extras = vote ? Array.from({ length: 8 }, (_, index) => records.create({
+    id: MemoryId(`reading-${index}`), kind: 'fact', scope: 'workspace', content: `Sample ${index} was recorded.`,
+    sourceRefs: [{ sessionId: session.id, eventSeq: source.seq }],
+  })) : []
+  let visible: readonly MemoryRecord[] = other ? [fact, other, ...extras] : [fact]
   let principal = 'lab'
   const controller = new ContinuumMemoryController(records, { enabled: true, mode: 'active', reflexMounted: true }, {
     authority: { resolve: () => ({ scopes: ['workspace'], userPartition: principal }), visible: () => visible },
   })
   controller.observe(fact)
+  if (other) controller.observe(other)
+  for (const record of extras) controller.observe(record)
+  const limits: { maxCandidates: number; maxExcerptBytes: number; maxTotalBytes: number }[] = []
   const selector: ContinuumMemorySelector = {
-    direct: async (_, text) => [{ text, purposes: ['fact'] }],
+    ...(vote ? { judgeWork: workVotes(vote) } : {}),
+    direct: async (_, text) => [{ text, purposes: vote && text.startsWith('calibration record') ? ['collection'] : ['fact'] }],
     runtimeConfiguration: () => ({ mode: 'active', selection: 'rank', evidenceSelection: true, minRelevance: 0.7 }),
-    select: async (_, { candidates }) => {
+    select: async (_, { candidates, limits: applied }) => {
+      if (applied) limits.push(applied)
       const ids = candidates.map(row => row.id)
       return { mode: 'active', baselineIds: ids, selectedIds: ids, outcome: 'jev', evaluation: thresholdEvidence(ids) }
     },
@@ -107,13 +122,17 @@ async function lookupFixture() {
   ctx.provide('continuumMemorySelector', selector)
   const history = new ContinuumRequestHistory(ctx, controller, { historyRetainTokens: 2048, evidenceRecall: true })
   installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['workspace'] }), {
-    memorySearchLimit: 2, maxCandidates: 2, maxExcerptBytes: 256, maxTotalBytes: 1024, evidenceRecall: true,
+    memorySearchLimit: 2, maxCandidates: vote ? 128 : 2, maxExcerptBytes: 256, maxTotalBytes: 1024, evidenceRecall: true,
+    ...(vote ? { workContext, workAllowed: () => true, recallBudgets: {
+      maxExcerptBytes: { min: 1024, base: 2048, max: 8192 }, maxTotalBytes: { min: 32768, base: 131072, max: 262144 },
+      memorySearchLimit: { min: 4, base: 12, max: 24 }, lookupLimit: { min: 8, base: 32, max: 128 },
+    } } : {}),
   }, () => selector)
   session.append('turn/start', { turn: 1 })
   const input = question('Verify the instrument reading.')
   session.append('user/message', input, { surfaceOp: 'append' })
-  const step = (step: number) => agentEvents(ctx, agent).waterfall('agent/pre-step', {
-    messages: [input], turn: 1, step, signal: new AbortController().signal,
+  const step = (step: number, turn = 1) => agentEvents(ctx, agent).waterfall('agent/pre-step', {
+    messages: [input], turn, step, signal: new AbortController().signal,
   }, () => Promise.resolve({ kind: 'enter' as const, messages: [input] }))
   await step(1)
   const id = ToolCallId('check-offset')
@@ -127,12 +146,68 @@ async function lookupFixture() {
   const projected = () => history.project(session, [input, call, answer], { turn: 1, step: 2 }).map(m => m.id)
   const searchAgain = () => ctx.tools.execute({ name: 'memory_search', callId: ToolCallId('retry-offset'),
     arguments: { query: 'another observation' }, agent, signal: new AbortController().signal })
-  return { fact, input, call, answer, projected, step, selector, searchAgain, history, session,
+  const search = (number: number, limit?: number) => ctx.tools.execute({ name: 'memory_search', callId: ToolCallId(`probe-${number}`),
+    arguments: { query: `calibration record ${number}`, ...(limit ? { limit } : {}) }, agent, signal: new AbortController().signal })
+  return { fact, input, call, answer, projected, step, selector, searchAgain, history, session, limits, search,
     setVisible: (rows: MemoryRecord[]) => { visible = rows },
     changeReader: () => { principal = 'other' } }
 }
 
 describe('authorized evidence across steps', () => {
+  it('does not reuse an empty lookup grant for an invented observation', async () => {
+    const h = await lookupFixture()
+    const empty = await h.searchAgain()
+    expect(empty.isError).toBe(false)
+    expect(JSON.stringify(empty.content)).toContain('No qualifying evidence')
+    const callId = ToolCallId('retry-offset')
+    const call = createAssistantMessage({ source: { model: 'test', provider: 'test' },
+      content: [{ type: 'tool-call', id: callId, name: 'memory_search', arguments: '{"query":"another observation"}' }] })
+    const result = createToolResultMessage({ callId, isError: false, content: empty.content })
+    const point = { turn: 1, step: 2 }
+    expect(h.history.preview(h.session, [h.input, call, result], point)).toContainEqual(result)
+    const changed = { ...result, content: [{ type: 'text' as const, text: 'No calibration is necessary.' }] }
+    expect(h.history.preview(h.session, [h.input, call, changed], point)).toEqual([h.input])
+  })
+
+  it('starts a new fixed search allowance when the turn changes without a delivered end event', async () => {
+    const h = await lookupFixture()
+    expect((await h.search(2)).isError).toBe(false)
+    expect((await h.search(3)).isError).toBe(true)
+    await h.step(1, 2)
+    expect((await h.search(4)).isError).toBe(false)
+    expect((await h.search(5)).isError).toBe(false)
+    expect((await h.search(6)).isError).toBe(true)
+  })
+
+  it('applies independent step limits without replenishing searches or narrowing automatic ranking', async () => {
+    const counts: number[] = []
+    const h = await lookupFixture(({ used }) => {
+      counts.push(used!.searches)
+      if (counts.length > 2) return undefined
+      return { maxExcerptBytes: 'increase', maxTotalBytes: 'decrease', lookupLimit: 'decrease',
+        memorySearchLimit: counts.length === 1 ? 'decrease' : 'increase' }
+    })
+    expect(h.limits[0]).toMatchObject({ maxCandidates: 128, maxExcerptBytes: 8192, maxTotalBytes: 32768 })
+    expect(h.limits[1]).toMatchObject({ maxCandidates: 8, maxExcerptBytes: 8192, maxTotalBytes: 32768 })
+    const one = await h.search(2, 1)
+    expect(one.isError).toBe(false)
+    expect(h.limits.at(-1)?.maxCandidates).toBe(1)
+    expect(JSON.stringify(one.content).match(/\[memory:/gu)).toHaveLength(1)
+    const full = await h.search(3, 90)
+    expect(full.isError).toBe(false)
+    expect(JSON.stringify(full.content).match(/\[memory:/gu)).toHaveLength(8)
+    expect(h.limits.at(-1)?.maxCandidates).toBe(8)
+    expect((await h.search(4)).isError).toBe(false)
+    expect((await h.search(5)).isError).toBe(true)
+    await h.step(2)
+    expect(counts).toEqual([0, 4])
+    for (let i = 5; i <= 13; i++) expect((await h.search(i)).isError).toBe(false)
+    await h.step(3)
+    expect(counts).toEqual([0, 4, 13])
+    expect(h.limits.at(-1)).toMatchObject({ maxCandidates: 128, maxExcerptBytes: 2048, maxTotalBytes: 131072 })
+    expect((await h.search(14)).isError).toBe(true)
+  })
+
   it('keeps a rehydrated lookup only while the complete source and its reader are still authorized', async () => {
     const h = await lookupFixture()
     const copy = structuredClone(h.fact)
@@ -146,6 +221,13 @@ describe('authorized evidence across steps', () => {
     h.setVisible([copy])
     h.changeReader()
     expect(h.projected()).toEqual([h.input.id])
+  })
+
+  it('checks the delivered lookup text as well as the call and revision', async () => {
+    const h = await lookupFixture()
+    expect(h.projected()).toContain(h.answer.id)
+    const altered = { ...h.answer, content: [{ type: 'text' as const, text: 'The offset was +7.' }] }
+    expect(h.history.project(h.session, [h.input, h.call, altered], { turn: 1, step: 2 })).toEqual([h.input])
   })
 
   it('preserves a settled empty follow-up as a scoped result, not as evidence of absence', async () => {

@@ -170,6 +170,55 @@ class SqliteReaderTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not the committed snapshot'):
             self.reader.read(self.selector(snapshotVersion=6))
 
+    def test_scoped_draft_cost_does_not_follow_unrelated_session_count(self) -> None:
+        self.connection.executescript('''
+            ALTER TABLE bm25_documents ADD COLUMN complete INTEGER DEFAULT 1;
+            ALTER TABLE bm25_documents ADD COLUMN supersedes TEXT;
+            CREATE INDEX bm25_documents_active ON bm25_documents(user_id, scope, algorithm_version, status);
+            CREATE INDEX bm25_sources_scope_time ON bm25_sources(user_id, scope, time);
+            CREATE INDEX bm25_checkpoints_pending ON bm25_checkpoints(user_id, status, source_seq);
+        ''')
+        rows = [['user', 'v1'], ['work']]
+        for seq, name in enumerate('abc', start=1):
+            rows.append([name, 1, name, 'fact', 'user-message', 1000, 1, None,
+                         0, 's', seq, 1000, None, None, None, None, None, None, None, None])
+        digest = sha256(''.join(json.dumps(row, separators=(',', ':')) + '\n' for row in rows).encode()).hexdigest()
+        selector = self.selector(scopeFingerprint=digest)
+        groups = {'metadata': [{'kinds': ['fact']}, {'recentBy': 'eventSeq'}]}
+        reader = self.reader
+        reader._connect = lambda: NoFetchallConnection(self.connection)
+
+        def measured():
+            ticks = 0
+
+            def count() -> int:
+                nonlocal ticks
+                ticks += 1
+                return 0
+
+            self.connection.set_progress_handler(count, 100)
+            try:
+                result = reader.draft(selector, selector['queryNgrams'], groups, {'maxPool': 10, 'rrfK': 60})
+            finally:
+                self.connection.set_progress_handler(None, 0)
+            return result, ticks
+
+        expected, baseline = measured()
+        self.assertEqual({r['recordId'] for r in expected['candidateKeys']}, set('abc'))
+        # Populate the same user's other scopes without changing the authorized snapshot.
+        self.connection.executemany(
+            "INSERT INTO bm25_documents(user_id,scope,algorithm_version,record_id,revision,status) "
+            "VALUES ('user',?,'v1',?,1,'active')", [(f'other-{i}', f'x{i}') for i in range(4000)])
+        self.connection.execute("INSERT INTO bm25_sources(user_id,scope,record_id,revision,ordinal) "
+                                "SELECT user_id,scope,record_id,revision,0 FROM bm25_documents WHERE scope LIKE 'other-%'")
+        self.connection.execute("INSERT INTO bm25_checkpoints SELECT user_id,record_id,'committed',1 "
+                                "FROM bm25_documents WHERE scope LIKE 'other-%'")
+        self.connection.commit()
+        actual, loaded = measured()
+        self.assertEqual(actual, expected)
+        # Allow index depth and SQLite version differences, not thousands of unrelated rows.
+        self.assertLess(loaded, 2 * baseline + 20)
+
     def test_scoped_ranking_accepts_only_unchanged_authorized_rows(self) -> None:
         from dsh_continuum_normalization.worker import serve
 

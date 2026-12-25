@@ -2,7 +2,7 @@
 import type { MemoryTarget, MemoryAnnotation } from '@deepseek-ai/dsh-continuum'
 import type { JevRequest } from '@deepseek-ai/dsh-experimental-apus-dsh-jev-plugin'
 import type { MemorySelectionCandidate } from './index.ts'
-import { topicTerms } from './evidence-selection.ts'
+import { asksForInterval, evidenceKind, topicTerms } from './evidence-selection.ts'
 import { day } from './coverage.ts'
 
 // Cues nominate questions only. A missed cue never removes a record from lexical retrieval.
@@ -71,7 +71,8 @@ const purposes = {
   collection: 'Check a complete set for a list, count, total, average or global extreme. Not a single reported value.',
   preference: 'Infer a preference or personalize advice from the user’s feedback.',
   interaction: 'Identify an actual request, recommendation, acceptance, rejection or follow-up.',
-  withdrawn: 'The user explicitly withdrew or replaced this goal. Additional conditions do not withdraw it.',
+  withdrawn: 'Does the immediately following user clause explicitly replace this entire goal in the same scope? '
+    + 'A local correction, addition, unrelated alternative or ambiguous reference does not withdraw it.',
 } as const
 
 const roles = {
@@ -109,12 +110,44 @@ function question(instructions: string) {
     criteria: { true: 'Supported by the supplied text.', false: 'Unsupported or uncertain.' } }
 }
 
+/** Mark omitted UTF-16 positions without splitting a surrogate pair.
+ * @param text - Original visible query or active goal text.
+ * @param limit - Source code units available before adding the omission marker.
+ * @returns Unchanged text or both ends with the omitted range identified.
+ */
+export function boundedGoal(text: string, limit: number): string {
+  if (text.length <= limit) return text
+  let head = Math.ceil(limit / 2)
+  let tail = text.length - (limit - head)
+  if (/[\uD800-\uDBFF]/u.test(text[head - 1] ?? '')) head--
+  if (/[\uDC00-\uDFFF]/u.test(text[tail] ?? '')) tail++
+  return `${text.slice(0, head)}…[omitted ${head}:${tail}]…${text.slice(tail)}`
+}
+
+/** Suggest extra checks, never a decision to keep a source or assume a fact. */
+function purposeCues(text: string): string[] {
+  const kind = evidenceKind(text)
+  const cues = new Set<string>()
+  if (kind === 'preference' || /\b(?:what would you (?:do|choose)|help me choose|best for me)\b|适合我|帮我选/iu.test(text)) cues.add('preference')
+  if (kind === 'compare' || /\b(?:percent(?:age)?|ratio|fraction|proportion|increase|decrease|delta|compared)\b|占比|比例|百分比|相差|增幅/iu.test(text)) cues.add('compare')
+  if (kind === 'time' || kind === 'change' || kind === 'duration' || asksForInterval(text)
+    || /\b(?:before|after|since|until|earliest|latest|as of)\b|此前|之后|截至|最早|最晚/iu.test(text)) cues.add('time')
+  if (kind === 'count' || /\b(?:list all|how often|total|altogether|combined|across all)\b|列出全部|合计|总共|总数/iu.test(text)
+    || (kind === 'measurement' && /\b(?:across|all|each|combined)\b|全部|各个|所有/iu.test(text))) cues.add('collection')
+  return [...cues]
+}
+
 /** Derive active goals only from user-visible text, keeping choices separate from claims.
- * @param query - Original user question, including any visible alternatives.
+ * @param original - Original user question, including any visible alternatives.
+ * @param limit - Maximum number of source code units, excluding the omission marker.
  * @returns Fixed questions and a decoder preserving all goals not explicitly withdrawn.
  */
-export function directionQuestions(query: string) {
-  const stem = query.split(/\n\s*(?:Choices|Options|选项)\s*[:：]/iu)[0] || query
+export function directionQuestions(original: string, limit = original.length) {
+  const query = boundedGoal(original, limit)
+  const incomplete = query !== original
+  const body = query.replace(/^\s*(?:current (?:date|time)|当前(?:日期|时间))\s*[:：][^\n]*\n/iu, '')
+    .replace(/^\s*(?:question|问题)\s*[:：]\s*/iu, '').replace(/\n\s*(?:answer|回答|答案)\s*[:：]\s*$/iu, '')
+  const stem = body.split(/\n\s*(?:Choices|Options|选项)\s*[:：]/iu)[0]?.trim() || query
   const coordinated = /[，,；;]\s*(?=(?:另|还|再|以及|同时|改问|换成|更正|而是)|(?:and |also )?(?:how|when|where|who|what|which|instead|actually)\b)/iu
   const parts = stem.split(/(?<=[?？])\s*|\s+and\s+(?=(?:how|when|where|who|what|which)\b)/iu)
     .flatMap(text => text.split(coordinated)).map(text => text.trim()).filter(Boolean)
@@ -131,9 +164,15 @@ export function directionQuestions(query: string) {
     request: { state: { query }, questions: Object.fromEntries(entries.map(row => [row.key, row.value])) } satisfies JevRequest,
     decode(positive: ReadonlySet<string>): MemoryTarget[] {
       const active = parts.flatMap((text, i) => {
-        if (positive.has(`d${i}_withdrawn`) && i + 1 < parts.length) return []
+        // A judgement alone cannot discard a goal. Its immediate successor must explicitly replace it.
+        const next = parts[i + 1]
+        if (!incomplete && next && positive.has(`d${i}_withdrawn`)
+          && (/^instead(?=\s*[,，:]|\s+(?:how|when|where|who|what|which)\b)/iu.test(next)
+            || /^(?:scratch that\b|replace (?:that|the previous)\b|改问|换成|取消上一|撤回上一)/iu.test(next))) return []
         const kinds = Object.keys(purposes).filter(kind => kind !== 'withdrawn' && positive.has(`d${i}_${kind}`))
-        return [{ text, purposes: kinds.length ? kinds : ['fact'] }]
+        const inferred = [...(kinds.length ? [] : ['fact']), ...purposeCues(text).filter(kind => !kinds.includes(kind))]
+        return [{ text, purposes: [...kinds, ...inferred], ...(inferred.length ? { inferredPurposes: inferred } : {}),
+          ...(incomplete ? { incomplete: true } : {}) }]
       })
       return active.length ? active : [{ text: query, purposes: ['fact'] }]
     },
@@ -366,8 +405,9 @@ export function evidenceQuestions(rows: readonly MemorySelectionCandidate[], tar
     const kinds = new Set(goal.purposes.flatMap(purpose => byPurpose[purpose] ?? []))
     for (const [a, b] of evidencePairs(rows, [goal])) {
       if (a >= fresh && b >= fresh) continue
-      // A prior quote is not part of this delivery. Its position cannot guard a fresh quote.
-      if (checkDelivery && a < fresh && b < fresh) {
+      // Earlier evidence must be bound to a known revision and source, not merely a position.
+      const bound = (i: number) => i < fresh || !!(rows[i]?.revision && rows[i].sourceIdentity)
+      if (checkDelivery && bound(a) && bound(b)) {
         add('requires', relations.requires, [a, b])
         add('requires', relations.requires, [b, a])
       }

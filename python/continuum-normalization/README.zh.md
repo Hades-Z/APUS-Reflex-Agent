@@ -10,6 +10,6 @@ hybrid 召回使用 `continuum.indexDocument` 推导单条记录的窗口长度�
 
 客户端通过 `continuum.normalizerInfo` 确认支持 `indexPages` 后，可对 `continuum.indexDocument` 启用分页。大结果按窗口阶数、词项、词频和成对的起止偏移紧凑传输。`continuum.indexPage` 只允许读取当前结果的下一页。收到其他请求或不匹配的页号时，工作进程丢弃剩余页。总字节上限包含所有响应的协议字段。不启用分页时，仍按原单帧格式返回结果或错误。
 
-调用 `continuum.rankStored` 时，可以同时提供 `selector.scopeFingerprint` 和 `snapshotVersion`。排序进程在同一事务内核对授权范围中的有效记录版本、来源和标签。其他范围写入导致用户版本前进时，结果仍保留本次读取开始时的版本号。范围指纹不符或请求版本超前时返回 `-32041`。不传指纹时，指定的版本号仍须完全相等。输入无效、窗口超限、响应过大均返回 `-32602`，`data.reason` 分别为 `invalid-input`、`window-budget`、`response-frame-budget`。输入帧过大或不完整时，进程关闭通信流。
+调用 `continuum.rankStored` 时，可以同时提供 `selector.scopeFingerprint` 和 `snapshotVersion`。排序进程在同一事务内核对有效记录版本、来源和标签。它先按授权范围选出文档，再对指纹所需的记录排序或查找元数据，避免扫描无关会话。其他范围写入导致用户版本前进时，结果仍保留本次读取开始时的版本号。范围指纹不符或请求版本超前时返回 `-32041`。不传指纹时，指定的版本号仍须完全相等。输入无效、窗口超限、响应过大均返回 `-32602`，`data.reason` 分别为 `invalid-input`、`window-budget`、`response-frame-budget`。输入帧过大或不完整时，进程关闭通信流。
 
 源码测试位于 [tests](tests/)。本包需要 Python 3.11 或更新版本，使用 [pyproject.toml](pyproject.toml) 声明的分词依赖。排序进程不会把输入文本写到诊断输出。

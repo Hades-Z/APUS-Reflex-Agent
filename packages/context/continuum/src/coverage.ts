@@ -2,7 +2,7 @@ import { assistantQuestionSeq, recoverAssistantExcerpt, canReadAssistantExcerpt,
 import { personalContext } from './personal-context.ts'
 import { verifiedStatementDate } from './conflict-cutoff.ts'
 import type { Session } from '@deepseek-ai/dsh-session'
-import type { ContinuumMemoryContextConfig, ContinuumMemorySelector } from './context.ts'
+import type { ContinuumMemoryContextConfig, ContinuumMemorySelector, MemoryAnnotation, MemoryTarget } from './context.ts'
 import type { MemoryId, MemoryRecord } from './records.ts'
 import { durationPeer, evidenceMatches, evidenceSpan, evidenceTerms, rankEvidence } from './evidence-recall.ts'
 import {
@@ -10,6 +10,48 @@ import {
 } from './retrieval.ts'
 
 type Assess = NonNullable<ContinuumMemorySelector['assessCoverage']>
+
+/** Evaluate only attributed relations whose endpoints survived the actual byte selection.
+ * @param targets - Goals of the decision, not labels from an unrelated lookup.
+ * @param annotations - Settled roles and relations; absence of a label is not a negative fact.
+ * @param shown - Excerpts remaining after selection and dependency checks.
+ * @returns Bounded guidance for the main model, never an inferred answer.
+ */
+export function evidenceChecks(targets: readonly MemoryTarget[], annotations: readonly MemoryAnnotation[],
+  shown: readonly MemoryCandidate[]): string[] {
+  const visible = new Set<string>(shown.map(row => row.id))
+  const byGoal = Map.groupBy(annotations, entry => entry.target)
+  const notes = new Set<string>()
+  for (const [i, goal] of targets.entries()) {
+    const rows = (byGoal.get(i) ?? []).filter(row => row.ids.length && new Set(row.ids).size === row.ids.length
+      && row.ids.every(id => visible.has(id)))
+    const contested = new Set(rows.flatMap(row => row.kind === 'counter' || row.kind === 'dispute' ? row.ids : []))
+    // An intact path needs every premise. An independent path does not inherit a different source's dispute.
+    const has = (kind: string, size = 1) => rows.some(row => row.kind === kind && row.ids.length === size
+      && row.ids.every(id => !contested.has(id)))
+    const warn = (text: string) => notes.add(`Goal ${i + 1}: ${text}`)
+    if (goal.incomplete) warn('Review the full request for omitted constraints before concluding.')
+    if (contested.size) warn('Check conflicting sources and their scope; do not assume the latest mention is a correction.')
+    if (goal.purposes.includes('compare') && !has('compare', 2) && !has('split', 2) && !has('direct')) {
+      warn('Check the baseline or denominator, subject, time window and units before calculating.')
+    }
+    if (goal.purposes.includes('time') && !has('interval', 2) && !has('effective', 2) && !has('direct')) {
+      warn('Check event dates against their own sources; the question date is not necessarily an endpoint.')
+    }
+    if (goal.purposes.includes('preference')) {
+      warn('Use only applicable first-hand constraints that change the advice. Separate plans, prior attempts and other speakers’ suggestions.')
+    }
+    if (goal.purposes.includes('collection')) {
+      warn('Check the counting unit, scope, exclusions and duplicates. Distinguish a complete source from a partial list.')
+    }
+    if (has('condition') || has('supplement')) {
+      if (!has('direct') && !has('compare', 2) && !has('interval', 2) && !has('split', 2)) {
+        warn('Verify the missing premise or another independent source before relying on partial evidence.')
+      }
+    }
+  }
+  return [...notes]
+}
 
 /** Keep the speaker and statement time separate from the event described in the text.
  * @param candidate - An authorized excerpt and its source revision.

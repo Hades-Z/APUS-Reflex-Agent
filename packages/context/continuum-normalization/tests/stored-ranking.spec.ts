@@ -43,6 +43,7 @@ async function peerScript(answers: Record<string, unknown>): Promise<string> {
   await writeFile(body, `import { appendFileSync, readFileSync } from 'node:fs'
 const answers = ${JSON.stringify(answers)}
 let buffer = ''
+let heldPage
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', chunk => {
   buffer += chunk
@@ -73,6 +74,11 @@ process.stdin.on('data', chunk => {
     }
     if (answer === 'exit') { process.exit(0) }
     if (answer === 'hang') { continue }
+    if (answer?.holdUntilNextPage) {
+      heldPage = JSON.stringify({ jsonrpc: '2.0', id: message.id, result: answer }) + '\\n'
+      continue
+    }
+    if (heldPage) { process.stdout.write(heldPage); heldPage = undefined }
     if (answer === 'stderr-exit') { process.stderr.write('worker broke\\n'); process.exit(1) }
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: answer }) + '\\n')
   }
@@ -183,6 +189,24 @@ describe('stored ranking adapter', () => {
   it('indexes a document and keeps the worker unexamined range', async () => {
     const { ranker } = await adapter({ 'continuum.indexDocument': contribution })
     await expect(ranker.indexDocument(record, new AbortController().signal)).resolves.toEqual(contribution)
+  })
+
+  it('queues index continuations together when the host cannot read the first reply immediately', async () => {
+    const { ranker } = await adapter({
+      'continuum.normalizerInfo': { version: 1, indexPages: true },
+      'continuum.indexDocument': { ...contribution, recordId: 'record-a', revision: 3, page: 0, pages: 3,
+        stream: 27, rows: [[2, 'mi', 1, [0, 2]]], lengths: { ...contribution.lengths, 3: 0, 4: 0 } },
+      'continuum.indexPage': [
+        { page: 1, stream: 27, rows: [[2, 'ig', 1, [1, 3]]], holdUntilNextPage: true },
+        { page: 2, stream: 27, rows: [[2, 'gr', 1, [2, 4]]] },
+      ],
+    })
+    const result = await ranker.indexDocument(record, new AbortController().signal)
+    expect(result.postings).toEqual(['mi', 'ig', 'gr'].map((term, start) => ({
+      order: 2, term, tf: 1, spans: [{ start, end: start + 2 }],
+    })))
+    const calls = (await readFile(join(roots[0]!, 'calls.jsonl'), 'utf8')).trim().split('\n')
+    expect(calls.map((line): unknown => JSON.parse(line))).toEqual([1, 2].map(page => ({ version: 1, stream: 27, page })))
   })
 
   it('rejects a foreign or misordered page without retrying an index or exposing its text', async () => {

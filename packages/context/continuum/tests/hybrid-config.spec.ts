@@ -49,6 +49,20 @@ describe('hybrid Continuum configuration', () => {
     expect(() => mount(hybrid)).not.toThrow()
   })
 
+  it('validates each adaptive recall budget without changing the fixed profile', () => {
+    const work = { mode: 'active' as const, maxRefs: 128, maxAgeMs: 60000, maxBytes: 16384 }
+    const profile = (ranges: true | Record<string, { min: number; base?: number; max: number }>) =>
+      ({ ...legacy, workContext: { ...work, recallBudgetRanges: ranges } })
+    expect(() => mount(profile(true))).not.toThrow()
+    expect(() => mount(profile({ maxQueryPairs: { min: 1, base: 4, max: 16 } }))).not.toThrow()
+    for (const invalid of [
+      { maxQueryPairs: { min: 1, base: 4, max: 17 } }, { lookupLimit: { min: 2, base: 1, max: 5 } },
+      { maxBytes: { min: 1, base: 5, max: 4 } }, { maxRefs: { min: 1, base: 3, max: 4.1 } },
+      { maxStalledLookups: { min: 0, base: 1, max: 2 } }, { maxExcerptBytes: { min: 2, base: 16, max: 8193 } },
+      { maxCandidates: { min: 8, base: 32, max: 128 } }, { unrecognized: { min: 1, base: 2, max: 3 } },
+    ]) expect(() => mount(profile(invalid))).toThrow()
+  })
+
   it('keeps the configured history allowance inside a positive, ordered work range', () => {
     const work = { mode: 'active' as const, maxRefs: 12, maxAgeMs: 60000, maxBytes: 4096 }
     const options = (min: number, max: number, historyRetainTokens = 8192) => ({

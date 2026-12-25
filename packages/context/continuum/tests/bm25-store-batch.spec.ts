@@ -159,6 +159,24 @@ describe('ContinuumMemoryIndexStore write batching', () => {
     } finally { sql.mockRestore() }
   })
 
+  it('seeks authorized documents before ordering the scope fingerprint', async () => {
+    const { store, path } = await newStore()
+    await store.enqueue(write('visible', 'first'), contribution('first'))
+    await store.enqueue(write('other', 'second', 's-2', 2, { record: { scope: 'scope-b' } }), contribution('second'))
+    const reader = new DatabaseSync(path, { readOnly: true })
+    const calls = vi.spyOn(DatabaseSync.prototype, 'prepare')
+    try {
+      expect((await store.readScopedQueryState(['scope-a'])).activeRecords).toBe(1)
+      const sql = calls.mock.calls.map(([text]) => text).find(text => text.includes('t.complete AS tag_complete'))
+      expect(sql).toBeDefined()
+      const plan = reader.prepare(`EXPLAIN QUERY PLAN ${sql}`).all()
+      expect(plan.map(row => String(row['detail']))).toContainEqual(expect.stringMatching(/SEARCH d .*user_id=\? AND scope=\?/))
+    } finally {
+      calls.mockRestore()
+      reader.close()
+    }
+  })
+
   it('seeks checkpoint tails within each user and status rather than scanning user history', async () => {
     const { store, path } = await newStore()
     await store.open()

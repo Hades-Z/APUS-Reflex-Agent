@@ -1,3 +1,5 @@
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { workProjection } from '../src/work-context.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { createAssistantMessage, createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
@@ -9,13 +11,15 @@ import {
 } from '../src/index.ts'
 import { executionRecordContent } from '../src/source-excerpt.ts'
 import { appendMemoryRecordEvent } from '../src/persistence.ts'
-import { thresholdEvidence } from './threshold-evidence.ts'
+import { thresholdEvidence, workVotes } from './threshold-evidence.ts'
 
 const human = (text: string) => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
 
 function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePasses = 2, maxSourceReads = 4,
-  linksFor?: ContinuumMemoryContextConfig['linksFor']) {
+  linksFor?: ContinuumMemoryContextConfig['linksFor'], vote?: Parameters<typeof workVotes>[0]) {
   const ctx = new Context()
+  const workContext = { mode: 'active' as const, maxRefs: 32, maxAgeMs: 60000, maxBytes: 65536, advice: false }
+  if (vote) new SessionProjectionRegistry(ctx).register(workProjection(workContext))
   onTestFinished(() => ctx.fiber.dispose())
   const session = Session.create(SessionId('coverage'))
   const agent = { session } as Agent
@@ -25,6 +29,8 @@ function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePas
     maxEvidencePasses, maxSourceReads, evidenceRecall: true, evidenceCoverageMode: mode,
     maxPool: 8, maxRerankCandidates: linksFor ? 4 : 2, maxCandidates: 2, ...(linksFor ? { linksFor } : {}),
     maxTotalBytes: bytes, maxExcerptBytes: 100,
+    ...(vote ? { maxPool: 17, maxRerankCandidates: 17, maxCandidates: 17, workContext, workAllowed: () => true,
+      recallBudgets: { maxSourceReads: { min: 2, base: 4, max: 16 } } } : {}),
   }
   const history = new ContinuumRequestHistory(ctx, controller, { ...config, historyRetainTokens: 1 })
   function add(id: string, content: string, scope = 'own') {
@@ -34,9 +40,13 @@ function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePas
     return record
   }
   const labels = new Map<string, string[]>()
+  const facets = new Map<string, { start: number; end: number; labels: string[] }[]>()
   const checks: string[][] = []
   const batches: string[][] = []
   const selector: ContinuumMemorySelector = {
+    ...(vote ? { judgeWork: workVotes(vote), runtimeConfiguration: () => ({
+      mode: 'active' as const, selection: 'threshold' as const, minRelevance: 0.75,
+    }) } : {}),
     assessCoverage: (_query, evidence) => {
       const ids = evidence.map(item => item.id)
       checks.push(ids)
@@ -44,13 +54,13 @@ function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePas
         ? [['hotel', 'Sum of the two amounts: $65.']] : []) }
     },
     select: async (_, input) => {
-      const ids = input.candidates.slice(0, 2).map(item => item.id)
+      const ids = input.candidates.slice(0, config.maxCandidates).map(item => item.id)
       batches.push(ids)
       return { mode: 'active', outcome: 'jev', selectedIds: ids, baselineIds: ids, evaluation: thresholdEvidence(ids) }
     },
   }
   installContinuumMemoryControllerContext(ctx, () => controller, () => ({ scopes: ['own'] }), config, () => selector,
-    undefined, (_, id) => ({ tags: [], facets: [{ start: 0, end: 4, labels: labels.get(id) ?? [] }] }))
+    undefined, (_, id) => ({ tags: [], facets: facets.get(id) ?? [{ start: 0, end: 4, labels: labels.get(id) ?? [] }] }))
   async function run(query = 'What did the hotel and train cost in total?', pending?: UserMessage) {
     session.append('turn/start', { turn: 1 })
     const messages = [human(query), ...(pending ? [pending] : [])]
@@ -63,8 +73,27 @@ function fixture(mode: 'active' | 'shadow' | 'off', bytes = 1200, maxEvidencePas
       .filter(m => m.source.kind === 'continuum-memory').map(m => JSON.stringify(m.content)).join('')
     return { text: project(), project }
   }
-  return { add, run, checks, batches, controller, selector, session, store, labels }
+  return { add, run, checks, batches, controller, selector, session, store, labels, facets }
 }
+
+it('nominates a distant constraint in an already matched record without duplicating its first span', async () => {
+  const h = fixture('off')
+  const start = 'I use a loom.'
+  const end = 'I cannot operate a foot pedal.'
+  const text = `${start} ${'色'.repeat(150)} ${end}`
+  h.add('weaving', text)
+  h.add('private', 'I cannot operate a wheel.', 'other')
+  const late = { start: text.indexOf(end), end: text.length, labels: ['prohibition'] }
+  h.facets.set('weaving', [{ start: 0, end: start.length, labels: ['use'] }, late, late])
+  h.facets.set('private', [{ start: 0, end: 24, labels: ['prohibition'] }])
+  h.selector.direct = async (_, question) => [{ text: question, purposes: ['preference'] }]
+  h.selector.runtimeConfiguration = () => ({ mode: 'active', selection: 'rank', minRelevance: 0.7, evidenceSelection: true })
+  const result = await h.run('Which loom is best for me?')
+  expect(h.batches[0]).toHaveLength(2)
+  expect(result.text).toContain(start)
+  expect(result.text).toContain(end)
+  expect(result.text).not.toContain('wheel')
+})
 
 it('skips a self-contained translation but keeps a historical question about translation', async () => {
   const h = fixture('off')
@@ -298,6 +327,31 @@ it('withdraws derived totals when the second operand does not fit', async () => 
   expect(h.checks.at(-1)).toEqual(['hotel'])
 })
 
+it.each([['decrease', 4, 2], ['default', 4, 4], ['increase', 4, 16], ['increase', 0, 0]] as const)(
+  'bounds verified original reads at %s with a fixed setting of %i', async (choice, fixed, expected) => {
+    const h = fixture('active', 32768, 2, fixed, undefined, () => ({ maxSourceReads: choice }))
+    const { session } = h
+    session.append('turn/start', { turn: 0 })
+    for (let step = 1; step <= 17; step++) {
+      const original = `Workshop supplies ${step}\n${'x'.repeat(1550)}\n11. Compass model ${step}\n${'z'.repeat(900)}`
+      session.append('step/start', { turn: 0, step })
+      const source = session.append('assistant/message', {
+        turn: 0, step, stream: [], message: createAssistantMessage({ content: [{ type: 'text', text: original }],
+          source: { provider: 'fixture', model: 'history' } }),
+      }, { surfaceOp: 'append' })
+      const end = session.append('step/end', { turn: 0, step })
+      const record = h.store.create({ id: MemoryId(`${session.id}:execution:${end.seq}:${source.seq}`), kind: 'fact', scope: 'own',
+        content: executionRecordContent(original), sourceRefs: [{ sessionId: session.id, eventSeq: source.seq }] })
+      expect(record.content).not.toContain('Compass model')
+      appendMemoryRecordEvent(session, 'create', record, undefined, { origin: 'execution', writeId: `list-${step}` })
+      h.controller.observe(record)
+    }
+    const { text } = await h.run('What was the 11th item in the workshop supplies list?')
+    expect(h.batches[0]).toHaveLength(17)
+    expect(text.match(/assistant-source-utf16/gu) ?? []).toHaveLength(expected)
+    expect(new Set(text.match(/Compass model \d+/gu)).size).toBe(expected)
+  })
+
 it.each(['direct', 'same-step', 'middle-only'] as const)('projects the verified original list item via %s', async (path) => {
   const h = fixture('active')
   const { session } = h
@@ -469,6 +523,55 @@ it.each(['quote', 'fact'])('distinguishes a missing quotation from an empty fact
     expect(text).toContain('history_read')
     expect(text).toContain('does not establish absence')
   } else expect(text).toBe('')
+})
+
+it('does not equate a completed empty ranking with a resolved comparison', async () => {
+  const h = fixture('off')
+  h.add('wind', 'The turbine test had clear weather.')
+  h.selector.runtimeConfiguration = () => ({ mode: 'active', selection: 'rank', evidenceSelection: true, minRelevance: 0.7 })
+  h.selector.direct = async (_, text) => [{ text, purposes: ['compare'] }]
+  h.selector.select = async () => ({ mode: 'active', outcome: 'jev', selectedIds: [], baselineIds: ['wind'],
+    evaluation: thresholdEvidence([]) })
+  const { text } = await h.run('How did turbine output change?')
+  expect(text).toContain('Check the baseline')
+  expect(text).not.toContain('clear weather')
+})
+
+it('distinguishes a missing comparison baseline from a complete evidence path without claiming a total', async () => {
+  for (const paired of [false, true]) {
+    const h = fixture('active')
+    h.add('current', 'The throughput of the furnace is now 120 units per hour.')
+    h.add('prior', 'The same furnace produced 80 units per hour before the upgrade.')
+    h.selector.direct = async (_, text) => [{ text, purposes: ['compare'] }]
+    h.selector.select = async () => {
+      const ids = paired ? ['current', 'prior'] : ['current']
+      return { mode: 'active', outcome: 'jev', selectedIds: ids, baselineIds: ['current', 'prior'],
+        evaluation: { ...thresholdEvidence(ids), annotations: paired
+          ? [{ target: 0, kind: 'compare', ids: ['prior', 'current'] }]
+          : [{ target: 0, kind: 'supplement', ids: ['current'] }] } }
+    }
+    const { text } = await h.run('Compare furnace throughput before and after the upgrade.')
+    expect(text).toContain('120 units')
+    expect(text.includes('80 units')).toBe(paired)
+    expect(text.includes('Check the baseline')).toBe(!paired)
+  }
+})
+
+it.each([false, true])('keeps a contested comparison open unless an independent direct path survives (%s)', async (independent) => {
+  const h = fixture('off')
+  h.add('delta', 'The hatchery reported a rise of three percent.')
+  h.add('register', 'The register may cover a different hatchery.')
+  h.selector.direct = async (_, text) => [{ text, purposes: ['compare'] }]
+  const ids = ['delta', 'register']
+  h.selector.select = async () => ({ mode: 'active', outcome: 'jev', selectedIds: ids, baselineIds: ids,
+    evaluation: { ...thresholdEvidence(ids), annotations: [
+      { target: 0, kind: 'compare', ids }, { target: 0, kind: 'counter', ids: ['register'] },
+      ...(independent ? [{ target: 0, kind: 'direct', ids: ['delta'] }] : []),
+    ] } })
+  const { text } = await h.run('How much did hatchery output change?')
+  expect(text).toContain('Check conflicting sources')
+  expect(text.includes('Check the baseline')).toBe(!independent)
+  expect(text).toContain('different hatchery')
 })
 
 it('delivers a required pair together or reports the missing premise, not an orphaned amount', async () => {

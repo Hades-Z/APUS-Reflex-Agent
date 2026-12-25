@@ -2,6 +2,7 @@ import { directionQuestions, evidenceQuestions, writeQuestions } from '../src/ev
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { ContinuumMemoryController, MemoryId, MemoryRecordStore, installContinuumMemoryControllerContext } from '@deepseek-ai/dsh-continuum'
+import type { RecallBudgets, WorkEvidence } from '@deepseek-ai/dsh-continuum'
 import SessionStore, { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import ContinuumJevPlugin, {
   selectContinuumMemory, recordContinuumMemoryDecision, latestContinuumMemoryDecision, admitContinuumMemory,
@@ -38,6 +39,147 @@ function fake(probabilities = [0.1, 0.9]): ContinuumJev & { calls: JevRequest[] 
   }
 }
 
+async function budgetFixture(maxQuestions: number, mode: 'active' | 'shadow' = 'active', maxRequestBytes = 32768, failFirst = false) {
+  const ctx = new Context()
+  contexts.push(ctx)
+  await ctx.plugin(SessionStore)
+  const session = ctx.sessions.create(SessionId('step-budget'))
+  const provider = fake()
+  const responses: Record<string, string> = { maxTotalBytes: 'increase', maxRefs: 'decrease' }
+  provider.decide = async (request) => {
+    provider.calls.push(request)
+    if (failFirst && provider.calls.length === 1) throw new Error('Service unavailable')
+    const answers = Object.fromEntries(Object.entries(request.questions).map(([name, question]) => {
+      if (question.type !== 'choice') throw new Error('Expected a choice question')
+      const keys = Object.keys(question.criteria)
+      const choice = keys[0]!
+      const weights = keys.map((key) => {
+        const [field, direction] = key.split('_')
+        return [key, key === choice ? 30 : field && responses[field] === direction ? 10 : 1] as const
+      })
+      const total = weights.reduce((sum, [, weight]) => sum + weight, 0)
+      const probabilities = Object.fromEntries(weights.map(([key, weight]) => [key, weight / total]))
+      if (responses.maxRefs === 'unbounded') delete probabilities.maxRefs_default
+      return [name, { type: 'choice' as const, choice, confidence: 30 / total, probabilities }]
+    }))
+    return { kind: 'ok', spec: provider.resolve(request), response: { model: 'fake-model', answers } }
+  }
+  ctx.provide('jev', { ...provider, isReady: () => true, providerInfo: () => ({ id: 'fake', model: 'fake-model',
+    endpoint: 'http://127.0.0.1:1', executionDomain: 'local' }) } as never)
+  ctx.provide('sessionPersistence', { open: async () => ({
+    read: async (offset: number, length: number) => ({ events: session.snapshotEvents().slice(offset, offset + length) }),
+    [Symbol.asyncDispose]: async () => {},
+  }) } as never)
+  await ctx.plugin(ContinuumJevPlugin, { ...activeConfig, maxQueryChars: 80, maxRequestBytes,
+    workDecision: { mode, maxQuestions, maxWaitMs: 3000, ruleVersion: 'scope-test', logOdds: 1 } })
+  const selector = ctx.get('continuumMemorySelector')!
+  const agent = { session } as Agent
+  session.append('turn/start', { turn: 1 })
+  const prepare = (work: WorkEvidence) => session.append('continuum/history-projection', {
+    version: 1, turn: 1, step: 1, retainedMessageIds: [], retainedCount: 0, omittedCount: 0, historyRetainTokens: 2048, work,
+  })
+  const auth = { query: 'Which releases are confirmed?', owner: {}, current: () => true, prepare }
+  const signal = new AbortController().signal
+  const used = { steps: 2, searches: 4, stalled: 1 }
+  let sequence = 0
+  const ask = async (recallBudgets: RecallBudgets, extra: { repeat?: boolean; history?: boolean; denied?: boolean } = {}) => {
+    if (!extra.repeat) sequence++
+    return selector.judgeWork?.(agent, { ...auth, recallBudgets, used, revision: 'v1', current: () => !extra.denied,
+      rows: [{ ids: [String(sequence)], text: 'Review this.' }],
+      ...(extra.history ? { historyBudget: { min: 4096, base: 8192, max: 16384 } } : {}),
+    }, signal)
+  }
+  return { provider, responses, auth, signal, selector, agent, used, ask }
+}
+
+describe('bounded recall decisions', () => {
+  const range = { min: 32, base: 128, max: 512 }
+  const ranges = { maxExcerptBytes: range, maxTotalBytes: range, lookupLimit: range, maxSourceReads: range,
+    maxQueryPairs: { min: 1, base: 4, max: 16 }, maxHistoryLookupSteps: range, memorySearchLimit: range,
+    maxStalledLookups: { min: 1, base: 3, max: 5 }, maxRefs: range, maxBytes: range }
+
+  it('never sends a budget request without eligible work and keeps shadow and fixed batches unchanged', async () => {
+    const h = await budgetFixture(12)
+    expect(await h.ask(ranges, { denied: true })).toBeUndefined()
+    expect(await h.selector.judgeWork?.(h.agent, { ...h.auth, revision: 'v1', rows: [], recallBudgets: ranges }, h.signal)).toBeUndefined()
+    expect(h.provider.calls).toHaveLength(0)
+    const fixed = await h.ask({ maxSourceReads: { min: 4, base: 4, max: 4 } })
+    expect(fixed?.applied).toBe(true)
+    expect(fixed?.recallChoices).toBeUndefined()
+    expect(h.provider.calls[0]?.state).not.toHaveProperty('ranges')
+    const shadow = await budgetFixture(12, 'shadow')
+    expect((await shadow.ask(ranges))?.applied).toBe(false)
+    expect(shadow.provider.calls[0]?.state).not.toHaveProperty('ranges')
+  })
+
+  it('drops oversized options locally, preserving work and the budget for a fresh group', async () => {
+    const h = await budgetFixture(12, 'active', 3600)
+    const work = await h.ask(ranges)
+    expect(work?.applied).toBe(true)
+    expect(work?.recallChoices).toBeUndefined()
+    expect(h.provider.calls).toHaveLength(1)
+    expect(h.provider.calls[0]?.state).not.toHaveProperty('ranges')
+    expect((await h.ask({ maxRefs: range }))?.recallChoices).toEqual({ maxRefs: 'decrease' })
+    h.responses.maxRefs = 'increase'
+    expect((await h.ask({ maxRefs: range }))?.recallChoices).toEqual({ maxRefs: 'increase' })
+    expect(h.provider.calls).toHaveLength(3)
+  })
+
+  it('rejects a missing option without retrying work, and releases the stop on a new turn', async () => {
+    const h = await budgetFixture(12)
+    h.responses.maxRefs = 'unbounded'
+    expect(await h.ask({ maxRefs: range })).toBeUndefined()
+    h.responses.maxRefs = 'default'
+    expect(await h.ask({ maxRefs: range })).toBeUndefined()
+    expect((await h.selector.select(h.agent, input, h.signal)).failure).toBe('question-budget')
+    expect(h.provider.calls).toHaveLength(1)
+    h.agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    h.agent.session.append('turn/start', { turn: 2 })
+    expect((await h.ask({ maxRefs: range }))?.recallChoices).toEqual({ maxRefs: 'default' })
+    expect(h.provider.calls).toHaveLength(2)
+  })
+
+  it.each(['budget', 'work', 'recall'])('does not dispatch another batch after a %s service failure', async (stage) => {
+    const h = await budgetFixture(12, 'active', 32768, true)
+    if (stage === 'recall') await h.selector.select(h.agent, input, h.signal)
+    else await h.ask(stage === 'budget' ? { maxRefs: range } : {})
+    expect(h.provider.calls).toHaveLength(1)
+    expect(await h.ask({ maxRefs: range })).toBeUndefined()
+    expect(await h.ask({})).toBeUndefined()
+    expect((await h.selector.select(h.agent, input, h.signal)).failure).toBe('question-budget')
+    expect(h.provider.calls).toHaveLength(1)
+  })
+
+  it('reserves the work and history decisions when the remaining allowance cannot cover every range', async () => {
+    const h = await budgetFixture(3)
+    const work = await h.ask({ maxStalledLookups: range, maxQueryPairs: range }, { history: true })
+    expect(work?.recallChoices).toBeUndefined()
+    expect(work?.budgetChoice).toBe('decrease')
+    expect(h.provider.calls).toHaveLength(1)
+    expect(Object.keys(h.provider.calls[0]!.questions)).toEqual(['work', 'historyBudget'])
+  })
+
+  it('uses the complete work distribution for ten independent choices and never reuses those choices', async () => {
+    const h = await budgetFixture(12)
+    const answer = await h.ask(ranges)
+    expect(answer?.recallChoices).toEqual({ maxExcerptBytes: 'default', maxTotalBytes: 'increase', lookupLimit: 'default',
+      maxSourceReads: 'default', maxQueryPairs: 'default', maxHistoryLookupSteps: 'default', memorySearchLimit: 'default',
+      maxStalledLookups: 'default', maxRefs: 'decrease', maxBytes: 'default' })
+    expect(h.provider.calls).toHaveLength(1)
+    expect(Object.keys(h.provider.calls[0]!.questions)).toEqual(['work'])
+    expect(h.provider.calls[0]?.state).toMatchObject({ query: h.auth.query, ranges: { maxRefs: [32, 128, 512] }, used: h.used })
+    const reused = await h.ask(ranges, { repeat: true })
+    expect(reused?.applied).toBe(true)
+    expect(reused?.recallChoices).toBeUndefined()
+    expect(h.provider.calls).toHaveLength(1)
+    const final = await h.ask({ maxRefs: range })
+    expect(final?.applied).toBe(true)
+    expect(final?.recallChoices).toBeUndefined()
+    expect(h.provider.calls).toHaveLength(2)
+    expect(h.provider.calls[1]?.state).not.toHaveProperty('ranges')
+  })
+})
+
 describe('Continuum coverage-preserving relevance', () => {
   it('separates coordinated goals, keeps choices as cues and removes a withdrawn goal from relevance', async () => {
     const goals = directionQuestions('有多少场活动超过三天，另有多少人在本地工作？\n选项：A. 2 B. 3')
@@ -50,6 +192,87 @@ describe('Continuum coverage-preserving relevance', () => {
     await selectContinuumMemory(provider, { ...activeConfig, evidenceSelection: true }, { query, targets, candidates: [first] })
     expect(provider.calls[0]?.questions.m0?.instructions).toContain('blue event')
     expect(provider.calls[0]?.questions.m0?.instructions).not.toContain('red ticket')
+  })
+
+  it('keeps independent goals despite a false withdrawal and does not ask to classify the date or response label', () => {
+    const text = 'Current Date: 2030-01-20\nQuestion: Compare failure rates? Also list missing reports?\nAnswer:'
+    const direction = directionQuestions(text)
+    const goals = direction.decode(new Set(['d0_withdrawn', 'd1_fact']))
+    expect(goals.map(goal => goal.text)).toEqual(['Compare failure rates?', 'Also list missing reports?'])
+    expect(direction.request.state.query).toContain('2030-01-20')
+    expect(Object.keys(direction.request.questions)).toHaveLength(16)
+    expect(directionQuestions('先比较两个报价？另外，有哪些例外？').decode(new Set(['d0_withdrawn']))
+      .map(goal => goal.text)).toEqual(['先比较两个报价？', '另外，有哪些例外？'])
+    expect(directionQuestions('先比较两个报价？改问：哪个方案最晚交付？').decode(new Set(['d0_withdrawn']))
+      .map(goal => goal.text)).toEqual(['改问：哪个方案最晚交付？'])
+  })
+
+  it('does not withdraw an independent goal for an alternative within the next question', () => {
+    const query = 'When was the reservoir filled? Instead of volume, what was the pressure?'
+    const goals = directionQuestions(query).decode(new Set(['d0_withdrawn']))
+    expect(goals[0]?.text).toBe('When was the reservoir filled?')
+    expect(goals.some(row => row.text.includes('pressure'))).toBe(true)
+    const value = directionQuestions('What was the reported average temperature in basin B?').decode(new Set())
+    expect(value[0]?.purposes).not.toContain('collection')
+    const combined = directionQuestions('What was the average temperature across all basins?').decode(new Set())
+    expect(combined[0]?.purposes).toContain('collection')
+  })
+
+  it('keeps structural cues separate from explicit judgements and preserves the tail of a bounded query', async () => {
+    const decode = (text: string) => directionQuestions(text).decode(new Set())[0]!
+    expect(decode('Which option would you recommend?')).toMatchObject({ purposes: ['fact', 'preference'], inferredPurposes: ['fact', 'preference'] })
+    expect(decode('所有批次合计通过了多少个？').purposes).toContain('collection')
+    expect(decode('What percentage passed?').purposes).toContain('compare')
+    expect(decode('How many days elapsed between arrival and release?').purposes).toContain('time')
+    expect(directionQuestions('Was it recorded?').decode(new Set(['d0_fact']))).toEqual([{ text: 'Was it recorded?', purposes: ['fact'] }])
+    const query = `Which unit? ${'context '.repeat(30)} Instead, exclude archived units?`
+    const bounded = directionQuestions(query, 80)
+    const goals = bounded.decode(new Set(['d0_withdrawn']))
+    expect(goals[0]?.text).toContain('Which unit?')
+    expect(goals.every(g => g.incomplete)).toBe(true)
+    expect(bounded.request.state.query).toContain('exclude archived units?')
+    const jev = fake()
+    await selectContinuumMemory(jev, { ...activeConfig, selection: 'rank', evidenceSelection: true, maxQueryChars: 80 },
+      { query, targets: goals, candidates: [first] })
+    expect(jev.calls[0]?.state?.query).toContain('exclude archived units?')
+  })
+
+  it('omits auxiliary quotes before sacrificing an otherwise affordable keep decision', async () => {
+    const query = 'Which rotor has the larger diameter?'
+    const candidates = [first, second].map((row, i) => ({ ...row, excerpt: `Bronze rotor ${i}. ${'铜'.repeat(390)}` }))
+    const sizes: number[] = []
+    const result = await selectContinuumMemory({ ...fake(), decide: async (request) => {
+      const spec = fake().resolve(request)
+      sizes.push(Buffer.byteLength(JSON.stringify(spec)))
+      return { kind: 'ok', spec, response: { model: 'fake-model', answers: Object.fromEntries(Object.keys(request.questions)
+        .map(key => [key, { type: 'choice' as const, choice: 'drop', confidence: 0.9, probabilities: { drop: 0.9, keep: 0.1 } }])) } }
+    } }, { ...activeConfig, selection: 'rank', evidenceSelection: true, maxRequestBytes: 2500 },
+    { query, targets: [{ text: query, purposes: ['compare'] }], candidates })
+    expect(sizes).toHaveLength(2)
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(2500)
+    expect(result.evaluation.unscoredIds).toEqual([])
+    expect(result.evaluation.annotations).toContainEqual({ target: 0, kind: 'context-incomplete', ids: [] })
+  })
+
+  it('uses a cross-batch premise and a bound earlier observation before deciding what to keep', async () => {
+    const query = 'What percentage of units passed?'
+    const targets = [{ text: query, purposes: ['compare'] }]
+    const candidates = Array.from({ length: 17 }, (_, i) => ({ ...first, revision: 1, id: MemoryId(`item-${i}`),
+      excerpt: i === 0 ? 'Shipment Delta had 40 passes.' : i === 16 ? 'Shipment Delta had 50 units.' : `other ${i}` }))
+    const previous = { ...second, revision: 1, sourceIdentity: 'verified', excerpt: 'Shipment Delta excludes replacements.' }
+    const calls: JevRequest[] = []
+    const result = await selectContinuumMemory({ ...fake(), decide: async (request) => {
+      calls.push(request)
+      return { kind: 'ok', spec: fake().resolve(request), response: { model: 'fake-model', answers:
+        Object.fromEntries(Object.keys(request.questions).map(key => [key,
+          { type: 'choice' as const, choice: 'drop', confidence: 0.8, probabilities: { keep: 0.2, drop: 0.8 } }])) } }
+    } }, { ...activeConfig, selection: 'rank', evidenceSelection: true },
+    { query, targets, candidates, earlier: { targets, candidates: [previous] } })
+    expect(calls[0]?.questions.m0?.instructions).toContain('50 units')
+    expect(calls[0]?.questions.m0?.instructions).toContain('excludes replacements')
+    expect(calls.flatMap(p => Object.keys(p.questions))).toHaveLength(17)
+    expect(result.selectedIds).toEqual([])
+    expect(evidenceQuestions([candidates[0]!, previous], targets, 1, true).questions.q0_requires0_1).toBeDefined()
   })
 
   it('retains the entire baseline and makes no provider call when off', async () => {

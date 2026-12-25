@@ -563,9 +563,20 @@ export default class ContinuumNormalization extends Service implements Continuum
     const postings = []
     let grams = 0
     const lengths = new Map<number, number>()
+    let replies: PromiseSettledResult<unknown>[] = [{ status: 'fulfilled', value: first }]
     for (let page = 0; page < pages; page++) {
       signal.throwIfAborted()
-      const reply: unknown = page === 0 ? first : await worker.peer.request('continuum.indexPage', { version: 1, stream, page }, signal)
+      if (!replies.length) {
+        // The worker targets one eighth of the frame budget per page. Queue one window in wire order;
+        // drain all its requests before releasing this worker, including after a peer error.
+        const length = Math.min(8, pages - page)
+        replies = await Promise.allSettled(Array.from({ length }, (_, offset) =>
+          worker.peer.request('continuum.indexPage', { version: 1, stream, page: page + offset }, signal)))
+        signal.throwIfAborted()
+      }
+      const next = replies.shift()
+      if (next?.status === 'rejected') throw next.reason
+      const reply = next?.value
       if (!object(reply) || reply.stream !== stream || reply.page !== page || !Array.isArray(reply.rows)) {
         throw invalid('Invalid Continuum index page sequence')
       }

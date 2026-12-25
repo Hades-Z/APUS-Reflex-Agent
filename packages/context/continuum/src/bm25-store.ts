@@ -392,7 +392,8 @@ export class ContinuumMemoryIndexStore {
         LEFT JOIN bm25_sources s ON s.user_id=d.user_id AND s.record_id=d.record_id AND s.revision=d.revision AND s.scope=d.scope
         LEFT JOIN bm25_tags t ON t.user_id=d.user_id AND t.record_id=d.record_id AND t.revision=d.revision AND t.scope=d.scope
         WHERE d.user_id=? AND d.algorithm_version=? AND d.scope=? AND d.status='active'
-        ORDER BY d.record_id COLLATE BINARY, d.revision, s.ordinal
+        -- Unary + keeps the binary sort but avoids walking the user-wide record index for ordering.
+        ORDER BY +d.record_id COLLATE BINARY, d.revision, s.ordinal
       `)
       let activeRecords = 0
       for (const scope of ordered) {

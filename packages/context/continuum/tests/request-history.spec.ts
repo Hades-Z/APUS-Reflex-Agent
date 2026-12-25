@@ -129,6 +129,50 @@ describe('Continuum request history', () => {
     expect(history.project(session, all, { turn: 2, step: 1 }).some(m => m.id === recall.id)).toBe(true)
   })
 
+  it('rejects a changed recall even if it still carries the original message and record IDs', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) },
+      { historyRetainTokens: 2048, evidenceRecall: true })
+    const session = ctx.sessions.create(SessionId('bound-recall'))
+    appendTurn(session, 1, 'Which coating is wet?', 'Checked.', 'Only the inner coating is wet.')
+    const rows = session.deriveMessages()
+    const recall = rows.find(row => row.source.kind === 'continuum-memory')!
+    const point = { turn: 1, step: 2 }
+    history.guardRecall(session, recall.id, [], point)
+    expect(history.preview(session, rows, point)).toContainEqual(recall)
+    const changed = rows.map(row => row.source.kind === 'continuum-memory'
+      ? { ...row, content: [{ type: 'text' as const, text: 'Both coatings are wet.' }] } : row)
+    expect(history.project(session, changed, point).some(row => row.id === recall.id)).toBe(false)
+  })
+
+  it('does not project a dependent lookup after its precise prerequisite is clipped or replaced', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(SessionStore)
+    const history = new ContinuumRequestHistory(ctx, { state: () => ({ enabled: true, mode: 'active', reason: 'ready' }) },
+      { historyRetainTokens: 4096, evidenceRecall: true })
+    const session = ctx.sessions.create(SessionId('linked-read'))
+    session.append('turn/start', { turn: 1 })
+    const input = user('Which measurements refer to the same production lot?')
+    session.append('user/message', input, { surfaceOp: 'append' })
+    const first = workPair('lot', 'memory_search', {}, 'Lot K had 50 inspections.')
+    const second = workPair('passed', 'memory_search', {}, 'Of those, 45 passed.')
+    const third = workPair('later', 'memory_search', {}, 'Two of these were repeated.')
+    const position = { turn: 1, step: 4 }
+    let readable = true
+    history.guardLookup(session, first[1].toolCallId, () => readable)
+    history.guardLookup(session, second[1].toolCallId, () => true, [first[1].toolCallId])
+    history.guardLookup(session, third[1].toolCallId, () => true, [second[1].toolCallId])
+    const messages = [input, ...first, ...second, ...third]
+    expect(history.project(session, messages, position)).toEqual(messages)
+    expect(history.preview(session, [input, ...second, ...third], position)).toEqual([input])
+    readable = false
+    expect(history.project(session, messages, position)).toEqual([input])
+    expect(session.snapshotEvents().at(-1)?.data).toMatchObject({ retainedMessageIds: [input.id] })
+  })
+
   it('does not reuse enhanced recall after its original projection binding is lost', async () => {
     const ctx = new Context()
     contexts.push(ctx)
@@ -268,6 +312,20 @@ describe('Continuum request history', () => {
       phase: 'settled', ruleVersion: 'fixture', requestDigest: 'fixture', groups: [failed.map(m => m.id)], labels: [['result', 'verified']],
     }, false)
     expect(guarded.plan.groups.at(-1)?.priority).not.toBe(-1)
+  })
+
+  it('prioritizes new source observations over repeated search offsets without displacing latest feedback', () => {
+    const search = (key: string, seq: number, offset: number) => workPair(key, 'history_search', { offset },
+      `- event #${seq} offset ${offset}: …Calibration is manual…`)
+    const first = search('first', 7, 3)
+    const copy = search('copy', 7, 21)
+    const independent = search('corroboration', 8, 3)
+    const latest = search('latest', 8, 21)
+    const plan = workPlan([...first, ...copy, ...independent, ...latest])
+    expect(plan.groups.map(row => [row.ids[0], row.priority])).toEqual([
+      [latest[0].id, 0], [independent[0].id, 1], [copy[0].id, 2], [first[0].id, 1],
+    ])
+    expect(workPlan([first[0], independent[1], ...latest]).groups.at(-1)?.priority).toBe(2)
   })
 
   it('uses the last observed follow-up of a repeated lookup instead of padding the window', async () => {

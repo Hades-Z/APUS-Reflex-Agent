@@ -35,7 +35,7 @@ import {
 } from './context.ts'
 import { MemoryAccess, type MemoryGrants, classifyStatement, memoryDomain, memoryPublication, sessionOnly, type MemoryPublication } from './sharing.ts'
 import { ContinuumRequestHistory } from './request-history.ts'
-import { workProjection } from './work-context.ts'
+import { resolveRecallBudgets, workProjection } from './work-context.ts'
 import { indexedBody } from './memory-index.ts'
 import { installLookupBudget } from './lookup-budget.ts'
 import { isIndexableSourceEvent, memorySources, observeMemorySource } from './memory-sources.ts'
@@ -78,7 +78,7 @@ export interface ContinuumConfig extends ContinuumMemoryContextConfig {
   readonly evidenceRecall?: boolean | undefined
   /** Maximum history lookup steps in the first answer after an isolated replay. */
   readonly maxHistoryLookupSteps?: number
-  /** End lookup earlier when consecutive lookup steps reveal no new source or page. */
+  /** End lookup after consecutive steps without new history text or a classified memory contribution. */
   readonly maxStalledLookups?: number
   /** Opt in to bounded local alternatives; one write still prepares at most one comparison. */
   readonly conflict?: ContinuumMemoryContextConfig['conflict'] & {
@@ -168,6 +168,8 @@ interface OpenStep {
 /** First hybrid recall stage and the exact request that must complete against the same snapshot. */
 export interface ContinuumHybridDraftStage {
   readonly draft: HybridDraft
+  /** One immutable allowance for both retrieval stages. */
+  readonly maxExcerptBytes?: number
   readonly request: HybridRecallRequest
   /** Ensure this exact SQLite generation is still usable after a local supplement. */
   readonly currentSnapshot?: () => Promise<boolean>
@@ -319,6 +321,11 @@ export const ContinuumConfigFields = {
     maxBytes: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).required(),
     maxAgeMs: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).required(),
     advice: z.boolean().default(false),
+    recallBudgetRanges: z.union([z.const(undefined), z.const(true), z.dict(z.object({
+      min: z.number().step(1).min(1).required(),
+      base: z.union([z.const(undefined), z.number().step(1).min(1)]),
+      max: z.number().step(1).min(1).required(),
+    }))]),
     historyRetainRange: z.union([z.const(undefined), z.object({
       min: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).required(),
       max: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).required(),
@@ -498,10 +505,11 @@ export interface ContinuumMemoryService {
    * @param step - Step within that turn.
    * @param signal - Cancellation for this recall.
    * @param readbacks - Optional candidates to recheck against the source and index snapshot.
+   * @param maxExcerptBytes - Optional step allowance, bounded by the installed profile.
    * @returns A draft for category selection, or undefined if no authorized draft is available.
    */
   beginHybridRecall(agent: Agent, ticket: ContinuumMemoryReadTicket, query: string, turn: number, step: number,
-    signal: AbortSignal, readbacks?: readonly MemoryCandidate[]): Promise<ContinuumHybridDraftStage | undefined>
+    signal: AbortSignal, readbacks?: readonly MemoryCandidate[], maxExcerptBytes?: number): Promise<ContinuumHybridDraftStage | undefined>
   /** Filter and combine candidates from the draft, then project exact excerpts.
    * @param agent - Agent whose Session and readable scopes must still match the draft.
    * @param stage - Draft and request captured by beginHybridRecall.
@@ -925,7 +933,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
 
   private async compareRecall(
     agent: Agent, query: string, recallId: string, candidates: readonly MemoryCandidate[],
-    current: () => boolean, signal: AbortSignal, recent: ReadonlyMap<MemoryRecord, string>,
+    current: () => boolean, signal: AbortSignal, recent: ReadonlyMap<MemoryRecord, string>, maxQueryPairs?: number,
   ): Promise<RecallProposal | undefined> {
     const options = this.config.conflict
     const selector = this.ctx.get('continuumMemorySelector')
@@ -945,7 +953,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       return this.access(session)?.isolated === false && publication !== undefined && publication.audience !== 'session'
     }
     const selected = candidates.map(candidate => candidate.record).filter(eligible)
-    const pairs = makePairs(query, selected, [...recent.keys()].filter(eligible), options.maxQueryPairs ?? 3)
+    const pairs = makePairs(query, selected, [...recent.keys()].filter(eligible), maxQueryPairs ?? 3)
     if (!pairs.length) return
     const cancel = AbortSignal.any([signal, this.comparisonLifetime.signal, AbortSignal.timeout(options.comparisonTimeoutMs ?? 1000)])
     const route = selector.comparisonIdentity?.()
@@ -1082,9 +1090,10 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     super(ctx, 'continuumMemory')
     this.config = config
     assertHybridConfiguration(config)
+    const recallBudgets = resolveRecallBudgets(config.workContext)
     const range = config.workContext?.historyRetainRange
-    if (range && ctx.get('requestHistory') !== undefined) {
-      throw new TypeError('historyRetainRange requires Continuum to provide the request history')
+    if ((range || recallBudgets) && ctx.get('requestHistory') !== undefined) {
+      throw new TypeError('historyRetainRange and recallBudgetRanges require Continuum to provide the request history')
     }
     if (config.sessionIndexPool) this.sessionIndexes = new SessionIndexPool(config.sessionIndexPool)
     if (config.fullTextSources?.length && (config.executionAdmission !== 'verified'
@@ -1138,16 +1147,23 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     }
     const scoped = this.scoped
     const work = config.workContext
+    const lookupStepLimits = recallBudgets ? new WeakMap<Session, {
+      readonly maxHistoryLookupSteps: number
+      readonly maxStalledLookups: number
+    }>() : undefined
+    const lookupProgress = recallBudgets ? new WeakMap<Session, { readonly steps: number; readonly stalled: number }>() : undefined
     if (work && work.mode !== 'off') {
       ctx.inject(['sessionProjections'], (scope) => {
-        scope.sessionProjections.register(workProjection(work))
+        // Keep references up to the ceiling. The current step trims its own view, not the backing projection.
+        scope.sessionProjections.register(workProjection({ ...work, maxRefs: recallBudgets?.maxRefs?.max ?? work.maxRefs }))
       })
     }
     const evidenceRecall = scoped || config.evidenceRecall === true || config.evidenceCoverageMode === 'active'
     const answerNotice = scoped && evidenceRecall ? installLookupBudget(ctx, () => {
       const state = this.state()
       return state.enabled && state.mode === 'active'
-    }, config.maxHistoryLookupSteps ?? 16, config.maxStalledLookups ?? 3) : undefined
+    }, recallBudgets?.maxHistoryLookupSteps?.base ?? config.maxHistoryLookupSteps ?? 16,
+    recallBudgets?.maxStalledLookups?.base ?? config.maxStalledLookups ?? 3, lookupStepLimits, lookupProgress) : undefined
     if (ctx.get('requestHistory') === undefined) new ContinuumRequestHistory(ctx, this, {
       answerNotice, historyRetainRange: range,
       evidenceRecall, evidenceCoverageMode: config.evidenceCoverageMode, conflict: config.conflict,
@@ -1206,7 +1222,9 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
         ...(config.userPartition === undefined ? {} : { userPartition: config.userPartition }),
       }
       const retrievalConfig = {
-        workContext: work,
+        workContext: work, recallBudgets, lookupStepLimits, lookupProgress,
+        ...(config.maxHistoryLookupSteps === undefined ? {} : { maxHistoryLookupSteps: config.maxHistoryLookupSteps }),
+        ...(config.maxStalledLookups === undefined ? {} : { maxStalledLookups: config.maxStalledLookups }),
         verifyLesson: (input: Parameters<LessonVerifier>[0]) => this.lessonVerifier?.(input),
         workAllowed: (agent: Agent) => this.state().enabled && this.state().mode === 'active'
           && !this.disposedAgents.has(agent) && this.permitted('readback') && this.permitted('recall'),
@@ -2245,6 +2263,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     step: number,
     signal: AbortSignal,
     readbacks: readonly MemoryCandidate[] = [],
+    maxExcerptBytes = this.config.maxExcerptBytes,
   ): Promise<ContinuumHybridDraftStage | undefined> {
     const ranker = this.ctx.get('continuumTextRanker')
     if (!isHybridRanker(ranker)) throw new Error('Continuum hybrid recall requires a complete hybrid text ranker')
@@ -2267,7 +2286,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       signal.throwIfAborted()
       if (!controller.isCurrent(ticket)) return undefined
       try {
-        const stage = await this.readHybridDraft(store, ranker, agent, ticket, query, turn, step, signal, readbacks)
+        const stage = await this.readHybridDraft(store, ranker, agent, ticket, query, turn, step, signal, readbacks, maxExcerptBytes)
         if (stage) return stage
       } catch (error) {
         signal.throwIfAborted()
@@ -2279,7 +2298,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
 
   private async readHybridDraft(
     store: ContinuumMemoryIndexStore, ranker: ContinuumHybridTextRanker, agent: Agent, ticket: ContinuumMemoryReadTicket,
-    query: string, turn: number, step: number, signal: AbortSignal, readbacks: readonly MemoryCandidate[],
+    query: string, turn: number, step: number, signal: AbortSignal, readbacks: readonly MemoryCandidate[], maxExcerptBytes: number,
   ): Promise<ContinuumHybridDraftStage | undefined> {
     const controller = this.controller(agent)
     const userPartition = ticket.principal.userPartition
@@ -2363,11 +2382,11 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
       const record = records.get(id)
       if (record === undefined) return []
       const match = best.get(id)
-      const candidate = rankedMemoryCandidate(record, match?.score ?? 0, this.config.maxExcerptBytes, match?.sourceSpans[0])
+      const candidate = rankedMemoryCandidate(record, match?.score ?? 0, maxExcerptBytes, match?.sourceSpans[0])
       return candidate === undefined ? [] : [candidate]
     })
     if (!await currentSnapshot()) return undefined
-    return { draft, request, candidates, activeRecords: snapshot.activeRecords, tags, currentSnapshot }
+    return { draft, request, candidates, maxExcerptBytes, activeRecords: snapshot.activeRecords, tags, currentSnapshot }
   }
 
   /** Complete one existing draft and project only the bounded Jev candidate list. */
@@ -2457,7 +2476,7 @@ export default class ContinuumMemory extends Service implements ContinuumMemoryS
     const resolved = await this.resolveRecordKeys(agent, plan.jevCandidates, signal)
     const records = new Map<string, MemoryRecord>()
     for (const item of resolved) if (item.record !== undefined) records.set(hybridRecordKey(item.key), item.record)
-    const projected = toMemoryCandidates(plan, records, { maxExcerptBytes: this.config.maxExcerptBytes })
+    const projected = toMemoryCandidates(plan, records, { maxExcerptBytes: stage.maxExcerptBytes ?? this.config.maxExcerptBytes })
     const originalTags = new Map<string, MemoryTagProjection>()
     if (categories && plan.l1Route.rows.length) {
       for (const item of stage.tags) {

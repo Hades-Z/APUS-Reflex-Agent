@@ -106,7 +106,8 @@ def _scope_fingerprint(connection: sqlite3.Connection, user: str, algorithm: str
             LEFT JOIN bm25_tags t ON t.user_id = d.user_id AND t.scope = d.scope
                 AND t.record_id = d.record_id AND t.revision = d.revision
             WHERE d.user_id = ? AND d.algorithm_version = ? AND d.scope = ? AND d.status = 'active'
-            ORDER BY d.record_id COLLATE BINARY, d.revision, s.ordinal
+            -- Unary + preserves the text value but prevents a user-wide index walk for ordering.
+            ORDER BY +d.record_id COLLATE BINARY, d.revision, s.ordinal
             """, (user, algorithm, scope),
         ):
             append(row)
@@ -172,7 +173,7 @@ class SqliteSnapshotReader:
         unsettled = [{'fromEventSeq': int(row[0]), 'reason': f'checkpoint-{row[1]}'}
                      for row in connection.execute(
                          'SELECT source_seq, status FROM bm25_checkpoints '
-                         "WHERE user_id = ? AND status != 'committed' ORDER BY source_seq", (user,))]
+                         "WHERE user_id = ? AND status IN ('pending', 'failed') ORDER BY source_seq", (user,))]
         posting_count = 0
         for order in ORDERS:
             terms = sorted(texts[order])
@@ -283,8 +284,9 @@ class SqliteSnapshotReader:
                     if group.get(field) is not None:
                         where.append(clause)
                         arguments.append(group[field])
-                sql = ('SELECT DISTINCT s.record_id, s.revision FROM bm25_sources s '
-                       'JOIN bm25_documents d ON d.user_id = s.user_id AND d.scope = s.scope '
+                # Start with authorized documents. Otherwise DISTINCT can walk every source for this user.
+                sql = ('SELECT DISTINCT s.record_id, s.revision FROM bm25_documents d '
+                       'CROSS JOIN bm25_sources s ON d.user_id = s.user_id AND d.scope = s.scope '
                        'AND d.record_id = s.record_id AND d.revision = s.revision '
                        'WHERE ' + ' AND '.join(where))
                 recent = group.get('recentBy')

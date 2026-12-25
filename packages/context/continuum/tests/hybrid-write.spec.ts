@@ -17,7 +17,7 @@ import { join } from 'node:path'
 import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import { JsonStorageBackend } from '../../../storage/storage-json/src/index.ts'
 import { comparisonOptions, type ComparisonInput, type ComparisonResult } from '../src/conflict.ts'
-import { thresholdEvidence } from './threshold-evidence.ts'
+import { thresholdEvidence, workVotes } from './threshold-evidence.ts'
 import Jev from '../../../experimental/apus-dsh-jev-plugin/src/index.ts'
 import ContinuumMemory, { type ContinuumConfig } from '../src/service.ts'
 import { MemoryId, type MemoryAttachmentDerivation, type MemorySourceRef } from '../src/records.ts'
@@ -195,11 +195,13 @@ async function harness(
     readonly accessPolicy?: ContinuumConfig['accessPolicy']
     readonly withTool?: boolean
     readonly withLookup?: boolean
+    readonly workContext?: ContinuumConfig['workContext']
+    readonly vote?: Parameters<typeof workVotes>[0]
     readonly sharing?: 'scoped' | 'session'
     readonly sessionIndexPool?: { maxOpen: number; maxWriters: number; maxReaders: number }
     readonly projectGrant?: string
     readonly coverage?: boolean
-    readonly compare?: boolean
+    readonly compare?: true | 'query'
     readonly recovery?: {
       readonly manifestPath: string
       readonly manifestSha256: string
@@ -237,23 +239,23 @@ async function harness(
   if (withTags) await ctx.plugin(TestAdmitter)
   let selector!: TestSelector
   await ctx.plugin({ name: 'test-selector', apply: (ctx) => { selector = new TestSelector(ctx) } })
-  if (reopen?.withLookup) {
-    const mounted: ContinuumMemorySelector = selector
-    mounted.direct = async (_, text) => [{ text, purposes: ['fact'] }]
-  }
+  const mounted: ContinuumMemorySelector = selector
+  if (reopen?.withLookup) mounted.direct = async (_, text) => [{ text, purposes: ['fact'] }]
+  if (reopen?.vote) mounted.judgeWork = workVotes(reopen.vote)
   if (reopen?.compare) {
     const backend = new JsonStorageBackend(join(persistenceRoot, 'comparison-store'))
     ctx.provide('storage.backend.json', backend)
     ctx.effect(() => () => backend.close())
   }
   const plugin = await ctx.plugin(ContinuumMemory, {
+    ...(reopen?.workContext ? { workContext: reopen.workContext } : {}),
     ...(reopen?.online ? { historyRetainTokens: 1 } : {}),
     ...(reopen?.windowSlots ? { historyReplayConcurrency: reopen.windowSlots } : {}),
     ...(reopen?.windowBytes ? { historyReplayOverlapBytes: reopen.windowBytes } : {}),
     ...(reopen?.accessPolicy ? { accessPolicy: reopen.accessPolicy } : {}),
     ...(reopen?.maxPendingWrites ? { maxPendingWrites: reopen.maxPendingWrites } : {}),
     ...(reopen?.coverage ? { evidenceCoverageMode: 'active' as const, historyRetainTokens: 1 } : {}),
-    ...(reopen?.compare ? { conflict: { queryMode: 'active' as const, writeMode: 'active' as const, singleWriter: true,
+    ...(reopen?.compare ? { conflict: { queryMode: 'active' as const, writeMode: reopen.compare === 'query' ? 'off' as const : 'active' as const, singleWriter: true,
       calibrationVersion: 'test', minChoiceConfidence: 0.8, comparisonTimeoutMs: 5000 } } : {}),
     enabled: true, mode: 'active', admission, executionAdmission: reopen?.executionAdmission ?? 'off', scopes: ['workspace'],
     candidatePool: reopen?.online ?? 'hybrid', userPartition: 'user-a', indexPath,
@@ -625,6 +627,37 @@ describe('hybrid create indexing', () => {
       contexts.splice(contexts.indexOf(h.ctx), 1)
     }
   })
+
+  it.each([['decrease', 1], ['default', 4], ['increase', 16]] as const)(
+    'limits actual query comparisons to the %s allowance without dropping selected sources', async (choice, expected) => {
+      const h = await harness(Promise.resolve(), false, 'explicit', false, {
+        sessionId: 'pair-allowance', sharing: 'session', online: 'lexical', compare: 'query',
+        workContext: { mode: 'active', maxRefs: 32, maxAgeMs: 60000, maxBytes: 4096, advice: false,
+          recallBudgetRanges: { maxQueryPairs: { min: 1, max: 16 } } },
+        vote: () => ({ maxQueryPairs: choice }),
+      })
+      const { session } = h.agent
+      for (let index = 0; index < 7; index++) {
+        const text = `I now prefer ink number ${index}.`
+        const event = session.append('user/message', createUserMessage({
+          source: { kind: 'user' }, content: [{ type: 'text', text }],
+        }), { surfaceOp: 'append' })
+        h.service.create(h.agent, { id: MemoryId(`ink-${index}`), kind: 'fact', scope: 'workspace', content: text,
+          sourceRefs: [{ sessionId: session.id, eventSeq: event.seq }] })
+      }
+      await h.service.whenSettled(h.agent)
+      expect(await h.ctx.sessions.flush(session)).toBe(true)
+      session.append('turn/start', { turn: 1 })
+      const question = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Which ink do I prefer now?' }] })
+      const decision = await agentEvents(h.ctx, h.agent).waterfall('agent/pre-step', {
+        messages: [question], turn: 1, step: 1, signal: new AbortController().signal,
+      }, () => Promise.resolve({ kind: 'enter' as const, messages: [question] }))
+      const source = decision.kind === 'enter' && decision.messages[1]?.source
+      expect(source && source.kind === 'continuum-memory' && source.recordIds).toHaveLength(7)
+      const comparisons = h.selector.comparisons.filter(call => call.step === 'use')
+      expect(comparisons).toHaveLength(expected)
+      expect(new Set(comparisons.map(call => `${call.left.text}:${call.right.text}`)).size).toBe(expected)
+    })
 
   it('links a change between two source sessions at write time and uses both originals at question time', async () => {
     vi.stubEnv('CONTINUUM_CROSS_SESSION_MEMORY', 'true')
@@ -1083,6 +1116,96 @@ describe('hybrid create indexing', () => {
     h.service.deactivate(h.agent, record.id, record.revision)
     await h.service.whenSettled(h.agent)
     expect(await project(3)).toEqual([])
+  })
+
+  it('resizes work references and UTF-8 quotes independently without losing older references', async () => {
+    const choices = [
+      { maxRefs: 'decrease', maxBytes: 'increase' },
+      { maxRefs: 'increase', maxBytes: 'increase' },
+      { maxRefs: 'increase', maxBytes: 'decrease' },
+      { maxRefs: 'increase', maxBytes: 'default' },
+      undefined,
+    ] as const
+    let calls = 0
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'work-allowances', sharing: 'session', online: 'lexical',
+      workContext: { mode: 'active', maxRefs: 32, maxAgeMs: 60000, maxBytes: 4096, advice: false,
+        recallBudgetRanges: { maxRefs: { min: 32, max: 512 }, maxBytes: { min: 4096, max: 65536 } } },
+    })
+    const { session } = h.agent
+    const mounted: ContinuumMemorySelector = h.selector
+    const batches: { count: number; bytes: number; oldest: string | undefined }[] = []
+    mounted.judgeWork = workVotes(({ rows, query }) => {
+      batches.push({ count: rows.length, bytes: Buffer.byteLength(query + rows.map(row => row.text).join('')),
+        oldest: rows.at(-1)?.ids[0] })
+      return choices[calls++]
+    })
+    // Each complete quote is 120 bytes: the role prefix, three digits and 37 three-byte characters.
+    const ids = Array.from({ length: 520 }, (_, i) => session.append('user/message', createUserMessage({
+      source: { kind: 'user' }, content: [{ type: 'text', text: `${String(i).padStart(3, '0')}${'记'.repeat(37)}` }],
+    }), { surfaceOp: 'append' }).data.id)
+    session.append('turn/start', { turn: 1 })
+    const messages = [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Review notes.' }] })]
+    for (let step = 1; step <= choices.length + 1; step++) {
+      await agentEvents(h.ctx, h.agent).waterfall('agent/pre-step', {
+        messages, turn: 1, step, signal: new AbortController().signal,
+      }, () => Promise.resolve({ kind: 'enter' as const, messages }))
+    }
+    expect(calls).toBe(6)
+    expect(batches).toEqual([
+      { count: 128, bytes: 15373, oldest: ids[392] },
+      { count: 32, bytes: 3853, oldest: ids[488] },
+      { count: 512, bytes: 61453, oldest: ids[8] },
+      { count: 34, bytes: 4093, oldest: ids[486] },
+      { count: 136, bytes: 16333, oldest: ids[384] },
+      { count: 128, bytes: 15373, oldest: ids[392] },
+    ])
+  })
+
+  it('omits a read limit above the entire corpus and does not trim history on an unseen work group', async () => {
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'small-corpus', sharing: 'session', coverage: true,
+      workContext: { mode: 'active', maxRefs: 32, maxAgeMs: 60000, maxBytes: 4096, advice: false,
+        historyRetainRange: { min: 1, max: 8192 }, recallBudgetRanges: true },
+    })
+    const { session } = h.agent
+    session.append('user/message', createUserMessage({ source: { kind: 'user' },
+      content: [{ type: 'text', text: 'earlier observation '.repeat(1100) }] }), { surfaceOp: 'append' })
+    const source = sourceMessage(h.agent)
+    h.service.create(h.agent, { id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content: 'red green',
+      sourceRefs: [{ sessionId: session.id, eventSeq: source.seq }] })
+    await h.service.whenSettled(h.agent)
+    const mounted: ContinuumMemorySelector = h.selector
+    const sent: object[] = []
+    mounted.judgeWork = async (_, input) => {
+      sent.push({ reads: input.recallBudgets?.maxSourceReads, history: input.historyBudget, excerpt: input.recallBudgets?.maxExcerptBytes })
+      return undefined
+    }
+    h.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Check red green.' }] }))
+    await h.agent.whenIdle()
+    expect(sent).toEqual([{ reads: undefined, history: undefined, excerpt: { min: 1024, base: 2048, max: 8192 } }])
+  })
+
+  it('resizes the actual hybrid excerpt and invalidates an oversized cached recall', async () => {
+    let reads = 0
+    const h = await harness(Promise.resolve(), false, 'explicit', false, {
+      sessionId: 'excerpt-allowance', sharing: 'session', withLookup: true,
+      workContext: { mode: 'active', maxRefs: 32, maxAgeMs: 60000, maxBytes: 4096, advice: false,
+        recallBudgetRanges: { maxExcerptBytes: { min: 1024, max: 8192 } } },
+      vote: () => ({ maxExcerptBytes: ++reads === 1 ? 'increase' : 'decrease' }),
+    })
+    const source = sourceMessage(h.agent)
+    const content = `red green ${'evidence '.repeat(400)}tail`
+    h.service.create(h.agent, { id: MemoryId('record-a'), kind: 'fact', scope: 'workspace', content,
+      sourceRefs: [{ sessionId: h.agent.session.id, eventSeq: source.seq }] })
+    await h.service.whenSettled(h.agent)
+    h.agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Check red green.' }] }))
+    await h.agent.whenIdle()
+    expect(h.adapter.requests).toHaveLength(2)
+    const sizes = h.adapter.requests.map(request => request.messages.find(message => message.source?.kind === 'continuum-memory'))
+    expect(JSON.stringify(sizes[0])).toContain(content)
+    expect(JSON.stringify(sizes[1])).toContain('red green')
+    expect(JSON.stringify(sizes[1])).not.toContain('tail')
   })
 
   it('delivers the reloaded hybrid lookup as a paired observation in the next request', async () => {

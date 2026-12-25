@@ -2,7 +2,8 @@
 import { createUserMessage, type Message, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import { z } from 'zod'
-import type { RecallBudgetKey } from './context.ts'
+import type { RecallBudgetKey, RecallBudgets } from './context.ts'
+import { LookupProgress } from './lookup-budget.ts'
 import type { WorkEvidence } from './persistence.ts'
 import type { WorkPlan } from './request-history.ts'
 
@@ -15,7 +16,41 @@ export interface WorkSettings {
   /** Optional inclusive limits around the configured recent-history token allowance. */
   readonly historyRetainRange?: { readonly min: number; readonly max: number } | undefined
   /** Independent query allowances. Unlisted fields keep their configured value. */
-  readonly recallBudgetRanges?: Readonly<Partial<Record<RecallBudgetKey, { readonly min: number; readonly max: number }>>> | undefined
+  readonly recallBudgetRanges?: true | Readonly<Partial<Record<RecallBudgetKey, {
+    readonly min: number
+    readonly base?: number | undefined
+    readonly max: number
+  }>>> | undefined
+}
+
+const presets = {
+  maxExcerptBytes: [1024, 2048, 8192], maxTotalBytes: [32768, 131072, 262144], lookupLimit: [8, 32, 128],
+  maxSourceReads: [2, 4, 16], maxQueryPairs: [1, 4, 16], maxHistoryLookupSteps: [4, 12, 24],
+  memorySearchLimit: [4, 12, 24], maxStalledLookups: [1, 3, 5], maxRefs: [32, 128, 512], maxBytes: [4096, 16384, 65536],
+} as const satisfies Record<RecallBudgetKey, readonly [number, number, number]>
+
+/** Validate and freeze the optional allowances before installing any work or lookup consumers.
+ * @param settings - Profile work selection, with either the complete preset or an explicit subset.
+ * @returns Only active allowances. Unlisted dimensions keep their original fixed settings.
+ */
+export function resolveRecallBudgets(settings?: WorkSettings): RecallBudgets | undefined {
+  const configured = settings?.recallBudgetRanges
+  if (configured === undefined) return undefined
+  if (configured !== true && Object.keys(configured).some(key => !Object.hasOwn(presets, key))) {
+    throw new TypeError('Unknown recall budget. Ranking and provider limits cannot be adjusted.')
+  }
+  const ranges: Partial<Record<RecallBudgetKey, { min: number; base: number; max: number }>> = {}
+  for (const key of Object.keys(presets) as RecallBudgetKey[]) {
+    const [floor, normal, ceiling] = presets[key]
+    const range = configured === true ? { min: floor, base: normal, max: ceiling } : configured[key]
+    if (range === undefined) continue
+    const { min, base = normal, max } = range
+    if (![min, base, max].every(Number.isSafeInteger) || min < floor || min > base || base > max || max > ceiling) {
+      throw new RangeError(`Expected integer ${key} limits: ${floor} <= min <= base <= max <= ${ceiling}`)
+    }
+    ranges[key] = Object.freeze({ min, base, max })
+  }
+  return settings?.mode === 'active' && Object.keys(ranges).length ? Object.freeze(ranges) : undefined
 }
 
 const workSchema = z.object({
@@ -55,6 +90,7 @@ export interface WorkGroup {
   readonly priority: number
   readonly related?: boolean
   readonly recurring?: boolean
+  readonly repeatedLookup?: boolean
   readonly resultCandidate?: boolean
   readonly requires?: readonly string[]
 }
@@ -131,6 +167,7 @@ export function prepareWork(state: WorkState, messages: readonly Message[], sett
   const followUps = new Set<string>()
   const latestLookup = new Map<string, { id: string; step: number; text: string }>()
   const stable = new Set<string>()
+  const lookups: { id: string; tool: string; result: Extract<Message, { role: 'tool' }> }[] = []
   let next: { step: number; id: string } | undefined
   const touched = new Set<string>()
   const replaced = new Set<string>()
@@ -200,6 +237,9 @@ export function prepareWork(state: WorkState, messages: readonly Message[], sett
     const usable = ref.turn === position.turn && calls.length > 0 && calls.length === feedback.length
       && paired.every(result => result && !result.isError && !result.content.some(block => block.type === 'text'
         && /\[(?:exit code: (?!0\])|timed out |killed by signal:|stopped:|still running )/iu.test(block.text)))
+    if (usable && calls.length === 1 && calls[0] && paired[0]) {
+      lookups.push({ id: message.id, tool: calls[0].name, result: paired[0] })
+    }
     const resultCandidate = usable && observations.every(item => !item.masked)
     const receipt = !latestReceipt && usable && calls.some((call, index) => {
       if (call.name === 'write' || call.name === 'edit') return true
@@ -212,9 +252,17 @@ export function prepareWork(state: WorkState, messages: readonly Message[], sett
     if (receipt) latestReceipt = true
     groups.push({ ids, priority: receipt ? -1 : groups.length === 0 ? 0 : 2, related, resultCandidate })
   }
+  const progress = new LookupProgress()
+  const repeats = new Set<string>()
+  for (const { id, tool, result } of lookups.reverse()) {
+    const before = progress.count
+    if (progress.observe(tool, result)) followUps.add(id)
+    else if (progress.count !== before) repeats.add(id)
+  }
   return { ...position, current, groups: groups.map((group) => {
     const id = group.ids[0]
     if (!id || group.priority !== 2) return group
+    if (repeats.has(id)) return { ...group, repeatedLookup: true }
     if (followUps.has(id)) return { ...group, priority: 1 }
     return group.resultCandidate && stable.has(id) ? { ...group, recurring: true } : group
   }) }
